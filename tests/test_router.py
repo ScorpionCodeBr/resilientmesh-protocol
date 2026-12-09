@@ -38,6 +38,81 @@ def test_ttl_zero_nao_retransmite():
     assert not any(p.packet_id == pkt.packet_id for p in c.inbox)
 
 
+def test_ttl_zero_nao_envenena_copia_viva():
+    """A dead (TTL 0) copy must not poison a later live copy.
+
+    In a flooding mesh a node can hear a packet first via a long detour
+    (TTL already spent) and only later via the short path. The dead copy
+    is dropped without being remembered, so the live copy is still
+    processed. Found by the scale simulation (docs/ROUTING_AT_SCALE.md):
+    before this fix, pairs 1 hop apart were randomly lost.
+    """
+    _m, a, b, _c = make_chain()
+    dead = _packet_from(a.identity, b.node_id, ttl=0)
+    assert b.receive(dead.to_bytes()) == "dropped"
+    assert b.router.seen_count() == 0  # the dead copy was not remembered
+    # Same packet_id, same signed content (TTL is not signed), TTL left.
+    live = Packet(
+        type=PacketType.TEXT,
+        origin=a.identity.node_id,
+        origin_pubkey=a.identity.public_key_bytes,
+        destination=b.node_id,
+        payload={"text": "hi"},
+        ttl=5,
+        packet_id=dead.packet_id,
+        timestamp=dead.timestamp,
+    )
+    live.sign(a.identity.sign)
+    assert live.signature == dead.signature  # TTL is outside the signature
+    assert b.receive(live.to_bytes()) == "delivered"
+    assert any(p.packet_id == dead.packet_id for p in b.inbox)
+    assert b.router.seen_count() == 1
+
+
+def test_melhor_ttl_retransmite_de_novo():
+    """A better-TTL copy is relayed again; the app still gets it once.
+
+    B first hears a packet via a long detour (TTL 1 left) and relays a
+    dead copy; C drops it and D never sees it. When the same packet
+    arrives at B with TTL 5 left, B relays it again and D receives it.
+    Without this, a branch of the flood dies early and nodes behind it
+    lose the packet (found by the scale simulation).
+    """
+    from rmp.transports import SimulatedMedium
+
+    medium = SimulatedMedium(seed=1)
+    a = make_node("A", medium=medium)
+    b = make_node("B", medium=medium)
+    c = make_node("C", medium=medium)
+    d = make_node("D", medium=medium)
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 120, 0)
+    medium.set_position(d.node_id, 180, 0)
+
+    stale = _packet_from(a.identity, d.node_id, ttl=1)
+    # B relays a dead copy (TTL 0) and stores the packet: D was not
+    # reached by anyone, so the router keeps it for later.
+    assert b.receive(stale.to_bytes()) == "stored"
+    assert not any(p.packet_id == stale.packet_id for p in d.inbox)
+    live = Packet(
+        type=PacketType.TEXT,
+        origin=a.identity.node_id,
+        origin_pubkey=a.identity.public_key_bytes,
+        destination=d.node_id,
+        payload={"text": "hi"},
+        ttl=5,
+        packet_id=stale.packet_id,
+        timestamp=stale.timestamp,
+    )
+    live.sign(a.identity.sign)
+    # B relays the live copy (TTL 4) and stores it again (D is still
+    # not in B's range); C relays onward and D receives it — once.
+    assert b.receive(live.to_bytes()) == "stored"
+    assert len([p for p in d.inbox if p.packet_id == stale.packet_id]) == 1
+    assert b.router.seen_count() == 1  # one packet, processed twice
+
+
 def test_ttl_maior_que_maximo_rejeitado():
     """A TTL inflated above the maximum is a sign of a forged packet: dropped."""
     _m, a, b, _c = make_chain()
@@ -52,6 +127,26 @@ def test_assinatura_invalida_rejeitada():
     pkt.payload["text"] = "forged on the way"
     assert b.receive(pkt.to_bytes()) == "invalid"
     assert not any(p.packet_id == pkt.packet_id for p in c.inbox)
+
+
+def test_pacote_invalido_nao_envenena_copia_valida():
+    """A forged copy must not poison the genuine packet.
+
+    The router only remembers packets it actually processes, so a
+    corrupted copy arriving first (same packet_id, broken signature)
+    does not make the genuine copy look like a duplicate.
+    """
+    _m, a, b, _c = make_chain()
+    genuine = _packet_from(a.identity, b.node_id)
+    forged = _packet_from(a.identity, b.node_id)
+    forged.packet_id = genuine.packet_id
+    forged.timestamp = genuine.timestamp
+    forged.sign(a.identity.sign)
+    forged.payload["text"] = "tampered after signing"
+    assert b.receive(forged.to_bytes()) == "invalid"
+    assert b.router.seen_count() == 0  # the forged copy was not remembered
+    assert b.receive(genuine.to_bytes()) == "delivered"
+    assert any(p.packet_id == genuine.packet_id for p in b.inbox)
 
 
 def test_origem_falsa_rejeitada():

@@ -316,6 +316,10 @@ class NeighborTable(
     @Synchronized
     fun prune(now: Long? = null): List<String> = pruneLocked(now ?: clock())
 
+    /** Remove one neighbor immediately (e.g. its key was revoked — see `Rotation.kt`). Returns true when it was listed. */
+    @Synchronized
+    fun remove(nodeId: String): Boolean = neighbors.remove(nodeId) != null
+
     private fun pruneLocked(now: Long): List<String> {
         val expired = neighbors.filter { now - it.value.lastSeen > expiryMs }.keys.toList()
         for (nodeId in expired) neighbors.remove(nodeId)

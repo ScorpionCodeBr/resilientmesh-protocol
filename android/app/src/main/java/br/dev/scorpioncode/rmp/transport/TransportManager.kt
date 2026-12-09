@@ -8,8 +8,8 @@
 // on both radios is delivered twice on purpose, because dedup belongs
 // to the protocol layer (the Python node already dedups by packet id).
 //
-// NOT compiled or run on this machine: no Android SDK is installed
-// here and no phone was available. See android/app/Battery.md before
+// Compiles (assembleDebug verified 2026-12-08) but has not run on a
+// real phone yet. See android/app/Battery.md before
 // any claim is made.
 package br.dev.scorpioncode.rmp.transport
 

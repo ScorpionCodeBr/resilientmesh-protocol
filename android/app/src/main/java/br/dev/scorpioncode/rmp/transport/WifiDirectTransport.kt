@@ -17,8 +17,8 @@
 // them. This is a star, not a mesh, at the radio layer; multi-hop
 // meshing stays the protocol layer's job.
 //
-// NOT compiled or run on this machine: no Android SDK is installed
-// here and no phone was available. See the VERIFY IN ANDROID STUDIO
+// Compiles (assembleDebug verified 2026-12-08) but has not run on a
+// real phone yet. See the VERIFY IN ANDROID STUDIO
 // comments and android/app/Battery.md before any claim is made.
 package br.dev.scorpioncode.rmp.transport
 

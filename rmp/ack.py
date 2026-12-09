@@ -12,32 +12,55 @@ Design decisions (read before changing this file):
 
 * **The ACK is a link-layer frame, not a packet.** A signed packet
   is ~175 bytes before any payload — a signed ACK carrying a bitmap
-  would not fit a 200-byte LoRa frame. The ACK is therefore a tiny
-  unsigned CBOR map of its own (51 bytes even for 128 fragments).
-  That is a deliberate trade-off, not an oversight: an ACK is a
-  *hint* about what arrived, not a statement the network trusts.
-  A forged ACK can only make the sender stop retransmitting early —
-  exactly the same damage as a malicious node silently dropping
-  fragments, which the protocol already does not defend against
-  (SPEC section 10). The *message itself* stays signed end to end:
-  a forged ACK can never forge, alter, or deliver a message, and a
-  forged fragment can never pass the CRC plus the packet signature.
-  Authenticating ACKs is future work (it needs a lightweight
-  per-link key; see ROADMAP.md).
+  would not fit a 200-byte LoRa frame. The ACK is therefore a small
+  CBOR map of its own, signed with Ed25519: the destination's public
+  key (32 bytes) rides in the frame, so the sender can check that
+  the key hashes to the packet's destination `node_id` and verify
+  the signature — no prior key exchange needed, and it works
+  multi-hop. A signed ACK is ~153 bytes even for 128 fragments, so
+  it still fits a LoRa frame. The signature covers the packet_id,
+  the total and the bitmap, but NOT the TTL (forwarders decrease it,
+  which would break the signature). A forged ACK can no longer make
+  the sender stop retransmitting early: the sender only trusts ACKs
+  that verify against the destination, and a forged ACK is dropped
+  before it is even remembered, so it cannot poison the flood
+  deduplication and block the genuine ACK. A replayed ACK is
+  harmless by design: the tracker only ever *adds* confirmed
+  fragments, so an old ACK can never un-confirm one. The *message
+  itself* stays signed end to end, as before: a forged ACK can never
+  forge, alter, or deliver a message, and a forged fragment can never
+  pass the CRC plus the packet signature. (v0.7: authenticated ACKs;
+  before that, ACKs were unsigned and a forged "complete" ACK could
+  suppress retransmission — see ROADMAP.md.)
 * **Bitmap, not cumulative ACK.** A cumulative ACK ("I have everything
   up to fragment N") forces resending fragments the receiver already
   has whenever a middle fragment is lost. A bitmap says exactly which
   fragments arrived: bit ``i`` set means fragment ``i`` is held. For
   128 fragments the bitmap is 16 bytes — the ACK still fits a LoRa
   frame with room to spare (verified by the tests).
-* **ACKs are flooded, like everything else.** There is no routing
-  table, so an ACK cannot be addressed along a path — it is
-  broadcast, and every node forwards a *new* ACK once (deduplicated
-  by ``(packet_id, bitmap)``, bounded by a TTL of 5). The sender is
-  the final recipient: a node never forwards an ACK for a packet it
-  originated. A lost ACK is harmless: the sender simply resends the
-  fragments its last ACK did not confirm, and a duplicate ACK is
-  ignored (same bitmap, no new information).
+* **ACKs route back along the fragments' return path (v0.7).** An
+  ACK has no route table to consult — it is not a packet, and the
+  relay that forwards it does not know the packet's origin (the ACK
+  carries the destination's key, not the origin's address). Instead,
+  every node remembers, for each fragmented packet it relayed, which
+  neighbor first sent it a fragment of that packet — a *breadcrumb*
+  (``Node._ack_breadcrumbs``). The destination sends each ACK
+  directly to the neighbor that delivered the fragment that
+  triggered it, and each relay forwards the ACK to its breadcrumb
+  neighbor. The chain ends at the origin, which records the ACK and
+  stops it. A breadcrumb is a fact about the fragment's actual path,
+  so it works for routed fragments (the chain is the route) and for
+  flooded ones (the chain is the reverse flood tree — still one hop
+  per hop, not one broadcast per node in range). Whenever a unicast
+  fails — the next hop is out of range, offline, or the frame was
+  lost — or no breadcrumb exists, the ACK falls back to flooding,
+  exactly as before, so a missing or stale breadcrumb can only cost
+  airtime, never delivery. The table is bounded (256 entries, first
+  receipt wins) and a stale entry is harmless: packet_ids are random,
+  and the flood fallback covers a wrong neighbor. This cut ACK
+  traffic from 213–525 transmissions per routed long message to one
+  per ACK per hop (see SPEC section 6.6 and
+  ``docs/ROUTING_AT_SCALE.md``).
 * **The sender gives up cleanly.** After ``DEFAULT_MAX_ATTEMPTS``
   rounds (3), the sender stops, reports which fragments are still
   missing, and stores the packet in store-and-forward so a later
@@ -57,12 +80,16 @@ from dataclasses import dataclass, field
 
 import cbor2
 
+from rmp import crypto
+
 # CBOR map keys of an ACK frame (see the module docstring).
 _ACK_MARKER = 1
 _ACK_PACKET_ID = 2
 _ACK_TOTAL = 3
 _ACK_BITMAP = 4
 _ACK_TTL = 5
+_ACK_SIGNER = 6
+_ACK_SIGNATURE = 7
 
 #: Marker that identifies an ACK frame (a packet has the int ``2`` at
 #: key 1, a fragment has ``"RMP-FRAG"`` — an ACK can never be mistaken
@@ -70,8 +97,8 @@ _ACK_TTL = 5
 ACK_MARKER = "RMP-ACK"
 
 #: Largest frame an ACK may occupy (the LoRa frame size, SPEC 6.3).
-#: A bitmap ACK for the maximum 128 fragments is 51 bytes — far
-#: inside the budget (verified by ``test_ack_frame_fits_lora``).
+#: A signed bitmap ACK for the maximum 128 fragments is ~153 bytes —
+#: far inside the budget (verified by ``test_ack_frame_fits_lora``).
 MAX_ACK_BYTES = 200
 
 #: Hard cap on fragments an ACK can describe (same as fragmentation).
@@ -148,12 +175,23 @@ def indices_from_bitmap(bitmap: bytes, total: int) -> set[int]:
 
 @dataclass(frozen=True)
 class Ack:
-    """One ACK frame: what the receiver of a fragmented packet holds."""
+    """One ACK frame: what the receiver of a fragmented packet holds.
+
+    An ACK is signed by the node that holds the fragments (the
+    packet's destination) with its Ed25519 identity key. `signer_pubkey`
+    is that node's raw public key (32 bytes) and `signature` is its
+    Ed25519 signature (64 bytes) over `signing_bytes()`. The sender
+    verifies with `verify(destination_node_id)`: the key must hash to
+    the destination, so an attacker cannot sign with their own key and
+    pass — only the destination can produce an ACK the sender trusts.
+    """
 
     packet_id: str  # hex (32 chars) of the original packet
     total: int  # total number of fragments of the original packet
     received: frozenset[int]  # indices of fragments held by the receiver
     ttl: int = MAX_ACK_TTL  # remaining hops (decreased on each forward)
+    signer_pubkey: bytes = b""  # Ed25519 public key of the ACK's author
+    signature: bytes = b""  # Ed25519 signature over signing_bytes()
 
     def bitmap(self) -> bytes:
         """This ACK's received set as bitmap bytes."""
@@ -168,17 +206,80 @@ class Ack:
         return [i for i in range(self.total) if i not in self.received]
 
     def forwarded(self) -> "Ack":
-        """Copy with TTL decreased by 1, ready to forward."""
+        """Copy with TTL decreased by 1, ready to forward.
+
+        The signature is preserved: it does not cover the TTL, so a
+        forwarder decreases it without invalidating the signature.
+        """
         return Ack(
             packet_id=self.packet_id,
             total=self.total,
             received=self.received,
             ttl=self.ttl - 1,
+            signer_pubkey=self.signer_pubkey,
+            signature=self.signature,
         )
+
+    def signing_bytes(self) -> bytes:
+        """The bytes the signature covers: marker, packet_id, total
+        and bitmap, as canonical CBOR (deterministic, so any
+        implementation computes the same bytes). The TTL is NOT
+        covered — forwarders decrease it in transit."""
+        return cbor2.dumps(
+            {
+                _ACK_MARKER: ACK_MARKER,
+                _ACK_PACKET_ID: bytes.fromhex(self.packet_id),
+                _ACK_TOTAL: self.total,
+                _ACK_BITMAP: self.bitmap(),
+            },
+            canonical=True,
+        )
+
+    def sign(self, sign_fn, signer_pubkey: bytes) -> "Ack":
+        """Return a copy signed by `sign_fn` (an Ed25519 signing
+        function, e.g. `Identity.sign`) with `signer_pubkey` the
+        signer's raw 32-byte public key."""
+        if len(signer_pubkey) != 32:
+            raise ValueError("signer public key must be 32 raw bytes")
+        return Ack(
+            packet_id=self.packet_id,
+            total=self.total,
+            received=self.received,
+            ttl=self.ttl,
+            signer_pubkey=signer_pubkey,
+            signature=sign_fn(self.signing_bytes()),
+        )
+
+    def verify(self, destination_node_id: str) -> bool:
+        """True when this ACK genuinely comes from `destination_node_id`.
+
+        Two checks: the signer's public key must hash to the
+        destination's node_id (so an attacker signing with their own
+        key fails), and the Ed25519 signature must be valid for these
+        fields. Never raises — a bad ACK is simply not trusted.
+        """
+        if len(self.signer_pubkey) != 32 or len(self.signature) != 64:
+            return False
+        if crypto.node_id_from_public_key(self.signer_pubkey) != destination_node_id:
+            return False
+        try:
+            crypto.verify_signature(
+                self.signer_pubkey, self.signature, self.signing_bytes()
+            )
+            return True
+        except Exception:
+            return False
 
 
 def encode_ack(ack: Ack) -> bytes:
-    """Encode an ACK frame as CBOR bytes (fits in a LoRa frame)."""
+    """Encode an ACK frame as CBOR bytes (fits in a LoRa frame).
+
+    Raises ValueError for an unsigned ACK: since v0.7, ACKs are
+    always signed (see `Ack.sign`) — an unsigned ACK never goes on
+    the wire, so a receiver never has to guess whether to trust one.
+    """
+    if len(ack.signer_pubkey) != 32 or len(ack.signature) != 64:
+        raise ValueError("ACK must be signed before encoding (see Ack.sign)")
     return cbor2.dumps(
         {
             _ACK_MARKER: ACK_MARKER,
@@ -186,6 +287,8 @@ def encode_ack(ack: Ack) -> bytes:
             _ACK_TOTAL: ack.total,
             _ACK_BITMAP: ack.bitmap(),
             _ACK_TTL: ack.ttl,
+            _ACK_SIGNER: ack.signer_pubkey,
+            _ACK_SIGNATURE: ack.signature,
         }
     )
 
@@ -195,7 +298,11 @@ def decode_ack(raw: bytes) -> Ack:
 
     Validation: CBOR map with the ``"RMP-ACK"`` marker, a 16-byte
     packet_id, ``1 <= total <= 128``, a bitmap of exactly the right
-    length with no bits past ``total``, and a TTL within bounds.
+    length with no bits past ``total``, a TTL within bounds, and a
+    32-byte signer key plus a 64-byte signature (v0.7: unsigned ACKs
+    are rejected here). This checks structure only — whether the
+    signature is *genuine* is decided by `Ack.verify`, which needs
+    the expected destination node_id.
     """
     try:
         data = cbor2.loads(raw)
@@ -208,6 +315,8 @@ def decode_ack(raw: bytes) -> Ack:
         total = int(data[_ACK_TOTAL])
         bitmap = data[_ACK_BITMAP]
         ttl = int(data[_ACK_TTL])
+        signer_pubkey = data[_ACK_SIGNER]
+        signature = data[_ACK_SIGNATURE]
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"invalid ACK: {exc}") from exc
     if not isinstance(packet_id_raw, bytes) or len(packet_id_raw) != 16:
@@ -216,6 +325,10 @@ def decode_ack(raw: bytes) -> Ack:
         raise ValueError("ACK bitmap must be bytes")
     if ttl < 0 or ttl > MAX_ACK_TTL:
         raise ValueError(f"ACK TTL out of range: {ttl}")
+    if not isinstance(signer_pubkey, bytes) or len(signer_pubkey) != 32:
+        raise ValueError("ACK signer key must be 32 raw bytes")
+    if not isinstance(signature, bytes) or len(signature) != 64:
+        raise ValueError("ACK signature must be 64 raw bytes")
     try:
         received = indices_from_bitmap(bitmap, total)
     except ValueError as exc:
@@ -225,6 +338,8 @@ def decode_ack(raw: bytes) -> Ack:
         total=total,
         received=frozenset(received),
         ttl=ttl,
+        signer_pubkey=signer_pubkey,
+        signature=signature,
     )
 
 
@@ -271,36 +386,62 @@ class AckTracker:
     """Tracks ACKs for packets this node sent reliably.
 
     One entry per packet: how many fragments it has, which ones the
-    receiver confirmed, and whether it is complete. Entries are
-    created before the first transmission (ACKs can arrive while the
-    sender is still transmitting — the simulated medium delivers
-    synchronously) and forgotten when the send finishes. Bounded:
-    when full, the oldest entry is dropped.
+    receiver confirmed, the packet's destination (so ACKs can be
+    authenticated — see `record`), and whether it is complete.
+    Entries are created before the first transmission (ACKs can arrive
+    while the sender is still transmitting — the simulated medium
+    delivers synchronously) and forgotten when the send finishes.
+    Bounded: when full, the oldest entry is dropped.
     """
 
     def __init__(self, max_tracked: int = MAX_TRACKED_PACKETS):
         self.max_tracked = max_tracked
         self._lock = threading.Lock()
-        self._states: dict[str, dict] = {}  # packet_id -> {"total", "received"}
+        # packet_id -> {"total", "received", "destination"}
+        self._states: dict[str, dict] = {}
         self._order: list[str] = []  # insertion order, for eviction
 
-    def expect(self, packet_id: str, total: int) -> None:
-        """Start tracking a packet (call before transmitting it)."""
+    def expect(self, packet_id: str, total: int, destination: str | None = None) -> None:
+        """Start tracking a packet (call before transmitting it).
+
+        `destination` is the packet's destination node_id: without it
+        the tracker cannot authenticate ACKs and `record` accepts
+        nothing (fail-closed) — pass it whenever the destination is
+        known, which it always is for a packet this node sends.
+        """
         with self._lock:
             if packet_id not in self._states:
                 if len(self._states) >= self.max_tracked:
                     oldest = self._order.pop(0)
                     self._states.pop(oldest, None)
                 self._order.append(packet_id)
-            self._states[packet_id] = {"total": total, "received": set()}
+            self._states[packet_id] = {
+                "total": total,
+                "received": set(),
+                "destination": destination,
+            }
+
+    def destination(self, packet_id: str) -> str | None:
+        """The destination recorded for a tracked packet (None when
+        the packet is not tracked, or no destination was given)."""
+        with self._lock:
+            state = self._states.get(packet_id)
+            return state["destination"] if state else None
 
     def record(self, ack: Ack) -> bool:
         """Record an ACK. Returns True when it belongs to a packet
-        this node is tracking (otherwise it is ignored — it is for
-        someone else, or for a send that already finished)."""
+        this node is tracking AND it is genuine: signed by the
+        packet's destination (see `Ack.verify`). A forged ACK — signed
+        by anyone else, tampered with after signing, or unsigned — is
+        rejected and changes nothing, so it can never fake delivery.
+        An ACK for a packet nobody tracks, or with a wrong fragment
+        count, is ignored as before."""
         with self._lock:
             state = self._states.get(ack.packet_id)
             if state is None or ack.total != state["total"]:
+                return False
+            destination = state["destination"]
+            if destination is None or not ack.verify(destination):
                 return False
             state["received"] |= set(ack.received)
             return True

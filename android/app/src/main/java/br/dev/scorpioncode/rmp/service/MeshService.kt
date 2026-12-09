@@ -24,8 +24,8 @@
 //   service also exposes a listener list for delivered messages so a
 //   future UI can react immediately instead of polling.
 //
-// NOT compiled or run on this machine: no Android SDK is installed
-// here and no phone was available. See android/BUILD.md.
+// Compiles (assembleDebug verified 2026-12-08) but has not run on a
+// real phone yet. See android/BUILD.md.
 package br.dev.scorpioncode.rmp.service
 
 import android.app.Notification

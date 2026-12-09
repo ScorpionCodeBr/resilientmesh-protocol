@@ -45,7 +45,8 @@ limiting against DoS; no PKI/automatic key exchange.
 
 * **Bitmap ACK and selective retransmission of lost fragments** —
   the receiver ACKs the fragments it holds (a tiny unsigned
-  link-layer frame, 51 bytes even for 128 fragments) and the sender
+  link-layer frame in v0.4, 51 bytes even for 128 fragments; signed
+  since v0.7, ~153 bytes — see the v0.7 section below) and the sender
   resends only the missing ones, up to 3 attempts with exponential
   backoff, then gives up with a clear result and stores the packet
   for a later retry. A lost ACK is harmless; a duplicate fragment is
@@ -73,27 +74,134 @@ limiting against DoS; no PKI/automatic key exchange.
   strictly increasing counter and a future-timestamp guard).
 * 130 pytest tests, honest SPEC, demo with a discovery scenario.
 
-## v0.6 — Real radio (Android) (next)
+## v0.6 — Real radio (Android) (in progress, Dec/2026)
 
-* **Real BLE and Wi-Fi Direct on Android** (demo app):
-  discovery, pairing, and packet exchange between two phones without
-  internet.
-* Field test: two real phones, without internet, exchanging messages
-  at 30–100 m — including a long text over BLE with fragmentation
-  and retransmission.
+* **Kotlin port of the core** (pure JVM, `:core`): byte-identical wire
+  formats, verified both ways with cross-language vectors —
+  126 Kotlin tests pass; Python suite untouched (130 tests).
+* **Real BLE and Wi-Fi Direct transports + one-screen UI + foreground
+  MeshService**: written, **never compiled here and never run on a
+  phone** (no Android SDK on the build machine). 6 API signatures
+  marked `VERIFY IN ANDROID STUDIO`. Field test script:
+  `docs/FIELD_TEST.md`; build guide: `android/BUILD.md`.
+* Python reference implementation unchanged (still 0.5.0); 0.6.0 is
+  the Android app version only.
 
 ## v0.7 — LoRa and scale
 
+* **Routing at scale:** ✅ evaluated in the Python reference
+  (Dec/2026, 184 tests) — `scripts/scale_sim.py` +
+  `docs/ROUTING_AT_SCALE.md`: on a grid with ~8 neighbors per node,
+  one message costs 9 transmissions at 10 nodes and ~79 at 200 nodes
+  (the 5-hop neighborhood, capped by TTL 5), 5–25× the shortest path;
+  delivery within TTL 5 is 100% at every size, while overall delivery
+  falls as pairs end up more than 5 hops apart. The evaluation also
+  found and fixed a flooding bug (see `docs/ROUTING_AT_SCALE.md`): a
+  node that first heard a packet via a long detour remembered the
+  dead copy and lost the live one — now TTL-0 copies are dropped
+  without being remembered and a copy with more hops left is
+  re-relayed (mirrored in the Kotlin `Router`, 164 `:core` tests).
+* **Distance-vector routing (Babel-inspired):** ✅ implemented in
+  the Python reference and the Kotlin port (Dec/2026, 214 Python
+  tests, 190 Kotlin `:core` tests) — Álesson approved Babel on
+  2026-12-08 (BATMAN and OLSR set aside). One route per destination
+  (metric in Babel units: 256 per hop, infinity 65,535), Babel's
+  feasibility condition, signed route-update frames to neighbors
+  only (at most 2 entries per frame, 192 bytes — inside a LoRa
+  frame), damped triggered updates (new routes and retractions
+  only), unicast to the next hop with a flood fallback, TTL still 5.
+  Measured (`docs/ROUTING_AT_SCALE.md`, 3 seeds × 8 pairs per size):
+  routed transmissions per delivered message equal the shortest path
+  at 10, 25, 50 and 200 nodes (1.67, 2.50, 2.55, 3.17) and 1.02× at
+  100 nodes (3.76 vs 3.69 — one packet took a longer path before its
+  route's metric had settled); delivery within TTL 5 is 100% at
+  10–100 nodes and 6/7 at 200 nodes (a 6-hop route for a 4-hop pair
+  was killed by TTL 5 — metrics settle about one hop per periodic
+  round, so 3 rounds do not cover a ~20-hop diameter). Still open: ETX-like link
+  quality (every link costs 256 today), TTL-5 reach (routing fixes cost, not reach), convergence under
+  churn. See SPEC section 4.7 and `docs/ROUTING_AT_SCALE.md`.
+* **Routed fragments over LoRa:** ✅ implemented in the Python
+  reference and the Kotlin port (Dec/2026, 218 Python tests, 194
+  Kotlin `:core` tests) — a fragmented unicast packet with a known
+  route sends each fragment to its next hop (a relay reassembles,
+  then re-fragments and routes onward; the reliable sender routes
+  its fragments the same way), with a per-fragment flood fallback
+  when the next hop is unreachable. Measured
+  (`scripts/measure_routed_fragments.py`, 3 seeds × 8 pairs):
+  routed fragments cost exactly the oracle — 6 fragments × the
+  shortest path — at 10, 25 and 50 nodes (10.2, 13.8 and 16.2
+  transmissions per delivered 500-character text in the latest run,
+  against 270, 1,013 and 2,118 flooded). The measurement found a real bug in
+  *flooded* fragmentation (open, not this batch): fragments of
+  different TTL versions of one packet mix in the reassembler (the
+  TTL is not signed), so the reassembled TTL is arbitrary and the
+  flood lost 2–3 of 18 within-TTL pairs at 50 nodes — routed fragments
+  do not suffer it. Still open: fragment versioning to fix the TTL
+  mixing (carry the TTL in the fragment — a format change). See SPEC
+  sections 4.7/6.5 and `docs/ROUTING_AT_SCALE.md`.
+* **Routed ACKs over LoRa:** ✅ implemented in the Python reference
+  and the Kotlin port (Dec/2026, 223 Python tests, 197 Kotlin
+  `:core` tests) — ACKs route back along the fragments' return path
+  instead of flooding: every node remembers which neighbor first
+  sent it a fragment of a packet (a breadcrumb, 256 entries), the
+  destination unicasts each ACK to the neighbor that delivered the
+  fragment, and each relay forwards it to its breadcrumb neighbor,
+  with a flood fallback when the next hop is unreachable or no
+  breadcrumb exists. The origin stops ACKs for packets it sent,
+  including best-effort ones (it remembers the packet_ids it
+  originated) — fixing the origin re-flooding its own packets'
+  ACKs. No frame-format change was needed. Measured
+  (`scripts/measure_routed_fragments.py`, 3 seeds × 8 pairs): a
+  routed long message now costs one transmission per ACK per hop —
+  the same as its fragments (10.2, 13.8 and 16.2 ACK transmissions
+  per delivered message at 10, 25 and 50 nodes, against 213–525 when
+  ACKs still flooded); the total cost of a routed long message is
+  now 14.6× cheaper than flooded at 10 nodes, 38.5× at 25 and 67×
+  at 50. Breadcrumbs help the flooded mode too (its ACKs fell from
+  287–790 to 29–61 per message). Known limit: on Android the
+  transports do not yet report who sent a frame, so ACKs still flood
+  there until they do (`RmpTransport.startWithSender`). See SPEC
+  section 6.6 and `docs/ROUTING_AT_SCALE.md`.
 * **Real LoRa** (external module via USB/Bluetooth or dedicated radio):
   text messages over kilometers, using the compact encoding from v0.2.
-* **Routing at scale:** evaluate and, if approved, implement
-  BATMAN, OLSR, or Babel as an alternative to flooding (which does not
-  scale to thousands of nodes).
-* **Basic DoS defenses:** per-node rate limiting, maximum queue size,
-  dropping packets from abusive senders.
-* **Key rotation and revocation** (official and node keys).
-* **Authenticated ACKs** (lightweight per-link key) so a forged ACK
-  can no longer suppress retransmission.
+* **Basic DoS defenses:** ✅ done in the Python reference (Dec/2026,
+  144 tests) — per-node rate limiting (30 valid packets/minute per
+  origin by default, 5-minute block on crossing; forged packets fail
+  verification first and never consume a budget), dropping packets
+  from abusive senders, and the store-and-forward queue was already
+  bounded (500 packets, FIFO). Measured: a 12-message flood through
+  a relay with a budget of 5 delivers exactly 5, then the flooder is
+  blocked, while a legitimate message still arrives. Still open:
+  Sybil floods and floods of invalid packets (each still costs one
+  signature verification). See SPEC section 4.5.
+* **Authenticated ACKs:** ✅ done in the Python reference and the
+  Kotlin port (Dec/2026, 144 tests) — ACK frames are signed with
+  Ed25519 by the packet's destination (signer key + signature ride
+  in the frame, keys 6–7; ~153 bytes even for 128 fragments, still
+  inside a LoRa frame) and the sender only trusts ACKs that verify
+  against the destination, so a forged ACK can no longer suppress
+  retransmission or fake a delivery report. Measured: demo scenario
+  8 — an attacker forges a "complete" ACK mid-send while a fragment
+  is lost; the sender ignores it, resends only the missing fragment,
+  and the message arrives complete. See SPEC section 6.6.
+* **Key rotation and revocation** (official and node keys): ✅ done
+  in the Python reference and the Kotlin port (Dec/2026, 176 Python
+  tests, 162 Kotlin `:core` tests) — a node retires its key with a
+  signed rotation announcement (old key signs "X is now Y", carrying
+  the new X25519 key — 197 bytes, still inside a LoRa frame) and
+  peers follow the move, keep encrypting to the new key, and still
+  deliver packets addressed to the retired address (router alias).
+  A key is killed with a signed revocation (175 bytes) — self-signed
+  or by a trusted official key — and its packets are dropped
+  network-wide; an official key that rotates moves the trust with
+  it. First valid announcement wins; a revoked key cannot rotate.
+  Measured: demo scenario 9 — B rotates, A follows and the next
+  message is still encrypted; a packet to B's retired address still
+  arrives; a compromised key is revoked and its packets dropped.
+  Still open: a thief holding a stolen key can rotate it before the
+  owner revokes it (race decided by arrival order), and a node that
+  missed a revocation keeps accepting the key until the frame
+  reaches it. See SPEC section 4.6.
 * Pilot with the municipal Civil Defense: official channel with a real
   key, tested in a disaster drill.
 

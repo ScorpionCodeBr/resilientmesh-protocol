@@ -1,7 +1,10 @@
-# ResilientMesh Protocol (RMP) Specification — v0.5
+# ResilientMesh Protocol (RMP) Specification — v0.6 (Android app)
 
 > **Status:** working proof of concept. This specification describes what
-> v0.5 **actually does** — and marks with ⚠️ what it **does not** do yet.
+> v0.6 **actually does** — and marks with ⚠️ what it **does not** do yet.
+> The Python reference implementation is unchanged in v0.6 (version
+> 0.5.0); v0.6 is the Android app (Kotlin), whose radio claims are
+> unverified on hardware — see section 6.7.
 > Nothing here is a promise: every claim has a test in `tests/` or a
 > demonstration in `scripts/demo_mesh.py`. v0.1 behavior is preserved
 > except where the changelog (section 13) says otherwise.
@@ -133,7 +136,7 @@ Implementation: `rmp/identity.py`, `rmp/crypto.py`.
 
 ---
 
-## 4. Routing: controlled flooding
+## 4. Routing: controlled flooding, distance-vector since v0.7
 
 Since there is no server or routing table, v0.1 uses **controlled
 flooding**. Each node, upon receiving a packet, does the following, in this
@@ -141,28 +144,63 @@ order:
 
 1. **Have I seen this `packet_id` before?** → Discard (duplicate). Each
    node remembers the last 10,000 ids; this prevents infinite storms, even
-   in meshes with cycles (A→B→C→A).
+   in meshes with cycles (A→B→C→A). Exception: a copy with MORE hops
+   left than the best copy already processed is processed again
+   (relayed further) — a node that first heard the packet via a long
+   detour must not let that stale copy starve the nodes behind it
+   (section 4.1, `docs/ROUTING_AT_SCALE.md`).
 2. **Valid TTL?** → `ttl < 0` or `ttl > 5` → discard. `ttl == 0` →
-   discard (hops exhausted).
+   discard (hops exhausted) — and a TTL-0 copy is dropped WITHOUT
+   being remembered, so a later live copy of the same packet is still
+   processed. Invalid packets (steps 3–4) are likewise not remembered,
+   so a forged copy cannot make the genuine packet look like a
+   duplicate.
 3. **Coherent origin?** → `SHA-256(origin_pubkey) != origin` → discard.
 4. **Valid signature?** → No → discard, without replying to the sender
    (no information is given to attackers).
-5. **Is it for me (or broadcast)?** → Deliver to the application (inbox).
-6. **Is it for another node and is there TTL left?** → Retransmit to all
+5. **Is the origin inside its packet budget?** → No → discard
+   (per-node rate limiting, section 4.5). The packet is not delivered,
+   not relayed, not stored — and no reply is sent.
+6. **Is it for me (or broadcast)?** → Deliver to the application (inbox).
+7. **Is it for another node and is there TTL left?** → Retransmit to all
    neighbors with TTL−1.
-7. **Specific destination not reached by anyone?** → Store in
+8. **Specific destination not reached by anyone?** → Store in
    store-and-forward (section 4.3) to try again later.
 
 TTL is the **maximum number of hops (transmissions)**. With TTL 5, a packet
 crosses at most 5 transmissions (e.g. A→B→C→D→E→F).
 
+Since v0.7 (section 4.7) a node that knows a route to the destination
+sends the packet directly to its next hop instead of flooding it.
+Step 7 above ("retransmit to all neighbors") then becomes "send to
+the next hop, falling back to flooding when the next hop is
+unreachable". Everything else in this section — dedup, TTL,
+signature and budget checks, store-and-forward — is unchanged.
+
 ### 4.1 Honest limits
 
 * Flooding **does not scale** to thousands of nodes: each message is
   retransmitted by almost the entire network. For a local emergency
-  (neighborhood, small town, shelter), it is acceptable. Protocols with a
-  routing table (BATMAN, OLSR, Babel) are the next step — see ROADMAP.md.
-* There is no "best route" choice: there is only "it arrives by some path".
+  (neighborhood, small town, shelter), it is acceptable. Since v0.7,
+  distance-vector routing (section 4.7) sends unicast packets
+  directly to their next hop instead — measured cost equals the
+  shortest path exactly — but broadcasts, SOS, and packets with no
+  known route still flood, and TTL 5 still caps reach. Protocols with
+  a routing table (BATMAN, OLSR, Babel) were the next step — see
+  ROADMAP.md; Babel-inspired distance-vector is now implemented.
+  Measured (`docs/ROUTING_AT_SCALE.md`, `scripts/scale_sim.py`): on a
+  grid with ~8 neighbors per node, one flooded message costs 9
+  transmissions at 10 nodes and ~79 at 200 nodes (the 5-hop
+  neighborhood, capped by TTL 5), 5–25× the shortest path; overall
+  delivery falls with size because pairs end up more than 5 hops
+  apart, while delivery within TTL 5 is 100%.
+* There is a "best route" choice since v0.7 (section 4.7): one route
+  per destination, lowest metric wins, with Babel's feasibility
+  condition keeping it loop-free. Before v0.7 there was only "it
+  arrives by some path".
+  (Since v0.7, a node that first hears a packet via a long detour
+  re-relays it when a copy with more hops left arrives, so a stale
+  copy cannot starve the nodes behind it — see step 1 above.)
 * There is no delivery guarantee for small packets or broadcasts:
   the sender does not know whether they arrived. Fragmented unicast
   packets sent with `send_text_reliable` are the exception: the
@@ -178,6 +216,8 @@ a node finds out who is in direct radio range *before* anyone sends a
 message, and how it learns their X25519 keys for automatic encryption.
 Transmission itself still needs no prior discovery (flooding), but
 encryption to a neighbor now does not need a manual step either.
+Since v0.7, being a neighbor is also the trust boundary for routing:
+a route update is accepted only from a current neighbor (section 4.7).
 
 ### 4.3 Store-and-forward
 
@@ -193,6 +233,11 @@ neighbor sent something (discovery) or via an explicit attempt
   fragmented unicast packets, `send_text_reliable` adds ACKs and
   retransmission on top (section 6.6) and stores the packet when it
   gives up, so a later retry can still deliver it.
+* Known corner (v0.7): the store keeps the first copy of a packet; a
+  better-TTL copy arriving later does not replace it, so a retry may
+  send the stale copy. Rare and harmless for delivery (the flood
+  already delivered), but the stored copy should eventually be the
+  best one — see `docs/ROUTING_AT_SCALE.md`.
 
 Implementation: `rmp/router.py`, `rmp/store.py`.
 
@@ -290,6 +335,278 @@ triggers a retry of the packets stored for it.
 Implementation: `rmp/presence.py`, `rmp/node.py` (beacon handling and
 automatic encryption).
 
+### 4.5 Per-node rate limiting — DoS defense (v0.7, partial)
+
+A mesh that floods has no server to hide behind: any node can send
+validly signed packets as fast as its radio allows, and every relay
+pays to forward them. Since v0.7 (partial), each node limits how many
+valid packets it accepts from one origin: **30 packets per 60 seconds**
+by default. A packet past the budget is dropped on arrival — not
+delivered, not relayed, not stored — and the origin is **blocked for
+5 minutes**, during which its packets are dropped without counting
+against anything. After the block, the origin is usable again with a
+fresh window.
+
+Rules:
+
+* **Only validly signed packets count.** The check runs after
+  signature verification (step 4 above), because the origin is only
+  trustworthy once the signature checks out. A forged packet fails
+  verification first and never counts against — or for — anyone's
+  budget. The honest price: a flood of *invalid* packets still costs
+  one signature verification each. Beacons avoid that cost with a
+  pre-verification time gap (section 4.4); packets cannot, because a
+  packet's sender is only known after verification.
+* **One budget per origin, for every packet type.** An SOS from a
+  flooding node counts like any other packet — a deliberate trade-off:
+  a flooding node could otherwise drown the mesh in "SOS" frames.
+  The default budget is far above what a human types in an emergency,
+  so a legitimate node never notices it.
+* **A block, not just a drop.** Dropping one packet over the limit
+  would let a flooder keep the mesh busy at exactly the limit
+  forever. Crossing the limit blocks the origin, so the attack stops
+  paying off. The block is temporary: a node that misbehaved once (a
+  bug, a stuck retry loop) works again after the cooldown.
+* **Bounded memory.** At most 1,024 origins are tracked; when the
+  table fills, the oldest-tracked origin is forgotten first.
+* **What it does NOT stop:** a Sybil flood (many fake identities,
+  each under its own budget), and a flood of invalid packets (see
+  above). Those remain open — section 10.
+
+The store-and-forward queue was already bounded before this (500
+packets, oldest evicted first — section 4.3), and the fragment
+reassembler already caps simultaneous reassemblies and total bytes
+(section 6.5), so the rate limiter closes the last unbounded intake:
+packets accepted for relay.
+
+Implementation: `rmp/limits.py` (`RateLimiter`), `rmp/router.py`
+(the check), `rmp/node.py` (optional `rate_limiter` parameter).
+
+Measured (demo scenario 7, simulated Wi-Fi): a node flooding 12
+messages through a relay with a budget of 5 per minute delivers
+exactly 5 to the destination, is then blocked, and a legitimate
+message from another node still arrives.
+
+---
+
+### 4.6 Key rotation and revocation — v0.7
+
+A node's identity is its Ed25519 key, and the `node_id` is the hash
+of that key — so a node cannot "change its key" and stay the same
+address. Rotation and revocation close that gap:
+
+* **Rotation.** A node that wants a fresh key (periodic hygiene, or a
+  key it no longer trusts) generates a new key pair and announces
+  "old key X is now key Y", signed with the OLD key. Anyone who sees
+  the announcement can verify it — the old key is public, the
+  signature proves the old owner authorized the move — and from then
+  on the new key is the same node under a new address. The
+  announcement also carries the new X25519 encryption key, so peers
+  encrypt to the new key immediately instead of waiting for the next
+  beacon. The frame is 197 bytes — it fits a 200-byte LoRa frame,
+  with 3 bytes to spare. The rotated node keeps its old address as a
+  router alias, so packets addressed to it are still delivered — a
+  peer that never heard the rotation keeps reaching the node.
+* **Revocation.** A key that must stop working — compromised, lost,
+  or retired — is revoked by a signed statement (175 bytes). Two
+  signers count: the key itself (self-revocation: the owner still
+  holds the key and kills it before an attacker can use it) or a
+  trusted official key (an authority revoking a node or an official
+  key). A revocation is permanent: a revoked `node_id` never comes
+  back, and a rotation announced by a revoked key is refused —
+  revocation cannot be escaped by rotating away from it. A node can
+  also block a `node_id` locally, with no signature and no broadcast
+  (`revoke_local`): a local trust decision, not a network statement.
+* **Flooding, not beacons.** Rotation and revocation frames are
+  flooded (deduplicated, TTL 5): they are only useful if
+  the whole mesh learns them. A node that never hears a rotation
+  keeps using the old address — and that still works, through the
+  alias above.
+* **Checked before routing.** A packet whose origin is revoked is
+  dropped on arrival — not delivered, not relayed, not stored — and
+  beacons from a revoked node are ignored. A revoked node stops
+  sending (`revoke_self` refuses further sends and beacons). An
+  official key that rotates moves the trust with it: nodes that hear
+  the rotation stop trusting the old official key and trust the new
+  one instead.
+
+Rules:
+
+* **First valid announcement wins.** For one old key there is exactly
+  one legitimate rotation: the owner signs it once. A second,
+  different announcement for the same old key is ignored.
+* **Timestamps are a skew guard, not an expiry.** A rotation or
+  revocation dated more than 5 minutes in the future is rejected
+  (same guard as beacons). Old announcements stay valid: they travel
+  by store-and-forward and can legitimately arrive late.
+* **Bounded memory.** At most 1,024 rotations and 1,024 revocations
+  are kept; when full, the oldest entry is forgotten first.
+  Forgetting a rotation only means "resolve stops here": packets
+  addressed to the old id still reach the node through its alias.
+* **What it does NOT solve:** a stolen key can be rotated by the
+  thief before the owner revokes it — the race is decided by arrival
+  order, and the honest defense is to revoke a stolen key, not to
+  out-rotate the thief. A node that missed a revocation keeps
+  accepting the revoked key until the frame reaches it. And fragments
+  carry no origin, so a revoked node's fragments still cost
+  reassembly slots until the reassembled packet is dropped — bounded
+  by the existing reassembly caps (section 6.5). See section 10.
+
+Implementation: `rmp/rotation.py` (`RotationAnnouncement`,
+`Revocation`, `KeyRegistry`), `rmp/node.py` (`rotate_identity`,
+`revoke_self`, `revoke_local`, `resolve`), `rmp/router.py` (address
+aliases), `rmp/transports.py` (`SimulatedMedium.reidentify`). The
+Kotlin port mirrors the frames, the registry and the node wiring
+(`Rotation.kt`, `MeshNode.kt`), with cross-language vectors.
+
+Measured (demo scenario 9, simulated Wi-Fi): B rotates; A learns
+the new address and the new encryption key from the announcement
+and the next message is still encrypted end to end; a packet
+addressed to B's retired address still arrives; then a node revokes
+its own compromised key, the revocation floods, and its later
+packets are dropped.
+
+### 4.7 Distance-vector routing — v0.7 (Babel-inspired)
+
+Controlled flooding (section 4) still works, but it costs a
+transmission per node per message — 9 transmissions at 10 nodes,
+~79 at 200 (`docs/ROUTING_AT_SCALE.md`). Since v0.7 a node that
+knows a route sends a unicast packet **directly to its next hop**
+instead, one transmission per hop — including a packet that needs
+fragmentation over LoRa: each fragment is unicast to the next hop,
+and a relay reassembles, then re-fragments and routes onward (see
+section 6.5). Flooding stays as the fallback: broadcasts, SOS,
+packets with no known route, and any fragment whose next hop is
+unreachable. Routing fixes cost, not reach: TTL stays 5, so a
+destination more than 5 hops away is still unreachable (see
+`docs/ROUTING_AT_SCALE.md`).
+
+**The route table.** One route per destination: next hop, sequence
+number, metric. The metric is in Babel units — one perfect hop
+costs 256 (`LINK_COST`), infinity is 65,535. Every link costs 256
+for now; measuring link quality (ETX-like) is future work. A node
+advertises its own route at metric 0; each hop adds 256.
+
+**The feasibility condition (loop freedom).** An update is accepted
+when its sequence number is *newer* than anything seen for that
+destination, or the *same* sequence number with a strictly lower
+metric (or an equal metric from the same next hop, which only
+refreshes the expiry). The sequence number changes only when the
+origin restarts (back to 1) or retracts — never periodically — so a
+metric can never count upward around a loop. This is Babel's rule,
+simplified: no periodic sequence numbers, no link-quality
+estimation, no source-specific routing.
+
+**The route-update frame.** A signed CBOR link-layer frame, like a
+beacon or an ACK — not a packet — so it is never forwarded and has
+no TTL field:
+
+| Key | Content |
+|---|---|
+| `1` | `"RMP-ROUTE"` (marker) |
+| `2` | Ed25519 public key, 32 raw bytes (the advertiser) |
+| `3` | Entries: an array of `[destination node_id (16 bytes), metric, seqno]` |
+| `4` | Ed25519 signature (64 bytes) over keys 1–3, as canonical CBOR |
+
+At most **2 entries per frame**: 1 entry is 153 bytes, 2 entries
+are 192 bytes (inside a 200-byte LoRa frame), 3 entries are 231
+bytes (do not fit). A node advertises its full table chunked into
+frames of 2, and re-advertises it on the same schedule as its
+beacons (every 30 s), so routes and neighbors expire together.
+
+**Only neighbors may advertise.** An update is accepted only from
+a node in the presence table (section 4.4) whose signature verifies
+— a stranger's update, signed or not, is ignored. The update is
+authenticated to the *neighbor that sent it*, not to the route's
+origin: a malicious neighbor can lie about routes and blackhole
+traffic, exactly as in Babel. Packets stay end-to-end signed, so it
+can delay or drop a message but never forge or read one. See
+section 10.
+
+**Triggered updates are damped.** A node advertises changed entries
+at once **only when a route is NEW or was RETRACTED**. A better path
+to a destination it already knows rides the next periodic
+advertisement. Advertising every improvement costs 41,508 control
+frames to converge at 50 nodes (seed 11); triggering on next-hop
+changes too costs 23,544; triggering only on new routes and
+retractions costs **5,600** — and reachability still converges in
+one triggered round. Packets in the window before the better path
+is advertised take the longer known path, and still arrive if
+within TTL 5. The price is slow metric settling: an improvement
+propagates about one hop per periodic round, so after the 3
+convergence rounds the simulation uses, routes at 200 nodes can sit
+far from shortest (12 hops for an 8-hop destination, 43 for a
+9-hop one — `docs/ROUTING_AT_SCALE.md`), and a 6-hop route for a
+4-hop destination is killed by TTL 5. Convergence rounds should
+scale with the network diameter, or metric improvements should
+trigger updates too — the next routing step.
+
+**Retractions and expiry.** A route lives 90 s without refresh
+(`DEFAULT_ROUTE_EXPIRY_S`). When a neighbor is lost (section 4.4,
+pruning), the node drops every route via that neighbor and sends a
+one-shot retraction for each: metric infinity, with the route's own
+sequence number. A retraction only removes a route whose next hop
+is the sender — without that check, one node's retraction would
+kill another node's direct route to the same destination. Expired
+routes are pruned silently, with no retraction: expiry is lazy and
+symmetric, so both sides forget at the same time. A source table
+remembers the highest sequence number seen per destination even
+after the route is gone, so a stale re-advertisement cannot
+resurrect a retracted route; the entry expires after 90 s, and a
+live destination is then re-learnable from scratch.
+
+**Forwarding.** The route decision lives in the transmit path, so
+origination, relay, and store-and-forward retries all route
+automatically. A unicast packet with a known route goes to its next
+hop on a transport that can address one peer
+(`SimulatedMedium.transmit_to` in the reference; see below for the
+Kotlin port) — including a packet that needs fragmentation over LoRa,
+whose fragments are unicast one by one (section 6.5). If the directed
+transmission reaches nobody, the packet (or that fragment) falls back
+to flooding on that transport — and is stored if nobody was reached
+at all (section 4.3). The destination follows
+the rotation chain first (section 4.6): a packet to a retired
+address uses the route to the current one.
+
+**Rotation and revocation.** Rotating an identity moves the route
+table to the new address; revoking a node (locally or by
+announcement) drops every route via it, silently — the revocation
+itself already floods, and the next periodic advertisement simply
+omits the dead routes. A revoked node cannot advertise routes, and
+its updates are ignored.
+
+Implementation: `rmp/routing.py` (`RouteTable`, `RouteUpdate`,
+`encode_route_update`, `decode_route_update`), `rmp/node.py`
+(`advertise_routes`, `_handle_route_update`, `_route_for`,
+`_transmit`), `rmp/transports.py`
+(`SimulatedMedium.transmit_to`). The Kotlin port mirrors the table,
+the frame (byte-identical — cross-language vectors), and the node
+wiring (`Routing.kt`, `MeshNode.kt`); a transport that cannot address
+one peer (`RmpTransport.supportsUnicast == false`, the default for
+the real BLE / Wi-Fi Direct transports) broadcasts instead, and the
+node counts the delivery as a broadcast. One port difference: the
+Kotlin transport API cannot report recipients, so after a failed
+unicast the flood fallback does **not** count the failed next hop
+as reached — the packet is stored rather than silently lost, and a
+later retry that finds the next hop back delivers it (a duplicate
+copy is dropped by packet_id).
+
+Measured (`docs/ROUTING_AT_SCALE.md`, `scripts/scale_sim.py`, 3 seeds
+× 8 random pairs per size): routed transmissions per delivered
+message equal the shortest path at 10, 25, 50 and 200 nodes (1.67,
+2.50, 2.55 and 3.17 against the same oracle), and 1.02× at 100
+nodes (3.76 against 3.69 — one packet took a longer path before its
+route's metric had settled; see the doc). Delivery within TTL 5 is
+100% at 10–100 nodes and 6/7 at 200 nodes (one pair 4 hops apart had
+a 6-hop route, so TTL 5 killed it — metrics settle about one hop per
+periodic round, so 3 rounds do not cover a ~20-hop diameter; see the
+doc).
+Control traffic to converge is 220 / 1,419 / 5,600 / 22,450 /
+~93,000 route-update frames for 10 / 25 / 50 / 100 / 200 nodes.
+Demo scenario 10 (simulated Wi-Fi): routes converge on
+an A–B–C line, A→C costs 2 transmissions, and a message to a node
+that never advertised falls back to flooding.
+
 ---
 
 ## 5. Cryptography
@@ -327,7 +644,9 @@ exchange (QR code, prior contact, etc.) still works and is still
 needed for **distant nodes**: beacons travel one hop only, so a node
 three hops away never announces its key to you. Unencrypted messages
 keep working normally — signed, but readable by whoever retransmits
-them.
+them. A rotation announcement (section 4.6) is the exception: it is
+flooded and carries the new X25519 key, so a node you already knew
+learns its replacement key even from hops away.
 
 ---
 
@@ -448,6 +767,36 @@ Rules:
   was 10/10. Fragmentation makes long messages *possible* on LoRa;
   retransmission makes them *likely* — not guaranteed: after 3
   attempts the sender gives up (and stores the packet for later).
+* **Routed fragments (v0.7, section 4.7).** A fragmented unicast
+  packet with a known route sends each fragment directly to its next
+  hop instead of broadcasting it; a relay reassembles, then
+  re-fragments and routes onward the same way, and a fragment whose
+  next hop is unreachable falls back to flooding (per fragment, like
+  a single-frame packet). The reliable sender routes its fragments
+  the same way. Measured (`docs/ROUTING_AT_SCALE.md`,
+  `scripts/measure_routed_fragments.py`, 3 seeds × 8 pairs): routed
+  fragments cost exactly the oracle — 6 fragments × the shortest
+  path — at 10, 25 and 50 nodes (10.2, 13.8 and 16.2 transmissions
+  per delivered 500-character text), against 270, 1,013 and 2,118
+  flooded. The ACKs that answer the fragments route back along the
+  fragments' return path (breadcrumbs, v0.7 — see section 6.6): one
+  transmission per ACK per hop, the same as the fragments (10.2,
+  13.8 and 16.2 ACK transmissions per delivered message, against
+  213–525 when ACKs still flooded).
+* **Flooded fragments mix TTL versions (open bug, found by the
+  measurement above).** The TTL is not signed (section 6.1), so a
+  packet exists in several versions on the wire at once (TTL 5 from
+  the originator, TTL 4 from a relay, and so on), differing in one
+  byte. A reassembler collects fragments by packet_id only and
+  cannot tell the versions apart, so in a flood it mixes them — and
+  the reassembled packet's TTL is whichever version supplied the
+  TTL chunk, not the hop count actually traveled. A branch that
+  reassembles a TTL-0 or TTL-1 mix dies early; at 50 nodes the flood
+  lost 2–3 of 18 within-TTL pairs this way (different pairs each run —
+  the loss is probabilistic). Routed fragments do not suffer it (one
+  path, one version). The fix is fragment versioning — carry the TTL
+  in the fragment — a format change, so it is the next step, not this
+  batch. See `docs/ROUTING_AT_SCALE.md`.
 
 ---
 
@@ -462,8 +811,9 @@ fragments (`rmp/ack.py`).
 
 An ACK is a **link-layer frame, not a packet**: a signed packet is
 ~175 bytes before any payload, so a signed ACK carrying a bitmap
-would not fit a 200-byte LoRa frame. The ACK is a tiny unsigned CBOR
-map — 51 bytes even for the maximum 128 fragments:
+would not fit a 200-byte LoRa frame. The ACK is a small signed CBOR
+map — ~153 bytes even for the maximum 128 fragments, so it still
+fits a LoRa frame:
 
 | Key | Content |
 |---|---|
@@ -472,22 +822,38 @@ map — 51 bytes even for the maximum 128 fragments:
 | `3` | total number of fragments |
 | `4` | bitmap of received fragments, raw bytes (bit `i` set = fragment `i` held; 128 fragments need 16 bytes) |
 | `5` | TTL (remaining hops, decreased on each forward, maximum 5) |
+| `6` | signer's Ed25519 public key, 32 raw bytes (v0.7) |
+| `7` | Ed25519 signature, 64 raw bytes (v0.7) |
 
-### Why a bitmap, and why unsigned
+### Why a bitmap, and why signed (v0.7)
 
 * **Bitmap, not cumulative ACK.** A cumulative ACK ("I have everything
   up to fragment N") forces resending fragments the receiver already
   has whenever a middle fragment is lost. A bitmap says exactly which
   fragments arrived, so the sender resends only the missing ones.
-* **Unsigned, deliberately.** An ACK is a *hint* about what arrived,
-  not a statement the network trusts. A forged ACK can only make the
-  sender stop retransmitting early — exactly the same damage as a
-  malicious node silently dropping fragments, which the protocol
-  already does not defend against (section 10). The *message itself*
-  stays signed end to end: a forged ACK can never forge, alter, or
-  deliver a message, and a forged fragment can never pass the CRC
-  plus the packet signature. Authenticating ACKs needs a lightweight
-  per-link key and is future work (see ROADMAP.md).
+* **Signed by the destination.** The ACK's author is the packet's
+  destination, and its Ed25519 public key rides in the frame (key 6),
+  so the sender can check that the key hashes to the destination
+  `node_id` and verify the signature (key 7) — no prior key exchange
+  needed, and it works multi-hop. The signature covers the packet_id,
+  the total and the bitmap, but NOT the TTL (forwarders decrease it,
+  which would break the signature). The sender only trusts ACKs that
+  verify against the destination: a forged ACK — signed by anyone
+  else, tampered with after signing, or unsigned — is dropped and
+  changes nothing, so it can no longer make the sender stop
+  retransmitting early and report a delivery that never happened.
+  Verification happens *before* the ACK is remembered for flood
+  deduplication, so a forgery cannot block the genuine ACK with the
+  same bitmap from being accepted later. A replayed ACK is harmless
+  by design: the tracker only ever *adds* confirmed fragments, so an
+  old ACK can never un-confirm one. Relays cannot verify ACKs (they
+  do not know the destination), so they forward them as before — the
+  originator is the trust boundary. The *message itself* stays signed
+  end to end: a forged ACK can never forge, alter, or deliver a
+  message, and a forged fragment can never pass the CRC plus the
+  packet signature. (Before v0.7, ACKs were unsigned and a forged
+  "complete" ACK could suppress retransmission — the one gap this
+  change closes.)
 
 ### How it flows
 
@@ -502,12 +868,39 @@ map — 51 bytes even for the maximum 128 fragments:
    full ACK — the destination remembers completed fragmented packets
    for this — and the router's deduplication discards the reassembled
    duplicate, so the message is delivered exactly once.
-3. **ACKs are flooded.** There is no routing table, so an ACK is
-   broadcast and every node forwards each *distinct* ACK once
-   (deduplicated by `packet_id` + bitmap, bounded by TTL 5). The
-   sender is the final recipient: a node never forwards an ACK for a
-   packet it originated. That is also how ACKs cross multi-hop paths
-   (A → B → C): the ACK floods back through B to A.
+3. **ACKs route back along the fragments' return path (v0.7).** An
+   ACK is not a packet and carries no route to consult — a relay
+   does not know the packet's origin. Instead, every node remembers,
+   for each fragmented packet it relayed, which neighbor first sent
+   it a fragment of that packet — a *breadcrumb*. The destination
+   sends each ACK directly to the neighbor that delivered the
+   fragment that triggered it, and each relay forwards the ACK to
+   its breadcrumb neighbor. The chain ends at the origin, which
+   records the ACK (reliable send) or simply stops it (best-effort
+   send — the origin remembers the packet_ids it sent, so an ACK
+   for one of them ends there even with no tracker entry). A
+   breadcrumb is a fact about the fragment's actual path, so it
+   works for routed fragments (the chain is the route) and for
+   flooded ones (the chain is the reverse flood tree — still one
+   transmission per hop, not one broadcast per node in range).
+   Whenever a unicast fails — the next hop is out of range, offline,
+   or the frame was lost — or no breadcrumb exists, the ACK falls
+   back to flooding, exactly as before, so a missing or stale
+   breadcrumb can only cost airtime, never delivery. An ACK that
+   arrives by flood is converted back to a unicast wherever a
+   breadcrumb exists, so one failed hop does not make the rest of
+   the path flood. Each distinct ACK is still forwarded once
+   (deduplicated by `packet_id` + bitmap, bounded by TTL 5). A relay
+   forwards without verifying (it does not know the destination);
+   the sender verifies before recording, so a forged ACK dies at
+   the sender (v0.7). Measured (`docs/ROUTING_AT_SCALE.md`): a
+   routed long message now costs one transmission per ACK per hop —
+   the same as its fragments (10.2, 13.8 and 16.2 ACK transmissions
+   per delivered message at 10, 25 and 50 nodes, against 213–525
+   when ACKs still flooded). On Android, the transports do not yet
+   report who sent a frame (they know a radio peer address, not a
+   node_id), so ACKs still flood there until they do — see
+   `RmpTransport.startWithSender`.
 4. **The sender gives up cleanly.** Up to 3 attempts (first try +
    2 resends), with exponential backoff between rounds (0.2 s,
    doubled each round; deployments over real LoRa hops should raise
@@ -538,6 +931,60 @@ fragment count (6 for a 500-character text). With one fragment lost,
 it takes 2 attempts and sends 7 fragments (6 + only the lost one) —
 never a full resend while a partial ACK arrived.
 
+### 6.7 Real radio on Android — v0.6 (written, NOT tested on hardware)
+
+v0.6 is the first real-radio step: an Android app (Kotlin) in
+`android/` that uses BLE and Wi-Fi Direct for real. It is also the
+first version whose hardware claims are **unverified**: there was no
+Android SDK and no phone on the machine where v0.6 was written, so
+the app had never been compiled or run at the time. That changed on
+2026-12-08: an Android SDK (platform 34) was installed on this
+machine and `:app:assembleDebug` succeeded, producing a signed debug
+APK (see `android/BUILD.md`). The app has still never run on a real
+phone. Nothing in this section is a field result — it is a design
+plus a test script (`docs/FIELD_TEST.md`). Run the field test before
+repeating any of it as fact.
+
+* **Same protocol, second implementation.** The `:core` module is a
+  pure-Kotlin port of the Python reference (`rmp/`) with
+  byte-identical wire formats: a packet encoded by Python decodes on
+  Kotlin and vice versa, including signature verification. Verified
+  here, on the JVM, with cross-language test vectors
+  (`android/scripts/gen_vectors.py` generates them from the real
+  Python implementation; `VectorsTest` decodes and re-encodes every
+  one): **126 Kotlin tests, all passing**, plus the Python suite
+  (130 tests) untouched. The Gradle build itself has not been run.
+* **Transports.** `BleTransport` (advertising + GATT server/client,
+  frames up to 512 bytes) and `WifiDirectTransport` (group owner as
+  relay hub, length-prefixed frames over TCP — the same framing as
+  Python's LoopbackTCP) both implement the `RmpTransport` interface
+  from `:core`. A `TransportManager` owns both radios: frames over
+  512 bytes go to Wi-Fi Direct only, smaller frames try BLE first.
+* **UI.** One screen: neighbors discovered by beacon, inbox, text
+  field with destination picker, SOS button — a field-test tool, not
+  a finished messenger. A foreground `MeshService` (type
+  `connectedDevice`) keeps the radios alive with the screen off.
+* **What is NOT verified.** The `:app` module never compiled here;
+  6 API signatures are marked `VERIFY IN ANDROID STUDIO` in the
+  transport code and the manifest. MTU negotiation, GATT exchange,
+  Wi-Fi Direct group formation, screen-off operation, and battery
+  life are all unmeasured. The Python reference implementation is
+  unchanged in v0.6 (still version 0.5.0); the version number 0.6.0
+  belongs to the Android app only.
+* **Known approximations in the Kotlin port** (documented in
+  `MeshNode.kt`): a transport is treated as LoRa-like when
+  `maxPayloadBytes <= 200` (CBOR + fragmentation), larger transports
+  carry JSON; "reached" for store-and-forward is approximated as the
+  known direct neighbors when a transport accepts a frame (except
+  after a failed unicast, where the failed next hop is not counted
+  as reached — v0.7); the Kotlin `PacketStore` is in-memory only
+  (Python persists it to a JSON file). Locking: `receive` holds the
+  node's lock while it processes a frame, including relaying a
+  packet — two nodes relaying to each other on two threads could
+  deadlock on each other's lock. Route-update broadcasts
+  deliberately do not broadcast under the lock (v0.7: two beacon
+  threads advertising to each other deadlocked the `:core` test run
+  before this rule); a full fix for relays is a separate task.
 
 ---
 
@@ -618,13 +1065,28 @@ Honest list — each item is a real limitation, not a detail:
    to whom.
 2. **No protection against a malicious node that drops packets.** An
    intermediary can silently swallow messages; flooding mitigates it
-   (there are other paths), but does not solve it.
-3. **No defense against flooding (DoS).** An attacker can generate valid
-   packets en masse and congest the mesh. There is no rate limiting or
-   proof of work in v0.1 for packets — beacons alone are rate-limited
-   since v0.5 (section 4.4), and the neighbor table is bounded, but a
-   flood of packets or of fake beacon identities (Sybil) is still
-   not stopped.
+   (there are other paths), but does not solve it. Since v0.7,
+   distance-vector routing (section 4.7) makes this worse in one
+   specific way: a malicious *neighbor* can advertise a false route
+   and attract traffic to blackhole it, exactly as in Babel. Route
+   updates are authenticated only to the neighbor that sent them, not
+   to the route's origin — there is no signed proof that the origin
+   advertised that metric. Packets stay end-to-end signed, so a
+   lying neighbor can delay or drop a message but never forge or
+   read one. Flooding is still the fallback when a route is missing
+   or the next hop is unreachable, which limits how much traffic one
+   liar can attract.
+3. **Flooding (DoS) is only partly defended.** Since v0.7 (partial,
+   section 4.5), each node rate-limits valid packets per origin
+   (30 per minute by default, 5-minute block on crossing) and the
+   store-and-forward queue, the fragment reassembler and the
+   neighbor table are all bounded — but a flood of *invalid* packets
+   still costs one signature verification each, and a Sybil flood
+   (many fake identities, each under its own budget) is still not
+   stopped. A flood of forged ACKs costs the sender one verification
+   each (relays forward them unverified), but it can only delay
+   delivery, never fake it (section 6.6). Beacons alone are
+   rate-limited since v0.5 (section 4.4).
 4. **No delivery guarantee for small packets and broadcasts.** Without
    mandatory ACK, the sender does not know if they arrived.
    Fragmented unicast packets sent with `send_text_reliable` are the
@@ -637,8 +1099,13 @@ Honest list — each item is a real limitation, not a detail:
    message over lossy LoRa usually arrives, but not always.
 7. **No real BLE/Wi-Fi Direct.** Real radios only exist in v0.6
    (Android). v0.5 proves the protocol, not the radio.
-8. **Keys without rotation or revocation.** If an official key leaks,
-   revocation is manual (update the trust list).
+8. **Keys without revocation of distant nodes.** Rotation and
+   revocation exist since v0.7 (section 4.6): a stolen key can be
+   killed network-wide, and an official key can rotate. But a node
+   that missed the revocation frame keeps accepting the revoked key
+   until the frame reaches it, and a thief who holds a stolen key can
+   rotate it before the owner revokes it — the race is decided by
+   arrival order.
 9. **Clocks not synchronized.** The `timestamp` is informational; there is
    no strong protection against replay of old packets (deduplication
    covers recent replays — 10,000 ids). Beacons add a counter and a
@@ -653,6 +1120,9 @@ Honest list — each item is a real limitation, not a detail:
 12. **No key exchange with distant nodes.** Beacons travel one hop
     only: automatic E2EE works for direct neighbors; a node three
     hops away still needs its key exchanged out of band (section 5.3).
+    A rotation announcement is the exception: it is flooded, so a
+    distant node learns the new key from it — but only for a node it
+    already knew under the old address.
 
 See also `SECURITY.md` (full threat model).
 
@@ -662,8 +1132,8 @@ See also `SECURITY.md` (full threat model).
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q        # 130 tests
-.venv/bin/python scripts/demo_mesh.py  # demo A -> B -> C + SOS + store-and-forward + LoRa fragmentation + reliable delivery + presence beacons and automatic E2EE
+.venv/bin/python -m pytest -q        # 184 tests
+.venv/bin/python scripts/demo_mesh.py  # demo A -> B -> C + SOS + store-and-forward + LoRa fragmentation + reliable delivery + presence beacons and automatic E2EE + key rotation and revocation
 .venv/bin/python -m rmp.cli demo
 ```
 
@@ -690,22 +1160,188 @@ rmp/
   ack.py         bitmap ACK and retransmission of lost fragments (v0.4)
   crypto.py      Ed25519, X25519 + ChaCha20-Poly1305
   identity.py    node keys, node_id, PEM persistence
-  router.py      controlled flooding, dedup, TTL
+  router.py      controlled flooding, dedup, TTL, best-TTL re-relay (v0.7), per-origin rate limiting (v0.7)
+  routing.py     Babel-inspired distance-vector routing (v0.7) — route table, route-update frame
   store.py       store-and-forward (persistent queue)
+  limits.py      per-node rate limiting with temporary block (v0.7) — DoS defense
+  rotation.py    key rotation and revocation (v0.7) — signed announcements, registry
   node.py        the node: brings it all together, application API
   transports.py  profiles, simulated medium, real TCP
   payment.py     signed payment intent + queue
   broadcast.py   authenticated official channel
   presence.py    signed presence beacons + neighbor table + automatic E2EE (v0.5)
   cli.py         command line (keygen, demo, node)
-scripts/demo_mesh.py   mesh demonstration (3 scenarios)
-tests/                 130 pytest tests
+scripts/demo_mesh.py   mesh demonstration (10 scenarios)
+scripts/scale_sim.py   routing-at-scale simulation (v0.7) — flooding cost vs shortest path, routed mode
+tests/                 214 pytest tests
 docs/SPEC.md           this document
 ```
 
 ---
 
 ## 13. Changelog
+
+### v0.7 (in progress, Dec/2026) — DoS defenses (partial, Python reference)
+
+* **Distance-vector routing (Babel-inspired)** (`rmp/routing.py`,
+  `rmp/node.py`, `rmp/transports.py`, section 4.7): one route per
+  destination, metric in Babel units (256 per hop, infinity
+  65,535), Babel's feasibility condition (a newer sequence number
+  wins; the same sequence number needs a strictly lower metric), and
+  a signed route-update frame (marker `"RMP-ROUTE"`, at most 2
+  entries per frame — 192 bytes, inside a LoRa frame). Updates are
+  accepted only from a current neighbor and are never forwarded;
+  triggered updates are damped (new routes and retractions only —
+  5,600 control frames to converge at 50 nodes, against 41,508 for
+  advertising every improvement). A unicast packet with a known
+  route goes directly to its next hop (one transmission per hop)
+  and falls back to flooding when the next hop is unreachable;
+  broadcasts, SOS and packets with no known route still flood.
+  Fragmented packets route too since the routed-fragments batch
+  below (their ACKs route back along breadcrumbs since the
+  routed-ACKs batch below). Retractions are one-shot and only ever
+  concern the path through their sender; routes expire after 90 s
+  and a source table blocks stale re-advertisements. Measured
+  (`docs/ROUTING_AT_SCALE.md`, 3 seeds × 8 pairs per size): routed
+  transmissions per delivered message equal the shortest path at 10,
+  25, 50 and 200 nodes (1.67, 2.50, 2.55, 3.17) and 1.02× at 100
+  nodes (3.76 vs 3.69 — one packet took a longer path before its
+  route's metric had settled); delivery within TTL 5 is 100% at
+  10–100 nodes and 6/7 at 200 nodes. 25 new routing tests and 5 new
+  scale tests (218 Python total); the Kotlin
+  port mirrors the table, the frame (byte-identical — cross-language
+  vectors) and the node wiring (`Routing.kt`, `MeshNode.kt`,
+  `RmpTransport.unicast`, 194 `:core` tests), and the vectors gained
+  route-update entries. Demo scenario 10 shows routes converging on
+  an A–B–C line, A→C in 2 transmissions, and a flood fallback to a
+  node that never advertised.
+* **Routed fragments over LoRa** (`rmp/node.py`, sections 4.7/6.5):
+  a fragmented unicast packet with a known route sends each fragment
+  directly to its next hop (a relay reassembles, then re-fragments
+  and routes onward); the reliable sender routes its fragments the
+  same way, and a fragment whose next hop is unreachable falls back
+  to flooding. Measured (`docs/ROUTING_AT_SCALE.md`,
+  `scripts/measure_routed_fragments.py`, 3 seeds × 8 pairs): routed
+  fragments cost exactly the oracle — 6 fragments × the shortest
+  path — at 10, 25 and 50 nodes (10.2, 13.8 and 15.5 transmissions
+  per delivered 500-character text), against 271, 1,059 and 2,042
+  flooded. The measurement also found that flooded fragments mix
+  TTL versions in the reassembler (the TTL is not signed, so several
+  versions of one packet are on the wire at once): the reassembled
+  TTL is arbitrary, branches die early, and the flood lost 2–3 of 18
+  within-TTL pairs at 50 nodes — routed fragments do not suffer it
+  (one path, one version). The fix is fragment versioning (carry the
+  TTL in the fragment), a format change left as the next step; the
+  ACKs that answer fragments now route back along the fragments'
+  return path (breadcrumbs — see the entry below): one transmission
+  per ACK per hop, the same as the fragments. 4
+  new routing tests (218 Python total, 194 Kotlin `:core` total);
+  the Kotlin port mirrors the fragment routing in `MeshNode.kt`
+  (`transmit`, `transmitFragments`, `RmpTransport.unicast`). Demo
+  scenario 11 shows the same 500-character text flooded (108
+  fragment transmissions on a 6-node grid) vs routed (18).
+* **Routed ACKs over LoRa** (`rmp/node.py`, section 6.6): ACKs route
+  back along the fragments' return path instead of flooding — every
+  node remembers which neighbor first sent it a fragment of a packet
+  (a *breadcrumb*, bounded at 256 entries, first receipt wins), the
+  destination unicasts each ACK to the neighbor that delivered the
+  fragment, and each relay forwards it to its breadcrumb neighbor,
+  with a flood fallback when the next hop is unreachable or no
+  breadcrumb exists. The origin stops ACKs for packets it sent,
+  including best-effort ones with no tracker entry (it remembers the
+  packet_ids it originated, bounded at 1,000) — fixing the origin
+  re-flooding its own packets' ACKs, which the SPEC always claimed
+  it did not do. No frame-format change was needed: the earlier plan
+  assumed the ACK frame would have to carry the originator, but the
+  return path is already known to every node that relayed the
+  fragments. Measured (`docs/ROUTING_AT_SCALE.md`,
+  `scripts/measure_routed_fragments.py`, 3 seeds × 8 pairs): a
+  routed long message now costs one transmission per ACK per hop —
+  the same as its fragments (10.2, 13.8 and 16.2 ACK transmissions
+  per delivered message at 10, 25 and 50 nodes, against 213–525
+  before); the total cost of a routed long message is now 14.6×
+  cheaper than flooded at 10 nodes, 38.5× at 25 and 67× at 50.
+  Breadcrumbs help the flooded mode too (its ACKs fell from 287–790
+  to 29–61 per message). 5 new Python tests (223 total) and 3 new
+  Kotlin tests (197 `:core` total); the Kotlin port mirrors the
+  breadcrumb table, the origin-stop set and the node wiring
+  (`MeshNode.kt`, `RmpTransport.startWithSender` — the real BLE /
+  Wi-Fi Direct transports do not yet report who sent a frame, so
+  ACKs still flood on Android until they do). Demo scenario 11 now
+  shows 18 ACK transmissions for the routed message (6 ACKs × 3
+  hops), against 54 before.
+* **Routing at scale: evaluation** (`scripts/scale_sim.py`,
+  `docs/ROUTING_AT_SCALE.md`, section 4.1): measured controlled
+  flooding on jittered grids of 10–200 nodes with the real router
+  code — one message costs 9 transmissions at 10 nodes and ~79 at
+  200 nodes (the 5-hop neighborhood, capped by TTL 5), 5–25× the
+  shortest path; delivery within TTL 5 is 100% at every size, while
+  overall delivery falls as pairs end up more than 5 hops apart. The
+  evaluation recommends a Babel-inspired distance-vector as the next
+  implementation — approved by Álesson on 2026-12-08 and implemented
+  in v0.7 (see the entry above; BATMAN and OLSR stay on the table). The simulation also found and fixed a flooding bug: a
+  node that first heard a packet via a long detour remembered the dead
+  (TTL 0) copy and discarded the live one as a duplicate, losing
+  packets even 1 hop away. Now a TTL-0 copy is dropped without being
+  remembered, the router re-relays a copy with more hops left than
+  the best one seen, the application still receives each packet once,
+  and invalid packets are no longer remembered either (a forged copy
+  cannot poison the genuine one). The Kotlin `Router` mirrors the
+  fix. 8 new tests (184 Python total, 164 Kotlin `:core` total).
+* **Key rotation and revocation** (`rmp/rotation.py`, `rmp/node.py`,
+  section 4.6): a node retires its key with a signed rotation
+  announcement (old key signs "X is now Y", carrying the new X25519
+  key — 197 bytes, still inside a LoRa frame) and peers follow the
+  move, keep encrypting to the new key, and still deliver packets
+  addressed to the retired address (router alias). A key is killed
+  with a signed revocation (175 bytes) — self-signed or by a trusted
+  official key — and its packets are dropped network-wide; an
+  official key that rotates moves the trust with it. 32 new tests
+  (176 total); the Kotlin port mirrors the frames, the registry and
+  the node wiring (`Rotation.kt`, `MeshNode.kt`, 162 `:core` tests),
+  with cross-language vectors for both frames. Demo scenario 9 shows
+  B rotating (A follows, still encrypted) and a compromised key being
+  revoked and its packets dropped.
+* **Authenticated ACKs** (`rmp/ack.py`, `rmp/node.py`, section 6.6):
+  ACK frames are now signed with Ed25519 by the packet's destination
+  (signer key + signature ride in the frame, keys 6–7; ~153 bytes
+  even for 128 fragments, still inside a LoRa frame) and the sender
+  only trusts ACKs that verify against the destination — a forged
+  "complete" ACK can no longer suppress retransmission or fake a
+  delivery report. Verification happens before flood deduplication,
+  so a forgery cannot block the genuine ACK. The Kotlin port mirrors
+  the format (`Ack.kt`, `MeshNode.kt`) and the cross-language vectors
+  were regenerated with signed ACKs. 3 new tests (144 total); demo
+  scenario 8 shows an attacker forging a "complete" ACK mid-send
+  while a fragment is lost — the sender ignores it, resends only the
+  missing fragment, and the message arrives complete.
+* **Per-node rate limiting** (`rmp/limits.py`, section 4.5): each node
+  accepts at most 30 valid packets per minute from one origin
+  (configurable); past the budget the origin is blocked for 5 minutes
+  and its packets are dropped — not delivered, not relayed, not
+  stored. Only validly signed packets count (forged ones fail
+  verification first). 11 new tests (141 total); demo scenario 7
+  shows a 12-message flood delivering exactly 5 through a relay with
+  a budget of 5, while a legitimate message still arrives. Still
+  open in v0.7: real LoRa, routing at scale, and the Civil Defense pilot.
+
+### v0.6 (Dec/2026) — Android app, radio unverified on hardware
+
+* **Kotlin port of the core** (`android/core/`, pure JVM, no Android
+  APIs): packet, CBOR, crypto (Ed25519, X25519, HKDF, ChaCha20-Poly1305
+  — JDK only, no BouncyCastle), fragmentation, ACK, presence beacons,
+  `MeshNode`. Wire formats are byte-identical to Python, verified both
+  ways with cross-language vectors (`android/scripts/gen_vectors.py`):
+  126 Kotlin tests pass; Python suite (130 tests) untouched.
+* **Real Android transports** (`android/app/`): `BleTransport`
+  (advertising + GATT server/client, 512-byte frames) and
+  `WifiDirectTransport` (group owner as relay hub, length-prefixed TCP
+  frames), `TransportManager`, foreground `MeshService`, one-screen UI
+  (neighbors, inbox, send, SOS). **Never compiled here** (no Android
+  SDK on the build machine) and **never run on a phone**: 6 API
+  signatures are marked `VERIFY IN ANDROID STUDIO`. See
+  `android/BUILD.md` and `docs/FIELD_TEST.md`.
+* Python reference implementation unchanged (still 0.5.0).
 
 ### v0.5 (Dec/2026)
 
@@ -738,8 +1374,9 @@ docs/SPEC.md           this document
 
 * **ACK and retransmission of lost fragments** (`rmp/ack.py`,
   section 6.6): the destination ACKs the fragments it holds with a
-  bitmap ACK (a tiny unsigned link-layer frame — 51 bytes even for
-  128 fragments), and the sender resends only the missing ones, up
+  bitmap ACK (a tiny unsigned link-layer frame in v0.4 — 51 bytes even
+  for 128 fragments; signed since v0.7, ~153 bytes, section 6.6),
+  and the sender resends only the missing ones, up
   to 3 attempts with exponential backoff, then gives up with a clear
   `DeliveryResult` and stores the packet for a later retry. A lost
   ACK is harmless (the sender resends; the destination answers

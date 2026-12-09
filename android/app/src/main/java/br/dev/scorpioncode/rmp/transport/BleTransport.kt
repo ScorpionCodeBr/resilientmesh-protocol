@@ -18,8 +18,8 @@
 //      to notifications) and a GATT client (central: we connect to peers
 //      we scan and write frames to them).
 //
-// NOT compiled or run on this machine: no Android SDK is installed
-// here and no phone was available. See the VERIFY IN ANDROID STUDIO
+// Compiles (assembleDebug verified 2026-12-08) but has not run on a
+// real phone yet. See the VERIFY IN ANDROID STUDIO
 // comments and android/app/Battery.md before any claim is made.
 package br.dev.scorpioncode.rmp.transport
 

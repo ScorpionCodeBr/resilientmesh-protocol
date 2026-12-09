@@ -4,6 +4,7 @@ The node brings all the pieces together:
 * `Identity` — who I am (keys + node_id);
 * `Router` — what to do with each packet that arrives;
 * `PacketStore` — packets kept for delivery later;
+* `KeyRegistry` — key rotations and revocations (v0.7);
 * transports — where packets go out (simulated medium and/or real TCP).
 
 A node can live in two "worlds" at the same time: the simulated medium
@@ -41,6 +42,7 @@ from rmp.fragment import (
     needs_fragmentation,
 )
 from rmp.identity import Identity
+from rmp.limits import RateLimiter
 from rmp.packet import BROADCAST_DESTINATION, Packet, PacketType
 from rmp.presence import (
     DEFAULT_BEACON_INTERVAL_S,
@@ -48,7 +50,23 @@ from rmp.presence import (
     NeighborTable,
     is_beacon,
 )
+from rmp.rotation import (
+    KeyRegistry,
+    Revocation,
+    RotationAnnouncement,
+    is_revocation,
+    is_rotation,
+)
 from rmp.router import Router
+from rmp.routing import (
+    INFINITY_METRIC,
+    MAX_ROUTES_PER_UPDATE,
+    RouteTable,
+    RouteUpdate,
+    decode_route_update,
+    encode_route_update,
+    is_route_update,
+)
 from rmp.store import PacketStore
 from rmp.transports import (
     LOOPBACK,
@@ -64,6 +82,29 @@ from rmp.transports import (
 MAX_COMPLETED_FRAGMENTS = 256
 
 
+#: How many distinct rotation announcements a node remembers (to
+#: forward each one once — see `_handle_rotation`).
+MAX_SEEN_ROTATIONS = 256
+
+#: How many distinct revocations a node remembers (same purpose).
+MAX_SEEN_REVOCATIONS = 256
+
+#: How many fragment return paths a node remembers for routed ACKs
+#: (see `_remember_breadcrumb`): packet_id -> the neighbor that
+#: first sent this node a fragment of that packet. A stale entry is
+#: harmless — the ACK falls back to flooding when the unicast fails.
+MAX_ACK_BREADCRUMBS = 256
+
+#: How many packets this node remembers originating (see
+#: `_note_sent`): an ACK for one of them ends here even when the
+#: packet was sent best-effort and has no tracker entry — the node
+#: is the ACK's final recipient, so it must not forward it. ACKs
+#: arrive within seconds of the send, so 1,000 entries is ample;
+#: an evicted entry only means a very late ACK is forwarded once,
+#: like any relayed ACK.
+MAX_SENT_PACKETS = 1_000
+
+
 class Node:
     """A node in the mesh network."""
 
@@ -75,6 +116,9 @@ class Node:
         store: PacketStore | None = None,
         on_message: Callable[[Packet], None] | None = None,
         presence: NeighborTable | None = None,
+        rate_limiter: RateLimiter | None = None,
+        key_registry: KeyRegistry | None = None,
+        route_table: RouteTable | None = None,
     ):
         self.identity = identity
         self.medium = medium
@@ -106,9 +150,56 @@ class Node:
         # ACKs for fragmented packets this node sent reliably
         # (v0.4, see ack.py): which fragments the receiver confirmed.
         self._ack_tracker = AckTracker()
-        # ACK frames already seen, as (packet_id, bitmap) — a node
-        # forwards each distinct ACK once (flood deduplication).
+        # Key rotations and revocations this node knows about (v0.7,
+        # see rotation.py): which old addresses moved where, and which
+        # keys are dead. A node that never hears a rotation keeps
+        # using the old address — which still works, because the
+        # rotated node keeps it as an alias (see `rotate_identity`).
+        self.key_registry = (
+            key_registry if key_registry is not None else KeyRegistry()
+        )
+        # Distance-vector routes (v0.7, see routing.py): destination
+        # -> next hop, sequence number, metric. A unicast packet with
+        # a known route is sent to its next hop instead of flooded;
+        # without a route it floods as before.
+        self.routes = (
+            route_table if route_table is not None
+            else RouteTable(self.node_id)
+        )
+        # Sequence number of the route-update frames this node sends
+        # (one per frame, never reused): the medium records deliveries
+        # by packet_id, so a reused id would make two frames look like
+        # one transmission when the scale simulation counts control
+        # traffic.
+        self._route_frame_seq = 0
+        # True once this node's own identity was revoked (see
+        # `revoke_self`): a revoked node stops sending.
+        self._revoked_self = False
+        # Addresses this node retired by rotation (kept as router
+        # aliases, so packets addressed to them are still delivered).
+        self._old_node_ids: set[str] = set()
+        # Rotations this node already announced (its own history, so
+        # it can prove the chain if asked).
+        self._rotation_history: list[RotationAnnouncement] = []
+        # Rotation/revocation frames already seen, as
+        # (old_node_id, new_node_id) / node_id — a node forwards each
+        # distinct frame once (flood deduplication, like ACKs).
+        self._seen_rotations: dict[tuple[str, str], None] = {}
+        self._seen_revocations: dict[str, None] = {}
         self._seen_acks: dict[tuple[str, bytes], None] = {}
+        # Fragment return paths for routed ACKs (v0.7, see
+        # `_remember_breadcrumb`): packet_id -> the neighbor that
+        # first sent this node a fragment of that packet. The
+        # destination sends each ACK to the neighbor that delivered
+        # the triggering fragment, and each relay forwards it to its
+        # breadcrumb neighbor, so an ACK travels back along the
+        # fragments' actual path instead of flooding.
+        self._ack_breadcrumbs: dict[str, str] = {}
+        # Packets this node originated (see `_note_sent`): an ACK for
+        # one of them ends here, even a late one for a best-effort
+        # packet with no tracker entry — this node is the ACK's final
+        # recipient, so it must not forward it onward.
+        self._sent_packet_ids: dict[str, None] = {}
         # Fragmented packets already completed and delivered, as
         # packet_id -> total fragments. A late duplicate fragment
         # (the sender never saw our "complete" ACK) gets a full ACK
@@ -130,6 +221,7 @@ class Node:
             deliver_fn=self._deliver,
             transmit_fn=self._transmit,
             store=self.store,
+            rate_limiter=rate_limiter,
         )
         if medium is not None:
             medium.register(self, 0.0, 0.0)
@@ -144,17 +236,127 @@ class Node:
     def short_id(self) -> str:
         return self.identity.short_id
 
+    def resolve(self, node_id: str) -> str:
+        """Follow the rotation chain from `node_id` to the current
+        address (v0.7, see `rmp/rotation.py`). Returns `node_id`
+        unchanged when no rotation is known — including for the
+        broadcast destination ``"*"``."""
+        return self.key_registry.resolve(node_id)
+
+    def rotate_identity(self) -> RotationAnnouncement:
+        """Retire this node's key and move to a fresh one (v0.7, SPEC
+        section 4.6).
+
+        Generates a new identity, announces the move — signed with
+        the OLD key, so anyone can verify the old owner authorized
+        it — and switches to the new key. The announcement also
+        carries the new X25519 key, so peers encrypt to it at once.
+        The old address stays valid as a router alias, so packets
+        addressed to it are still delivered, and the beacon counter
+        restarts at 1 (the new identity announces itself like a
+        restarted node). Returns the announcement that was broadcast.
+        """
+        with self._lock:
+            if self._revoked_self:
+                raise RuntimeError("cannot rotate a revoked identity")
+            old_identity = self.identity
+            new_identity = Identity.generate(name=old_identity.name)
+            announcement = RotationAnnouncement.create(
+                old_identity, new_identity
+            )
+            if self.key_registry.apply_rotation(announcement) != "applied":
+                raise RuntimeError("own rotation was rejected by the registry")
+            self._old_node_ids.add(old_identity.node_id)
+            self.router.add_alias(old_identity.node_id)
+            self.identity = new_identity
+            self.router.node_id = new_identity.node_id
+            # The route table moves to the new address too: updates
+            # about the old address are still ignored as self-routes,
+            # and routes via the old address are dropped (they fall
+            # back to flooding until they expire — see routing.py).
+            self.routes.reidentify(new_identity.node_id)
+            if self.medium is not None:
+                # The simulated medium knows this node under the old
+                # address: move the registration, keeping position
+                # and online state, so the next transmission is
+                # delivered (see `SimulatedMedium.reidentify`).
+                self.medium.reidentify(
+                    old_identity.node_id, new_identity.node_id
+                )
+            self._beacon_counter = 0
+            self._rotation_history.append(announcement)
+            self._remember_rotation(
+                (announcement.old_node_id, announcement.new_node_id)
+            )
+            self._broadcast_raw(
+                announcement.to_bytes(),
+                f"rotation:{announcement.old_node_id}:{announcement.new_node_id}",
+            )
+            return announcement
+
+    def revoke_self(self, reason: str = "compromised") -> Revocation:
+        """Revoke this node's own key (v0.7, SPEC section 4.6).
+
+        Broadcasts a self-signed revocation ("this key must stop
+        working") and stops sending: after this, `send_text` and
+        friends refuse, and other nodes drop this node's packets.
+        A revocation is permanent — there is no un-revoke. Returns
+        the revocation that was broadcast.
+        """
+        with self._lock:
+            if self._revoked_self:
+                raise RuntimeError("identity already revoked")
+            revocation = Revocation.create(
+                self.identity, self.identity.public_key_bytes, reason
+            )
+            if (
+                self.key_registry.apply_revocation(revocation) != "applied"
+            ):
+                raise RuntimeError("own revocation was rejected by the registry")
+            self.trusted_official_keys.discard(self.identity.public_key_bytes)
+            self._revoked_self = True
+            self._remember_revocation(revocation.node_id)
+            self._broadcast_raw(
+                revocation.to_bytes(), f"revocation:{revocation.node_id}"
+            )
+            return revocation
+
+    def revoke_local(self, node_id: str, reason: str = "blocked") -> bool:
+        """Block `node_id` on this node only (v0.7, SPEC section 4.6).
+
+        A local trust decision — no signature, no broadcast: this
+        node drops the node's packets and forgets it as a neighbor,
+        but nobody else is told. Returns True when newly blocked.
+        """
+        with self._lock:
+            blocked = self.key_registry.revoke_local(node_id, reason)
+            if blocked:
+                self.neighbors.discard(node_id)
+                self._contact_keys.pop(node_id, None)
+                self.presence.remove(node_id)
+                # Routes via the blocked node are dropped silently
+                # (a local decision: no retraction is advertised).
+                self.routes.remove_via(node_id)
+            return blocked
+
     # -- sending (application) ------------------------------------------------
 
     def _create_packet(
         self, pkt_type: PacketType, destination: str, payload: dict
     ) -> Packet:
-        """Build and sign a new packet, with origin = this node."""
+        """Build and sign a new packet, with origin = this node.
+
+        A revoked node cannot send (see `revoke_self`). The
+        destination follows the rotation chain first (v0.7): a message
+        to an old address goes to the current one.
+        """
+        if self._revoked_self:
+            raise RuntimeError("cannot send: this identity was revoked")
         packet = Packet(
             type=pkt_type,
             origin=self.node_id,
             origin_pubkey=self.identity.public_key_bytes,
-            destination=destination,
+            destination=self.key_registry.resolve(destination),
             payload=payload,
         )
         packet.sign(self.identity.sign)
@@ -165,8 +367,23 @@ class Node:
         when it comes back through the mesh) and transmit it on all
         transports."""
         with self._lock:
+            self._note_sent(packet.packet_id)
             self.router.mark_seen(packet.packet_id)
             return self._transmit(packet)
+
+    def _note_sent(self, packet_id: str) -> None:
+        """Remember that this node originated `packet_id` (v0.7,
+        routed ACKs — see `_handle_ack`): an ACK for a packet this
+        node sent ends here, even when the packet was sent
+        best-effort and has no tracker entry. Without this, the
+        origin would forward its own packets' ACKs onward like a
+        relay — the ACK would flood the neighborhood again after
+        already arriving. Bounded (oldest entries evicted first); a
+        forgotten packet only means a very late ACK is forwarded
+        once, which is harmless."""
+        self._sent_packet_ids[packet_id] = None
+        while len(self._sent_packet_ids) > MAX_SENT_PACKETS:
+            self._sent_packet_ids.pop(next(iter(self._sent_packet_ids)))
 
     def _text_payload(self, text: str, encrypt_to: bytes | None) -> dict:
         """Payload of a TEXT packet (shared by send_text and
@@ -197,12 +414,14 @@ class Node:
         none is given, the key learned from the destination's beacon
         is used (automatic E2EE, v0.5) — so the first message to a
         newly discovered neighbor is already encrypted, with no manual
-        step. Returns None when no key is known: the message then
-        travels readable (signed, but not confidential).
+        step. The destination follows the rotation chain first (v0.7):
+        a key learned under an old address still encrypts for the
+        current one. Returns None when no key is known: the message
+        then travels readable (signed, but not confidential).
         """
         if encrypt_to is not None:
             return encrypt_to
-        return self._contact_keys.get(destination)
+        return self._contact_keys.get(self.key_registry.resolve(destination))
 
     def send_text(
         self,
@@ -298,8 +517,14 @@ class Node:
             destination=packet.destination,
         )
         total = len(fragments)
+        # The reliable LoRa path originates the packet here, not via
+        # `_send`: note it as sent (see `_note_sent`), so ACKs for it
+        # end here even after the tracker entry is forgotten.
+        self._note_sent(packet.packet_id)
         self.router.mark_seen(packet.packet_id)
-        self._ack_tracker.expect(packet.packet_id, total)
+        # The destination is recorded so the tracker can authenticate
+        # the ACKs (v0.7): only the destination's signature counts.
+        self._ack_tracker.expect(packet.packet_id, total, packet.destination)
         fragments_sent = 0
         attempts_used = 0
         try:
@@ -309,7 +534,8 @@ class Node:
                 if not missing:
                     break
                 self._transmit_fragments(
-                    lora, fragments, missing, packet.packet_id
+                    lora, fragments, missing, packet.packet_id,
+                    packet.destination,
                 )
                 fragments_sent += len(missing)
                 if self._ack_tracker.is_complete(packet.packet_id):
@@ -351,18 +577,41 @@ class Node:
         fragments: list[bytes],
         indices: list[int],
         packet_id: str,
+        destination: str,
     ) -> set[str]:
         """Transmit only the selected fragments on one transport.
 
         Used by the reliable sender: round 1 sends all fragments,
         later rounds send only the ones the receiver has not ACKed.
         Returns the node_ids that received at least one fragment.
+
+        Routed fragments (v0.7): when a route to `destination` is
+        known, each fragment is unicast to the next hop instead of
+        broadcast; a fragment whose next hop is unreachable falls
+        back to flooding, like in `_transmit`. Without a route the
+        fragments flood as before. The ACKs that answer them route
+        back along the fragments' return path (breadcrumbs, v0.7 —
+        see `_handle_ack` and SPEC section 6.6).
         """
         reached: set[str] = set()
+        route = (
+            self._route_to(destination)
+            if self.medium is not None and destination != BROADCAST_DESTINATION
+            else None
+        )
         if self.medium is not None:
             for index in indices:
+                frag = fragments[index]
+                if route is not None:
+                    got = self.medium.transmit_to(
+                        self.node_id, profile, frag,
+                        packet_id, route.next_hop,
+                    )
+                    if got:
+                        reached |= got
+                        continue
                 reached |= self.medium.transmit(
-                    self.node_id, profile, fragments[index], packet_id
+                    self.node_id, profile, frag, packet_id
                 )
         return reached
 
@@ -413,9 +662,12 @@ class Node:
         """Receive raw bytes from a transport and hand them to the router.
 
         Returns the router's decision ("delivered", "relayed", "stored",
-        "duplicate", "invalid", "dropped"), "fragment" when a fragment
+        "duplicate", "invalid", "dropped", "rate_limited"), "fragment" when a fragment
         arrived but the packet is not complete yet, "ack" when an ACK
-        frame arrived, or "beacon" when a presence beacon arrived.
+        frame arrived, "beacon" when a presence beacon arrived,
+        "rotation" when a key rotation arrived, "revocation" when a
+        key revocation arrived, or "revoked" when a packet from a
+        revoked origin was dropped.
         Malformed packets or ones with an invalid signature are
         discarded silently — no reply to the sender, so as not to give
         information to attackers.
@@ -432,6 +684,22 @@ class Node:
             if is_beacon(raw):
                 self._handle_beacon(raw)
                 return "beacon"
+            # Route updates (v0.7, distance-vector routing): signed
+            # route advertisements from a direct neighbor. They are
+            # never relayed either — a node only learns routes from
+            # its own neighbors.
+            if is_route_update(raw):
+                self._handle_route_update(raw)
+                return "route-update"
+            # Key rotation / revocation frames (v0.7): signed key
+            # announcements, flooded like ACKs (see _handle_rotation
+            # and _handle_revocation).
+            if is_rotation(raw):
+                self._handle_rotation(raw)
+                return "rotation"
+            if is_revocation(raw):
+                self._handle_revocation(raw)
+                return "revocation"
             # Fragments: reassemble the whole packet before the
             # router sees anything. The signature is verified on the
             # reassembled packet, never on a single fragment.
@@ -454,7 +722,15 @@ class Node:
             self.router.retry_pending(from_node)
 
     def _handle_packet(self, packet: Packet, from_node: str | None) -> str:
-        """A fully decoded packet: note the neighbor, then route it."""
+        """A fully decoded packet: note the neighbor, then route it.
+
+        Packets from a revoked origin are dropped before anything
+        else (v0.7): not delivered, not relayed, not stored — and the
+        sender is not recorded as a neighbor, so nothing stored for
+        it is retried either.
+        """
+        if self.key_registry.is_revoked(packet.origin):
+            return "revoked"
         self._note_neighbor(from_node)
         return self.router.handle(packet)
 
@@ -466,8 +742,11 @@ class Node:
         transports (never over TCP — TCP peers are not radio neighbors).
         Neighbors that hear it discover this node and can encrypt
         messages to it automatically. Returns the beacon that was sent
-        (with its counter, so tests can track it)."""
+        (with its counter, so tests can track it). A revoked node
+        cannot beacon (see `revoke_self`)."""
         with self._lock:
+            if self._revoked_self:
+                raise RuntimeError("cannot beacon: this identity was revoked")
             self.prune_neighbors()
             self._beacon_counter += 1
             beacon = Beacon.create(self.identity, self._beacon_counter)
@@ -493,6 +772,10 @@ class Node:
                 while not stop.wait(interval_s):
                     try:
                         self.send_beacon()
+                        # Routes are refreshed on the same schedule as
+                        # presence (v0.7): a full advertisement each
+                        # round, so neighbors and routes expire together.
+                        self.advertise_routes()
                     except Exception:
                         continue
 
@@ -514,12 +797,22 @@ class Node:
         """Remove neighbors silent for longer than the expiry time (see
         `NeighborTable`) — and drop their learned encryption keys with
         them, so automatic encryption stops for a node that is gone.
+        Routes via a removed neighbor are dropped too, and a
+        retraction is advertised for each of them, so downstream
+        nodes drop their copy at once instead of waiting for expiry.
         Returns the removed node_ids. Also keeps the plain `neighbors`
         set in sync with the presence table."""
         removed = self.presence.prune(now)
+        retracted: list[tuple[str, int, int]] = []
         for node_id in removed:
             self.neighbors.discard(node_id)
             self._contact_keys.pop(node_id, None)
+            for route in self.routes.remove_via(node_id):
+                retracted.append(
+                    (route.destination, INFINITY_METRIC, route.seqno)
+                )
+        if retracted:
+            self._advertise_entries(retracted)
         return removed
 
     def known_encryption_key(self, node_id: str) -> bytes | None:
@@ -537,6 +830,10 @@ class Node:
             beacon = Beacon.from_bytes(raw)
         except ValueError:
             return
+        # A revoked node stays silent here too: its beacons are
+        # ignored, so it cannot rejoin the neighbor table (v0.7).
+        if self.key_registry.is_revoked(beacon.node_id):
+            return
         self.prune_neighbors()
         if self.presence.update(beacon) != "accepted":
             return
@@ -545,6 +842,199 @@ class Node:
         self._contact_keys[beacon.node_id] = beacon.encryption_pubkey
         if is_new:
             self.router.retry_pending(beacon.node_id)
+
+    # -- distance-vector routing (v0.7, SPEC section 4.7) -----------------
+
+    def advertise_routes(self) -> int:
+        """Advertise the full route table to direct neighbors: this
+        node's own route (metric 0, its own sequence number) plus
+        every route it knows, in frames of at most
+        MAX_ROUTES_PER_UPDATE entries each. Returns the number of
+        frames sent. Expired routes are pruned first (silently — no
+        retraction: expiry is lazy and symmetric, so a retraction
+        would add traffic for no new information).
+
+        A revoked node cannot advertise (see `revoke_self`)."""
+        with self._lock:
+            if self._revoked_self:
+                raise RuntimeError("cannot advertise routes: this identity was revoked")
+            self.routes.prune()
+            entries = [(self.node_id, 0, self.routes.own_seqno)]
+            entries += [
+                (route.destination, route.metric, route.seqno)
+                for route in self.routes.all_routes()
+            ]
+            return self._advertise_entries(entries)
+
+    def _advertise_entries(self, entries: list[tuple[str, int, int]]) -> int:
+        """Send `entries` — (destination, metric, seqno) triples — to
+        direct neighbors as signed route-update frames, at most
+        MAX_ROUTES_PER_UPDATE entries per frame (a frame must fit a
+        LoRa frame). Returns the number of frames sent. An empty
+        list sends nothing."""
+        frames = 0
+        for i in range(0, len(entries), MAX_ROUTES_PER_UPDATE):
+            chunk = entries[i:i + MAX_ROUTES_PER_UPDATE]
+            update = RouteUpdate(
+                signer_pubkey=self.identity.public_key_bytes,
+                entries=tuple(chunk),
+            ).sign(self.identity.sign, self.identity.public_key_bytes)
+            self._broadcast_raw(
+                encode_route_update(update),
+                f"route:{self.node_id}:{self._route_frame_seq}",
+            )
+            self._route_frame_seq += 1
+            frames += 1
+        return frames
+
+    def _handle_route_update(self, raw: bytes) -> None:
+        """A route-update frame arrived: verify it (signature, sender
+        is a current neighbor — see ``rmp/routing.py``), apply each
+        entry to the route table, and — when the table changed —
+        advertise just the changed entries onward (a triggered
+        update, like Babel's): neighbors learn the better route at
+        once instead of waiting for the next periodic advertisement.
+        A malformed, forged, or out-of-neighborhood update is ignored
+        silently. Route updates are never relayed as frames: each
+        node advertises its *own* table, so an update only ever
+        travels one hop."""
+        try:
+            update = decode_route_update(raw)
+        except ValueError:
+            return
+        sender_id = crypto.node_id_from_public_key(update.signer_pubkey)
+        # A revoked node stays silent here too: its updates are
+        # ignored, so it cannot inject routes (v0.7).
+        if self.key_registry.is_revoked(sender_id):
+            return
+        # Only a direct neighbor may advertise routes: an update is
+        # accepted only from a node in the presence table (proven
+        # nearby by its signed beacons).
+        if sender_id not in self.presence:
+            return
+        if not update.verify(sender_id):
+            return
+        changed: list[tuple[str, int, int]] = []
+        for destination, metric, seqno in update.entries:
+            if destination == self.node_id:
+                continue  # never route to self via a neighbor
+            before = self.routes.lookup(destination)
+            result = self.routes.update(destination, sender_id, seqno, metric)
+            after = self.routes.lookup(destination)
+            if result == "accepted" and after is not None:
+                # Triggered update only when the route is NEW: a
+                # better path to a known destination (a new next hop
+                # or a lower metric) rides the next periodic
+                # advertisement instead. During convergence a node can
+                # improve the same route many times (a long detour,
+                # then shorter and shorter paths, each through a
+                # different neighbor); advertising every improvement
+                # would re-flood the mesh for each one — at N=50 that
+                # was 41,508 control frames to converge, against
+                # 5,600 with this rule. Reachability still converges
+                # in one triggered round; only the metric takes a few
+                # periodic rounds to settle, and a packet sent in that
+                # window takes the longer path it already knows (it
+                # still arrives if the path fits TTL 5).
+                if before is None:
+                    changed.append((destination, after.metric, after.seqno))
+            elif result == "retracted" and before is not None:
+                # Propagate the retraction downstream: the route is
+                # gone here too, so neighbors must drop their copy.
+                changed.append((destination, INFINITY_METRIC, seqno))
+        if changed:
+            self._advertise_entries(changed)
+
+    # -- key rotation and revocation (v0.7, SPEC section 4.6) -------------
+
+    def _remember_rotation(self, key: tuple[str, str]) -> None:
+        """Remember a forwarded rotation (bounded flood deduplication)."""
+        self._seen_rotations[key] = None
+        while len(self._seen_rotations) > MAX_SEEN_ROTATIONS:
+            self._seen_rotations.pop(next(iter(self._seen_rotations)))
+
+    def _remember_revocation(self, node_id: str) -> None:
+        """Remember a forwarded revocation (bounded flood deduplication)."""
+        self._seen_revocations[node_id] = None
+        while len(self._seen_revocations) > MAX_SEEN_REVOCATIONS:
+            self._seen_revocations.pop(next(iter(self._seen_revocations)))
+
+    def _handle_rotation(self, raw: bytes) -> None:
+        """A rotation frame arrived: verify it, record it, and flood
+        it onward once — unless this node already saw it or its TTL
+        is spent. A malformed or forged rotation is ignored silently.
+
+        When applied, the learned X25519 key moves from the old
+        address to the new one (so automatic E2EE keeps working), and
+        a rotated *official* key moves the trust with it: the old
+        official key stops being official, the new one takes over.
+        """
+        try:
+            announcement = RotationAnnouncement.from_bytes(raw)
+        except ValueError:
+            return
+        key = (announcement.old_node_id, announcement.new_node_id)
+        if key in self._seen_rotations:
+            return
+        self._remember_rotation(key)
+        if self.key_registry.apply_rotation(announcement) != "applied":
+            return
+        # The announcement carries the new X25519 key: peers encrypt
+        # to it immediately, even if they never saw the node's new
+        # beacon. The old address's key is dropped with the move.
+        self._contact_keys.pop(announcement.old_node_id, None)
+        self._contact_keys[announcement.new_node_id] = (
+            announcement.new_enc_pubkey
+        )
+        if announcement.old_pubkey in self.trusted_official_keys:
+            self.trusted_official_keys.discard(announcement.old_pubkey)
+            self.trusted_official_keys.add(announcement.new_pubkey)
+        if announcement.ttl > 1:
+            self._broadcast_raw(
+                announcement.forwarded().to_bytes(),
+                f"rotation:{announcement.old_node_id}:{announcement.new_node_id}",
+            )
+
+    def _handle_revocation(self, raw: bytes) -> None:
+        """A revocation frame arrived: verify it (self-signed or by a
+        trusted official key), record it permanently, drop the node
+        locally, and flood it onward once — unless already seen or
+        its TTL is spent. A malformed, forged, or untrusted
+        revocation is ignored silently.
+
+        A revocation of this node's own key (only possible if the
+        signer holds this node's private key, or an official key
+        revoked it) stops this node from sending, like `revoke_self`.
+        """
+        try:
+            revocation = Revocation.from_bytes(raw)
+        except ValueError:
+            return
+        if revocation.node_id in self._seen_revocations:
+            return
+        self._remember_revocation(revocation.node_id)
+        if (
+            self.key_registry.apply_revocation(
+                revocation, self.trusted_official_keys
+            )
+            != "applied"
+        ):
+            return
+        self.neighbors.discard(revocation.node_id)
+        self._contact_keys.pop(revocation.node_id, None)
+        self.presence.remove(revocation.node_id)
+        # Routes via the revoked node are dropped (silently: the
+        # revocation itself already floods, and it says nothing about
+        # routes — the next periodic advertisement simply omits them).
+        self.routes.remove_via(revocation.node_id)
+        self.trusted_official_keys.discard(revocation.pubkey)
+        if revocation.node_id == self.node_id:
+            self._revoked_self = True
+        if revocation.ttl > 1:
+            self._broadcast_raw(
+                revocation.forwarded().to_bytes(),
+                f"revocation:{revocation.node_id}",
+            )
 
     # -- ACKs (v0.4, SPEC section 6.6) ---------------------------------------
 
@@ -558,39 +1048,124 @@ class Node:
                     continue  # never send a frame a transport cannot carry
                 self.medium.transmit(self.node_id, profile, raw, packet_id)
 
+    def _transmit_raw_to(
+        self, raw: bytes, packet_id: str, target_id: str
+    ) -> set[str]:
+        """Transmit raw bytes (an ACK frame) to ONE node only, on all
+        simulated transports that can carry them. Returns the node_ids
+        that received the frame (``{target_id}`` when the directed
+        transmission reached it, empty when it did not — out of range,
+        offline, too large, or lost). The caller falls back to
+        flooding when nothing was reached."""
+        reached: set[str] = set()
+        if self.medium is not None:
+            for profile in self.profiles:
+                if len(raw) > profile.max_payload_bytes:
+                    continue  # never send a frame a transport cannot carry
+                reached |= self.medium.transmit_to(
+                    self.node_id, profile, raw, packet_id, target_id
+                )
+        return reached
+
     def _remember_ack(self, key: tuple[str, bytes]) -> None:
         """Remember a forwarded ACK (bounded flood deduplication)."""
         self._seen_acks[key] = None
         while len(self._seen_acks) > MAX_SEEN_ACKS:
             self._seen_acks.pop(next(iter(self._seen_acks)))
 
-    def _send_ack(self, ack: Ack) -> None:
+    def _remember_breadcrumb(self, packet_id: str, from_node: str) -> None:
+        """Remember the return path for one fragmented packet (v0.7,
+        routed ACKs — see ``rmp/ack.py``): `from_node` is the neighbor
+        that first sent this node a fragment of `packet_id`, so an
+        ACK for that packet can be unicast back toward the origin
+        instead of flooded. First receipt wins: later copies of the
+        same fragment arrive from other neighbors, but the first one
+        is already on a path back to the origin, so it is kept. The
+        table is bounded (oldest entries evicted first); a missing
+        or stale entry is harmless — the ACK falls back to flooding.
+        """
+        if packet_id not in self._ack_breadcrumbs:
+            self._ack_breadcrumbs[packet_id] = from_node
+            while len(self._ack_breadcrumbs) > MAX_ACK_BREADCRUMBS:
+                self._ack_breadcrumbs.pop(next(iter(self._ack_breadcrumbs)))
+
+    def _send_ack(self, ack: Ack, next_hop: str | None = None) -> None:
         """Send an ACK frame for a fragmented packet (partial or
-        complete). Marks it as seen first, so the copy that comes back
-        through the flood is not forwarded again by this node."""
+        complete). The ACK is signed with this node's identity key
+        (v0.7): only the destination can produce an ACK the sender
+        trusts. Marks it as seen first, so the copy that comes back
+        through the flood is not forwarded again by this node.
+
+        Routed ACKs (v0.7): when `next_hop` is given — the neighbor
+        that delivered the fragment this ACK answers — the ACK is
+        unicast to that neighbor instead of broadcast, and each relay
+        forwards it along its own breadcrumb (see `_handle_ack`). A
+        unicast that reaches nobody falls back to flooding, so a dead
+        next hop costs airtime, never delivery. Without `next_hop`
+        the ACK floods as before.
+        """
+        ack = ack.sign(self.identity.sign, self.identity.public_key_bytes)
         self._remember_ack((ack.packet_id, ack.bitmap()))
-        self._broadcast_raw(encode_ack(ack), ack.packet_id)
+        raw = encode_ack(ack)
+        if next_hop is not None:
+            if self._transmit_raw_to(raw, ack.packet_id, next_hop):
+                return
+            # Next hop unreachable: fall back to flooding below.
+        self._broadcast_raw(raw, ack.packet_id)
 
     def _handle_ack(self, raw: bytes) -> None:
         """An ACK frame arrived: record it if it answers a packet this
-        node sent reliably, then flood it onward once — unless this
+        node sent reliably, then forward it onward once — unless this
         node is its final recipient (it originated the packet) or its
         TTL is spent. A malformed ACK is ignored silently; a duplicate
-        ACK (same packet, same bitmap) is ignored too."""
+        ACK (same packet, same bitmap) is ignored too.
+
+        Verification happens BEFORE the ACK is remembered (v0.7): a
+        forged ACK for a packet this node sent is dropped without
+        touching the flood deduplication, so it cannot block the
+        genuine ACK with the same bitmap from being accepted later.
+        ACKs for packets this node did not send cannot be verified
+        here (the destination is unknown to a relay), so they are
+        forwarded as before — the originator is the trust boundary.
+
+        Routed ACKs (v0.7): when this node relayed fragments of the
+        packet, its breadcrumb says which neighbor sent them, and the
+        ACK is unicast to that neighbor — back along the fragments'
+        actual path, one transmission per hop instead of one broadcast
+        per node in range. A unicast that reaches nobody, or a packet
+        with no breadcrumb, falls back to flooding as before. An ACK
+        that arrives by flood is converted back to a unicast here
+        whenever a breadcrumb exists, so one failed hop does not make
+        the rest of the path flood.
+        """
         try:
             ack = decode_ack(raw)
         except ValueError:
+            return
+        if ack.packet_id in self._ack_tracker:
+            # I originated the packet: the ACK ends here, recorded
+            # only when genuine (a forgery is dropped silently).
+            self._ack_tracker.record(ack)
+            return
+        if ack.packet_id in self._sent_packet_ids:
+            # I originated this packet best-effort (no tracker entry):
+            # the ACK ends here too — this node is its final
+            # recipient, so forwarding it would flood the
+            # neighborhood again after it already arrived.
             return
         key = (ack.packet_id, ack.bitmap())
         if key in self._seen_acks:
             return  # already forwarded this exact ACK
         self._remember_ack(key)
-        self._ack_tracker.record(ack)
-        if ack.packet_id in self._ack_tracker:
-            return  # I originated the packet: the ACK ends here
         if ack.ttl <= 1:
             return  # last hop: no further forwarding
-        self._broadcast_raw(encode_ack(ack.forwarded()), ack.packet_id)
+        forwarded = encode_ack(ack.forwarded())
+        next_hop = self._ack_breadcrumbs.get(ack.packet_id)
+        if next_hop is not None:
+            if self._transmit_raw_to(forwarded, ack.packet_id, next_hop):
+                return
+            # Next hop unreachable: fall back to flooding below.
+        self._broadcast_raw(forwarded, ack.packet_id)
 
     # -- fragments (v0.4 ACKs) ------------------------------------------------
 
@@ -609,26 +1184,49 @@ class Node:
             fragment = decode_fragment(raw)
         except ValueError:
             return "fragment"  # corrupt fragment: silently ignored
+        # Routed ACKs (v0.7): remember the return path. A fragment
+        # for another node passed through this node on its way to the
+        # destination — the neighbor that sent it is the first step
+        # back toward the origin, so an ACK for this packet is
+        # unicast to that neighbor instead of flooded (see
+        # `_remember_breadcrumb`). The destination itself needs no
+        # breadcrumb: it answers each ACK straight to the neighbor
+        # that delivered the fragment (see below). A packet this node
+        # originated needs none either: its ACKs end in the tracker,
+        # so recording one would only evict a useful entry.
+        if (
+            fragment.destination is not None
+            and fragment.destination != self.node_id
+            and from_node is not None
+            and fragment.packet_id not in self._ack_tracker
+        ):
+            self._remember_breadcrumb(fragment.packet_id, from_node)
         # The destination already has this packet: the fragment is a
         # resend whose "complete" ACK was lost. Answer with a full
         # ACK instead of starting a new reassembly.
         if fragment.packet_id in self._completed_fragments:
             total = self._completed_fragments[fragment.packet_id]
             self._send_ack(
-                Ack(fragment.packet_id, total, frozenset(range(total)))
+                Ack(fragment.packet_id, total, frozenset(range(total))),
+                next_hop=from_node,
             )
             return "fragment"
         completed = self._reassembler.add(raw)
         if completed is None:
             # Partial: if this fragment is for us, ACK what we hold
             # — but only when the bitmap changed, so a duplicate
-            # fragment does not trigger a repeat ACK.
+            # fragment does not trigger a repeat ACK. The ACK goes
+            # straight back to the neighbor that delivered this
+            # fragment (the first step of the return path).
             if fragment.destination == self.node_id:
                 snapshot = self._reassembler.snapshot(fragment.packet_id)
                 if snapshot is not None:
                     total, received = snapshot
                     if self._last_ack_sent.get(fragment.packet_id) != received:
-                        self._send_ack(Ack(fragment.packet_id, total, received))
+                        self._send_ack(
+                            Ack(fragment.packet_id, total, received),
+                            next_hop=from_node,
+                        )
                         self._last_ack_sent[fragment.packet_id] = received
             return "fragment"
         try:
@@ -644,7 +1242,8 @@ class Node:
                     packet.packet_id,
                     fragment.total,
                     frozenset(range(fragment.total)),
-                )
+                ),
+                next_hop=from_node,
             )
         return self._handle_packet(packet, from_node)
 
@@ -656,15 +1255,55 @@ class Node:
 
     # -- transmission (the router calls this) ---------------------------------
 
+    def _route_to(self, destination: str):
+        """The route to `destination`, or None when it must flood.
+
+        The destination follows the rotation chain first (v0.7): a
+        packet to a retired address uses the route to the current
+        one. Returns None for this node itself (no route to self).
+        """
+        destination = self.key_registry.resolve(destination)
+        if destination == self.node_id:
+            return None
+        return self.routes.lookup(destination)
+
+    def _route_for(self, packet: Packet):
+        """The route to use for `packet`, or None when it must flood.
+
+        Broadcasts and packets for this node never route (they are
+        delivered locally or flooded by design). The destination
+        follows the rotation chain first (v0.7): a packet to a retired
+        address uses the route to the current one. Returns None when
+        no route is known — the packet then floods as before.
+        """
+        if packet.destination == BROADCAST_DESTINATION:
+            return None
+        return self._route_to(packet.destination)
+
     def _transmit(self, packet: Packet) -> set[str]:
         """Transmit a packet on all of this node's transports.
 
         Returns the node_ids that received the packet (according to the
         simulated medium and known TCP peers). The router uses this to
         decide whether it needs to store the packet for later.
+
+        Distance-vector routing (v0.7, SPEC section 4.7): when a route
+        to the destination is known, the packet is sent directly to
+        its next hop (one transmission per hop) instead of flooded —
+        including packets that need fragmentation over LoRa (routed
+        fragments): each fragment is unicast to the next hop, and a
+        relay reassembles, then re-fragments and routes onward, so a
+        long message costs one transmission per fragment per hop
+        instead of one per node in range. When the directed
+        transmission reaches nobody — the next hop is out of range,
+        offline, or the frame was lost — the packet (or that
+        fragment) falls back to flooding on that transport, so it
+        still gets a chance through another path. Broadcasts, SOS and
+        packets with no known route flood exactly as before.
         """
         raw = packet.to_bytes()
         reached: set[str] = set()
+        route = self._route_for(packet)
         if self.medium is not None:
             for profile in self.profiles:
                 # LoRa frames are only 200 bytes: packets sent over LoRa
@@ -674,15 +1313,38 @@ class Node:
                 # rmp/fragment.py) — each fragment fits the frame, and
                 # the receiver reassembles before routing.
                 profile_raw = packet.to_cbor() if profile.name == LORA.name else raw
-                if profile.name == LORA.name and needs_fragmentation(
+                fragmented = profile.name == LORA.name and needs_fragmentation(
                     profile_raw, profile.max_payload_bytes
-                ):
+                )
+                if route is not None and not fragmented:
+                    got = self.medium.transmit_to(
+                        self.node_id, profile, profile_raw,
+                        packet.packet_id, route.next_hop,
+                    )
+                    if got:
+                        reached |= got
+                        continue  # delivered to the next hop: next transport
+                    # Next hop unreachable: fall back to flooding below.
+                if fragmented:
                     for frag in fragment_bytes(
                         profile_raw,
                         packet.packet_id,
                         profile.max_payload_bytes,
                         destination=packet.destination,
                     ):
+                        if route is not None:
+                            # Routed fragment (v0.7): unicast to the
+                            # next hop; a relay reassembles and routes
+                            # onward the same way. A fragment whose
+                            # next hop is unreachable falls back to
+                            # flooding, like a single-frame packet.
+                            got = self.medium.transmit_to(
+                                self.node_id, profile, frag,
+                                packet.packet_id, route.next_hop,
+                            )
+                            if got:
+                                reached |= got
+                                continue
                         reached |= self.medium.transmit(
                             self.node_id, profile, frag, packet.packet_id
                         )

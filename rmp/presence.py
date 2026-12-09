@@ -389,6 +389,15 @@ class NeighborTable:
         with self._lock:
             return self._prune_locked(now)
 
+    def remove(self, node_id: str) -> bool:
+        """Remove one neighbor immediately (e.g. its key was revoked —
+        see ``rmp/rotation.py``). Returns True when it was listed."""
+        with self._lock:
+            if node_id in self._neighbors:
+                del self._neighbors[node_id]
+                return True
+            return False
+
     def _prune_locked(self, now: float) -> list[str]:
         expired = [
             node_id

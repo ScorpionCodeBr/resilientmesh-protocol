@@ -3,7 +3,7 @@
 <!-- Tagline atraente e de alto impacto -->
 **Um protocolo aberto e descentralizado de rede mesh híbrida (Wi-Fi/Bluetooth/LoRa) para mensageria de emergência, resiliência em desastres naturais e contingência financeira offline.**
 
-> **Status — v0.5 (dez/2026).** O núcleo do protocolo
+> **Status — v0.6 (dez/2026).** O núcleo do protocolo
 > existe e funciona: pacotes assinados, roteamento multi-hop,
 > store-and-forward, cifra de ponta a ponta, canal oficial autenticado e
 > intenção de pagamento assinada — mais a codificação compacta CBOR:
@@ -17,10 +17,21 @@
 > contra 6 em 10 sem retransmissão — e desde a v0.5, os nós se
 > descobrem com beacons de presença assinados e a primeira mensagem
 > para um vizinho descoberto já é cifrada automaticamente, sem troca
-> manual de chaves. Os transportes de rádio (BLE
-> e LoRa) são **simulados** nesta versão; o único transporte real é TCP
-> sobre localhost. Leia as [limitações honestas](#-limitações-honestas)
-> antes de usar — um protocolo de emergência que exagera é perigoso.
+> manual de chaves — e desde a v0.7, as chaves podem ser rotacionadas
+> e revogadas com anúncios assinados (197/175 bytes, ainda cabendo num
+> frame LoRa), e pacotes unicast roteiam direto para o próximo salto
+> em vez de inundar (roteamento distance-vector inspirado no Babel —
+> custo medido igual ao caminho mais curto). Desde a v0.6 há também um **app Android** (Kotlin)
+> com transportes reais de BLE e Wi-Fi Direct e uma tela única — o APK
+> agora **compila aqui**, mas **nunca foi instalado nem rodado num
+> celular**: o núcleo Kotlin está verificado (197 testes,
+> formato de fio idêntico ao Python). Ver
+> [`android/BUILD.md`](android/BUILD.md) e
+> [`docs/FIELD_TEST.md`](docs/FIELD_TEST.md). Os transportes de rádio
+> (BLE e LoRa) na referência Python são **simulados**; o único transporte
+> real lá é TCP sobre localhost. Leia as
+> [limitações honestas](#-limitações-honestas) antes de usar — um
+> protocolo de emergência que exagera é perigoso.
 
 ---
 
@@ -38,8 +49,8 @@ Este é um projeto **Open-Source** focado na especificação, arquitetura e impl
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # 130 testes — todos passam
-.venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward, fragmentação LoRa, entrega confiável, beacons de presença e E2EE automático
+.venv/bin/python -m pytest -q           # 223 testes — todos passam
+.venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward, fragmentação LoRa, entrega confiável, beacons de presença e E2EE automático, rotação e revogação de chaves, roteamento distance-vector, fragmentos roteados
 ```
 
 A demo mostra 3 nós em linha (A — B — C), em que **A não alcança C
@@ -59,10 +70,10 @@ Dois nós **reais** conversando por TCP (dois terminais):
 
 ---
 
-## 🏛️ Arquitetura (v0.5)
+## 🏛️ Arquitetura (v0.6)
 
 ```
-rmp/
+rmp/            implementação de referência Python (v0.5.0, sem mudanças na v0.6)
   packet.py      formato do pacote, assinatura, serialização (JSON + CBOR)
   codec.py       codificação compacta CBOR — o pacote com ~175 bytes, cabe no LoRa
   fragment.py    fragmentação com remontagem — pacotes longos pelo LoRa
@@ -70,13 +81,25 @@ rmp/
   presence.py    beacons de presença assinados + tabela de vizinhos + E2EE automático (v0.5)
   crypto.py      Ed25519 (assinatura) + X25519/ChaCha20-Poly1305 (E2EE)
   identity.py    chaves do nó; node_id = SHA-256 da chave pública
-  router.py      inundação controlada (dedup por id + TTL + store-and-forward)
+  router.py      inundação controlada (dedup por id + TTL + store-and-forward + limitação de taxa por origem + aliases de rotação, v0.7)
+  routing.py     roteamento distance-vector inspirado no Babel (v0.7) — tabela de rotas, frames de atualização assinados
+  limits.py      limitação de taxa por nó com bloqueio temporário (v0.7) — defesa contra DoS
+  rotation.py    rotação e revogação de chaves (v0.7) — anúncios assinados, registro
   store.py       fila de pacotes guardados para entregar depois
   node.py        o nó: junta tudo (API do aplicativo)
   transports.py  perfis, meio simulado (Wi-Fi/BLE/LoRa) e TCP real
   payment.py     intenção de pagamento ASSINADA (fila p/ liquidação futura)
   broadcast.py   canal oficial autenticado (ex.: Defesa Civil)
   cli.py         linha de comando (keygen, demo, node)
+
+android/        app Android (v0.6.0) — Kotlin, rádios reais; o APK
+                compila aqui (ver android/BUILD.md), mas nunca foi
+                instalado nem rodado num celular
+  core/          porte em Kotlin puro de rmp/ (formato de fio idêntico,
+                 197 testes) — MeshNode, Packet, Cbor, Crypto, Fragment,
+                 Ack, Presence, Rotation, Routing, Transport (interface)
+  app/           transportes BLE + Wi-Fi Direct, MeshService em primeiro
+                 plano, tela única (vizinhos, inbox, envio, SOS)
 ```
 
 **Especificação completa:** [`docs/SPEC.md`](docs/SPEC.md) — formato do
@@ -87,7 +110,14 @@ pagamentos e o que a versão atual **não** faz ainda.
 pública); toda mensagem é assinada e viaja em pacotes com TTL; quem
 recebe verifica a assinatura, entrega se for o destino e retransmite
 se não for — assim a mensagem atravessa a malha de salto em salto até
-chegar. Se o destino estiver offline, o pacote é guardado e entregue
+chegar. Desde a v0.7, um nó que conhece uma rota para o destino envia
+o pacote direto para o próximo salto em vez de inundá-lo
+(roteamento distance-vector inspirado no Babel — custo medido igual
+ao caminho mais curto), incluindo textos longos pelo LoRa, cujos
+fragmentos são enviados salto a salto (medido: um texto de 500
+caracteres custa 6 fragmentos × o caminho mais curto, contra centenas
+inundados). Broadcasts, SOS e pacotes sem rota conhecida ainda inundam.
+Se o destino estiver offline, o pacote é guardado e entregue
 quando ele voltar.
 
 ---
@@ -146,10 +176,11 @@ O protocolo opera de forma híbrida e adaptativa, otimizando o uso do hardware d
 1. **BLE/Wi-Fi Direct/LoRa reais não existem nesta versão** — só simulados (e TCP real em localhost).
 2. **O pacote JSON (~515 bytes) não cabe num frame LoRa de 200 bytes** — mas desde a v0.2 o mesmo pacote como CBOR (~175 bytes) cabe, então mensagens curtas viajam pelo LoRa, e textos longos viajam como fragmentos (um texto de 500 caracteres atravessa em 6 fragmentos; o maior texto que atravessa tem ~14.900 caracteres). Desde a v0.4, fragmentos perdidos são reenviados (ACK + reenvio só dos que faltam, até 3 tentativas), então uma mensagem longa pelo LoRa com perda geralmente chega — 10/10 no teste medido com 10% de perda — mas nem sempre.
 3. **Sem anonimato contra observador global** — origem, destino e horário viajam legíveis.
-4. **Sem proteção contra nó malicioso que descarta pacotes**, nem contra inundação (DoS) da malha. Os ACKs não são assinados por desenho (não caberiam num frame LoRa assinados), então um ACK forjado só faz o remetente parar de reenviar mais cedo — o mesmo dano de descartar fragmentos.
+4. **Sem proteção contra nó malicioso que descarta pacotes.** A inundação (DoS) é parcialmente defendida desde a v0.7: cada nó limita pacotes válidos por origem (30/minuto por padrão, bloqueio de 5 minutos ao ultrapassar) — mas uma inundação de pacotes *inválidos* ainda custa uma verificação de assinatura cada, e uma inundação Sybil ainda não é impedida. Os ACKs são assinados com Ed25519 desde a v0.7 (a chave do remetente viaja no frame e ainda cabe num frame LoRa), então um ACK forjado é rejeitado pelo remetente e só pode atrasar a entrega, nunca falsificá-la. Desde a v0.7, o roteamento adiciona mais uma brecha: um *vizinho* malicioso pode anunciar uma rota falsa e atrair tráfego para descartá-lo (as atualizações de rota são autenticadas para o vizinho, não para a origem da rota, como no Babel) — os pacotes continuam assinados de ponta a ponta, então ele pode atrasar ou descartar uma mensagem, mas nunca forjá-la nem lê-la.
 5. **Sem garantia de entrega para pacotes curtos e broadcasts** — não há ACK para eles; o remetente não sabe se chegaram. Só pacotes longos unicast enviados com `send_text_reliable` são reenviados, e desistem após 3 tentativas.
 6. **Pagamento offline não é validado nem liquidado** — só a intenção assinada é registrada (ver acima).
 7. **Troca de chaves E2EE é automática para vizinhos diretos** (desde a v0.5: beacons de presença assinados) — mas um nó a três saltos ainda precisa da chave trocada fora da banda, e beacons provam que uma chave assinou uma mensagem, não que o nó está fisicamente perto nem que seu nome autodeclarado é verdadeiro.
+8. **Chaves podem ser rotacionadas e revogadas desde a v0.7** (anúncios assinados, 197/175 bytes, ainda cabendo num frame LoRa) — mas um nó que perdeu a revogação continua aceitando a chave até o frame chegar, e um ladrão com a chave roubada pode rotacioná-la antes de o dono revogá-la.
 
 Detalhes em [`docs/SPEC.md`](docs/SPEC.md) (seção 10) e [`SECURITY.md`](SECURITY.md).
 

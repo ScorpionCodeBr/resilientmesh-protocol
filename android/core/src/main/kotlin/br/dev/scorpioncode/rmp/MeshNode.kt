@@ -32,12 +32,37 @@ package br.dev.scorpioncode.rmp
 /** How many completed fragmented packets a node remembers (to answer a late duplicate fragment with a full ACK). */
 const val MAX_COMPLETED_FRAGMENTS = 256
 
+/** How many distinct rotation announcements a node remembers (to forward each one once). */
+const val MAX_SEEN_ROTATIONS = 256
+
+/** How many distinct revocations a node remembers (same purpose). */
+const val MAX_SEEN_REVOCATIONS = 256
+
+/** How many fragment return paths a node remembers for routed ACKs
+ * (see `rememberBreadcrumb`): packet_id -> the neighbor that first
+ * sent this node a fragment of that packet. A stale entry is
+ * harmless — the ACK falls back to flooding when the unicast fails. */
+const val MAX_ACK_BREADCRUMBS = 256
+
+/** How many packets this node remembers originating (see `noteSent`):
+ * an ACK for one of them ends here even when the packet was sent
+ * best-effort and has no tracker entry — the node is the ACK's final
+ * recipient, so it must not forward it. ACKs arrive within seconds
+ * of the send, so 1,000 entries is ample; an evicted entry only
+ * means a very late ACK is forwarded once, like any relayed ACK. */
+const val MAX_SENT_PACKETS = 1000
+
 class MeshNode(
-    val identity: Identity,
+    // var, not val: key rotation (v0.7, see `rotateIdentity`) swaps
+    // the whole identity for a fresh one.
+    var identity: Identity,
     val transports: List<RmpTransport> = emptyList(),
     val onMessage: ((RmpPacket) -> Unit)? = null,
     val presence: NeighborTable = NeighborTable(),
     store: PacketStore? = null,
+    // Injected for tests (a table sharing the test clock); the
+    // Python reference has the same parameter.
+    routeTable: RouteTable? = null,
 ) {
     val nodeId: String get() = identity.nodeId
     val shortId: String get() = identity.shortId
@@ -47,6 +72,9 @@ class MeshNode(
 
     /** Nodes we have heard something from (kept in sync with [presence]). */
     val neighbors = mutableSetOf<String>()
+
+    /** Ed25519 public keys (hex) of official channels this node trusts. Configured out of band — the protocol does not decide on its own whom to trust. */
+    val trustedOfficialKeys = mutableSetOf<String>()
 
     val store: PacketStore = store ?: PacketStore()
 
@@ -86,6 +114,47 @@ class MeshNode(
     // trigger a repeat ACK with the same information.
     private val lastAckSent = HashMap<String, Set<Int>>()
 
+    // Fragment return paths for routed ACKs (v0.7, see
+    // `rememberBreadcrumb`): packet_id -> the neighbor that first
+    // sent this node a fragment of that packet. The destination sends
+    // each ACK to the neighbor that delivered the triggering
+    // fragment, and each relay forwards it to its breadcrumb
+    // neighbor, so an ACK travels back along the fragments' actual
+    // path instead of flooding.
+    private val ackBreadcrumbs = LinkedHashMap<String, String>()
+
+    // Packets this node originated (see `noteSent`): an ACK for one
+    // of them ends here, even a late one for a best-effort packet
+    // with no tracker entry — this node is the ACK's final
+    // recipient, so it must not forward it onward.
+    private val sentPacketIds = LinkedHashMap<String, Unit>()
+
+    // Key rotations and revocations this node knows about (v0.7, see
+    // Rotation.kt): which old addresses moved where, and which keys
+    // are dead. A node that never hears a rotation keeps using the
+    // old address — which still works, because the rotated node keeps
+    // it as an alias (see `rotateIdentity`).
+    val keyRegistry = KeyRegistry()
+
+    // True once this node's own identity was revoked (see
+    // `revokeSelf`): a revoked node stops sending.
+    @Volatile
+    private var revokedSelf = false
+
+    // Addresses this node retired by rotation (kept as router
+    // aliases, so packets addressed to them are still delivered).
+    private val oldNodeIds = HashSet<String>()
+
+    // Rotations this node already announced (its own history, so it
+    // can prove the chain if asked).
+    private val rotationHistory = ArrayList<RotationAnnouncement>()
+
+    // Rotation/revocation frames already seen, as
+    // (old_node_id, new_node_id) / node_id — a node forwards each
+    // distinct frame once (flood deduplication, like ACKs).
+    private val seenRotations = LinkedHashMap<Pair<String, String>, Unit>()
+    private val seenRevocations = LinkedHashMap<String, Unit>()
+
     val router = Router(
         nodeId = nodeId,
         deliverFn = ::deliver,
@@ -93,11 +162,20 @@ class MeshNode(
         store = this.store,
     )
 
+    // Distance-vector routes (v0.7, see Routing.kt): destination ->
+    // next hop, sequence number, metric. A unicast packet with a
+    // known route is sent to its next hop instead of flooded;
+    // without a route it floods as before.
+    val routes = routeTable ?: RouteTable(nodeId)
+
     init {
         // Wire every transport's onReceive to receive(): a frame that
-        // arrives on any radio is handed to this node.
+        // arrives on any radio is handed to this node. The
+        // sender-aware start reports who sent each frame when the
+        // transport knows it (v0.7, routed ACKs); a transport that
+        // cannot report senders passes null, and ACKs flood there.
         for (transport in transports) {
-            transport.start { raw -> receive(raw) }
+            transport.startWithSender { raw, from -> receive(raw, from) }
         }
     }
 
@@ -113,22 +191,128 @@ class MeshNode(
         }
     }
 
+    // -- identity ---------------------------------------------------------
+
+    /** Follow the rotation chain from `nodeId` to the current address (v0.7, see `Rotation.kt`). Returns `nodeId` unchanged when no rotation is known — including for the broadcast destination `"*"`. */
+    fun resolve(nodeId: String): String = keyRegistry.resolve(nodeId)
+
+    /**
+     * Retire this node's key and move to a fresh one (v0.7, SPEC
+     * section 4.6). Generates a new identity, announces the move —
+     * signed with the OLD key, so anyone can verify the old owner
+     * authorized it — and switches to the new key. The announcement
+     * also carries the new X25519 key, so peers encrypt to it at
+     * once. The old address stays valid as a router alias, so packets
+     * addressed to it are still delivered, and the beacon counter
+     * restarts at 1 (the new identity announces itself like a
+     * restarted node). Returns the announcement that was broadcast.
+     */
+    fun rotateIdentity(): RotationAnnouncement {
+        synchronized(lock) {
+            check(!revokedSelf) { "cannot rotate a revoked identity" }
+            val oldIdentity = identity
+            val newIdentity = Identity.generate(oldIdentity.name)
+            val announcement = RotationAnnouncement.create(oldIdentity, newIdentity)
+            check(keyRegistry.applyRotation(announcement) == "applied") {
+                "own rotation was rejected by the registry"
+            }
+            oldNodeIds.add(oldIdentity.nodeId)
+            router.addAlias(oldIdentity.nodeId)
+            identity = newIdentity
+            router.nodeId = newIdentity.nodeId
+            // The route table moves to the new address too (see
+            // `RouteTable.reidentify`).
+            routes.reidentify(newIdentity.nodeId)
+            beaconCounter = 0
+            rotationHistory.add(announcement)
+            rememberRotation(announcement.oldNodeId to announcement.newNodeId)
+            broadcastRaw(announcement.toBytes())
+            return announcement
+        }
+    }
+
+    /**
+     * Revoke this node's own key (v0.7, SPEC section 4.6). Broadcasts
+     * a self-signed revocation ("this key must stop working") and
+     * stops sending: after this, [sendText] and friends refuse, and
+     * other nodes drop this node's packets. A revocation is permanent
+     * — there is no un-revoke. Returns the revocation that was
+     * broadcast.
+     */
+    fun revokeSelf(reason: String = "compromised"): Revocation {
+        synchronized(lock) {
+            check(!revokedSelf) { "identity already revoked" }
+            val revocation = Revocation.create(identity, identity.publicKeyBytes, reason)
+            check(keyRegistry.applyRevocation(revocation) == "applied") {
+                "own revocation was rejected by the registry"
+            }
+            trustedOfficialKeys.remove(identity.publicKeyBytes.toHex())
+            revokedSelf = true
+            rememberRevocation(revocation.nodeId)
+            broadcastRaw(revocation.toBytes())
+            return revocation
+        }
+    }
+
+    /**
+     * Block `nodeId` on this node only (v0.7, SPEC section 4.6). A
+     * local trust decision — no signature, no broadcast: this node
+     * drops the node's packets and forgets it as a neighbor, but
+     * nobody else is told. Returns true when newly blocked.
+     */
+    fun revokeLocal(nodeId: String, reason: String = "blocked"): Boolean {
+        synchronized(lock) {
+            val blocked = keyRegistry.revokeLocal(nodeId, reason)
+            if (blocked) {
+                neighbors.remove(nodeId)
+                contactKeys.remove(nodeId)
+                presence.remove(nodeId)
+                // Routes via the blocked node are dropped silently
+                // (a local decision: no retraction is advertised).
+                routes.removeVia(nodeId)
+            }
+            return blocked
+        }
+    }
+
     // -- sending (application) ------------------------------------------------
 
     private fun createPacket(type: PacketType, destination: String, payload: Map<String, JsonValue>): RmpPacket {
+        // A revoked node cannot send (see `revokeSelf`). The
+        // destination follows the rotation chain first (v0.7): a
+        // message to an old address goes to the current one.
+        check(!revokedSelf) { "cannot send: this identity was revoked" }
         val packet = RmpPacket(
             type = type,
             origin = nodeId,
             originPubkey = identity.publicKeyBytes,
-            destination = destination,
+            destination = keyRegistry.resolve(destination),
             payload = payload,
         )
         return packet.sign { identity.sign(it) }
     }
 
     private fun send(packet: RmpPacket): Set<String> {
+        noteSent(packet.packetId)
         router.markSeen(packet.packetId)
         return transmit(packet)
+    }
+
+    /** Remember that this node originated `packetId` (v0.7, routed
+     * ACKs — see `handleAck`): an ACK for a packet this node sent
+     * ends here, even when the packet was sent best-effort and has
+     * no tracker entry. Without this, the origin would forward its
+     * own packets' ACKs onward like a relay — the ACK would flood
+     * the neighborhood again after already arriving. Bounded
+     * (oldest entries evicted first); a forgotten packet only means
+     * a very late ACK is forwarded once, which is harmless. */
+    private fun noteSent(packetId: String) {
+        synchronized(lock) {
+            sentPacketIds[packetId] = Unit
+            while (sentPacketIds.size > MAX_SENT_PACKETS) {
+                sentPacketIds.remove(sentPacketIds.keys.first())
+            }
+        }
     }
 
     private fun textPayload(text: String, encryptTo: ByteArray?): Map<String, JsonValue> {
@@ -148,11 +332,14 @@ class MeshNode(
      * The X25519 key to encrypt a message to `destination` with. An
      * explicit key (out-of-band exchange, v0.1) always wins. When none
      * is given, the key learned from the destination's beacon is used
-     * (automatic E2EE, v0.5). Returns null when no key is known: the
-     * message then travels readable (signed, but not confidential).
+     * (automatic E2EE, v0.5). The destination follows the rotation
+     * chain first (v0.7): a key learned under an old address still
+     * encrypts for the current one. Returns null when no key is
+     * known: the message then travels readable (signed, but not
+     * confidential).
      */
     private fun encryptionKeyFor(destination: String, encryptTo: ByteArray?): ByteArray? =
-        encryptTo ?: synchronized(lock) { contactKeys[destination] }
+        encryptTo ?: synchronized(lock) { contactKeys[keyRegistry.resolve(destination)] }
 
     /**
      * Send a text message to a node (best-effort: no ACK, no
@@ -214,8 +401,14 @@ class MeshNode(
         }
         val fragments = fragmentBytes(cbor, packet.packetId, lora.maxPayloadBytes, destination = packet.destination)
         val total = fragments.size
+        // The reliable LoRa path originates the packet here, not via
+        // `send`: note it as sent (see `noteSent`), so ACKs for it
+        // end here even after the tracker entry is forgotten.
+        noteSent(packet.packetId)
         router.markSeen(packet.packetId)
-        ackTracker.expect(packet.packetId, total)
+        // The destination is recorded so the tracker can authenticate
+        // the ACKs (v0.7): only the destination's signature counts.
+        ackTracker.expect(packet.packetId, total, packet.destination)
         var fragmentsSent = 0
         var attemptsUsed = 0
         try {
@@ -223,7 +416,7 @@ class MeshNode(
                 attemptsUsed = attempt
                 val missing = ackTracker.missing(packet.packetId)
                 if (missing.isEmpty()) break
-                transmitFragments(lora, fragments, missing)
+                transmitFragments(lora, fragments, missing, packet.destination)
                 fragmentsSent += missing.size
                 if (ackTracker.isComplete(packet.packetId)) break
                 // Wait for ACKs before the next round. No pause after
@@ -251,8 +444,19 @@ class MeshNode(
     }
 
     /** Transmit only the selected fragments on one transport. */
-    private fun transmitFragments(transport: RmpTransport, fragments: List<ByteArray>, indices: List<Int>) {
+    private fun transmitFragments(transport: RmpTransport, fragments: List<ByteArray>, indices: List<Int>, destination: String) {
+        // Routed fragments (v0.7): when a route to `destination` is
+        // known, each fragment is unicast to the next hop instead of
+        // broadcast; a fragment whose next hop is unreachable falls
+        // back to broadcasting, like in `transmit`. Without a route
+        // the fragments flood as before. The ACKs that answer them
+        // route back along the fragments' return path (breadcrumbs,
+        // v0.7 — see `handleAck` and SPEC section 6.6).
+        val route = routeTo(destination)
         for (index in indices) {
+            if (route != null && transport.supportsUnicast) {
+                if (transport.unicast(fragments[index], route.nextHop)) continue
+            }
             transport.broadcast(fragments[index])
         }
     }
@@ -300,28 +504,60 @@ class MeshNode(
      * Returns the router's decision ("delivered", "relayed",
      * "stored", "duplicate", "invalid", "dropped"), "fragment" when a
      * fragment arrived but the packet is not complete yet, "ack" when
-     * an ACK frame arrived, or "beacon" when a presence beacon arrived.
+     * an ACK frame arrived, "beacon" when a presence beacon arrived,
+     * "route-update" when a route advertisement arrived, "rotation"
+     * when a key rotation arrived, "revocation" when a key revocation
+     * arrived, or "revoked" when a packet from a revoked origin was
+     * dropped.
+     *
+     * Locking: this method holds the node's lock while it processes
+     * the frame — including relaying a packet, which broadcasts
+     * (see `transmit`). That is the pre-existing pattern: a broadcast
+     * delivers synchronously to neighbors, so two nodes relaying to
+     * each other on two threads could deadlock on each other's lock.
+     * Route updates are the exception and deliberately do NOT
+     * broadcast under the lock (see `advertiseRoutes` and
+     * `handleRouteUpdate`): the beacon thread advertises every
+     * round, so two nodes advertising to each other at once is not
+     * rare — it deadlocked the `:core` test run before this rule.
+     * A full fix (never broadcast under the lock, including relays)
+     * needs `receive` to hand the router a packet to transmit
+     * instead of transmitting mid-handle, and is a separate task.
      */
-    fun receive(raw: ByteArray): String {
-        synchronized(lock) {
+    fun receive(raw: ByteArray, fromNode: String? = null): String {
+        var routeChanged: List<RouteEntry> = emptyList()
+        val result = synchronized(lock) {
             if (isAck(raw)) {
                 handleAck(raw)
-                return "ack"
-            }
-            if (isBeacon(raw)) {
+                "ack"
+            } else if (isBeacon(raw)) {
                 handleBeacon(raw)
-                return "beacon"
+                "beacon"
+            } else if (isRouteUpdate(raw)) {
+                routeChanged = handleRouteUpdate(raw)
+                "route-update"
+            } else if (isRotation(raw)) {
+                handleRotation(raw)
+                "rotation"
+            } else if (isRevocation(raw)) {
+                handleRevocation(raw)
+                "revocation"
+            } else if (isFragment(raw)) {
+                handleFragment(raw, fromNode)
+            } else {
+                val packet = try {
+                    RmpPacket.fromBytes(raw)
+                } catch (e: IllegalArgumentException) {
+                    null
+                }
+                if (packet == null) "invalid" else handlePacket(packet)
             }
-            if (isFragment(raw)) {
-                return handleFragment(raw)
-            }
-            val packet = try {
-                RmpPacket.fromBytes(raw)
-            } catch (e: IllegalArgumentException) {
-                return "invalid"
-            }
-            return handlePacket(packet)
         }
+        // Triggered updates are advertised AFTER releasing the lock
+        // (see the locking note above): advertising broadcasts, and
+        // the neighbor's reply to it would need this lock back.
+        if (routeChanged.isNotEmpty()) advertiseEntries(routeChanged)
+        return result
     }
 
     private fun noteNeighbor(fromNode: String?) {
@@ -335,6 +571,11 @@ class MeshNode(
     }
 
     private fun handlePacket(packet: RmpPacket): String {
+        // Packets from a revoked origin are dropped before anything
+        // else (v0.7): not delivered, not relayed, not stored — and
+        // the sender is not recorded as a neighbor, so nothing stored
+        // for it is retried either.
+        if (keyRegistry.isRevoked(packet.origin)) return "revoked"
         noteNeighbor(packet.origin)
         return router.handle(packet)
     }
@@ -345,9 +586,10 @@ class MeshNode(
      * Announce this node to direct neighbors: a signed beacon with
      * this node's X25519 public key, broadcast on all transports.
      * Returns the beacon that was sent (with its counter, so tests can
-     * track it).
+     * track it). A revoked node cannot beacon (see `revokeSelf`).
      */
     fun sendBeacon(): Beacon {
+        check(!revokedSelf) { "cannot beacon: this identity was revoked" }
         pruneNeighbors()
         val beacon = synchronized(lock) {
             beaconCounter += 1
@@ -377,6 +619,11 @@ class MeshNode(
                     if (!beaconStop) {
                         try {
                             sendBeacon()
+                            // Routes are refreshed on the same
+                            // schedule as presence (v0.7): a full
+                            // advertisement each round, so neighbors
+                            // and routes expire together.
+                            advertiseRoutes()
                         } catch (e: Exception) {
                             // Skip a failed beacon; the next one is still sent.
                         }
@@ -403,18 +650,26 @@ class MeshNode(
     /**
      * Remove neighbors silent for longer than the expiry time — and
      * drop their learned encryption keys with them, so automatic
-     * encryption stops for a node that is gone. Returns the removed
-     * node_ids. Also keeps the plain `neighbors` set in sync with the
-     * presence table.
+     * encryption stops for a node that is gone. Routes via a removed
+     * neighbor are dropped too, and a retraction is advertised for
+     * each of them, so downstream nodes drop their copy at once
+     * instead of waiting for expiry. Returns the removed node_ids.
+     * Also keeps the plain `neighbors` set in sync with the presence
+     * table.
      */
     fun pruneNeighbors(now: Long? = null): List<String> {
         val removed = presence.prune(now)
+        val retracted = ArrayList<RouteEntry>()
         synchronized(lock) {
             for (nodeId in removed) {
                 neighbors.remove(nodeId)
                 contactKeys.remove(nodeId)
+                for (route in routes.removeVia(nodeId)) {
+                    retracted.add(RouteEntry(route.destination, INFINITY_METRIC, route.seqno))
+                }
             }
         }
+        if (retracted.isNotEmpty()) advertiseEntries(retracted)
         return removed
     }
 
@@ -427,6 +682,9 @@ class MeshNode(
         } catch (e: IllegalArgumentException) {
             return
         }
+        // A revoked node stays silent here too: its beacons are
+        // ignored, so it cannot rejoin the neighbor table (v0.7).
+        if (keyRegistry.isRevoked(beacon.nodeId)) return
         pruneNeighbors()
         if (presence.update(beacon) != "accepted") return
         val isNew = synchronized(lock) {
@@ -436,6 +694,190 @@ class MeshNode(
             fresh
         }
         if (isNew) router.retryPending(beacon.nodeId)
+    }
+
+    // -- distance-vector routing (v0.7, SPEC section 4.7) -----------------
+
+    /**
+     * Advertise the full route table to direct neighbors: this node's
+     * own route (metric 0, its own sequence number) plus every route
+     * it knows, in frames of at most MAX_ROUTES_PER_UPDATE entries
+     * each. Returns the number of frames sent. Expired routes are
+     * pruned first (silently — no retraction: expiry is lazy and
+     * symmetric). A revoked node cannot advertise (see `revokeSelf`).
+     *
+     * The entries are built under the lock, but the broadcast
+     * happens AFTER releasing it: advertising delivers synchronously
+     * to neighbors, and a neighbor's advertisement back to this node
+     * would need this lock — holding it across the broadcast
+     * deadlocks two nodes advertising to each other at once (the
+     * beacon thread advertises every round, so this is not rare:
+     * it deadlocked the `:core` test run). See `receive`.
+     */
+    fun advertiseRoutes(): Int {
+        check(!revokedSelf) { "cannot advertise routes: this identity was revoked" }
+        val entries = synchronized(lock) {
+            routes.prune()
+            val entries = ArrayList<RouteEntry>()
+            entries.add(RouteEntry(nodeId, 0, routes.ownSeqno))
+            for (route in routes.allRoutes()) {
+                entries.add(RouteEntry(route.destination, route.metric, route.seqno))
+            }
+            entries
+        }
+        return advertiseEntries(entries)
+    }
+
+    /**
+     * Broadcast route-update frames for `entries` (chunked to
+     * MAX_ROUTES_PER_UPDATE per frame). Must be called WITHOUT
+     * holding the node's lock (see `advertiseRoutes`).
+     */
+    private fun advertiseEntries(entries: List<RouteEntry>): Int {
+        var frames = 0
+        var i = 0
+        while (i < entries.size) {
+            val chunk = entries.subList(i, minOf(i + MAX_ROUTES_PER_UPDATE, entries.size))
+            val update = RouteUpdate(
+                signerPubkey = identity.publicKeyBytes,
+                entries = chunk,
+            ).sign(identity.signingKeyPair.private, identity.publicKeyBytes)
+            broadcastRaw(encodeRouteUpdate(update))
+            frames += 1
+            i += MAX_ROUTES_PER_UPDATE
+        }
+        return frames
+    }
+
+    /**
+     * A route-update frame arrived: verify it (signature, sender is
+     * a current neighbor — see `Routing.kt`), apply each entry to the
+     * route table, and return the entries that changed (a NEW route
+     * gained, or a route lost to a retraction). The caller advertises
+     * just those entries onward (a triggered update) AFTER releasing
+     * the lock — never here: advertising broadcasts, and this method
+     * runs under the node's lock (see `receive`). A better path to a
+     * known destination rides the next periodic advertisement
+     * instead (damped, see `Routing.kt`). A malformed, forged, or
+     * out-of-neighborhood update is ignored silently. Route updates
+     * are never relayed as frames: each node advertises its *own*
+     * table, so an update only ever travels one hop.
+     */
+    private fun handleRouteUpdate(raw: ByteArray): List<RouteEntry> {
+        val update = try {
+            decodeRouteUpdate(raw)
+        } catch (e: IllegalArgumentException) {
+            return emptyList()
+        }
+        val senderId = Crypto.nodeIdFromPublicKey(update.signerPubkey)
+        // A revoked node stays silent here too: its updates are
+        // ignored, so it cannot inject routes (v0.7).
+        if (keyRegistry.isRevoked(senderId)) return emptyList()
+        // Only a direct neighbor may advertise routes: an update is
+        // accepted only from a node in the presence table.
+        if (senderId !in presence) return emptyList()
+        if (!update.verify(senderId)) return emptyList()
+        val changed = ArrayList<RouteEntry>()
+        for (entry in update.entries) {
+            if (entry.destination == nodeId) continue // never route to self via a neighbor
+            val before = routes.lookup(entry.destination)
+            val result = routes.update(entry.destination, senderId, entry.seqno, entry.metric)
+            val after = routes.lookup(entry.destination)
+            if (result == "accepted" && after != null) {
+                if (before == null) {
+                    changed.add(RouteEntry(entry.destination, after.metric, after.seqno))
+                }
+            } else if (result == "retracted" && before != null) {
+                // Propagate the retraction downstream: the route is
+                // gone here too, so neighbors must drop their copy.
+                changed.add(RouteEntry(entry.destination, INFINITY_METRIC, entry.seqno))
+            }
+        }
+        return changed
+    }
+
+    // -- key rotation and revocation (v0.7, SPEC section 4.6) -------------
+
+    private fun rememberRotation(key: Pair<String, String>) {
+        seenRotations[key] = Unit
+        while (seenRotations.size > MAX_SEEN_ROTATIONS) {
+            seenRotations.remove(seenRotations.keys.first())
+        }
+    }
+
+    private fun rememberRevocation(nodeId: String) {
+        seenRevocations[nodeId] = Unit
+        while (seenRevocations.size > MAX_SEEN_REVOCATIONS) {
+            seenRevocations.remove(seenRevocations.keys.first())
+        }
+    }
+
+    private fun trustedOfficialKeyBytes(): Set<ByteArray> =
+        trustedOfficialKeys.map { it.hexToBytes() }.toSet()
+
+    /**
+     * A rotation frame arrived: verify it, record it, and flood it
+     * onward once — unless this node already saw it or its TTL is
+     * spent. A malformed or forged rotation is ignored silently.
+     * When applied, the learned X25519 key moves to the new address
+     * (the announcement carries the new key, so automatic E2EE keeps
+     * working), and a rotated *official* key moves the trust with it.
+     */
+    private fun handleRotation(raw: ByteArray) {
+        val announcement = try {
+            RotationAnnouncement.fromBytes(raw)
+        } catch (e: IllegalArgumentException) {
+            return
+        }
+        val key = announcement.oldNodeId to announcement.newNodeId
+        if (key in seenRotations) return
+        rememberRotation(key)
+        if (keyRegistry.applyRotation(announcement) != "applied") return
+        // The announcement carries the new X25519 key: peers encrypt
+        // to it immediately, even if they never saw the node's new
+        // beacon. The old address's key is dropped with the move.
+        contactKeys.remove(announcement.oldNodeId)
+        contactKeys[announcement.newNodeId] = announcement.newEncPubkey
+        if (announcement.oldPubkey.toHex() in trustedOfficialKeys) {
+            trustedOfficialKeys.remove(announcement.oldPubkey.toHex())
+            trustedOfficialKeys.add(announcement.newPubkey.toHex())
+        }
+        if (announcement.ttl > 1) {
+            broadcastRaw(announcement.forwarded().toBytes())
+        }
+    }
+
+    /**
+     * A revocation frame arrived: verify it (self-signed or by a
+     * trusted official key), record it permanently, drop the node
+     * locally, and flood it onward once — unless already seen or its
+     * TTL is spent. A malformed, forged, or untrusted revocation is
+     * ignored silently. A revocation of this node's own key stops
+     * this node from sending, like [revokeSelf].
+     */
+    private fun handleRevocation(raw: ByteArray) {
+        val revocation = try {
+            Revocation.fromBytes(raw)
+        } catch (e: IllegalArgumentException) {
+            return
+        }
+        if (revocation.nodeId in seenRevocations) return
+        rememberRevocation(revocation.nodeId)
+        if (keyRegistry.applyRevocation(revocation, trustedOfficialKeyBytes()) != "applied") return
+        neighbors.remove(revocation.nodeId)
+        contactKeys.remove(revocation.nodeId)
+        presence.remove(revocation.nodeId)
+        // Routes via the revoked node are dropped (silently: the
+        // revocation itself already floods, and it says nothing about
+        // routes — the next periodic advertisement simply omits them).
+        routes.removeVia(revocation.nodeId)
+        trustedOfficialKeys.remove(revocation.pubkey.toHex())
+        if (revocation.nodeId == nodeId) {
+            revokedSelf = true
+        }
+        if (revocation.ttl > 1) {
+            broadcastRaw(revocation.forwarded().toBytes())
+        }
     }
 
     // -- ACKs (v0.4, SPEC section 6.6) ---------------------------------------
@@ -448,6 +890,25 @@ class MeshNode(
         }
     }
 
+    /**
+     * Transmit raw bytes (an ACK frame) to one node only, on the
+     * transports that can carry them and support directed
+     * transmission. Returns true when at least one transport handed
+     * the frame to the radio for that peer. A transport without
+     * directed transmission is skipped here (it would broadcast
+     * instead — see `RmpTransport.unicast`); the caller falls back
+     * to flooding when nothing was reached.
+     */
+    private fun unicastRaw(raw: ByteArray, targetNodeId: String): Boolean {
+        var reached = false
+        for (transport in transports) {
+            if (raw.size > transport.maxPayloadBytes) continue
+            if (!transport.supportsUnicast) continue
+            if (transport.unicast(raw, targetNodeId)) reached = true
+        }
+        return reached
+    }
+
     private fun rememberAck(key: Pair<String, String>) {
         seenAcks[key] = Unit
         while (seenAcks.size > MAX_SEEN_ACKS) {
@@ -455,9 +916,42 @@ class MeshNode(
         }
     }
 
-    private fun sendAck(ack: Ack) {
-        rememberAck(ack.packetId to ack.bitmap().toHex())
-        broadcastRaw(encodeAck(ack))
+    /** Remember the return path for one fragmented packet (v0.7,
+     * routed ACKs — see `Ack.kt`): `fromNode` is the neighbor that
+     * first sent this node a fragment of `packetId`, so an ACK for
+     * that packet can be unicast back toward the origin instead of
+     * flooded. First receipt wins: later copies of the same fragment
+     * arrive from other neighbors, but the first one is already on a
+     * path back to the origin, so it is kept. The table is bounded
+     * (oldest entries evicted first); a missing or stale entry is
+     * harmless — the ACK falls back to flooding. */
+    private fun rememberBreadcrumb(packetId: String, fromNode: String) {
+        if (packetId !in ackBreadcrumbs) {
+            ackBreadcrumbs[packetId] = fromNode
+            while (ackBreadcrumbs.size > MAX_ACK_BREADCRUMBS) {
+                ackBreadcrumbs.remove(ackBreadcrumbs.keys.first())
+            }
+        }
+    }
+
+    private fun sendAck(ack: Ack, nextHop: String? = null) {
+        // The ACK is signed with this node's identity key (v0.7):
+        // only the destination can produce an ACK the sender trusts.
+        val signed = ack.sign(identity.signingKeyPair.private, identity.publicKeyBytes)
+        rememberAck(signed.packetId to signed.bitmap().toHex())
+        // Routed ACKs (v0.7): when `nextHop` is given — the neighbor
+        // that delivered the fragment this ACK answers — the ACK is
+        // unicast to that neighbor instead of broadcast, and each
+        // relay forwards it along its own breadcrumb (see
+        // `handleAck`). A unicast that reaches nobody falls back to
+        // flooding, so a dead next hop costs airtime, never delivery.
+        // Without `nextHop` the ACK floods as before.
+        val raw = encodeAck(signed)
+        if (nextHop != null) {
+            if (unicastRaw(raw, nextHop)) return
+            // Next hop unreachable: fall back to flooding below.
+        }
+        broadcastRaw(raw)
     }
 
     private fun handleAck(raw: ByteArray) {
@@ -466,13 +960,47 @@ class MeshNode(
         } catch (e: IllegalArgumentException) {
             return
         }
+        // Verification happens BEFORE the ACK is remembered (v0.7):
+        // a forged ACK for a packet this node sent is dropped without
+        // touching the flood deduplication, so it cannot block the
+        // genuine ACK with the same bitmap from being accepted later.
+        // ACKs for packets this node did not send cannot be verified
+        // here (the destination is unknown to a relay), so they are
+        // forwarded as before — the originator is the trust boundary.
+        if (ack.packetId in ackTracker) {
+            // I originated the packet: the ACK ends here, recorded
+            // only when genuine (a forgery is dropped silently).
+            ackTracker.record(ack)
+            return
+        }
+        if (ack.packetId in sentPacketIds) {
+            // I originated this packet best-effort (no tracker entry):
+            // the ACK ends here too — this node is its final
+            // recipient, so forwarding it would flood the
+            // neighborhood again after it already arrived.
+            return
+        }
         val key = ack.packetId to ack.bitmap().toHex()
         if (key in seenAcks) return // already forwarded this exact ACK
         rememberAck(key)
-        ackTracker.record(ack)
-        if (ack.packetId in ackTracker) return // I originated the packet: the ACK ends here
         if (ack.ttl <= 1) return // last hop: no further forwarding
-        broadcastRaw(encodeAck(ack.forwarded()))
+        // Routed ACKs (v0.7): when this node relayed fragments of
+        // the packet, its breadcrumb says which neighbor sent them,
+        // and the ACK is unicast to that neighbor — back along the
+        // fragments' actual path, one transmission per hop instead of
+        // one broadcast per node in range. A unicast that reaches
+        // nobody, or a packet with no breadcrumb, falls back to
+        // flooding as before. An ACK that arrives by flood is
+        // converted back to a unicast here whenever a breadcrumb
+        // exists, so one failed hop does not make the rest of the
+        // path flood.
+        val forwarded = encodeAck(ack.forwarded())
+        val nextHop = ackBreadcrumbs[ack.packetId]
+        if (nextHop != null) {
+            if (unicastRaw(forwarded, nextHop)) return
+            // Next hop unreachable: fall back to flooding below.
+        }
+        broadcastRaw(forwarded)
     }
 
     // -- fragments (v0.4 ACKs) ------------------------------------------------
@@ -484,32 +1012,47 @@ class MeshNode(
         }
     }
 
-    private fun handleFragment(raw: ByteArray): String {
+    private fun handleFragment(raw: ByteArray, fromNode: String? = null): String {
         val fragment = try {
             decodeFragment(raw)
         } catch (e: IllegalArgumentException) {
             return "fragment" // corrupt fragment: silently ignored
+        }
+        // Routed ACKs (v0.7): remember the return path. A fragment
+        // for another node passed through this node on its way to the
+        // destination — the neighbor that sent it is the first step
+        // back toward the origin, so an ACK for this packet is
+        // unicast to that neighbor instead of flooded (see
+        // `rememberBreadcrumb`). The destination itself needs no
+        // breadcrumb: it answers each ACK straight to the neighbor
+        // that delivered the fragment (see below). A packet this node
+        // originated needs none either: its ACKs end in the tracker,
+        // so recording one would only evict a useful entry.
+        if (fragment.destination != null && fragment.destination != nodeId && fromNode != null && fragment.packetId !in ackTracker) {
+            rememberBreadcrumb(fragment.packetId, fromNode)
         }
         // The destination already has this packet: the fragment is a
         // resend whose "complete" ACK was lost. Answer with a full
         // ACK instead of starting a new reassembly.
         val completedTotal = synchronized(lock) { completedFragments[fragment.packetId] }
         if (completedTotal != null) {
-            sendAck(Ack(fragment.packetId, completedTotal, (0 until completedTotal).toSet()))
+            sendAck(Ack(fragment.packetId, completedTotal, (0 until completedTotal).toSet()), nextHop = fromNode)
             return "fragment"
         }
         val completed = reassembler.add(raw)
         if (completed == null) {
             // Partial: if this fragment is for us, ACK what we hold —
             // but only when the bitmap changed, so a duplicate
-            // fragment does not trigger a repeat ACK.
+            // fragment does not trigger a repeat ACK. The ACK goes
+            // straight back to the neighbor that delivered this
+            // fragment (the first step of the return path).
             if (fragment.destination == nodeId) {
                 val snapshot = reassembler.snapshot(fragment.packetId)
                 if (snapshot != null) {
                     val (total, received) = snapshot
                     val alreadySent = synchronized(lock) { lastAckSent[fragment.packetId] }
                     if (alreadySent != received) {
-                        sendAck(Ack(fragment.packetId, total, received))
+                        sendAck(Ack(fragment.packetId, total, received), nextHop = fromNode)
                         synchronized(lock) { lastAckSent[fragment.packetId] = received }
                     }
                 }
@@ -525,7 +1068,7 @@ class MeshNode(
             // Remember the completion, then confirm it: the sender
             // stops retransmitting as soon as this ACK arrives.
             rememberCompleted(packet.packetId, fragment.total)
-            sendAck(Ack(packet.packetId, fragment.total, (0 until fragment.total).toSet()))
+            sendAck(Ack(packet.packetId, fragment.total, (0 until fragment.total).toSet()), nextHop = fromNode)
         }
         return handlePacket(packet)
     }
@@ -538,32 +1081,116 @@ class MeshNode(
     // -- transmission (the router calls this) ---------------------------------
 
     /**
+     * The route to `destination`, or null when it must flood. The
+     * destination follows the rotation chain first (v0.7): a packet
+     * to a retired address uses the route to the current one.
+     * Returns null for this node itself (no route to self).
+     */
+    private fun routeTo(destination: String): Route? {
+        val resolved = keyRegistry.resolve(destination)
+        if (resolved == nodeId) return null
+        return routes.lookup(resolved)
+    }
+
+    /**
+     * The route to use for `packet`, or null when it must flood.
+     * Broadcasts and packets for this node never route. The
+     * destination follows the rotation chain first (v0.7): a packet
+     * to a retired address uses the route to the current one.
+     */
+    private fun routeFor(packet: RmpPacket): Route? {
+        if (packet.destination == BROADCAST_DESTINATION) return null
+        return routeTo(packet.destination)
+    }
+
+    /**
      * Transmit a packet on all of this node's transports. Returns the
      * node_ids that received the packet — approximated as the known
      * direct neighbors when at least one transport accepted the frame
      * (see the file header: the transport API cannot report
      * recipients). The router uses this to decide whether it needs to
      * store the packet for later.
+     *
+     * Distance-vector routing (v0.7, SPEC section 4.7): when a route
+     * to the destination is known, the packet is sent directly to
+     * its next hop (one transmission per hop) on transports that
+     * support directed transmission, instead of flooded — including
+     * packets that need fragmentation over LoRa (routed fragments):
+     * each fragment is unicast to the next hop, and a relay
+     * reassembles, then re-fragments and routes onward. When the
+     * directed transmission fails — the next hop is unreachable —
+     * the packet (or that fragment) falls back to flooding on that
+     * transport. Broadcasts, SOS and packets with no known route
+     * flood exactly as before. A transport without directed
+     * transmission (see `RmpTransport.supportsUnicast`) broadcasts,
+     * and `reached` is the neighbors as before.
+     *
+     * One asymmetry the caller should know: after a failed unicast
+     * the flood fallback may or may not have reached the next hop —
+     * the transport API cannot report recipients — so the next hop is
+     * NOT counted as reached. The router then stores the packet
+     * instead of silently losing it (the Python reference knows the
+     * actual recipients from its simulated medium; this port does
+     * not). If the flood did reach the next hop, the stored copy is
+     * a harmless duplicate: the destination already saw the
+     * packet_id, so a later retry is dropped as a duplicate.
      */
     fun transmit(packet: RmpPacket): Set<String> {
         val reached = HashSet<String>()
+        val route = routeFor(packet)
         for (transport in transports) {
             val isLoraLike = transport.maxPayloadBytes <= MAX_FRAGMENT_BYTES
             val raw = if (isLoraLike) packet.toCbor() else packet.toJsonBytes()
+            val fragmented = isLoraLike && raw.size > transport.maxPayloadBytes
+            var fallbackNextHop: String? = null
+            if (route != null && !fragmented && transport.supportsUnicast) {
+                if (transport.unicast(raw, route.nextHop)) {
+                    reached.add(route.nextHop)
+                    continue // delivered to the next hop: next transport
+                }
+                // Next hop unreachable: fall back to flooding below —
+                // but do not count the next hop as reached (see the
+                // docstring above).
+                fallbackNextHop = route.nextHop
+            }
             if (raw.size <= transport.maxPayloadBytes) {
                 if (transport.broadcast(raw)) {
-                    synchronized(lock) { reached.addAll(neighbors) }
+                    synchronized(lock) {
+                        reached.addAll(neighbors)
+                        fallbackNextHop?.let { reached.remove(it) }
+                    }
                 }
             } else if (isLoraLike) {
                 // LoRa frames are only 200 bytes: a CBOR packet that
                 // still does not fit is split into fragments — each
                 // fragment fits the frame, and the receiver
                 // reassembles before routing.
-                var anyOk = false
+                // Routed fragments (v0.7): when a route is known,
+                // each fragment is unicast to the next hop; a
+                // fragment whose next hop is unreachable falls back
+                // to broadcasting, like a single-frame packet.
+                var anyUnicastOk = false
+                var anyBroadcastOk = false
                 for (frag in fragmentBytes(raw, packet.packetId, transport.maxPayloadBytes, destination = packet.destination)) {
-                    if (transport.broadcast(frag)) anyOk = true
+                    if (route != null && transport.supportsUnicast) {
+                        if (transport.unicast(frag, route.nextHop)) {
+                            anyUnicastOk = true
+                            continue
+                        }
+                        // Next hop unreachable: fall back to
+                        // broadcasting this fragment.
+                    }
+                    if (transport.broadcast(frag)) anyBroadcastOk = true
                 }
-                if (anyOk) synchronized(lock) { reached.addAll(neighbors) }
+                if (anyUnicastOk) reached.add(route!!.nextHop)
+                if (anyBroadcastOk) synchronized(lock) {
+                    reached.addAll(neighbors)
+                    // The broadcast fallback may or may not have
+                    // reached the next hop: do not count it (see the
+                    // docstring above).
+                    route?.let { reached.remove(it.nextHop) }
+                    fallbackNextHop?.let { reached.remove(it) }
+                }
             }
             // Otherwise the transport cannot carry this packet: skip it.
         }
@@ -592,37 +1219,78 @@ class MeshNode(
 const val MAX_SEEN_IDS = 10_000
 
 class Router(
-    val nodeId: String,
+    var nodeId: String,
     private val deliverFn: (RmpPacket) -> Unit,
     private val transmitFn: (RmpPacket) -> Set<String>,
     val store: PacketStore? = null,
 ) {
     private val seen = ArrayDeque<String>()
     private val seenSet = HashSet<String>()
+    // Best (highest) TTL at which each seen packet was processed. A
+    // packet is normally processed once — but in a flooding mesh a node
+    // can first hear it via a long detour (low TTL left) and only later
+    // via the short path. If the later copy has MORE hops left, the
+    // node processes it again (relays it further) instead of discarding
+    // it as a duplicate; otherwise a branch of the flood dies early and
+    // nodes behind it never get the packet (found by the scale
+    // simulation — docs/ROUTING_AT_SCALE.md). The application still
+    // receives each packet only once (see `handle`). Entries are pruned
+    // together with `seen`.
+    private val bestTtl = HashMap<String, Int>()
+
+    // Old addresses of this node (after a key rotation, v0.7 — see
+    // `addAlias`): packets addressed to a retired node_id are still
+    // delivered here, so a peer that missed the rotation announcement
+    // keeps reaching the node.
+    private val aliases = HashSet<String>()
+
+    /** Accept packets addressed to `nodeId` as if they were for this node (a retired address after a key rotation). */
+    @Synchronized
+    fun addAlias(nodeId: String) {
+        aliases.add(nodeId)
+    }
 
     /**
-     * Process a received packet. Returns what was done: "duplicate",
-     * "invalid", "delivered", "relayed", "stored", "dropped".
+     * Process a received packet. Returns what was done: "duplicate"
+     * (already seen with as many or more hops left), "invalid",
+     * "delivered", "relayed", "stored", "dropped" (TTL exhausted — a
+     * TTL-0 copy is dropped without being remembered, so a later live
+     * copy of the same packet is still processed).
      */
     @Synchronized
     fun handle(packet: RmpPacket): String {
-        // 1. Deduplication: each packet is processed only once per node.
-        if (packet.packetId in seenSet) return "duplicate"
-        remember(packet.packetId)
+        // 1. Deduplication: a packet is processed once per TTL level.
+        // A copy with no more hops left than the best copy already
+        // processed is a duplicate. A copy with MORE hops left is
+        // processed again (relayed further) — a node that first heard
+        // the packet via a long detour must not let that stale copy
+        // starve the nodes behind it. A packet this node originated
+        // (markSeen, no best TTL recorded) is always a duplicate.
+        val best = bestTtl[packet.packetId]
+        if (packet.packetId in seenSet && (best == null || packet.ttl <= best)) return "duplicate"
+
+        // A copy that arrives with no hops left is dropped WITHOUT being
+        // remembered: a dead copy must not poison a later live copy.
+        if (packet.ttl == 0) return "dropped"
 
         // 2. Basic validity: TTL within limits and origin consistent.
         if (packet.ttl < 0 || packet.ttl > DEFAULT_TTL) return "invalid"
         if (Crypto.nodeIdFromPublicKey(packet.originPubkey) != packet.origin) return "invalid"
         if (!packet.verify()) return "invalid"
 
-        // A packet arriving with TTL 0 has already used all its hops.
-        if (packet.ttl <= 0) return "dropped"
+        // From here the packet is processed: record the best TTL and
+        // remember it, so a worse copy is a duplicate and a better copy
+        // is processed again (but the application still gets it once).
+        val alreadySeen = packet.packetId in seenSet
+        bestTtl[packet.packetId] = packet.ttl
+        remember(packet.packetId)
 
-        val isMine = packet.destination == nodeId
+        val isMine = packet.destination == nodeId || packet.destination in aliases
         val isBroadcast = packet.destination == BROADCAST_DESTINATION
 
         // 3. Local delivery (unicast to me, or broadcast/SOS to everyone).
-        if (isMine || isBroadcast) deliverFn(packet)
+        // Only the first processed copy is delivered.
+        if ((isMine || isBroadcast) && !alreadySeen) deliverFn(packet)
 
         // 4. Relay, if there is anywhere to send it.
         if (isMine) return "delivered" // reached its destination; no need to go on
@@ -657,9 +1325,11 @@ class Router(
     fun markSeen(packetId: String) = remember(packetId)
 
     private fun remember(packetId: String) {
+        if (packetId in seenSet) return // already recorded (better-TTL re-processing)
         if (seen.size == MAX_SEEN_IDS) {
             val oldest = seen.removeFirst()
             seenSet.remove(oldest)
+            bestTtl.remove(oldest)
         }
         seen.addLast(packetId)
         seenSet.add(packetId)

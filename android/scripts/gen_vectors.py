@@ -45,6 +45,8 @@ from rmp.identity import Identity
 from rmp.packet import Packet, PacketType, canonical_bytes
 from rmp.payment import PaymentIntent
 from rmp.presence import Beacon
+from rmp.rotation import Revocation, RotationAnnouncement
+from rmp.routing import RouteUpdate, encode_route_update
 
 OUT_PATH = REPO_ROOT / "android" / "core" / "src" / "test" / "resources" / "vectors.json"
 
@@ -142,7 +144,7 @@ def main() -> None:
 
     vectors: dict = {
         "version": 1,
-        "generator": "android/scripts/gen_vectors.py (rmp v0.5)",
+        "generator": "android/scripts/gen_vectors.py (rmp v0.7)",
         "keys": {
             "alice_signing_pubkey_hex": alice.public_key_bytes.hex(),
             "alice_encryption_pubkey_hex": alice.encryption_public_key_bytes.hex(),
@@ -162,6 +164,9 @@ def main() -> None:
         "fragments": {},
         "acks": [],
         "beacons": [],
+        "rotations": [],
+        "revocations": [],
+        "route_updates": [],
     }
 
     packets = vectors["packets"]
@@ -320,10 +325,14 @@ def main() -> None:
     }
     packets.append(packet_vector("text_long_500", long_packet))
 
-    # -- ACKs for the fragmented packet --------------------------------------
+    # -- ACKs for the fragmented packet (signed by Bob, the destination) --
     total = len(frags)
-    full_ack = Ack(long_packet.packet_id, total, frozenset(range(total)))
-    partial_ack = Ack(long_packet.packet_id, total, frozenset({0, 2, 5}))
+    full_ack = Ack(long_packet.packet_id, total, frozenset(range(total))).sign(
+        bob.sign, bob.public_key_bytes
+    )
+    partial_ack = Ack(long_packet.packet_id, total, frozenset({0, 2, 5})).sign(
+        bob.sign, bob.public_key_bytes
+    )
     vectors["acks"] = [
         {
             "name": "ack_full",
@@ -333,6 +342,10 @@ def main() -> None:
             "received": sorted(full_ack.received),
             "ttl": full_ack.ttl,
             "bitmap_hex": full_ack.bitmap().hex(),
+            "signer_pubkey_hex": full_ack.signer_pubkey.hex(),
+            "signature_hex": full_ack.signature.hex(),
+            "signing_bytes_hex": full_ack.signing_bytes().hex(),
+            "destination_node_id": bob.node_id,
         },
         {
             "name": "ack_partial",
@@ -342,6 +355,10 @@ def main() -> None:
             "received": sorted(partial_ack.received),
             "ttl": partial_ack.ttl,
             "bitmap_hex": partial_ack.bitmap().hex(),
+            "signer_pubkey_hex": partial_ack.signer_pubkey.hex(),
+            "signature_hex": partial_ack.signature.hex(),
+            "signing_bytes_hex": partial_ack.signing_bytes().hex(),
+            "destination_node_id": bob.node_id,
         },
     ]
 
@@ -365,11 +382,107 @@ def main() -> None:
             }
         )
 
+    # -- Rotation: Alice rotates to a new identity (fixed seeds) --------
+    alice2 = make_identity(bytes.fromhex("66" * 32), bytes.fromhex("77" * 32), "Alice (rotated)")
+    rotation = RotationAnnouncement.create(alice, alice2, timestamp_us=BEACON_TS_US)
+    vectors["rotations"] = [
+        {
+            "name": "rotation_alice",
+            "hex": rotation.to_bytes().hex(),
+            "old_node_id": rotation.old_node_id,
+            "new_node_id": rotation.new_node_id,
+            "old_pubkey_hex": rotation.old_pubkey.hex(),
+            "new_pubkey_hex": rotation.new_pubkey.hex(),
+            "new_enc_pubkey_hex": rotation.new_enc_pubkey.hex(),
+            "timestamp_us": rotation.timestamp_us,
+            "ttl": rotation.ttl,
+            "signature_hex": rotation.signature.hex(),
+            "signing_bytes_hex": rotation.signing_bytes().hex(),
+        }
+    ]
+
+    # -- Revocations: Alice self-revokes; Bob (official) revokes Alice --
+    self_rev = Revocation.create(
+        alice, alice.public_key_bytes, "compromised", timestamp_us=BEACON_TS_US
+    )
+    official_rev = Revocation.create(
+        bob, alice.public_key_bytes, "abuse", timestamp_us=BEACON_TS_US
+    )
+    vectors["revocations"] = [
+        {
+            "name": "revocation_self",
+            "hex": self_rev.to_bytes().hex(),
+            "node_id": self_rev.node_id,
+            "pubkey_hex": self_rev.pubkey.hex(),
+            "revoker_pubkey_hex": self_rev.revoker_pubkey.hex(),
+            "reason": self_rev.reason,
+            "timestamp_us": self_rev.timestamp_us,
+            "ttl": self_rev.ttl,
+            "signature_hex": self_rev.signature.hex(),
+            "signing_bytes_hex": self_rev.signing_bytes().hex(),
+        },
+        {
+            "name": "revocation_official",
+            "hex": official_rev.to_bytes().hex(),
+            "node_id": official_rev.node_id,
+            "pubkey_hex": official_rev.pubkey.hex(),
+            "revoker_pubkey_hex": official_rev.revoker_pubkey.hex(),
+            "reason": official_rev.reason,
+            "timestamp_us": official_rev.timestamp_us,
+            "ttl": official_rev.ttl,
+            "signature_hex": official_rev.signature.hex(),
+            "signing_bytes_hex": official_rev.signing_bytes().hex(),
+            "official_pubkey_hex": bob.public_key_bytes.hex(),
+        },
+    ]
+
+    # -- Route updates (v0.7): Alice advertises Bob and Carol, then
+    # retracts Carol. Fixed keys, so the frames are deterministic. --
+    carol = make_identity(bytes.fromhex("88" * 32), bytes.fromhex("99" * 32), "Carol")
+    update_two = RouteUpdate(
+        signer_pubkey=alice.public_key_bytes,
+        entries=((bob.node_id, 0, 1), (carol.node_id, 256, 2)),
+    ).sign(alice.sign, alice.public_key_bytes)
+    update_retract = RouteUpdate(
+        signer_pubkey=alice.public_key_bytes,
+        entries=((carol.node_id, 65535, 2),),
+    ).sign(alice.sign, alice.public_key_bytes)
+    vectors["route_updates"] = [
+        {
+            "name": "route_update_alice_two_entries",
+            "hex": encode_route_update(update_two).hex(),
+            "cbor_len": len(encode_route_update(update_two)),
+            "signer_pubkey_hex": update_two.signer_pubkey.hex(),
+            "entries": [
+                {"destination": dest, "metric": metric, "seqno": seqno}
+                for dest, metric, seqno in update_two.entries
+            ],
+            "signature_hex": update_two.signature.hex(),
+            "signing_bytes_hex": update_two.signing_bytes().hex(),
+            "signer_node_id": alice.node_id,
+        },
+        {
+            "name": "route_update_alice_retraction",
+            "hex": encode_route_update(update_retract).hex(),
+            "cbor_len": len(encode_route_update(update_retract)),
+            "signer_pubkey_hex": update_retract.signer_pubkey.hex(),
+            "entries": [
+                {"destination": dest, "metric": metric, "seqno": seqno}
+                for dest, metric, seqno in update_retract.entries
+            ],
+            "signature_hex": update_retract.signature.hex(),
+            "signing_bytes_hex": update_retract.signing_bytes().hex(),
+            "signer_node_id": alice.node_id,
+        },
+    ]
+
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(vectors, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"wrote {OUT_PATH} ({OUT_PATH.stat().st_size} bytes)")
-    print(f"  packets: {len(packets)}, fragments: {len(frags)}, acks: 2, beacons: 2")
+    print(f"  packets: {len(packets)}, fragments: {len(frags)}, acks: 2, beacons: 2, rotations: 1, revocations: 2, route_updates: 2")
     print(f"  long packet CBOR: {len(long_cbor)} bytes -> {len(frags)} fragments")
+    print(f"  rotation frame: {len(rotation.to_bytes())} bytes, self-revocation: {len(self_rev.to_bytes())} bytes")
+    print(f"  route update (2 entries): {len(encode_route_update(update_two))} bytes, retraction: {len(encode_route_update(update_retract))} bytes")
 
 
 if __name__ == "__main__":

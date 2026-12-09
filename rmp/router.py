@@ -5,8 +5,16 @@ simplest strategy that works in an emergency network: **controlled
 flooding**. Each node that receives a packet does the following:
 
 1. Have I seen this `packet_id` before? → Discard (it is a copy; prevents an infinite storm).
+   Exception: a copy with MORE hops left than the best copy already
+   processed is processed again (relayed further) — otherwise a stale
+   copy heard via a long detour starves the nodes behind this one.
+1b. Did this copy arrive with TTL 0? → Discard WITHOUT remembering it
+   (a dead copy must not poison a later live copy of the same packet —
+   see `Router.handle`).
 2. Is the signature valid and does the origin match the public key? → If not,
    discard (forged or corrupted packet).
+2b. Is the origin inside its packet budget? → If not, discard
+   (per-node rate limiting, v0.7 — SPEC section 4.5).
 3. Is the packet for me (or broadcast)? → Deliver to the application.
 4. Is there TTL left? → Relay to all neighbors (except whoever sent it),
    with TTL decreased by 1.
@@ -26,6 +34,7 @@ from collections import deque
 from typing import Callable
 
 from rmp import crypto
+from rmp.limits import RateLimiter
 from rmp.packet import BROADCAST_DESTINATION, DEFAULT_TTL, Packet
 
 # How many packet_ids we remember for deduplication. When it fills up, the
@@ -44,6 +53,7 @@ class Router:
         deliver_fn: Callable[[Packet], None],
         transmit_fn: Callable[[Packet], set[str]],
         store=None,
+        rate_limiter: RateLimiter | None = None,
     ):
         """
         node_id: this node's address.
@@ -52,30 +62,76 @@ class Router:
             of node_ids reached by the transmission (to know whether the
             destination was reached or whether it must be stored for later).
         store: PacketStore (optional) for store-and-forward.
+        rate_limiter: per-origin DoS defense (v0.7, SPEC section 4.5);
+            a default limiter is created when none is given.
         """
         self.node_id = node_id
         self._deliver = deliver_fn
         self._transmit = transmit_fn
         self.store = store
+        self.rate_limiter = rate_limiter if rate_limiter is not None else RateLimiter()
         self._seen: deque[str] = deque(maxlen=MAX_SEEN_IDS)
         self._seen_set: set[str] = set()
+        # Best (highest) TTL at which each seen packet was processed.
+        # A packet is normally processed once — but in a flooding mesh
+        # a node can first hear it via a long detour (low TTL left) and
+        # only later via the short path. If the later copy has MORE hops
+        # left, the node processes it again (relays it further) instead
+        # of discarding it as a duplicate; otherwise a branch of the
+        # flood dies early and nodes behind it never get the packet
+        # (found by the scale simulation — docs/ROUTING_AT_SCALE.md).
+        # The application still receives each packet only once (see
+        # `handle`). Entries are pruned together with `_seen`.
+        self._best_ttl: dict[str, int] = {}
+        # Old addresses of this node (after a key rotation, v0.7 — see
+        # `add_alias`): packets addressed to a retired node_id are
+        # still delivered here, so a peer that missed the rotation
+        # announcement keeps reaching the node.
+        self._aliases: set[str] = set()
+
+    def add_alias(self, node_id: str) -> None:
+        """Accept packets addressed to `node_id` as if they were for
+        this node (a retired address after a key rotation)."""
+        self._aliases.add(node_id)
 
     # -- entry point -------------------------------------------------
 
     def handle(self, packet: Packet) -> str:
         """Process a received packet. Returns what was done:
 
-        "duplicate" — we had already seen this packet; discarded.
+        "duplicate" — we had already seen this packet with as many or
+            more hops left; discarded.
         "invalid"   — invalid signature, fake origin or absurd TTL.
+        "rate_limited" — the origin crossed its packet budget (DoS
+            defense, SPEC section 4.5); dropped, not relayed.
         "delivered" — it was for this node (and did not need relaying).
         "relayed"   — delivered (broadcast) and/or relayed onward.
         "stored"    — destination not reached; stored to try later.
-        "dropped"   — TTL exhausted and it was not for this node.
+        "dropped"   — TTL exhausted and it was not for this node (a TTL-0
+            copy is dropped without being remembered, so a later live
+            copy of the same packet is still processed).
         """
-        # 1. Deduplication: each packet is processed only once per node.
-        if packet.packet_id in self._seen_set:
+        # 1. Deduplication: a packet is processed once per TTL level.
+        # A copy with no more hops left than the best copy already
+        # processed is a duplicate. A copy with MORE hops left is
+        # processed again (relayed further) — a node that first heard
+        # the packet via a long detour must not let that stale copy
+        # starve the nodes behind it. A packet this node originated
+        # (mark_seen, no best TTL recorded) is always a duplicate.
+        best_ttl = self._best_ttl.get(packet.packet_id)
+        if packet.packet_id in self._seen_set and (
+            best_ttl is None or packet.ttl <= best_ttl
+        ):
             return "duplicate"
-        self._remember(packet.packet_id)
+
+        # A copy that arrives with no hops left is dropped WITHOUT being
+        # remembered (v0.7 fix, found by the scale simulation — see
+        # docs/ROUTING_AT_SCALE.md): in a flooding mesh a node can hear
+        # a packet first via a long detour (TTL already spent) and only
+        # later via the short path. Remembering the dead copy would make
+        # the live copy look like a duplicate and lose the packet.
+        if packet.ttl == 0:
+            return "dropped"
 
         # 2. Basic validity: TTL within limits and origin consistent.
         if packet.ttl < 0 or packet.ttl > DEFAULT_TTL:
@@ -85,18 +141,38 @@ class Router:
         if not packet.verify(crypto.verify_signature):
             return "invalid"  # invalid signature: altered or forged
 
-        # TTL = maximum number of hops (transmissions). A packet arriving
-        # with TTL 0 has already used all its hops — it is discarded even
-        # if it is for this node (whoever relayed it last already knew it
-        # would go no further). With TTL 1, the packet takes 1 hop and stops.
-        if packet.ttl <= 0:
-            return "dropped"
+        # A packet that reaches here has TTL left: with TTL 1 it takes
+        # 1 hop and stops; a copy with TTL 0 was already dropped above,
+        # before remembering, so a dead copy cannot poison a live one.
 
-        is_mine = packet.destination == self.node_id
+        # 2b. Per-origin rate limit (v0.7 DoS defense, SPEC section 4.5).
+        # Only validly signed packets reach this point, so the origin
+        # is trustworthy — a forged packet fails verification first
+        # and never counts against (or for) anyone's budget. A packet
+        # over the limit is dropped silently: no delivery, no relay,
+        # no store-and-forward, no reply. A copy that only improves the
+        # TTL of a packet already processed is not charged again: the
+        # origin already paid for this packet once.
+        already_seen = packet.packet_id in self._seen_set
+        if not already_seen and self.rate_limiter.check(packet.origin) != "ok":
+            return "rate_limited"
+
+        # From here the packet is processed: record the best TTL and
+        # remember it, so a worse copy is a duplicate and a better copy
+        # is processed again (but the application still gets it once).
+        self._best_ttl[packet.packet_id] = packet.ttl
+        self._remember(packet.packet_id)
+
+        is_mine = (
+            packet.destination == self.node_id
+            or packet.destination in self._aliases
+        )
         is_broadcast = packet.destination == BROADCAST_DESTINATION
 
         # 3. Local delivery (unicast to me, or broadcast/SOS to everyone).
-        if is_mine or is_broadcast:
+        # Only the first processed copy is delivered: a better-TTL copy
+        # is relayed further, not delivered twice.
+        if (is_mine or is_broadcast) and not already_seen:
             self._deliver(packet)
 
         # 4. Relay, if there is anywhere to send it.
@@ -142,10 +218,19 @@ class Router:
         self._remember(packet_id)
 
     def _remember(self, packet_id: str) -> None:
-        """Mark a packet_id as seen, forgetting the oldest one if full."""
+        """Mark a packet_id as seen, forgetting the oldest one if full.
+
+        Idempotent: a packet processed again (better-TTL copy) is not
+        recorded twice — otherwise the eviction below would forget it
+        while a duplicate entry still sits in the queue. Forgetting an
+        id also drops its best-TTL record.
+        """
+        if packet_id in self._seen_set:
+            return
         if len(self._seen) == self._seen.maxlen:
             oldest = self._seen.popleft()
             self._seen_set.discard(oldest)
+            self._best_ttl.pop(oldest, None)
         self._seen.append(packet_id)
         self._seen_set.add(packet_id)
 

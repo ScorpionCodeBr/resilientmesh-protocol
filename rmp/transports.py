@@ -136,6 +136,17 @@ class SimulatedMedium:
                 self._nodes[node_id]["x"] = x
                 self._nodes[node_id]["y"] = y
 
+    def reidentify(self, old_node_id: str, new_node_id: str) -> None:
+        """Move a node's registration to a new address (key rotation,
+        v0.7 — see ``rmp/rotation.py``): the node keeps its position
+        and online state, but the medium knows it under the new id.
+        Without this, the rotated node would transmit under an id the
+        medium never registered, and nothing would be delivered."""
+        with self._lock:
+            entry = self._nodes.pop(old_node_id, None)
+            if entry is not None:
+                self._nodes[new_node_id] = entry
+
     def set_online(self, node_id: str, online: bool) -> None:
         """Switch a node on/off (simulates running out of battery or signal)."""
         with self._lock:
@@ -184,6 +195,14 @@ class SimulatedMedium:
                 if other_id != sender_id
             ]
             reached: set[str] = set()
+            # Latency of each delivery in THIS transmission (used for
+            # the real-time pause below). It used to be rebuilt by
+            # scanning the whole delivery log on every transmit — an
+            # O(n^2) scan that the routed mode's thousands of small
+            # transmissions made unusably slow (v0.7 fix: the log is
+            # append-only history, and a sleep only ever needs this
+            # transmission's latencies).
+            latencies: dict[str, float] = {}
             for other_id, other in targets:
                 dist = math.hypot(other["x"] - me["x"], other["y"] - me["y"])
                 latency = profile.sample_latency(self._rng)
@@ -204,6 +223,7 @@ class SimulatedMedium:
                                 latency, False, "lost (simulated loss)")
                     continue
                 reached.add(other_id)
+                latencies[other_id] = latency
                 self._record(packet_id, sender_id, other_id, profile.name,
                             latency, True)
             # Deliver outside the lock: avoids deadlock if the receiver
@@ -212,16 +232,61 @@ class SimulatedMedium:
                 (self._nodes[nid]["node"], data, profile.name, sender_id)
                 for nid in reached
             ]
-            latencies = {
-                rec.to_node: rec.latency_s
-                for rec in self.deliveries
-                if rec.packet_id == packet_id and rec.delivered
-            }
         for node, payload, via, from_id in deliveries:
             if self.real_time:
                 time.sleep(min(latencies.get(node.node_id, 0.0), 0.3))
             node.receive(payload, via=via, from_node=from_id)
         return reached
+
+    def transmit_to(
+        self, sender_id: str, profile: TransportProfile, data: bytes,
+        packet_id: str, target_id: str,
+    ) -> set[str]:
+        """Transmit `data` from node `sender_id` to ONE node only.
+
+        The directed form of `transmit` (v0.7, distance-vector
+        routing): a routed packet goes to its next hop, not to
+        everyone in range — the other nodes never hear it, so it
+        costs one transmission instead of one per node in range.
+        The same checks apply as for a broadcast (range, size,
+        online, loss), and the delivery is recorded the same way,
+        so `path_for` and the scale simulation see it as one hop.
+        Returns `{target_id}` when the target received the frame,
+        an empty set otherwise (out of range, offline, too large,
+        or lost — the caller falls back to flooding).
+        """
+        with self._lock:
+            me = self._nodes.get(sender_id)
+            target = self._nodes.get(target_id)
+            if not me or not target:
+                return set()
+            dist = math.hypot(target["x"] - me["x"], target["y"] - me["y"])
+            latency = profile.sample_latency(self._rng)
+            if dist > profile.range_meters:
+                self._record(packet_id, sender_id, target_id, profile.name,
+                            latency, False, "out of range")
+                return set()
+            if len(data) > profile.max_payload_bytes:
+                self._record(packet_id, sender_id, target_id, profile.name,
+                            latency, False, "packet too large for the transport")
+                return set()
+            if not target["online"]:
+                self._record(packet_id, sender_id, target_id, profile.name,
+                            latency, False, "node offline")
+                return set()
+            if self._rng.random() < profile.loss_rate:
+                self._record(packet_id, sender_id, target_id, profile.name,
+                            latency, False, "lost (simulated loss)")
+                return set()
+            self._record(packet_id, sender_id, target_id, profile.name,
+                        latency, True)
+            node = target["node"]
+        # Deliver outside the lock: avoids deadlock if the receiver
+        # transmits back during reception.
+        if self.real_time:
+            time.sleep(min(latency, 0.3))
+        node.receive(data, via=profile.name, from_node=sender_id)
+        return {target_id}
 
     def _record(self, packet_id, from_node, to_node, transport, latency,
                 delivered, reason=""):

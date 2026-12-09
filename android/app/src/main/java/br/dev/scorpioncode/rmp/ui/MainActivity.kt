@@ -17,8 +17,9 @@
 //   to everyone in range. SOS has no location in v0.6 (no GPS wired
 //   in yet — see FIELD_TEST.md).
 //
-// NOT compiled or run on this machine: no Android SDK is installed
-// here and no phone was available. See android/BUILD.md.
+// Compiles (assembleDebug verified 2026-12-08 with Android SDK
+// platform 34, AGP 8.3.2) but has not run on a real phone yet.
+// See android/BUILD.md and docs/FIELD_TEST.md.
 package br.dev.scorpioncode.rmp.ui
 
 import android.content.pm.PackageManager
@@ -36,6 +37,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import br.dev.scorpioncode.rmp.BROADCAST_DESTINATION
 import br.dev.scorpioncode.rmp.PacketType
+import br.dev.scorpioncode.rmp.R
 import br.dev.scorpioncode.rmp.RmpPacket
 import br.dev.scorpioncode.rmp.service.MeshService
 

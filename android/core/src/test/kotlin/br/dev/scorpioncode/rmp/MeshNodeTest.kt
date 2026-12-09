@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 
 // ---------------------------------------------------------------------------
 // In-memory transports for node tests: a FakeMedium delivers frames
@@ -17,9 +18,17 @@ import org.junit.jupiter.api.Test
 class FakeMedium {
     private val transports = HashMap<String, FakeTransport>()
     private val links = HashMap<String, MutableSet<String>>()
+    private val offline = HashSet<String>()
+    // node_id (hex hash) -> transport name, so a directed
+    // transmission addressed by node_id finds its peer.
+    private val nodeIds = HashMap<String, String>()
 
     fun register(name: String, transport: FakeTransport) {
         transports[name] = transport
+    }
+
+    fun registerNodeId(nodeId: String, name: String) {
+        nodeIds[nodeId] = name
     }
 
     /** A bidirectional link between two nodes (no link = no delivery). */
@@ -28,11 +37,44 @@ class FakeMedium {
         links.getOrPut(b) { HashSet() }.add(a)
     }
 
-    fun deliver(from: String, data: ByteArray) {
+    /** Take a node off the air (its frames are dropped) or bring it back. */
+    fun setOnline(name: String, online: Boolean) {
+        if (online) offline.remove(name) else offline.add(name)
+    }
+
+    /** Deliver `data` to every linked peer. Returns how many nodes
+     * received it. Unlike a real radio, the fake medium knows who
+     * received a frame, so a broadcast reports whether anyone got
+     * it — the node then stores-and-forwards exactly like the Python
+     * reference, where the simulated medium reports recipients.
+     * Each receiver is told who sent the frame (the sender's
+     * node_id, when the sender registered one — v0.7, routed ACKs),
+     * so breadcrumbs form exactly like in the Python reference. */
+    fun deliver(from: String, data: ByteArray): Int {
         val targets = links[from] ?: (transports.keys - from)
+        var received = 0
+        val senderNodeId = transports[from]?.nodeId
         for (name in targets) {
-            transports[name]?.deliver(data)
+            if (name in offline) continue
+            transports[name]?.deliverFrom(senderNodeId, data)
+            received += 1
         }
+        return received
+    }
+
+    /** Deliver `data` from `from` to one peer only (v0.7 directed
+     * transmission). `targetNodeId` is a node_id; it is resolved to
+     * the transport name through the registration above. Returns
+     * true when it was delivered: the target must be linked to the
+     * sender and online. The receiver is told who sent the frame,
+     * like in [deliver]. */
+    fun deliverTo(from: String, targetNodeId: String, data: ByteArray): Boolean {
+        val target = nodeIds[targetNodeId] ?: targetNodeId
+        val targets = links[from] ?: (transports.keys - from)
+        if (target !in targets) return false
+        if (target in offline) return false
+        transports[target]?.deliverFrom(transports[from]?.nodeId, data)
+        return true
     }
 }
 
@@ -41,8 +83,12 @@ class FakeTransport(
     override val maxPayloadBytes: Int,
     val medium: FakeMedium,
     val nodeName: String,
+    // The node's node_id, when known: the medium resolves directed
+    // transmissions by node_id, not by test name.
+    val nodeId: String? = null,
 ) : RmpTransport {
     private var onReceive: ((ByteArray) -> Unit)? = null
+    private var onReceiveWithSender: ((ByteArray, String?) -> Unit)? = null
     var started = false
         private set
     var stopped = false
@@ -53,23 +99,92 @@ class FakeTransport(
         started = true
         stopped = false
         medium.register(nodeName, this)
+        if (nodeId != null) medium.registerNodeId(nodeId, nodeName)
+    }
+
+    // Sender-aware start (v0.7, routed ACKs): the node learns who
+    // sent each frame, so breadcrumbs form. Falls back to the plain
+    // callback when the sender is unknown.
+    override fun startWithSender(onReceive: (ByteArray, String?) -> Unit) {
+        this.onReceiveWithSender = onReceive
+        started = true
+        stopped = false
+        medium.register(nodeName, this)
+        if (nodeId != null) medium.registerNodeId(nodeId, nodeName)
     }
 
     override fun stop() {
         stopped = true
         started = false
         onReceive = null
+        onReceiveWithSender = null
     }
 
     override fun broadcast(data: ByteArray): Boolean {
         if (data.size > maxPayloadBytes) return false
         if (!started) return false
-        medium.deliver(nodeName, data)
-        return true
+        broadcastCalls += 1
+        if (isFragment(data)) fragmentBroadcastCalls += 1
+        if (isAck(data)) ackBroadcastCalls += 1
+        // The fake medium knows who received the frame (see
+        // `FakeMedium.deliver`): a broadcast that reached nobody
+        // reports false, so the node stores the packet instead of
+        // wrongly counting an offline neighbor as reached.
+        return medium.deliver(nodeName, data) > 0
+    }
+
+    // Directed transmission (v0.7): the node sends a routed packet
+    // to its next hop only, instead of flooding it.
+    override val supportsUnicast: Boolean = true
+    var unicastCalls = 0
+        private set
+    var broadcastCalls = 0
+        private set
+    // Fragment transmissions, split from the totals above: delivery
+    // records cannot tell a fragment from an ACK (both are recorded
+    // under the packet_id), so the fake classifies the raw bytes as
+    // they go out — see tests/test_routing.py::track_frames.
+    var fragmentUnicastCalls = 0
+        private set
+    var fragmentBroadcastCalls = 0
+        private set
+    // ACK transmissions, split the same way (v0.7, routed ACKs).
+    var ackUnicastCalls = 0
+        private set
+    var ackBroadcastCalls = 0
+        private set
+
+    override fun unicast(data: ByteArray, targetNodeId: String): Boolean {
+        if (data.size > maxPayloadBytes) return false
+        if (!started) return false
+        unicastCalls += 1
+        if (isFragment(data)) fragmentUnicastCalls += 1
+        if (isAck(data)) ackUnicastCalls += 1
+        return medium.deliverTo(nodeName, targetNodeId, data)
+    }
+
+    fun resetCounters() {
+        unicastCalls = 0
+        broadcastCalls = 0
+        fragmentUnicastCalls = 0
+        fragmentBroadcastCalls = 0
+        ackUnicastCalls = 0
+        ackBroadcastCalls = 0
     }
 
     fun deliver(data: ByteArray) {
         onReceive?.invoke(data)
+    }
+
+    /** Deliver a frame, telling the node who sent it (the sender's
+     * node_id, null when unknown — v0.7, routed ACKs). */
+    fun deliverFrom(senderNodeId: String?, data: ByteArray) {
+        val withSender = onReceiveWithSender
+        if (withSender != null) {
+            withSender(data, senderNodeId)
+        } else {
+            onReceive?.invoke(data)
+        }
     }
 }
 
@@ -180,6 +295,52 @@ class MeshNodeTest {
         // Deliver the same bytes again: duplicate, ignored.
         assertEquals("duplicate", bob.receive(packet.toJsonBytes()))
         assertEquals(1, bob.inbox.size)
+    }
+
+    @Test
+    fun `ttl-zero copy does not poison a later live copy`() {
+        // A node can hear a packet first via a long detour (TTL already
+        // spent) and only later via the short path. The dead copy is
+        // dropped without being remembered, so the live copy is still
+        // processed (found by the scale simulation).
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        val packet = RmpPacket(
+            PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes, bob.nodeId,
+            linkedMapOf("encrypted" to false, "text" to "Hello!"),
+        ).sign { alice.identity.sign(it) }
+        assertEquals("dropped", bob.receive(packet.copy(ttl = 0).toJsonBytes()))
+        assertEquals(0, bob.router.seenCount())
+        assertEquals("delivered", bob.receive(packet.toJsonBytes()))
+        assertEquals(1, bob.inbox.size)
+        assertEquals(1, bob.router.seenCount())
+    }
+
+    @Test
+    fun `better ttl copy is relayed again`() {
+        // Bob first hears a packet with TTL 1 left and relays a dead
+        // copy; when the same packet arrives with TTL 5 left, Bob relays
+        // it again and Dave receives it — once.
+        val medium = FakeMedium()
+        // Chain: alice <-> bob <-> carol <-> dave.
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice", "carol")
+        val carol = wifiNode("carol", medium, "bob", "dave")
+        val dave = wifiNode("dave", medium, "carol")
+        val packet = RmpPacket(
+            PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes, dave.nodeId,
+            linkedMapOf("encrypted" to false, "text" to "Hello!"),
+        ).sign { alice.identity.sign(it) }
+        // Bob relays a dead copy (TTL 0) and stores the packet: Dave
+        // was not reached by anyone.
+        assertEquals("stored", bob.receive(packet.copy(ttl = 1).toJsonBytes()))
+        assertEquals(0, dave.inbox.size)
+        // Bob relays the live copy (TTL 4); Carol relays onward and
+        // Dave receives it — once.
+        assertEquals("stored", bob.receive(packet.toJsonBytes()))
+        assertEquals(1, dave.inbox.size)
+        assertEquals(1, bob.router.seenCount())
     }
 
     @Test
@@ -398,5 +559,649 @@ class MeshNodeTest {
         assertEquals(listOf(alice.nodeId), removed)
         assertFalse(alice.nodeId in bob.neighbors)
         assertNull(bob.knownEncryptionKey(alice.nodeId))
+    }
+
+    // -- key rotation and revocation (v0.7, SPEC section 4.6) ----------
+
+    @Test
+    fun `rotate changes id and keeps the old address`() {
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        val oldId = bob.nodeId
+        val announcement = bob.rotateIdentity()
+        assertTrue(bob.nodeId != oldId)
+        assertEquals(bob.nodeId, announcement.newNodeId)
+        // The announcement flooded to Alice: she resolves the old
+        // address to the new one.
+        assertEquals(bob.nodeId, alice.resolve(oldId))
+        // A message to the retired address is re-addressed to the new one.
+        val packet = alice.sendText(oldId, "still you?")
+        assertEquals(bob.nodeId, packet.destination)
+        assertEquals(1, bob.inbox.size)
+        // And a packet that still carries the OLD destination — e.g.
+        // one built before the rotation — is delivered through the
+        // router alias.
+        val stale = RmpPacket(
+            PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes, oldId,
+            linkedMapOf("encrypted" to false, "text" to "old address, still you?"),
+        ).sign { alice.identity.sign(it) }
+        assertEquals("delivered", bob.receive(stale.toJsonBytes()))
+        assertEquals(2, bob.inbox.size)
+    }
+
+    @Test
+    fun `rotation floods multi-hop`() {
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice", "carol")
+        val carol = wifiNode("carol", medium, "bob")
+        val oldId = alice.nodeId
+        alice.rotateIdentity()
+        // Carol is out of Alice's range: the announcement only reaches
+        // her because Bob forwards it.
+        assertEquals(alice.nodeId, carol.keyRegistry.rotationFor(oldId))
+    }
+
+    @Test
+    fun `rotation keeps e2ee working`() {
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        alice.sendBeacon()
+        bob.sendBeacon()
+        assertNotNull(alice.knownEncryptionKey(bob.nodeId))
+        val oldBob = bob.nodeId
+        bob.rotateIdentity()
+        // Alice learned Bob's NEW encryption key from the rotation
+        // announcement itself — no beacon needed — so the next message
+        // is still encrypted end to end, to the new key.
+        val packet = alice.sendText(oldBob, "meet at the shelter")
+        assertEquals(true, packet.payload["encrypted"])
+        assertEquals(1, bob.inbox.size)
+        assertEquals("meet at the shelter", bob.decryptText(bob.inbox[0]))
+    }
+
+    @Test
+    fun `revoked origin packets are dropped`() {
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        val before = bob.sendText(alice.nodeId, "before revocation")
+        assertEquals(1, alice.inbox.size)
+        val revocation = bob.revokeSelf("compromised")
+        assertTrue(revocation.verify())
+        // Alice learned the revocation from the flood: Bob is dead there now.
+        assertTrue(alice.keyRegistry.isRevoked(bob.nodeId))
+        // Bob cannot send anymore — not even a beacon.
+        assertThrows<IllegalStateException> { bob.sendText(alice.nodeId, "after revocation") }
+        assertThrows<IllegalStateException> { bob.sendBeacon() }
+        // A packet signed with Bob's key, arriving after the
+        // revocation, is dropped on arrival: not delivered, not relayed.
+        val forgedAfter = RmpPacket(
+            PacketType.TEXT, bob.nodeId, bob.identity.publicKeyBytes, alice.nodeId,
+            linkedMapOf("encrypted" to false, "text" to "I am still here"),
+        ).sign { bob.identity.sign(it) }
+        assertEquals("revoked", alice.receive(forgedAfter.toJsonBytes()))
+        assertEquals(1, alice.inbox.size)
+        assertFalse(bob.nodeId in alice.neighbors)
+    }
+
+    @Test
+    fun `revoked beacon is ignored`() {
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        bob.sendBeacon()
+        assertTrue(bob.nodeId in alice.presence)
+        bob.revokeSelf("lost")
+        assertFalse(bob.nodeId in alice.presence) // dropped when the revocation arrived
+        // A fresh beacon from the revoked key is ignored, not re-accepted.
+        val beacon = Beacon.create(bob.identity, 99)
+        alice.receive(beacon.toBytes())
+        assertFalse(bob.nodeId in alice.presence)
+        assertNull(alice.knownEncryptionKey(bob.nodeId))
+    }
+
+    @Test
+    fun `local revoke blocks packets`() {
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        bob.sendText(alice.nodeId, "hello")
+        assertEquals(1, alice.inbox.size)
+        assertTrue(alice.revokeLocal(bob.nodeId, "spam"))
+        assertFalse(alice.revokeLocal(bob.nodeId))
+        assertFalse(bob.nodeId in alice.neighbors)
+        val packet = bob.sendText(alice.nodeId, "hello again")
+        assertEquals("revoked", alice.receive(packet.toJsonBytes()))
+        assertEquals(1, alice.inbox.size)
+    }
+
+    @Test
+    fun `official key rotation moves trust`() {
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "official")
+        val official = Identity.generate("Civil Defense")
+        // Alice trusts the official key; the holder node OWNS the
+        // official identity and rotates it.
+        alice.trustedOfficialKeys.add(official.publicKeyBytes.toHex())
+        val holder = MeshNode(
+            identity = official,
+            transports = listOf(FakeTransport("wifi-direct", 1_000_000, medium, "official")),
+        )
+        medium.link("official", "alice")
+        holder.rotateIdentity()
+        // Alice moved its trust to the new key: the old key is no
+        // longer official.
+        assertTrue(holder.identity.publicKeyBytes.toHex() in alice.trustedOfficialKeys)
+        assertFalse(official.publicKeyBytes.toHex() in alice.trustedOfficialKeys)
+    }
+
+    @Test
+    fun `cannot rotate after revoke`() {
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        alice.revokeSelf()
+        assertThrows<IllegalStateException> { alice.rotateIdentity() }
+        assertThrows<IllegalStateException> { alice.revokeSelf() }
+    }
+
+    // -- distance-vector routing (v0.7) -----------------------------------
+
+    private class FakeClockMs(var nowMs: Long = 1_000_000L) {
+        fun advance(ms: Long) {
+            nowMs += ms
+        }
+    }
+
+    private fun routedNode(
+        name: String,
+        medium: FakeMedium,
+        clock: FakeClockMs,
+        vararg links: String,
+    ): MeshNode {
+        val identity = Identity.generate(name)
+        val node = MeshNode(
+            identity = identity,
+            transports = listOf(
+                FakeTransport("wifi-direct", 1_000_000, medium, name, nodeId = identity.nodeId),
+            ),
+            presence = NeighborTable(clock = { clock.nowMs }),
+            routeTable = RouteTable(identity.nodeId, clock = { clock.nowMs }),
+        )
+        for (other in links) medium.link(name, other)
+        return node
+    }
+
+    /** Beacon once and advertise until every node routes to every other. */
+    private fun converge(nodes: List<MeshNode>) {
+        for (node in nodes) node.sendBeacon()
+        for (round in 1..3) {
+            for (node in nodes) node.advertiseRoutes()
+            if (nodes.all { node ->
+                    nodes.all { other ->
+                        other === node || node.routes.lookup(other.nodeId) != null
+                    }
+                }
+            ) return
+        }
+        error("routes did not converge")
+    }
+
+    private fun signedUpdate(signer: Identity, entries: List<RouteEntry>): RouteUpdate =
+        RouteUpdate(
+            signerPubkey = signer.publicKeyBytes,
+            entries = entries.sortedBy { it.destination },
+        ).sign(signer.signingKeyPair.private, signer.publicKeyBytes)
+
+    @Test
+    fun `routes converge on a chain`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedNode("alice", medium, clock, "bob")
+        val bob = routedNode("bob", medium, clock, "alice", "carol")
+        val carol = routedNode("carol", medium, clock, "bob")
+        converge(listOf(alice, bob, carol))
+        assertEquals(bob.nodeId, alice.routes.lookup(bob.nodeId)!!.nextHop)
+        assertEquals(LINK_COST, alice.routes.lookup(bob.nodeId)!!.metric)
+        assertEquals(bob.nodeId, alice.routes.lookup(carol.nodeId)!!.nextHop)
+        assertEquals(2 * LINK_COST, alice.routes.lookup(carol.nodeId)!!.metric)
+        assertEquals(bob.nodeId, carol.routes.lookup(alice.nodeId)!!.nextHop)
+        assertEquals(2 * LINK_COST, carol.routes.lookup(alice.nodeId)!!.metric)
+        assertEquals(LINK_COST, bob.routes.lookup(alice.nodeId)!!.metric)
+        assertEquals(LINK_COST, bob.routes.lookup(carol.nodeId)!!.metric)
+    }
+
+    @Test
+    fun `routed message costs one transmission per hop`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedNode("alice", medium, clock, "bob")
+        val bob = routedNode("bob", medium, clock, "alice", "carol")
+        val carol = routedNode("carol", medium, clock, "bob")
+        converge(listOf(alice, bob, carol))
+        for (node in listOf(alice, bob, carol)) {
+            (node.transports[0] as FakeTransport).resetCounters()
+        }
+        val packet = alice.sendText(carol.nodeId, "Hi Carol, routed!")
+        assertTrue(carol.inbox.any { it.packetId == packet.packetId })
+        // Exactly 2 directed transmissions (alice -> bob, bob -> carol):
+        // nobody flooded.
+        val unicasts = listOf(alice, bob, carol).sumOf {
+            (it.transports[0] as FakeTransport).unicastCalls
+        }
+        val broadcasts = listOf(alice, bob, carol).sumOf {
+            (it.transports[0] as FakeTransport).broadcastCalls
+        }
+        assertEquals(2, unicasts)
+        assertEquals(0, broadcasts)
+        // The relay decreased the TTL by one hop.
+        assertEquals(4, carol.inbox[0].ttl)
+    }
+
+    @Test
+    fun `unicast without route falls back to flooding`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedNode("alice", medium, clock, "bob")
+        val bob = routedNode("bob", medium, clock, "alice", "carol")
+        val carol = routedNode("carol", medium, clock, "bob")
+        val dave = routedNode("dave", medium, clock, "carol")
+        converge(listOf(alice, bob, carol))
+        // Dave never beaconed and never advertised: nobody has a route to it.
+        assertNull(alice.routes.lookup(dave.nodeId))
+        val packet = alice.sendText(dave.nodeId, "Hello Dave, via flood")
+        assertTrue(dave.inbox.any { it.packetId == packet.packetId })
+        // Flooding: bob and carol both relayed it on the way to Dave.
+        val unicasts = listOf(alice, bob, carol, dave).sumOf {
+            (it.transports[0] as FakeTransport).unicastCalls
+        }
+        assertEquals(0, unicasts)
+    }
+
+    @Test
+    fun `routed packet stored when next hop offline`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedNode("alice", medium, clock, "bob")
+        val bob = routedNode("bob", medium, clock, "alice", "carol")
+        val carol = routedNode("carol", medium, clock, "bob")
+        converge(listOf(alice, bob, carol))
+        medium.setOnline("carol", false)
+        val packet = alice.sendText(carol.nodeId, "Carol, wait for you!")
+        assertFalse(carol.inbox.any { it.packetId == packet.packetId })
+        // Bob received it from Alice (unicast), could not reach Carol,
+        // flooded as a fallback, and stored it: the packet is not lost.
+        assertTrue(bob.store.pendingFor(carol.nodeId).any { it.packetId == packet.packetId })
+        medium.setOnline("carol", true)
+        val delivered = bob.retryPending()
+        assertTrue(packet.packetId in (delivered[carol.nodeId] ?: emptyList()))
+        assertTrue(carol.inbox.any { it.packetId == packet.packetId })
+    }
+
+    // -- routed fragments over LoRa (v0.7) -------------------------------
+
+    private fun routedLoraNode(
+        name: String,
+        medium: FakeMedium,
+        clock: FakeClockMs,
+        vararg links: String,
+    ): MeshNode {
+        val identity = Identity.generate(name)
+        val node = MeshNode(
+            identity = identity,
+            transports = listOf(
+                FakeTransport("lora", 200, medium, name, nodeId = identity.nodeId),
+            ),
+            presence = NeighborTable(clock = { clock.nowMs }),
+            routeTable = RouteTable(identity.nodeId, clock = { clock.nowMs }),
+        )
+        for (other in links) medium.link(name, other)
+        return node
+    }
+
+    /** Six nodes on LoRa, linked like the Python test's grid:
+     *
+     *     alice — bob — carol — dave
+     *              |       |
+     *             eve — frank
+     *
+     * Alice reaches Dave in 3 hops (via bob, carol or via eve,
+     * frank); a broadcast from Alice reaches bob *and* eve, so a
+     * broadcast fragment and a routed fragment are distinguishable
+     * by who receives them.
+     */
+    private fun loraGrid(medium: FakeMedium, clock: FakeClockMs): Map<String, MeshNode> {
+        val alice = routedLoraNode("alice", medium, clock, "bob", "eve")
+        val bob = routedLoraNode("bob", medium, clock, "alice", "carol", "eve", "frank")
+        val carol = routedLoraNode("carol", medium, clock, "bob", "dave", "eve", "frank")
+        val dave = routedLoraNode("dave", medium, clock, "carol", "frank")
+        val eve = routedLoraNode("eve", medium, clock, "alice", "bob", "carol", "frank")
+        val frank = routedLoraNode("frank", medium, clock, "bob", "carol", "dave", "eve")
+        return mapOf(
+            "alice" to alice, "bob" to bob, "carol" to carol,
+            "dave" to dave, "eve" to eve, "frank" to frank,
+        )
+    }
+
+    /** The node_ids on `src`'s route to `dst`, by following each
+     * node's route table. (Which 3-hop path wins — via bob, carol
+     * or via eve, frank — is whatever converged first; the test
+     * follows the tables instead of assuming one.) */
+    private fun routePath(nodes: Map<String, MeshNode>, src: String, dst: String): List<String> {
+        val path = mutableListOf<String>()
+        var current = nodes[src]!!
+        val target = nodes[dst]!!
+        while (current.nodeId != target.nodeId) {
+            path.add(current.nodeId)
+            val nextHop = current.routes.lookup(target.nodeId)!!.nextHop
+            current = nodes.values.first { it.nodeId == nextHop }
+            assertTrue(path.size <= 5, "route loops or exceeds TTL 5")
+        }
+        path.add(target.nodeId)
+        return path
+    }
+
+    private fun fragmentUnicasts(nodes: Map<String, MeshNode>): Int =
+        nodes.values.sumOf { (it.transports[0] as FakeTransport).fragmentUnicastCalls }
+
+    private fun fragmentBroadcasts(nodes: Map<String, MeshNode>): Int =
+        nodes.values.sumOf { (it.transports[0] as FakeTransport).fragmentBroadcastCalls }
+
+    @Test
+    fun `routed fragments cost one unicast per fragment per hop`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val nodes = loraGrid(medium, clock)
+        converge(nodes.values.toList())
+        for (node in nodes.values) (node.transports[0] as FakeTransport).resetCounters()
+        val text = "abcdefghij".repeat(50) // 500 chars, 6 fragments
+        val packet = nodes["alice"]!!.sendText(nodes["dave"]!!.nodeId, text)
+        assertTrue(nodes["dave"]!!.inbox.any { it.packetId == packet.packetId })
+        assertEquals(text, nodes["dave"]!!.inbox.first { it.packetId == packet.packetId }.payload["text"])
+        val path = routePath(nodes, "alice", "dave")
+        assertEquals(4, path.size) // alice -> dave is 3 hops on this grid
+        // 6 fragments x 3 hops = 18 directed fragment transmissions,
+        // and no fragment was ever broadcast.
+        assertEquals(18, fragmentUnicasts(nodes))
+        assertEquals(0, fragmentBroadcasts(nodes))
+        // Nobody off the path ever saw the packet: the other branch
+        // never heard a fragment (ACKs are not packets, so they do
+        // not count toward what the router saw).
+        for ((name, node) in nodes) {
+            if (node.nodeId !in path) {
+                assertEquals(0, node.router.seenCount(), "$name saw a routed fragment")
+            }
+        }
+    }
+
+    @Test
+    fun `routed fragments fall back to flooding when next hop offline`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val nodes = loraGrid(medium, clock)
+        converge(nodes.values.toList())
+        for (node in nodes.values) (node.transports[0] as FakeTransport).resetCounters()
+        val alice = nodes["alice"]!!
+        val dave = nodes["dave"]!!
+        val nextHop = alice.routes.lookup(dave.nodeId)!!.nextHop
+        val nextHopName = nodes.entries.first { it.value.nodeId == nextHop }.key
+        medium.setOnline(nextHopName, false)
+        val text = "abcdefghij".repeat(50)
+        val packet = alice.sendText(dave.nodeId, text)
+        assertTrue(dave.inbox.any { it.packetId == packet.packetId })
+        assertEquals(text, dave.inbox.first { it.packetId == packet.packetId }.payload["text"])
+        // Alice's unicast to the dead next hop failed, so the
+        // fragments were broadcast instead — and from there the
+        // message still found Dave through the other branch.
+        val aliceTransport = alice.transports[0] as FakeTransport
+        assertEquals(6, aliceTransport.fragmentUnicastCalls)
+        assertEquals(6, aliceTransport.fragmentBroadcastCalls)
+    }
+
+    @Test
+    fun `routed fragments without route flood as before`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val nodes = loraGrid(medium, clock)
+        // No beacons, no route updates: nobody has a route to anyone.
+        val alice = nodes["alice"]!!
+        val dave = nodes["dave"]!!
+        assertNull(alice.routes.lookup(dave.nodeId))
+        val text = "abcdefghij".repeat(50)
+        val packet = alice.sendText(dave.nodeId, text)
+        assertTrue(dave.inbox.any { it.packetId == packet.packetId })
+        assertEquals(text, dave.inbox.first { it.packetId == packet.packetId }.payload["text"])
+        // Flooding: no fragment was ever unicast, and the fragments
+        // were re-broadcast by every node that reassembled them —
+        // far more transmissions than the 6 x 3 routed ones.
+        assertEquals(0, fragmentUnicasts(nodes))
+        assertTrue(fragmentBroadcasts(nodes) > 6 * 3)
+        // The other branch heard the flood: eve reassembled it.
+        assertTrue(nodes["eve"]!!.router.seenCount() > 0)
+    }
+
+    @Test
+    fun `reliable send routes fragments`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val nodes = loraGrid(medium, clock)
+        converge(nodes.values.toList())
+        for (node in nodes.values) (node.transports[0] as FakeTransport).resetCounters()
+        val alice = nodes["alice"]!!
+        val dave = nodes["dave"]!!
+        val text = "abcdefghij".repeat(50)
+        val (packet, result) = alice.sendTextReliable(dave.nodeId, text)
+        assertTrue(result.delivered)
+        assertEquals(1, result.attempts)
+        assertEquals(6, result.fragmentsSent)
+        assertTrue(dave.inbox.any { it.packetId == packet.packetId })
+        assertEquals(text, dave.inbox.first { it.packetId == packet.packetId }.payload["text"])
+        // Alice only ever transmits fragments for its own packet: a
+        // broadcast would have delivered each fragment to both of
+        // Alice's neighbors, a unicast to the next hop only.
+        val aliceTransport = alice.transports[0] as FakeTransport
+        assertEquals(6, aliceTransport.fragmentUnicastCalls)
+        assertEquals(0, aliceTransport.fragmentBroadcastCalls)
+    }
+
+    // -- routed ACKs over LoRa (v0.7) -------------------------------------
+
+    private fun ackUnicasts(nodes: Map<String, MeshNode>): Int =
+        nodes.values.sumOf { (it.transports[0] as FakeTransport).ackUnicastCalls }
+
+    private fun ackBroadcasts(nodes: Map<String, MeshNode>): Int =
+        nodes.values.sumOf { (it.transports[0] as FakeTransport).ackBroadcastCalls }
+
+    @Test
+    fun `acks route back along the return path`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val nodes = loraGrid(medium, clock)
+        converge(nodes.values.toList())
+        for (node in nodes.values) (node.transports[0] as FakeTransport).resetCounters()
+        val alice = nodes["alice"]!!
+        val dave = nodes["dave"]!!
+        val text = "abcdefghij".repeat(50) // 500 chars, 6 fragments
+        val (packet, result) = alice.sendTextReliable(dave.nodeId, text)
+        assertTrue(result.delivered)
+        assertEquals(1, result.attempts)
+        assertEquals(6, result.fragmentsSent)
+        assertTrue(dave.inbox.any { it.packetId == packet.packetId })
+        assertEquals(text, dave.inbox.first { it.packetId == packet.packetId }.payload["text"])
+        // One ACK per fragment (5 partial + 1 complete), each
+        // travelling the 3 hops back to the origin by unicast — 18
+        // ACK transmissions, none flooded. Before routed ACKs the
+        // same 6 ACKs flooded the whole grid.
+        assertEquals(18, ackUnicasts(nodes))
+        assertEquals(0, ackBroadcasts(nodes))
+    }
+
+    @Test
+    fun `ack without breadcrumb falls back to flooding`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        routedLoraNode("alice", medium, clock, "bob")
+        val bob = routedLoraNode("bob", medium, clock, "alice", "carol")
+        val carol = routedLoraNode("carol", medium, clock, "bob")
+        // Carol signs an ACK for a packet Bob never heard of; inject
+        // it at Bob. Bob has no breadcrumb for it, so it floods.
+        val ack = Ack("dd".repeat(16), 6, setOf(0, 1)).sign(
+            carol.identity.signingKeyPair.private,
+            carol.identity.publicKeyBytes,
+        )
+        assertEquals("ack", bob.receive(encodeAck(ack)))
+        val bobTransport = bob.transports[0] as FakeTransport
+        assertEquals(0, bobTransport.ackUnicastCalls)
+        assertEquals(1, bobTransport.ackBroadcastCalls)
+    }
+
+    @Test
+    fun `origin stops ack of best-effort packet`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedLoraNode("alice", medium, clock, "bob")
+        val bob = routedLoraNode("bob", medium, clock, "alice", "carol")
+        val carol = routedLoraNode("carol", medium, clock, "bob")
+        val text = "abcdefghij".repeat(50) // 500 chars, 6 fragments
+        val packet = alice.sendText(carol.nodeId, text)
+        assertTrue(carol.inbox.any { it.packetId == packet.packetId })
+        assertEquals(text, carol.inbox.first { it.packetId == packet.packetId }.payload["text"])
+        // 6 ACKs (one per fragment) x 2 hops, all unicast — in
+        // particular, Alice broadcast none of them onward: the origin
+        // is the ACKs' final recipient even for a best-effort packet
+        // with no tracker entry.
+        val nodes = mapOf("alice" to alice, "bob" to bob, "carol" to carol)
+        assertEquals(12, ackUnicasts(nodes))
+        assertEquals(0, ackBroadcasts(nodes))
+    }
+
+    @Test
+    fun `update from non-neighbor is ignored`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedNode("alice", medium, clock, "bob")
+        val bob = routedNode("bob", medium, clock, "alice")
+        val mallory = routedNode("mallory", medium, clock, "alice")
+        converge(listOf(alice, bob))
+        val ghost = Identity.generate("Ghost").nodeId // a destination Alice never heard of
+        // Mallory never beaconed: Alice does not know it as a neighbor,
+        // so its route update is ignored even though it is signed.
+        assertEquals(
+            "route-update",
+            alice.receive(encodeRouteUpdate(signedUpdate(mallory.identity, listOf(RouteEntry(ghost, 0, 1))))),
+        )
+        assertNull(alice.routes.lookup(ghost))
+        // Once Mallory beacons, the same update is accepted: neighbor
+        // trust is the boundary (a malicious neighbor can lie about
+        // routes, like in Babel).
+        mallory.sendBeacon()
+        assertEquals(
+            "route-update",
+            alice.receive(encodeRouteUpdate(signedUpdate(mallory.identity, listOf(RouteEntry(ghost, 0, 1))))),
+        )
+        val route = alice.routes.lookup(ghost)
+        assertNotNull(route)
+        assertEquals(mallory.nodeId, route!!.nextHop)
+    }
+
+    @Test
+    fun `forged update is ignored`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedNode("alice", medium, clock, "bob")
+        val bob = routedNode("bob", medium, clock, "alice")
+        val mallory = routedNode("mallory", medium, clock, "alice")
+        converge(listOf(alice, bob))
+        mallory.sendBeacon()
+        // Mallory takes Bob's genuine update, changes the metric, and
+        // re-sends it without re-signing: the signature no longer
+        // matches, so Alice keeps its direct route to Bob untouched.
+        val genuine = signedUpdate(bob.identity, listOf(RouteEntry(bob.nodeId, 0, 1)))
+        val forged = RouteUpdate(
+            signerPubkey = genuine.signerPubkey,
+            entries = listOf(RouteEntry(bob.nodeId, 9999, 1)),
+            signature = genuine.signature,
+        )
+        assertEquals("route-update", alice.receive(encodeRouteUpdate(forged)))
+        val route = alice.routes.lookup(bob.nodeId)
+        assertNotNull(route)
+        assertEquals(bob.nodeId, route!!.nextHop)
+        assertEquals(LINK_COST, route.metric)
+        // ... and signing with the attacker's own key while claiming
+        // to be Bob fails the same way (the key does not hash to Bob's node_id).
+        val impersonating = RouteUpdate(
+            signerPubkey = mallory.identity.publicKeyBytes,
+            entries = listOf(RouteEntry(bob.nodeId, 0, 1)),
+        ).sign(mallory.identity.signingKeyPair.private, mallory.identity.publicKeyBytes)
+        assertFalse(impersonating.verify(bob.nodeId))
+    }
+
+    @Test
+    fun `broadcast still floods with routes known`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedNode("alice", medium, clock, "bob")
+        val bob = routedNode("bob", medium, clock, "alice", "carol")
+        val carol = routedNode("carol", medium, clock, "bob")
+        converge(listOf(alice, bob, carol))
+        val packet = alice.sendSos("SOS! Need help.")
+        assertTrue(bob.inbox.any { it.packetId == packet.packetId })
+        assertTrue(carol.inbox.any { it.packetId == packet.packetId })
+    }
+
+    @Test
+    fun `neighbor loss retracts routes downstream`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedNode("alice", medium, clock, "bob")
+        val bob = routedNode("bob", medium, clock, "alice", "carol")
+        val carol = routedNode("carol", medium, clock, "bob", "dave")
+        val dave = routedNode("dave", medium, clock, "carol")
+        converge(listOf(alice, bob, carol, dave))
+        assertEquals(bob.nodeId, alice.routes.lookup(dave.nodeId)!!.nextHop)
+        assertEquals(carol.nodeId, bob.routes.lookup(dave.nodeId)!!.nextHop)
+        // Dave goes silent. Alice, Bob and Carol keep beaconing and
+        // advertising (like the real beacon thread does), so only Dave
+        // expires: after 90 s of silence, Carol prunes it — and
+        // retracts Dave, so Bob and Alice drop their routes at once
+        // (Bob's direct route to Carol itself is untouched: the
+        // retraction only concerns the path through Carol).
+        repeat(4) {
+            clock.advance(25_000)
+            for (node in listOf(alice, bob, carol)) {
+                node.sendBeacon()
+                node.advertiseRoutes()
+            }
+        }
+        assertNull(carol.routes.lookup(dave.nodeId))
+        assertNull(bob.routes.lookup(dave.nodeId))
+        assertNull(alice.routes.lookup(dave.nodeId))
+        assertNotNull(bob.routes.lookup(carol.nodeId))
+        assertEquals(carol.nodeId, bob.routes.lookup(carol.nodeId)!!.nextHop)
+        // ... and a message to Dave now floods (no route) instead of
+        // dying silently at a dead next hop: Dave still receives it,
+        // through Bob and Carol relaying.
+        val packet = alice.sendText(dave.nodeId, "Dave, are you there?")
+        assertTrue(dave.inbox.any { it.packetId == packet.packetId })
+    }
+
+    @Test
+    fun `revoked node cannot advertise routes`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedNode("alice", medium, clock, "bob")
+        val bob = routedNode("bob", medium, clock, "alice")
+        converge(listOf(alice, bob))
+        bob.revokeSelf("compromised")
+        assertThrows<IllegalStateException> { bob.advertiseRoutes() }
+        // ... and Alice ignores a route update from the revoked key.
+        val ghost = Identity.generate("Ghost").nodeId
+        assertEquals(
+            "route-update",
+            alice.receive(encodeRouteUpdate(signedUpdate(bob.identity, listOf(RouteEntry(ghost, 0, 1))))),
+        )
+        assertNull(alice.routes.lookup(ghost))
     }
 }

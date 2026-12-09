@@ -1,13 +1,29 @@
 # RMP v0.6 — Building the Android app
 
-> **Honest status: the app has never been compiled here and never run
-> on a phone.** There is no Android SDK on the machine where v0.6 was
-> written, and no phone was available. What *was* compiled and tested
-> here is the `:core` module (pure Kotlin/JVM, 126 tests — see below).
-> The `:app` module (BLE + Wi-Fi Direct + UI) is written against the
-> Android SDK 34 APIs and marked with `VERIFY IN ANDROID STUDIO`
-> where a signature was uncertain. Build it in Android Studio and
-> resolve those items before claiming anything works.
+> **Honest status (updated 2026-12-08): the app COMPILES here now —
+> `:app:assembleDebug` succeeded and produced a signed debug APK
+> (see below). It has still never run on a phone.** An Android SDK
+> was installed on this machine (platform 34, build-tools 34.0.0,
+> platform-tools, cmdline-tools under `~/.toolchain/android-sdk/`;
+> Gradle 8.5 under `~/.toolchain/gradle-8.5/`). What *was* compiled
+> and tested here is the `:core` module (pure Kotlin/JVM, 128 tests
+> — see below) plus the full `:app` module (BLE + Wi-Fi Direct + UI).
+> The `:app` module is written against the Android SDK 34 APIs and
+> still carries `VERIFY IN ANDROID STUDIO` markers where a signature
+> was uncertain — those are runtime behaviors, not compile errors.
+> Build it in Android Studio and resolve those items, then run the
+> field test, before claiming anything works on a real phone.
+>
+> Rebuild on this machine with one command (it works around this
+> VM's sandbox proxy/loopback quirks — see the script's comments):
+>
+> ```bash
+> ~/workspace/.toolchain/build-rmp.sh :app:assembleDebug
+> # APK: android/app/build/outputs/apk/debug/app-debug.apk
+> # Verified 2026-12-08: BUILD SUCCESSFUL, 3,241,309 bytes,
+> # package br.dev.scorpioncode.rmp 0.6.0, minSdk 26, targetSdk 34,
+> # apksigner v2 verified, launchable MainActivity.
+> ```
 
 ## What you need
 
@@ -45,9 +61,17 @@ java -jar junit-platform-console-standalone-1.10.2.jar \
 ```
 
 In Android Studio the same tests run as the `:core` unit tests
-(`./gradlew :core:test`). The Gradle build itself has **not** been
-run anywhere yet — run it first and fix whatever it complains about
-before trusting it.
+(`./gradlew :core:test`). They also run here via the Gradle build
+(see the one-command rebuild above): verified 2026-12-09, 197 tests,
+0 failures — the count grew from 194 with the v0.7 routed-ACKs
+tests (ACK unicast along the return path, no-breadcrumb flood
+fallback, origin stops best-effort ACKs) and from 190 with the
+v0.7 routed-fragments tests (fragment unicast per hop, flood
+fallback, no-route flood, reliable send) and from 164 with the
+v0.7 distance-vector routing tests (route table, route-update
+frame, node wiring, cross-language vectors) and from 128 with
+the v0.7 key-rotation and revocation tests (frames, registry, node
+wiring, cross-language vectors) and the v0.7 router TTL fix tests.
 
 ## Build the app (Android Studio, SDK 34)
 
@@ -83,7 +107,7 @@ android/
   settings.gradle.kts / build.gradle.kts / gradle.properties
   gradle/wrapper/gradle-wrapper.properties   (Gradle 8.5)
   core/            pure Kotlin/JVM port of rmp/ (packet, CBOR, crypto,
-                   fragment, ACK, presence, MeshNode) + 126 tests
+                   fragment, ACK, presence, MeshNode) + 128 tests
   core/README.md   wire-format contract (read before touching :core)
   app/             Android app: BLE + Wi-Fi Direct transports,
                    foreground MeshService, one-screen UI
@@ -94,9 +118,9 @@ android/
 
 ## What is NOT built here
 
-- The `:app` module has never been compiled (no Android SDK on the
-  build machine). The 6 `VERIFY IN ANDROID STUDIO` items are the
-  known-uncertain API signatures; there may be more.
+- The `:app` module compiles here now (see the status at the top),
+  but the 6 `VERIFY IN ANDROID STUDIO` items are still unverified
+  at runtime; there may be more.
 - Nothing has run on a phone. The field test in
   `docs/FIELD_TEST.md` is the first thing to run once the app builds.
 - `PacketStore` in the Kotlin port is in-memory only (the Python

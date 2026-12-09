@@ -97,6 +97,39 @@ class DroppingMedium(SimulatedMedium):
             return super().transmit(sender_id, lost, data, packet_id)
         return super().transmit(sender_id, profile, data, packet_id)
 
+    def transmit_to(self, sender_id, profile, data, packet_id, target_id):
+        """Directed transmissions drop the same way: routed ACKs
+        travel by unicast (v0.7), so dropping ACKs only in
+        `transmit` would let them through and break the tests that
+        rely on ACK loss (see `test_ack_perdido_nao_quebra_entrega`)."""
+        from rmp.fragment import decode_fragment
+
+        drop = False
+        if is_fragment(data) and self.drop_fragment_index is not None:
+            if not self._fragment_dropped:
+                try:
+                    if decode_fragment(data).index == self.drop_fragment_index:
+                        drop = True
+                        self._fragment_dropped = True
+                except ValueError:
+                    pass
+        elif is_ack(data) and self._acks_dropped < self.drop_first_acks:
+            drop = True
+            self._acks_dropped += 1
+        if drop:
+            lost = TransportProfile(
+                name=profile.name, range_meters=profile.range_meters,
+                latency_min_s=profile.latency_min_s,
+                latency_max_s=profile.latency_max_s,
+                loss_rate=1.0, max_payload_bytes=profile.max_payload_bytes,
+            )
+            return super().transmit_to(
+                sender_id, lost, data, packet_id, target_id
+            )
+        return super().transmit_to(
+            sender_id, profile, data, packet_id, target_id
+        )
+
 
 # ---------------------------------------------------------------------------
 # Bitmap and ACK frame (pure unit tests)
@@ -124,31 +157,112 @@ def test_bitmap_rejects_bad_input():
 
 
 def test_ack_frame_round_trip_and_size():
-    """An ACK frame encodes, decodes, and fits a LoRa frame — even
-    for the maximum 128 fragments."""
-    ack = Ack("ab" * 16, 128, frozenset(range(128)))
+    """A signed ACK frame encodes, decodes, and fits a LoRa frame —
+    even for the maximum 128 fragments."""
+    from rmp.identity import Identity
+
+    signer = Identity.generate("B")
+    ack = Ack("ab" * 16, 128, frozenset(range(128))).sign(
+        signer.sign, signer.public_key_bytes
+    )
     raw = encode_ack(ack)
     assert len(raw) <= MAX_FRAGMENT_BYTES
-    assert len(raw) == 51  # measured: marker + ids + 16-byte bitmap
+    assert len(raw) == 153  # measured: marker + ids + 16-byte bitmap + 32-byte signer key + 64-byte signature
     assert is_ack(raw)
     assert decode_ack(raw) == ack
+    assert ack.verify(signer.node_id)
     assert ack.is_complete()
     assert ack.missing() == []
 
-    partial = Ack("ab" * 16, 6, frozenset({0, 1, 3, 4}))
+    partial = Ack("ab" * 16, 6, frozenset({0, 1, 3, 4})).sign(
+        signer.sign, signer.public_key_bytes
+    )
     assert len(encode_ack(partial)) <= MAX_FRAGMENT_BYTES
     assert not partial.is_complete()
     assert partial.missing() == [2, 5]
     assert decode_ack(encode_ack(partial)) == partial
+    # A forwarded ACK keeps its signature (the TTL is not covered).
+    assert partial.forwarded().signature == partial.signature
+    assert partial.forwarded().verify(signer.node_id)
+
+
+def test_ack_must_be_signed():
+    """An unsigned ACK never goes on the wire and never decodes.
+
+    v0.7: ACKs are always signed. Encoding an unsigned ACK raises,
+    and a frame without the signer key / signature is rejected by
+    the decoder — an old-style unsigned ACK dies at the first hop.
+    """
+    import cbor2
+
+    unsigned = Ack("ab" * 16, 6, frozenset({0, 1}))
+    with pytest.raises(ValueError):
+        encode_ack(unsigned)
+    assert not unsigned.verify("ab" * 16)
+    old_style = cbor2.dumps(
+        {
+            1: "RMP-ACK",
+            2: bytes.fromhex("ab" * 16),
+            3: 6,
+            4: bytes([0b00000011]),
+            5: 5,
+        }
+    )
+    with pytest.raises(ValueError):
+        decode_ack(old_style)
+
+
+def test_ack_signature_binds_to_destination_and_bitmap():
+    """The signature proves the ACK came from the destination, for
+    this packet and this bitmap — nothing else verifies."""
+    from rmp.identity import Identity
+
+    dest = Identity.generate("B")
+    attacker = Identity.generate("M")
+    ack = Ack("ab" * 16, 6, frozenset({0, 1})).sign(
+        dest.sign, dest.public_key_bytes
+    )
+    assert ack.verify(dest.node_id)
+    # Signed by the wrong node: the key does not hash to the destination.
+    forged = Ack("ab" * 16, 6, frozenset(range(6))).sign(
+        attacker.sign, attacker.public_key_bytes
+    )
+    assert not forged.verify(dest.node_id)
+    # Same signer, but the bitmap was tampered with after signing.
+    tampered = Ack(
+        "ab" * 16, 6, frozenset(range(6)),
+        signer_pubkey=ack.signer_pubkey, signature=ack.signature,
+    )
+    assert not tampered.verify(dest.node_id)
+    # Same signer and bitmap, but a different packet: no.
+    other_packet = Ack(
+        "cd" * 16, 6, frozenset({0, 1}),
+        signer_pubkey=ack.signer_pubkey, signature=ack.signature,
+    )
+    assert not other_packet.verify(dest.node_id)
 
 
 def test_ack_frame_rejects_bad_input():
     """A malformed ACK is rejected, never trusted."""
-    ack = Ack("ab" * 16, 6, frozenset({0, 1}))
-    raw = bytearray(encode_ack(ack))
-    raw[-1] ^= 0xFF  # corrupt the TTL byte
+    from dataclasses import replace
+
+    from rmp.identity import Identity
+
+    signer = Identity.generate("B")
+    ack = Ack("ab" * 16, 6, frozenset({0, 1})).sign(
+        signer.sign, signer.public_key_bytes
+    )
+    # A TTL outside 0..5 is rejected at decode time.
+    bad_ttl = replace(ack, ttl=99).sign(signer.sign, signer.public_key_bytes)
     with pytest.raises(ValueError):
-        decode_ack(bytes(raw))
+        decode_ack(encode_ack(bad_ttl))
+    # A signature truncated to fewer than 64 bytes is rejected.
+    import cbor2
+
+    raw_map = cbor2.loads(encode_ack(ack))
+    raw_map[7] = raw_map[7][:32]
+    with pytest.raises(ValueError):
+        decode_ack(cbor2.dumps(raw_map))
     assert not is_ack(b"not cbor at all\xff\xfe")
     assert not is_ack(b'{"type": "TEXT"}')  # a JSON packet is not an ACK
     # A fragment is not an ACK either.
@@ -160,20 +274,41 @@ def test_ack_frame_rejects_bad_input():
 
 
 def test_ack_tracker():
-    """The sender-side tracker records ACKs and reports what is missing."""
+    """The sender-side tracker records genuine ACKs and reports what
+    is missing — and rejects anything that is not signed by the
+    destination."""
+    from rmp.identity import Identity
+
+    dest = Identity.generate("B")
+    attacker = Identity.generate("M")
+
+    def signed(packet_id, total, received, signer=dest):
+        return Ack(packet_id, total, frozenset(received)).sign(
+            signer.sign, signer.public_key_bytes
+        )
+
     tracker = AckTracker()
-    tracker.expect("aa" * 16, 4)
+    tracker.expect("aa" * 16, 4, dest.node_id)
+    assert tracker.destination("aa" * 16) == dest.node_id
     assert tracker.missing("aa" * 16) == [0, 1, 2, 3]
     assert not tracker.is_complete("aa" * 16)
-    assert tracker.record(Ack("aa" * 16, 4, frozenset({0, 2})))
+    assert tracker.record(signed("aa" * 16, 4, {0, 2}))
     assert tracker.missing("aa" * 16) == [1, 3]
-    assert tracker.record(Ack("aa" * 16, 4, frozenset({1, 3})))
+    assert tracker.record(signed("aa" * 16, 4, {1, 3}))
     assert tracker.is_complete("aa" * 16)
     assert tracker.missing("aa" * 16) == []
     # An ACK for a packet nobody is tracking is ignored.
-    assert not tracker.record(Ack("bb" * 16, 4, frozenset({0})))
+    assert not tracker.record(signed("bb" * 16, 4, {0}))
     # An ACK with a wrong fragment count is ignored.
-    assert not tracker.record(Ack("aa" * 16, 9, frozenset({0})))
+    assert not tracker.record(signed("aa" * 16, 9, {0}))
+    # An ACK signed by someone other than the destination is ignored.
+    assert not tracker.record(signed("aa" * 16, 4, {0}, signer=attacker))
+    # An unsigned ACK is ignored.
+    assert not tracker.record(Ack("aa" * 16, 4, frozenset({0})))
+    # A tracker entry without a destination accepts nothing (fail-closed).
+    tracker2 = AckTracker()
+    tracker2.expect("cc" * 16, 4)
+    assert not tracker2.record(signed("cc" * 16, 4, {0, 1, 2, 3}))
     tracker.forget("aa" * 16)
     assert tracker.missing("aa" * 16) == []
 
@@ -230,8 +365,13 @@ def test_ack_perdido_nao_quebra_entrega():
     with a full ACK, the sender stops, and the message is delivered
     exactly once (the router's deduplication discards the reassembled
     duplicate).
+
+    The budget is 12, not 6: a routed ACK is dropped twice — once as
+    the unicast to the sender, and once as the flood fallback that
+    follows a failed unicast (see `Node._send_ack`) — so each of the
+    6 first-round ACKs consumes two credits.
     """
-    medium = DroppingMedium(seed=3, drop_first_acks=6)
+    medium = DroppingMedium(seed=3, drop_first_acks=12)
     a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
     b = make_node("B", medium=medium, profiles=[LORA_LOSSLESS])
     medium.set_position(a.node_id, 0, 0)
@@ -297,7 +437,8 @@ def test_texto_longo_multihop_lora_com_perda():
     """A long text crosses LoRa multi-hop with loss: A -> B -> C.
 
     Fragments hop through B (reassembled and re-fragmented at each
-    hop) and the ACKs flood back from C through B to A. The range is
+    hop) and the ACKs route back from C through B to A along the
+    fragments' return path (breadcrumbs, v0.7). The range is
     100 m and the nodes are 60 m apart, so A cannot reach C directly.
     """
     medium = SimulatedMedium(seed=11)
@@ -338,14 +479,243 @@ def test_pacote_curto_e_broadcast_sem_retransmissao():
 
 
 def test_ack_forjado_nao_confirma_entrega():
-    """A forged ACK (wrong bitmap, not from the receiver) cannot fake
-    delivery: the tracker only accepts ACKs for packets it tracks,
-    and the sender keeps retransmitting until a real ACK arrives.
-    With total loss, a forged 'complete' ACK for an unknown packet
-    changes nothing — the send still fails after 3 attempts."""
-    _medium, a, b = _lora_nodes(profile=LORA_ALWAYS_LOST)
-    forged = Ack("ff" * 16, 6, frozenset(range(6)))
+    """A forged ACK cannot fake delivery — not even one signed by an
+    attacker, and not even when the real receiver is silent.
+
+    The attacker (a third node on the same medium) injects a "complete"
+    ACK for A's packet, signed with the attacker's own key. A drops
+    it: the key does not hash to B's node_id. With total loss, the
+    send still fails after 3 attempts — the forgery changed nothing,
+    and no fake delivery was ever reported.
+    """
+    from rmp.identity import Identity
+
+    medium, a, b = _lora_nodes(profile=LORA_ALWAYS_LOST)
+    attacker = make_node("M", medium=medium, profiles=[LORA_ALWAYS_LOST])
+    medium.set_position(attacker.node_id, 25, 0)
+    # Attacker forges a "complete" ACK for a packet A has not sent yet.
+    forged = Ack("ff" * 16, 6, frozenset(range(6))).sign(
+        attacker.identity.sign, attacker.identity.public_key_bytes
+    )
     assert not a._ack_tracker.record(forged)
     pkt, result = a.send_text_reliable(b.node_id, TEXT_500, ack_wait_s=0.01)
+    # Now the forgery targets the real packet: injected straight into
+    # A's receive path while B stays silent.
+    forged_real = Ack(pkt.packet_id, 6, frozenset(range(6))).sign(
+        attacker.identity.sign, attacker.identity.public_key_bytes
+    )
+    assert a.receive(encode_ack(forged_real)) == "ack"
+    assert not a._ack_tracker.is_complete(pkt.packet_id)
     assert not result.delivered
     assert result.attempts == 3
+
+
+def test_ack_forjado_nao_bloqueia_ack_genuino():
+    """A forged ACK does not block the genuine one.
+
+    While A is waiting for ACKs for a packet to B, the attacker
+    injects a forged "complete" ACK with the same bitmap the genuine
+    ACK will carry. Because verification happens before the ACK is
+    remembered for flood deduplication, the forgery is dropped
+    without poisoning the table — it is not even remembered — so the
+    genuine ACK that arrives afterwards is still accepted and the
+    send completes.
+    """
+    medium, a, b = _lora_nodes(profile=LORA_LOSSLESS)
+    attacker = make_node("M", medium=medium, profiles=[LORA_LOSSLESS])
+    medium.set_position(attacker.node_id, 25, 0)
+    packet_id = "aa" * 16
+    a._ack_tracker.expect(packet_id, 6, b.node_id)
+    forged = Ack(packet_id, 6, frozenset(range(6))).sign(
+        attacker.identity.sign, attacker.identity.public_key_bytes
+    )
+    assert a.receive(encode_ack(forged)) == "ack"
+    assert not a._ack_tracker.is_complete(packet_id)
+    # The forgery was not remembered: the genuine ACK with the same
+    # bitmap is not treated as a duplicate.
+    assert (packet_id, forged.bitmap()) not in a._seen_acks
+    genuine = Ack(packet_id, 6, frozenset(range(6))).sign(
+        b.identity.sign, b.identity.public_key_bytes
+    )
+    assert a.receive(encode_ack(genuine)) == "ack"
+    assert a._ack_tracker.is_complete(packet_id)
+
+
+# ---------------------------------------------------------------------------
+# Routed ACKs (v0.7): breadcrumbs carry ACKs back along the fragments'
+# return path instead of flooding them
+# ---------------------------------------------------------------------------
+
+def _track_ack_methods(medium):
+    """Count ACK transmissions by method: (unicast, broadcast).
+
+    The medium's `transmit` is a flood and `transmit_to` a directed
+    transmission — counting ACK frames per method shows whether ACKs
+    rode the return path or flooded.
+    """
+    counts = {"unicast": 0, "broadcast": 0}
+    orig_transmit = medium.transmit
+    orig_transmit_to = medium.transmit_to
+
+    def transmit(sender_id, profile, data, packet_id):
+        reached = orig_transmit(sender_id, profile, data, packet_id)
+        if is_ack(data):
+            counts["broadcast"] += len(reached)
+        return reached
+
+    def transmit_to(sender_id, profile, data, packet_id, target_id):
+        reached = orig_transmit_to(
+            sender_id, profile, data, packet_id, target_id
+        )
+        if is_ack(data):
+            counts["unicast"] += len(reached)
+        return reached
+
+    medium.transmit = transmit
+    medium.transmit_to = transmit_to
+    return counts
+
+
+def test_ack_routed_back_along_return_path():
+    """ACKs ride the fragments' return path instead of flooding.
+
+    A -> B -> C over LoRa (60 m apart, 100 m range, so A cannot
+    reach C directly). The fragments flood — no routes converge here,
+    so this tests the breadcrumb mechanism on its own, not the route
+    table. B records a breadcrumb (the packet came from A) when it
+    first hears a fragment; C unicasts each ACK to B, and B unicasts
+    it on to A. One ACK per fragment (5 partial + 1 complete), each
+    travelling 2 hops: 12 unicast ACK transmissions, 0 broadcast.
+    Before routed ACKs, the same 6 ACKs flooded the whole
+    neighborhood — 6 broadcasts reaching 2 nodes each, plus the
+    relays' re-broadcasts.
+    """
+    medium = SimulatedMedium(seed=11)
+    a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+    b = make_node("B", medium=medium, profiles=[LORA_LOSSLESS])
+    c = make_node("C", medium=medium, profiles=[LORA_LOSSLESS])
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 120, 0)
+    counts = _track_ack_methods(medium)
+    pkt, result = a.send_text_reliable(
+        c.node_id, TEXT_500, ack_wait_s=0.01
+    )
+    assert result.delivered
+    assert result.attempts == 1
+    assert result.fragments_sent == 6
+    received = [p for p in c.inbox if p.packet_id == pkt.packet_id]
+    assert len(received) == 1
+    assert received[0].payload["text"] == TEXT_500
+    # The breadcrumb chain formed: B heard the packet from A.
+    assert b._ack_breadcrumbs.get(pkt.packet_id) == a.node_id
+    # 6 ACKs (one per fragment) x 2 hops, all unicast, none flooded.
+    assert counts["unicast"] == 12, f"ACK methods: {counts}"
+    assert counts["broadcast"] == 0, f"ACK methods: {counts}"
+
+
+def test_ack_without_breadcrumb_falls_back_to_flood():
+    """An ACK for a packet the relay never saw floods, as before.
+
+    B never received a fragment of the packet, so it has no
+    breadcrumb for it — when an ACK for that packet arrives, B
+    forwards it by broadcast. A missing breadcrumb can only cost
+    airtime, never delivery: the ACK still travels, just the old way.
+    """
+    medium = SimulatedMedium(seed=11)
+    a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+    b = make_node("B", medium=medium, profiles=[LORA_LOSSLESS])
+    c = make_node("C", medium=medium, profiles=[LORA_LOSSLESS])
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 120, 0)
+    counts = _track_ack_methods(medium)
+    # C signs an ACK for a packet B never heard of; inject it at B.
+    ack = Ack("dd" * 16, 6, frozenset({0, 1})).sign(
+        c.identity.sign, c.identity.public_key_bytes
+    )
+    assert b.receive(encode_ack(ack)) == "ack"
+    assert ("dd" * 16) not in b._ack_breadcrumbs
+    assert counts["broadcast"] >= 1  # B flooded it onward
+    assert counts["unicast"] == 0
+
+
+def test_ack_breadcrumb_next_hop_offline_falls_back_to_flood():
+    """A dead breadcrumb neighbor falls back to flooding.
+
+    B's breadcrumb for the packet points at A, but A goes offline
+    before the ACK arrives: the unicast reaches nobody, so B floods
+    the ACK instead — the origin hears it when it comes back, and
+    nothing is lost but airtime.
+    """
+    medium = SimulatedMedium(seed=11)
+    a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+    b = make_node("B", medium=medium, profiles=[LORA_LOSSLESS])
+    c = make_node("C", medium=medium, profiles=[LORA_LOSSLESS])
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 120, 0)
+    # B relayed a fragment from A once, so it has the breadcrumb —
+    # then A goes offline.
+    b._remember_breadcrumb("ee" * 16, a.node_id)
+    medium.set_online(a.node_id, False)
+    counts = _track_ack_methods(medium)
+    ack = Ack("ee" * 16, 6, frozenset({0, 1})).sign(
+        c.identity.sign, c.identity.public_key_bytes
+    )
+    assert b.receive(encode_ack(ack)) == "ack"
+    assert counts["unicast"] == 0  # the unicast reached nobody
+    assert counts["broadcast"] >= 1  # so B flooded the ACK instead
+
+
+def test_ack_breadcrumb_table_is_bounded():
+    """The breadcrumb table evicts its oldest entries when full
+    (256): a flood of fragments for distinct packets cannot grow a
+    node's memory without limit — the same bound pattern as the
+    flood-deduplication tables."""
+    from rmp.node import MAX_ACK_BREADCRUMBS
+
+    _medium, a, _b = _lora_nodes(profile=LORA_LOSSLESS)
+    for i in range(MAX_ACK_BREADCRUMBS + 10):
+        a._remember_breadcrumb(f"{i:032x}", "ff" * 16)
+    assert len(a._ack_breadcrumbs) == MAX_ACK_BREADCRUMBS
+    # The oldest entries are gone; the newest are kept.
+    assert f"{0:032x}" not in a._ack_breadcrumbs
+    assert f"{9:032x}" not in a._ack_breadcrumbs
+    assert f"{MAX_ACK_BREADCRUMBS + 9:032x}" in a._ack_breadcrumbs
+    # First receipt wins: re-remembering a packet that is still in
+    # the table does not move it to another neighbor.
+    a._remember_breadcrumb(f"{200:032x}", "aa" * 16)
+    assert a._ack_breadcrumbs[f"{200:032x}"] == "ff" * 16
+
+
+def test_origin_stops_ack_of_best_effort_packet():
+    """The origin stops ACKs for its own best-effort packets too.
+
+    A sends the long text best-effort (no tracker entry — the
+    reliable sender is the only one that tracks). The destination
+    still ACKs each fragment it holds, and the ACKs route back along
+    the breadcrumbs to A. A is their final recipient: it must not
+    forward them onward like a relay. Before this fix, A re-flooded
+    every ACK it received for its own best-effort packets — the ACK
+    had already arrived, and the flood only cost airtime.
+    """
+    medium = SimulatedMedium(seed=11)
+    a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+    b = make_node("B", medium=medium, profiles=[LORA_LOSSLESS])
+    c = make_node("C", medium=medium, profiles=[LORA_LOSSLESS])
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 120, 0)
+    counts = _track_ack_methods(medium)
+    pkt = a.send_text(c.node_id, TEXT_500)
+    received = [p for p in c.inbox if p.packet_id == pkt.packet_id]
+    assert len(received) == 1
+    assert received[0].payload["text"] == TEXT_500
+    # A originated the packet, so its ACKs end there.
+    assert pkt.packet_id in a._sent_packet_ids
+    assert pkt.packet_id not in a._ack_tracker
+    # 6 ACKs (one per fragment) x 2 hops, all unicast, none flooded —
+    # in particular, A broadcast none of them onward.
+    assert counts["unicast"] == 12, f"ACK methods: {counts}"
+    assert counts["broadcast"] == 0, f"ACK methods: {counts}"

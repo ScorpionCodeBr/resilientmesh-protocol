@@ -31,6 +31,22 @@ interface RmpTransport {
     /** Start the radio (advertise/scan/listen). Calls [onReceive] for each frame. */
     fun start(onReceive: (ByteArray) -> Unit)
 
+    /**
+     * Start the radio with a sender-aware callback: [onReceive] gets
+     * each frame plus the node_id of the node that sent it, when the
+     * transport knows it (v0.7, routed ACKs — the node records which
+     * neighbor first sent it each fragment, so ACKs route back along
+     * the fragments' return path instead of flooding). The default
+     * implementation delegates to [start] with a null sender: a
+     * transport that cannot report senders (the real BLE / Wi-Fi
+     * Direct transports — they know a radio peer address, not a
+     * node_id) behaves exactly as before, and ACKs flood there until
+     * the transport learns to report the sender (see SPEC 6.6).
+     */
+    fun startWithSender(onReceive: (ByteArray, String?) -> Unit) {
+        start { data -> onReceive(data, null) }
+    }
+
     /** Stop the radio and release every resource. Safe to call twice. */
     fun stop()
 
@@ -41,4 +57,23 @@ interface RmpTransport {
      * radio" is not "delivered" — delivery is never guaranteed.
      */
     fun broadcast(data: ByteArray): Boolean
+
+    /**
+     * True when this transport can address one peer directly
+     * (v0.7, distance-vector routing). A transport that cannot —
+     * the default — sends [unicast] as a broadcast instead, and the
+     * node counts the delivery as a broadcast (all neighbors).
+     */
+    val supportsUnicast: Boolean
+        get() = false
+
+    /**
+     * Send [data] to one peer only, addressed by node_id (v0.7:
+     * a routed packet goes to its next hop, not to everyone in
+     * range). Returns true when the frame was handed to the radio
+     * for that peer. The default implementation broadcasts (see
+     * [supportsUnicast]): real BLE / Wi-Fi Direct transports
+     * override this with a directed frame.
+     */
+    fun unicast(data: ByteArray, targetNodeId: String): Boolean = broadcast(data)
 }

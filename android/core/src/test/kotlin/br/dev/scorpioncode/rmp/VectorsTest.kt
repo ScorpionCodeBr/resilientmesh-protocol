@@ -3,6 +3,7 @@ package br.dev.scorpioncode.rmp
 import java.nio.file.Files
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -38,6 +39,9 @@ class VectorsTest {
         assertEquals(10, packetVectors().size)
         assertEquals(2, (vectors["acks"] as List<*>).size)
         assertEquals(2, (vectors["beacons"] as List<*>).size)
+        assertEquals(1, (vectors["rotations"] as List<*>).size)
+        assertEquals(2, (vectors["revocations"] as List<*>).size)
+        assertEquals(2, (vectors["route_updates"] as List<*>).size)
     }
 
     @Test
@@ -167,6 +171,11 @@ class VectorsTest {
             assertEquals(received, ack.received)
             assertEquals((ackVector["ttl"] as Long).toInt(), ack.ttl)
             assertArrayEquals(hex(ackVector, "bitmap_hex"), ack.bitmap())
+            // v0.7: ACKs are signed by the destination (Bob).
+            assertArrayEquals(hex(ackVector, "signer_pubkey_hex"), ack.signerPubkey)
+            assertArrayEquals(hex(ackVector, "signature_hex"), ack.signature)
+            assertArrayEquals(hex(ackVector, "signing_bytes_hex"), ack.signingBytes())
+            assertTrue(ack.verify(ackVector["destination_node_id"] as String))
             assertArrayEquals(raw, encodeAck(ack))
         }
         val full = decodeAck(hex(ackVectors[0], "hex"))
@@ -206,6 +215,97 @@ class VectorsTest {
     }
 
     @Test
+    fun `vector rotations decode verify and re-encode byte-identically`() {
+        @Suppress("UNCHECKED_CAST")
+        val rotationVectors = vectors["rotations"] as List<Map<String, JsonValue>>
+        for (rotationVector in rotationVectors) {
+            val raw = hex(rotationVector, "hex")
+            assertTrue(isRotation(raw))
+            val rotation = RotationAnnouncement.fromBytes(raw)
+            assertTrue(rotation.verify())
+            assertEquals(rotationVector["old_node_id"] as String, rotation.oldNodeId)
+            assertEquals(rotationVector["new_node_id"] as String, rotation.newNodeId)
+            assertArrayEquals(hex(rotationVector, "old_pubkey_hex"), rotation.oldPubkey)
+            assertArrayEquals(hex(rotationVector, "new_pubkey_hex"), rotation.newPubkey)
+            assertArrayEquals(hex(rotationVector, "new_enc_pubkey_hex"), rotation.newEncPubkey)
+            assertEquals(rotationVector["timestamp_us"] as Long, rotation.timestampUs)
+            assertEquals((rotationVector["ttl"] as Long).toInt(), rotation.ttl)
+            assertArrayEquals(hex(rotationVector, "signature_hex"), rotation.signature)
+            assertArrayEquals(hex(rotationVector, "signing_bytes_hex"), rotation.signingBytes())
+            assertArrayEquals(raw, rotation.toBytes())
+            // The registry applies the vector rotation and resolves it.
+            val registry = KeyRegistry()
+            assertEquals("applied", registry.applyRotation(rotation))
+            assertEquals(rotation.newNodeId, registry.resolve(rotation.oldNodeId))
+        }
+    }
+
+    @Test
+    fun `vector revocations decode verify and re-encode byte-identically`() {
+        @Suppress("UNCHECKED_CAST")
+        val revocationVectors = vectors["revocations"] as List<Map<String, JsonValue>>
+        for (revocationVector in revocationVectors) {
+            val raw = hex(revocationVector, "hex")
+            assertTrue(isRevocation(raw))
+            val revocation = Revocation.fromBytes(raw)
+            assertEquals(revocationVector["node_id"] as String, revocation.nodeId)
+            assertArrayEquals(hex(revocationVector, "pubkey_hex"), revocation.pubkey)
+            assertArrayEquals(hex(revocationVector, "revoker_pubkey_hex"), revocation.revokerPubkey)
+            assertEquals(revocationVector["reason"] as String, revocation.reason)
+            assertEquals(revocationVector["timestamp_us"] as Long, revocation.timestampUs)
+            assertEquals((revocationVector["ttl"] as Long).toInt(), revocation.ttl)
+            assertArrayEquals(hex(revocationVector, "signature_hex"), revocation.signature)
+            assertArrayEquals(hex(revocationVector, "signing_bytes_hex"), revocation.signingBytes())
+            assertArrayEquals(raw, revocation.toBytes())
+        }
+        // Self-revocation verifies with no trust list; the official
+        // one only verifies against the official key (Bob's).
+        val self = Revocation.fromBytes(hex(revocationVectors[0], "hex"))
+        assertTrue(self.verify())
+        val official = Revocation.fromBytes(hex(revocationVectors[1], "hex"))
+        assertFalse(official.verify())
+        assertTrue(
+            official.verify(
+                trustedOfficialKeys = setOf(hex(revocationVectors[1], "official_pubkey_hex")),
+            ),
+        )
+    }
+
+    @Test
+    fun `vector route updates decode verify and re-encode byte-identically`() {
+        @Suppress("UNCHECKED_CAST")
+        val updateVectors = vectors["route_updates"] as List<Map<String, JsonValue>>
+        for (updateVector in updateVectors) {
+            val raw = hex(updateVector, "hex")
+            assertTrue(isRouteUpdate(raw))
+            val update = decodeRouteUpdate(raw)
+            assertArrayEquals(hex(updateVector, "signer_pubkey_hex"), update.signerPubkey)
+            assertArrayEquals(hex(updateVector, "signature_hex"), update.signature)
+            assertArrayEquals(hex(updateVector, "signing_bytes_hex"), update.signingBytes())
+            assertTrue(update.verify(updateVector["signer_node_id"] as String))
+            @Suppress("UNCHECKED_CAST")
+            val entries = updateVector["entries"] as List<Map<String, JsonValue>>
+            assertEquals(entries.size, update.entries.size)
+            for ((expected, actual) in entries.zip(update.entries)) {
+                assertEquals(expected["destination"] as String, actual.destination)
+                assertEquals((expected["metric"] as Long).toInt(), actual.metric)
+                assertEquals((expected["seqno"] as Long).toInt(), actual.seqno)
+            }
+            assertEquals((updateVector["cbor_len"] as Long).toInt(), raw.size)
+            assertArrayEquals(raw, encodeRouteUpdate(update))
+        }
+        // Two entries fit a 200-byte LoRa frame (192 bytes); the
+        // retraction is 155 bytes — 2 more than a 1-entry frame with
+        // metric 0 (153), because metric 65535 needs 3 CBOR bytes.
+        // The same sizes the Python tests pin.
+        val two = decodeRouteUpdate(hex(updateVectors[0], "hex"))
+        assertEquals(192, encodeRouteUpdate(two).size)
+        val retract = decodeRouteUpdate(hex(updateVectors[1], "hex"))
+        assertEquals(155, encodeRouteUpdate(retract).size)
+        assertEquals(INFINITY_METRIC, retract.entries[0].metric)
+    }
+
+    @Test
     fun `vector packets cross-check sizes`() {
         // Short TEXT and SOS fit a LoRa frame as CBOR.
         val short = packetVectors().first { it["name"] == "text_plain_short" }
@@ -219,7 +319,19 @@ class VectorsTest {
             assertTrue(hex(beaconVector, "hex").size < MAX_BEACON_BYTES)
         }
         // The vector ACKs describe 6 fragments, so the bitmap is 1 byte.
+        // Signed (v0.7): 137 bytes, still inside a 200-byte LoRa frame.
         val ack = decodeAck(hex((vectors["acks"] as List<Map<String, JsonValue>>)[0], "hex"))
-        assertEquals(35, encodeAck(ack).size)
+        assertEquals(137, encodeAck(ack).size)
+        // Rotation (v0.7): 197 bytes — inside a 200-byte LoRa frame,
+        // with 3 bytes to spare. Revocations fit too.
+        val rotation = RotationAnnouncement.fromBytes(
+            hex((vectors["rotations"] as List<Map<String, JsonValue>>)[0], "hex"),
+        )
+        assertEquals(197, rotation.toBytes().size)
+        @Suppress("UNCHECKED_CAST")
+        val revocationVectors = vectors["revocations"] as List<Map<String, JsonValue>>
+        for (revocationVector in revocationVectors) {
+            assertTrue(hex(revocationVector, "hex").size <= MAX_REVOCATION_BYTES)
+        }
     }
 }

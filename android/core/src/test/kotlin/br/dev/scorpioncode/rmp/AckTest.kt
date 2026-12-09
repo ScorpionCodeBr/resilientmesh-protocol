@@ -11,6 +11,14 @@ class AckTest {
 
     private val packetId = "aa".repeat(16)
 
+    // Fixed identities, so signed ACKs are deterministic.
+    private val destKeys = Crypto.ed25519KeyPairFromSeed("33".repeat(32).hexToBytes())
+    private val destNodeId = Crypto.nodeIdFromPublicKey(Crypto.publicKeyBytes(destKeys))
+    private val attackerKeys = Crypto.ed25519KeyPairFromSeed("77".repeat(32).hexToBytes())
+
+    private fun signed(packetId: String, total: Int, received: Set<Int>, keys: java.security.KeyPair = destKeys): Ack =
+        Ack(packetId, total, received).sign(keys.private, Crypto.publicKeyBytes(keys))
+
     @Test
     fun `bitmap from indices is lsb-first per byte`() {
         assertArrayEquals(byteArrayOf(0), bitmapFromIndices(emptySet(), 6))
@@ -45,29 +53,65 @@ class AckTest {
 
     @Test
     fun `ack encode decode round trip`() {
-        val ack = Ack(packetId, 6, setOf(0, 2, 5))
+        val ack = signed(packetId, 6, setOf(0, 2, 5))
         val raw = encodeAck(ack)
         assertTrue(isAck(raw))
         assertTrue(raw.size <= MAX_ACK_BYTES)
         assertEquals(ack, decodeAck(raw))
+        assertTrue(ack.verify(destNodeId))
         assertFalse(ack.isComplete())
         assertEquals(listOf(1, 3, 4), ack.missing())
         assertEquals(ack.copy(ttl = ack.ttl - 1), ack.forwarded())
+        // A forwarded ACK keeps its signature (the TTL is not covered).
+        assertTrue(ack.forwarded().signature.contentEquals(ack.signature))
+        assertTrue(ack.forwarded().verify(destNodeId))
     }
 
     @Test
-    fun `full ack for 128 fragments is 51 bytes`() {
-        val ack = Ack(packetId, 128, (0 until 128).toSet())
+    fun `full ack for 128 fragments is 153 bytes`() {
+        val ack = signed(packetId, 128, (0 until 128).toSet())
         val raw = encodeAck(ack)
-        assertEquals(51, raw.size)
+        assertEquals(153, raw.size)
         assertTrue(ack.isComplete())
         assertEquals(emptyList<Int>(), ack.missing())
         assertEquals(ack, decodeAck(raw))
     }
 
     @Test
+    fun `ack must be signed`() {
+        // Encoding an unsigned ACK throws, and a frame without the
+        // signer key / signature is rejected by the decoder.
+        val unsigned = Ack(packetId, 6, setOf(0, 1))
+        assertThrows(IllegalArgumentException::class.java) { encodeAck(unsigned) }
+        assertFalse(unsigned.verify(destNodeId))
+        val oldStyle = cborMapOf(
+            CborValue.IntVal(1) to CborValue.Text(ACK_MARKER),
+            CborValue.IntVal(2) to CborValue.Bytes(packetId.hexToBytes()),
+            CborValue.IntVal(3) to CborValue.IntVal(6),
+            CborValue.IntVal(4) to CborValue.Bytes(byteArrayOf(0b00000011)),
+            CborValue.IntVal(5) to CborValue.IntVal(5),
+        )
+        assertThrows(IllegalArgumentException::class.java) { decodeAck(Cbor.encode(oldStyle)) }
+    }
+
+    @Test
+    fun `ack signature binds to destination and bitmap`() {
+        val ack = signed(packetId, 6, setOf(0, 1))
+        assertTrue(ack.verify(destNodeId))
+        // Signed by the wrong node: the key does not hash to the destination.
+        val forged = signed(packetId, 6, (0 until 6).toSet(), keys = attackerKeys)
+        assertFalse(forged.verify(destNodeId))
+        // Same signer, but the bitmap was tampered with after signing.
+        val tampered = ack.copy(received = (0 until 6).toSet())
+        assertFalse(tampered.verify(destNodeId))
+        // Same signer and bitmap, but a different packet: no.
+        val otherPacket = ack.copy(packetId = "cd".repeat(16))
+        assertFalse(otherPacket.verify(destNodeId))
+    }
+
+    @Test
     fun `isAck distinguishes frames`() {
-        val ack = encodeAck(Ack(packetId, 4, setOf(0)))
+        val ack = encodeAck(signed(packetId, 4, setOf(0)))
         assertTrue(isAck(ack))
         assertFalse(isAck("{\"type\": \"TEXT\"}".toByteArray(Charsets.UTF_8)))
         assertFalse(isAck("not cbor at all".toByteArray(Charsets.UTF_8)))
@@ -85,6 +129,8 @@ class AckTest {
             CborValue.IntVal(3) to CborValue.IntVal(4),
             CborValue.IntVal(4) to CborValue.Bytes(byteArrayOf(0)),
             CborValue.IntVal(5) to CborValue.IntVal(99),
+            CborValue.IntVal(6) to CborValue.Bytes(ByteArray(32)),
+            CborValue.IntVal(7) to CborValue.Bytes(ByteArray(64)),
         )
         assertThrows(IllegalArgumentException::class.java) { decodeAck(Cbor.encode(badTtl)) }
         val badId = cborMapOf(
@@ -93,6 +139,8 @@ class AckTest {
             CborValue.IntVal(3) to CborValue.IntVal(4),
             CborValue.IntVal(4) to CborValue.Bytes(byteArrayOf(0)),
             CborValue.IntVal(5) to CborValue.IntVal(5),
+            CborValue.IntVal(6) to CborValue.Bytes(ByteArray(32)),
+            CborValue.IntVal(7) to CborValue.Bytes(ByteArray(64)),
         )
         assertThrows(IllegalArgumentException::class.java) { decodeAck(Cbor.encode(badId)) }
     }
@@ -100,17 +148,26 @@ class AckTest {
     @Test
     fun `ack tracker records and completes`() {
         val tracker = AckTracker()
-        tracker.expect(packetId, 4)
+        tracker.expect(packetId, 4, destNodeId)
+        assertEquals(destNodeId, tracker.destination(packetId))
         assertEquals(listOf(0, 1, 2, 3), tracker.missing(packetId))
         assertFalse(tracker.isComplete(packetId))
-        assertTrue(tracker.record(Ack(packetId, 4, setOf(0, 2))))
+        assertTrue(tracker.record(signed(packetId, 4, setOf(0, 2))))
         assertEquals(listOf(1, 3), tracker.missing(packetId))
-        assertTrue(tracker.record(Ack(packetId, 4, setOf(1, 3))))
+        assertTrue(tracker.record(signed(packetId, 4, setOf(1, 3))))
         assertTrue(tracker.isComplete(packetId))
         assertEquals(emptyList<Int>(), tracker.missing(packetId))
         // ACKs for other packets, or with a wrong total, are ignored.
-        assertFalse(tracker.record(Ack("bb".repeat(16), 4, setOf(0))))
-        assertFalse(tracker.record(Ack(packetId, 9, setOf(0))))
+        assertFalse(tracker.record(signed("bb".repeat(16), 4, setOf(0))))
+        assertFalse(tracker.record(signed(packetId, 9, setOf(0))))
+        // An ACK signed by someone other than the destination is ignored.
+        assertFalse(tracker.record(signed(packetId, 4, setOf(0), keys = attackerKeys)))
+        // An unsigned ACK is ignored.
+        assertFalse(tracker.record(Ack(packetId, 4, setOf(0))))
+        // A tracker entry without a destination accepts nothing (fail-closed).
+        val tracker2 = AckTracker()
+        tracker2.expect("cc".repeat(16), 4)
+        assertFalse(tracker2.record(signed("cc".repeat(16), 4, setOf(0, 1, 2, 3))))
         tracker.forget(packetId)
         assertFalse(packetId in tracker)
         assertEquals(emptyList<Int>(), tracker.missing(packetId))

@@ -3,11 +3,19 @@ package br.dev.scorpioncode.rmp
 // ---------------------------------------------------------------------------
 // RMP fragment ACK and retransmission (see docs/SPEC.md, section 6.6).
 //
-// The ACK is a link-layer frame, not a packet: a tiny unsigned CBOR map
-// (51 bytes even for 128 fragments). A forged ACK can only make the
-// sender stop retransmitting early — the message itself stays signed
-// end to end. The bitmap says exactly which fragments arrived: bit
-// `i`, LSB-first per byte, set when fragment `i` is held.
+// The ACK is a link-layer frame, not a packet: a signed packet is
+// ~175 bytes before any payload, so a signed ACK carrying a bitmap
+// would not fit a 200-byte LoRa frame. The ACK is therefore a small
+// CBOR map of its own, signed with Ed25519: the destination's public
+// key (32 bytes) rides in the frame, so the sender can check that the
+// key hashes to the packet's destination node_id and verify the
+// signature — no prior key exchange needed, and it works multi-hop.
+// A signed ACK is ~153 bytes even for 128 fragments, so it still
+// fits a LoRa frame. The signature covers packet_id, total and
+// bitmap, but NOT the TTL (forwarders decrease it). A forged ACK can
+// no longer make the sender stop retransmitting early: the sender
+// only trusts ACKs that verify against the destination (v0.7; before
+// that, ACKs were unsigned — see ROADMAP.md).
 // ---------------------------------------------------------------------------
 
 /** Marker that identifies an ACK frame. */
@@ -94,6 +102,10 @@ data class Ack(
     val received: Set<Int>,
     /** Remaining hops (decreased on each forward). */
     val ttl: Int = MAX_ACK_TTL,
+    /** Ed25519 public key (32 bytes) of the ACK's author — the packet's destination. */
+    val signerPubkey: ByteArray = ByteArray(0),
+    /** Ed25519 signature (64 bytes) over [signingBytes]. */
+    val signature: ByteArray = ByteArray(0),
 ) {
     /** This ACK's received set as bitmap bytes. */
     fun bitmap(): ByteArray = bitmapFromIndices(received, total)
@@ -104,23 +116,87 @@ data class Ack(
     /** Indices the receiver is still missing, in order. */
     fun missing(): List<Int> = (0 until total).filter { it !in received }
 
-    /** Copy with TTL decreased by 1, ready to forward. */
+    /** Copy with TTL decreased by 1, ready to forward. The signature
+     * is preserved: it does not cover the TTL. */
     fun forwarded(): Ack = copy(ttl = ttl - 1)
+
+    /** The bytes the signature covers: marker, packet_id, total and
+     * bitmap, as canonical CBOR. The TTL is NOT covered — forwarders
+     * decrease it in transit. */
+    fun signingBytes(): ByteArray {
+        val map = cborMapOf(
+            CborValue.IntVal(1) to CborValue.Text(ACK_MARKER),
+            CborValue.IntVal(2) to CborValue.Bytes(packetId.hexToBytes()),
+            CborValue.IntVal(3) to CborValue.IntVal(total.toLong()),
+            CborValue.IntVal(4) to CborValue.Bytes(bitmap()),
+        )
+        return Cbor.encode(map, canonical = true)
+    }
+
+    /** Return a copy signed by `privateKey` (an Ed25519 private key),
+     * with `signerPubkey` the signer's raw 32-byte public key. */
+    fun sign(privateKey: java.security.PrivateKey, signerPubkey: ByteArray): Ack {
+        require(signerPubkey.size == 32) { "signer public key must be 32 raw bytes" }
+        return copy(
+            signerPubkey = signerPubkey,
+            signature = Crypto.sign(privateKey, signingBytes()),
+        )
+    }
+
+    /** True when this ACK genuinely comes from `destinationNodeId`:
+     * the signer's public key must hash to the destination's node_id
+     * (so an attacker signing with their own key fails), and the
+     * Ed25519 signature must be valid for these fields. Never
+     * throws — a bad ACK is simply not trusted. */
+    fun verify(destinationNodeId: String): Boolean {
+        if (signerPubkey.size != 32 || signature.size != 64) return false
+        if (Crypto.nodeIdFromPublicKey(signerPubkey) != destinationNodeId) return false
+        return Crypto.verifySignatureQuiet(signerPubkey, signature, signingBytes())
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is Ack) return false
+        return packetId == other.packetId && total == other.total &&
+            received == other.received && ttl == other.ttl &&
+            signerPubkey.contentEquals(other.signerPubkey) &&
+            signature.contentEquals(other.signature)
+    }
+
+    override fun hashCode(): Int {
+        var result = packetId.hashCode()
+        result = 31 * result + total
+        result = 31 * result + received.hashCode()
+        result = 31 * result + ttl
+        result = 31 * result + signerPubkey.contentHashCode()
+        result = 31 * result + signature.contentHashCode()
+        return result
+    }
 }
 
-/** Encode an ACK frame as CBOR bytes (fits in a LoRa frame). */
+/** Encode an ACK frame as CBOR bytes (fits in a LoRa frame).
+ * Throws [IllegalArgumentException] for an unsigned ACK: since v0.7,
+ * ACKs are always signed ([Ack.sign]) — an unsigned ACK never goes
+ * on the wire. */
 fun encodeAck(ack: Ack): ByteArray {
+    require(ack.signerPubkey.size == 32 && ack.signature.size == 64) {
+        "ACK must be signed before encoding (see Ack.sign)"
+    }
     val map = cborMapOf(
         CborValue.IntVal(1) to CborValue.Text(ACK_MARKER),
         CborValue.IntVal(2) to CborValue.Bytes(ack.packetId.hexToBytes()),
         CborValue.IntVal(3) to CborValue.IntVal(ack.total.toLong()),
         CborValue.IntVal(4) to CborValue.Bytes(ack.bitmap()),
         CborValue.IntVal(5) to CborValue.IntVal(ack.ttl.toLong()),
+        CborValue.IntVal(6) to CborValue.Bytes(ack.signerPubkey),
+        CborValue.IntVal(7) to CborValue.Bytes(ack.signature),
     )
     return Cbor.encode(map)
 }
 
-/** Decode and validate one ACK frame (raises [IllegalArgumentException] if invalid). */
+/** Decode and validate one ACK frame (raises [IllegalArgumentException] if invalid).
+ * This checks structure only — whether the signature is *genuine* is
+ * decided by [Ack.verify], which needs the expected destination node_id. */
 fun decodeAck(raw: ByteArray): Ack {
     val data = try {
         Cbor.decode(raw)
@@ -139,14 +215,23 @@ fun decodeAck(raw: ByteArray): Ack {
             ?: throw IllegalArgumentException("ACK bitmap must be bytes")
         val ttl = ((data.getInt(5) as? CborValue.IntVal)?.value
             ?: throw IllegalArgumentException("missing ttl")).toInt()
+        val signerPubkey = (data.getInt(6) as? CborValue.Bytes)?.value
+            ?: throw IllegalArgumentException("ACK signer key must be bytes")
+        val signature = (data.getInt(7) as? CborValue.Bytes)?.value
+            ?: throw IllegalArgumentException("ACK signature must be bytes")
         if (packetIdRaw.size != 16) throw IllegalArgumentException("ACK packet_id must be 16 raw bytes")
         if (ttl < 0 || ttl > MAX_ACK_TTL) throw IllegalArgumentException("ACK TTL out of range: $ttl")
+        if (signerPubkey.size != 32) throw IllegalArgumentException("ACK signer key must be 32 raw bytes")
+        if (signature.size != 64) throw IllegalArgumentException("ACK signature must be 64 raw bytes")
         val received = try {
             indicesFromBitmap(bitmap, total)
         } catch (e: IllegalArgumentException) {
             throw IllegalArgumentException("invalid ACK bitmap: ${e.message}", e)
         }
-        return Ack(packetId = packetIdRaw.toHex(), total = total, received = received, ttl = ttl)
+        return Ack(
+            packetId = packetIdRaw.toHex(), total = total, received = received, ttl = ttl,
+            signerPubkey = signerPubkey, signature = signature,
+        )
     } catch (e: IllegalArgumentException) {
         throw e
     } catch (e: Exception) {
@@ -189,32 +274,49 @@ data class DeliveryResult(
 /**
  * Tracks ACKs for packets this node sent reliably. One entry per
  * packet: how many fragments it has, which ones the receiver
- * confirmed, and whether it is complete. Bounded: when full, the
- * oldest entry is dropped.
+ * confirmed, the packet's destination (so ACKs can be authenticated
+ * — see [record]), and whether it is complete. Bounded: when full,
+ * the oldest entry is dropped.
  */
 class AckTracker(private val maxTracked: Int = MAX_TRACKED_PACKETS) {
-    private data class State(val total: Int, val received: MutableSet<Int> = HashSet())
+    private data class State(
+        val total: Int,
+        val received: MutableSet<Int> = HashSet(),
+        val destination: String? = null,
+    )
 
     private val states = LinkedHashMap<String, State>()
 
     @Synchronized
-    fun expect(packetId: String, total: Int) {
+    fun expect(packetId: String, total: Int, destination: String? = null) {
         if (packetId !in states && states.size >= maxTracked) {
             val oldest = states.keys.first()
             states.remove(oldest)
         }
-        states[packetId] = State(total)
+        states[packetId] = State(total, destination = destination)
     }
+
+    /** The destination recorded for a tracked packet (null when the
+     * packet is not tracked, or no destination was given). */
+    @Synchronized
+    fun destination(packetId: String): String? = states[packetId]?.destination
 
     /**
      * Record an ACK. Returns true when it belongs to a packet this
-     * node is tracking (otherwise it is ignored — it is for someone
-     * else, or for a send that already finished).
+     * node is tracking AND it is genuine: signed by the packet's
+     * destination (see [Ack.verify]). A forged ACK — signed by anyone
+     * else, tampered with after signing, or unsigned — is rejected
+     * and changes nothing, so it can never fake delivery. An ACK for
+     * a packet nobody tracks, or with a wrong total, is ignored as
+     * before. A tracker entry without a destination accepts nothing
+     * (fail-closed).
      */
     @Synchronized
     fun record(ack: Ack): Boolean {
         val state = states[ack.packetId] ?: return false
         if (ack.total != state.total) return false
+        val destination = state.destination ?: return false
+        if (!ack.verify(destination)) return false
         state.received.addAll(ack.received)
         return true
     }

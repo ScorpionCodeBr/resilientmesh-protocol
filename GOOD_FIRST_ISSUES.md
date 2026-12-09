@@ -38,8 +38,14 @@ link-layer frames* with a bitmap of received fragments
 (`rmp/ack.py`, `docs/SPEC.md` section 6.6), flooded like everything
 else. A forged ACK can only suppress retransmission (the same damage
 as dropping packets); it can never forge a message. The remaining
-work — authenticating ACKs with a lightweight per-link key — is on
-the roadmap (v0.7).
+work — authenticating ACKs — is ✅ DONE in v0.7: ACKs are signed with
+Ed25519 by the destination (signer key + signature ride in the frame,
+~153 bytes even for 128 fragments, still inside a LoRa frame) and the
+sender only trusts ACKs that verify against the destination. The
+per-link-key idea from the roadmap was not used: carrying the
+destination's Ed25519 key in the frame authenticates without any
+prior key exchange and works multi-hop. See SPEC section 6.6 and
+demo scenario 8.
 
 **Original plan (kept for history):** the `ACK` packet
 type already exists and its payload is already specified, but nothing

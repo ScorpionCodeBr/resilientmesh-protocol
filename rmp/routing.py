@@ -1,0 +1,669 @@
+"""Babel-inspired distance-vector routing (SPEC, section 4.7).
+
+v0.7: controlled flooding (``rmp/router.py``) works for a neighborhood,
+but the scale evaluation (``docs/ROUTING_AT_SCALE.md``) measured what
+it costs as the mesh grows — 9 transmissions per message at 10 nodes,
+~79 at 200, 5–25x the shortest path — and recommended a Babel-inspired
+distance-vector, which the author approved on 2026-12-08 (BATMAN and OLSR
+set aside). This module is that implementation.
+
+How it works, in one paragraph: every node keeps a route table
+(destination -> next hop, sequence number, metric) and periodically
+advertises it — signed, to direct neighbors only, never forwarded —
+together with the signed presence beacons (v0.5) that already prove
+who is nearby. A node forwards a unicast packet to the next hop of
+its best route instead of flooding it; SOS and broadcasts still flood
+by design, and a unicast with no known route (or a dead next hop)
+falls back to flooding, so a message still gets through while routes
+converge. The scale simulation measures the saving against the same
+shortest-path oracle as the flooding evaluation.
+
+Design decisions (read before changing this file):
+
+* **The route update is a link-layer frame, not a packet.** Like the
+  ACK (``rmp/ack.py``) and the beacon (``rmp/presence.py``), it is a
+  small signed CBOR map of its own: the sender's Ed25519 public key
+  (32 bytes) rides in the frame, so a receiver can check that the key
+  hashes to the sender's node_id and verify the signature — no prior
+  key exchange needed. The signature covers the marker, the signer
+  key and the entries. Updates are never forwarded (there is no TTL
+  field at all): a node only ever learns routes from a direct
+  neighbor, and only from a neighbor it already knows from its
+  presence beacons — an update from a stranger is ignored.
+* **Metric: one perfect hop costs 256, infinity is 65535.** Babel's
+  units, not hop count: a lossy link can later cost more than a clean
+  one (ETX-like), without changing the frame or the table. For now
+  every link costs 256 — the simulated links are lossless, and
+  measuring link quality is future work (see SPEC section 4.7).
+* **Sequence numbers keep it loop-free (Babel's feasibility
+  condition).** Each route carries the sequence number of the node
+  it leads to. An update is accepted when its sequence number is
+  newer than anything seen for that destination, or when the
+  sequence number is the same and the metric is strictly lower
+  (or equal, from the same next hop — a refresh). Anything else is
+  rejected. Because a sequence number only changes when the origin
+  restarts or retracts — never periodically — a newer sequence number
+  always means genuinely newer information, so metrics can never
+  count upward around a loop: a node only ever accepts a strictly
+  better metric for the same generation. Stale routes do not need a
+  sequence number to die: they expire after 90 s without a refresh
+  (three update rounds, the same as neighbor expiry).
+* **Retractions are one-shot, with the route's own sequence number.**
+  When a node loses a route — its next hop vanished from the
+  neighbor table — it advertises that destination once with metric
+  infinity, so downstream nodes drop their copy immediately instead
+  of waiting for expiry. A retraction only ever concerns the path
+  through its sender: it removes a route only when that route's next
+  hop is the sender, so one node's retraction can never kill a
+  neighbor's direct route. The retraction reuses the route's
+  sequence number, and the source table remembers it: a stale finite
+  advertisement for the same destination (same sequence number,
+  no route) is rejected. The source-table entry itself expires after
+  90 s, so a genuinely live destination is re-learned at most one
+  expiry window later — and meanwhile the flood fallback still
+  delivers to it. There is no periodic sequence-number bump and no
+  Babel-style sequence-number request yet (future work, SPEC 4.7).
+* **At most 2 routes per update frame.** A frame with 2 entries is
+  192 bytes and still fits a 200-byte LoRa frame; 3 entries are 231
+  bytes and do not (verified by ``test_route_update_frame_fits_lora``). A full table
+  is therefore sent as several small frames, and a triggered update
+  (on a route change) carries only the changed entries — usually
+  one. This is the honest price of fitting LoRa: on a 200-node mesh
+  a full-table round is many small frames, and the scale simulation
+  counts them as control traffic instead of hiding them.
+* **Triggered updates are damped.** When a route changes, the node
+  advertises just the changed entries at once (a triggered update,
+  like Babel's) — but only when the route is *new* or was
+  *retracted*. A better path to a known destination (a new next hop
+  or a lower metric) rides the next periodic advertisement instead:
+  during convergence a node can improve the same route many times
+  (a long detour, then shorter and shorter paths, each through a
+  different neighbor), and advertising every improvement would
+  re-flood the mesh for each one — at N=50 that was 41,508 control
+  frames to converge, against 5,600 with this rule. Reachability
+  still converges in one triggered round; only the metric takes a
+  few periodic rounds to settle, and a packet sent in that window
+  takes the longer path it already knows (it still arrives if the
+  path fits TTL 5).
+* **Trust model (honest limit).** A route update is authenticated
+  to the *neighbor that sent it*, not to the route's origin: entries
+  carry no per-origin signature (one would not fit LoRa). A
+  malicious neighbor can therefore lie about routes — advertise a
+  low metric to a destination it cannot reach, and blackhole the
+  traffic sent to it — exactly as in Babel without extra mechanisms.
+  RMP's packets themselves stay end-to-end signed, so a lying
+  neighbor can delay or drop a message, never forge or read one
+  (unless it is also the destination). See SPEC section 10.
+* **Fragmented packets route too.** Routing applies to packets that
+  fit in one frame on the transport *and* to fragments: each fragment
+  is unicast to the next hop (a relay reassembles, then re-fragments
+  and routes onward), with a per-fragment flood fallback when the
+  next hop is unreachable. The ACKs that answer fragments route back
+  along the fragments' return path (breadcrumbs — see ``rmp/ack.py``
+  and SPEC section 6.6): the destination unicasts each ACK to the
+  neighbor that delivered the fragment, and each relay forwards it
+  to the neighbor it first heard the packet from, with a flood
+  fallback when the next hop is unreachable or no breadcrumb exists.
+* **TTL still caps the hop count.** A routed packet travels at most
+  5 hops (``DEFAULT_TTL``), like a flooded one — routing fixes the
+  *cost* of a message, not its *reach*. Pairs more than 5 hops apart
+  still cannot be delivered; raising the TTL for routed unicast is
+  a separate decision (see ``docs/ROUTING_AT_SCALE.md``).
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+
+import cbor2
+
+from rmp import crypto
+
+# CBOR map keys of a route-update frame (see the module docstring).
+_ROUTE_MARKER = 1
+_ROUTE_SIGNER = 2
+_ROUTE_ENTRIES = 3
+_ROUTE_SIGNATURE = 4
+
+#: Marker that identifies a route-update frame (a packet has the int
+#: ``2`` at key 1, a fragment has ``"RMP-FRAG"``, an ACK has
+#: ``"RMP-ACK"``, a beacon has ``"RMP-BEACON"`` — an update can never
+#: be mistaken for any of them).
+ROUTE_MARKER = "RMP-ROUTE"
+
+#: Largest frame a route update may occupy (the LoRa frame size,
+#: SPEC 6.3). A frame with MAX_ROUTES_PER_UPDATE entries fits;
+#: one more entry does not (verified by the tests).
+MAX_ROUTE_UPDATE_BYTES = 200
+
+#: How many routes one update frame carries at most. A frame with 2
+#: entries is 192 bytes; with 3 it is 231 and no longer fits LoRa.
+MAX_ROUTES_PER_UPDATE = 2
+
+#: Cost of one perfect link, in metric units (Babel's units: a hop
+#: over a perfect link costs 256, so a lossy link can later cost
+#: more without changing the frame or the table).
+LINK_COST = 256
+
+#: Metric that means "no route" — a retraction (Babel's infinity).
+INFINITY_METRIC = 65_535
+
+#: Largest metric a real route may have (anything at or above this
+#: is a retraction, not a route).
+MAX_ROUTE_METRIC = INFINITY_METRIC - 1
+
+#: Default period between full route advertisements (same as the
+#: beacon interval: routes are refreshed on the same schedule as
+#: presence, so a neighbor and its routes expire together).
+DEFAULT_ROUTE_UPDATE_INTERVAL_S = 30.0
+
+#: How long a route lives without a refresh (3 update rounds, the
+#: same as neighbor expiry in ``rmp/presence.py``). A route that is
+#: not refreshed in this time is removed — and its source-table
+#: entry expires with it, so the destination can be re-learned.
+DEFAULT_ROUTE_EXPIRY_S = 90.0
+
+#: Largest route table. When full, new destinations are ignored
+#: (existing routes are never evicted to make room for a stranger).
+DEFAULT_MAX_ROUTES = 1_024
+
+
+# ---------------------------------------------------------------------------
+# Route table
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Route:
+    """One route: how to reach `destination`, and how good the path is."""
+
+    destination: str  # node_id of the destination
+    next_hop: str  # node_id of the direct neighbor to send to
+    seqno: int  # sequence number of the route's origin (loop freedom)
+    metric: int  # cost of the path (LINK_COST per perfect hop)
+    expires_at: float  # monotonic time when this route dies without refresh
+
+
+class RouteTable:
+    """The route table: destination -> next hop, sequence number, metric.
+
+    ``own_node_id`` is this node's address: routes to it (via a
+    neighbor) are never stored — a node does not route to itself
+    through someone else. ``clock`` is the monotonic clock
+    (injectable, so tests can control time without sleeping).
+    """
+
+    def __init__(
+        self,
+        own_node_id: str,
+        expiry_s: float = DEFAULT_ROUTE_EXPIRY_S,
+        max_routes: int = DEFAULT_MAX_ROUTES,
+        clock=None,
+    ):
+        self.own_node_id = own_node_id
+        self.expiry_s = expiry_s
+        self.max_routes = max_routes
+        self._clock = clock if clock is not None else time.monotonic
+        self._lock = threading.Lock()
+        # Addresses that are this node (the current one plus retired
+        # ones after key rotations): updates about them are ignored
+        # as self-routes, and routes via them are never stored.
+        self._self_ids: set[str] = {own_node_id}
+        # This node's router sequence number (starts at 1, strictly
+        # increasing while the node runs; restarts at 1 if the node
+        # restarts — same known limit as the beacon counter, see
+        # ``rmp/presence.py``). It only changes when the node
+        # retracts or restarts; there is no periodic bump.
+        self.own_seqno = 1
+        self._routes: dict[str, Route] = {}
+        # Highest sequence number ever seen per destination, even
+        # after the route is gone (Babel's source table): a stale
+        # advertisement for a retracted destination is rejected
+        # until this entry expires. Entries expire with the route
+        # (``expiry_s`` after the last accepted update), so a live
+        # destination is always re-learnable.
+        self._seen_seqno: dict[str, int] = {}
+        self._seen_expires_at: dict[str, float] = {}
+
+    # -- own identity -------------------------------------------------------
+
+    def bump_own_seqno(self) -> int:
+        """Increment this node's router sequence number and return it.
+
+        Used when the node must override stale information about
+        itself (a retraction of its own route). Not called
+        periodically: a newer sequence number must always mean
+        genuinely newer information, or metrics could count upward
+        around a loop (see the module docstring).
+        """
+        with self._lock:
+            self.own_seqno += 1
+            return self.own_seqno
+
+    def reidentify(self, new_node_id: str) -> None:
+        """Move this table to a new own address (key rotation, v0.7).
+
+        The old address stays in the self set, so updates about it
+        are still ignored as self-routes, and routes via the old
+        address are dropped (the medium knows the node under the new
+        address now; those routes fall back to flooding until they
+        expire — see ``rmp/node.py``).
+        """
+        with self._lock:
+            self._self_ids.add(self.own_node_id)
+            self.own_node_id = new_node_id
+
+    # -- updates ------------------------------------------------------------
+
+    def update(
+        self,
+        destination: str,
+        next_hop: str,
+        seqno: int,
+        advertised_metric: int,
+        now: float | None = None,
+    ) -> str:
+        """Apply one advertised route. Returns one of:
+
+        * ``"accepted"`` — a new route, or a strictly better one
+          (newer sequence number, or same sequence number with a
+          lower metric);
+        * ``"refreshed"`` — the same route again (same sequence
+          number, same metric, same next hop): only the expiry moved;
+        * ``"retracted"`` — a retraction (metric infinity) removed
+          the route (or confirmed it is gone);
+        * ``"rejected"`` — stale, malformed, a route to self, or
+          the table is full;
+        * ``"ignored"`` — a retraction for a destination with no
+          route and no source-table entry (nothing to do).
+
+        `advertised_metric` is the metric as the neighbor advertised
+        it; the stored metric adds this node's link cost
+        (``LINK_COST``), except for a retraction (infinity stays
+        infinity). A route's own sequence number is the origin's,
+        not the neighbor's.
+        """
+        now = self._clock() if now is None else now
+        with self._lock:
+            if destination in self._self_ids or destination == self.own_node_id:
+                return "rejected"  # never route to self via a neighbor
+            if next_hop in self._self_ids or next_hop == self.own_node_id:
+                return "rejected"  # never route via self
+            if (
+                isinstance(seqno, bool)
+                or not isinstance(seqno, int)
+                or seqno < 1
+            ):
+                return "rejected"
+            if (
+                isinstance(advertised_metric, bool)
+                or not isinstance(advertised_metric, int)
+                or advertised_metric < 0
+                or advertised_metric > INFINITY_METRIC
+            ):
+                return "rejected"
+
+            # A source-table entry that expired no longer counts: the
+            # destination is re-learnable from scratch (its route
+            # expired at the same time). Without this, a retraction
+            # would block re-learning forever.
+            seen_expires = self._seen_expires_at.get(destination)
+            if seen_expires is not None and now > seen_expires:
+                del self._seen_seqno[destination]
+                del self._seen_expires_at[destination]
+            seen = self._seen_seqno.get(destination)
+            # A retraction only ever concerns the path through its
+            # sender: if this node's route to the destination goes
+            # via a different neighbor (or straight to the
+            # destination), the retraction is about another path and
+            # must not touch it. Without this check, one node's
+            # retraction would kill its neighbors' direct routes.
+            if advertised_metric == INFINITY_METRIC:
+                current = self._routes.get(destination)
+                if current is not None and next_hop != current.next_hop:
+                    return "rejected"
+                if seen is not None and seqno < seen:
+                    return "rejected"  # older generation: stale retraction
+                return self._retract_locked(destination, seqno, now)
+            if seen is not None and seqno < seen:
+                return "rejected"  # older generation: stale advertisement
+            if seen is not None and seqno == seen:
+                current = self._routes.get(destination)
+                if current is None:
+                    # The route is gone but the generation is
+                    # remembered (a retraction was seen): a finite
+                    # advertisement from the same generation is
+                    # stale and must not resurrect it.
+                    return "rejected"
+                if advertised_metric + LINK_COST < current.metric:
+                    return self._store_locked(
+                        destination, next_hop, seqno,
+                        advertised_metric + LINK_COST, now,
+                    )
+                if (
+                    advertised_metric + LINK_COST == current.metric
+                    and next_hop == current.next_hop
+                ):
+                    current.expires_at = now + self.expiry_s
+                    # A refresh extends the source entry too: while
+                    # the route is live, a stale advertisement from
+                    # an older generation must stay rejected.
+                    self._seen_expires_at[destination] = now + self.expiry_s
+                    return "refreshed"
+                return "rejected"
+            # Newer generation than anything seen (or the first one):
+            # it wins even with a worse metric — it is genuinely
+            # newer information.
+            if destination not in self._routes and len(self._routes) >= self.max_routes:
+                return "rejected"  # table full
+            return self._store_locked(
+                destination, next_hop, seqno,
+                advertised_metric + LINK_COST, now,
+            )
+
+    def _store_locked(
+        self, destination: str, next_hop: str, seqno: int, metric: int, now: float
+    ) -> str:
+        """Store a route (caller holds the lock and checked feasibility)."""
+        self._routes[destination] = Route(
+            destination=destination,
+            next_hop=next_hop,
+            seqno=seqno,
+            metric=metric,
+            expires_at=now + self.expiry_s,
+        )
+        self._seen_seqno[destination] = seqno
+        self._seen_expires_at[destination] = now + self.expiry_s
+        return "accepted"
+
+    def _retract_locked(self, destination: str, seqno: int, now: float) -> str:
+        """Apply a retraction (caller holds the lock and checked the
+        sequence number): drop the route and remember the generation
+        so a stale finite advertisement cannot resurrect it."""
+        removed = self._routes.pop(destination, None) is not None
+        self._seen_seqno[destination] = seqno
+        self._seen_expires_at[destination] = now + self.expiry_s
+        return "retracted" if removed else "ignored"
+
+    # -- lookups ------------------------------------------------------------
+
+    def lookup(self, destination: str, now: float | None = None) -> Route | None:
+        """The route to `destination`, or None when unknown or expired.
+
+        An expired route is removed on lookup, so a later update for
+        the same destination is judged against the source table
+        (which still remembers the generation until it expires too).
+        """
+        now = self._clock() if now is None else now
+        with self._lock:
+            route = self._routes.get(destination)
+            if route is None:
+                return None
+            if now > route.expires_at:
+                del self._routes[destination]
+                return None
+            return route
+
+    def all_routes(self, now: float | None = None) -> list[Route]:
+        """All live routes, sorted by destination (so advertisements
+        are deterministic). Expired routes are removed first."""
+        now = self._clock() if now is None else now
+        with self._lock:
+            self._prune_locked(now)
+            return [self._routes[dest] for dest in sorted(self._routes)]
+
+    def seen_seqno(self, destination: str) -> int | None:
+        """The highest sequence number seen for `destination` (None
+        when nothing was ever seen, or the entry expired)."""
+        with self._lock:
+            expires_at = self._seen_expires_at.get(destination)
+            if expires_at is not None and self._clock() > expires_at:
+                del self._seen_seqno[destination]
+                del self._seen_expires_at[destination]
+                return None
+            return self._seen_seqno.get(destination)
+
+    # -- removal ------------------------------------------------------------
+
+    def remove(self, destination: str) -> Route | None:
+        """Remove one route immediately. Returns the removed route,
+        or None when there was none. (The source-table entry stays:
+        a retraction must still be honored for it.)"""
+        with self._lock:
+            return self._routes.pop(destination, None)
+
+    def remove_via(self, next_hop: str) -> list[Route]:
+        """Remove all routes whose next hop is `next_hop` (a neighbor
+        went away). Returns the removed routes, in destination order
+        — the caller advertises a retraction for each of them."""
+        with self._lock:
+            removed = [
+                route for route in self._routes.values()
+                if route.next_hop == next_hop
+            ]
+            for route in removed:
+                del self._routes[route.destination]
+            return sorted(removed, key=lambda r: r.destination)
+
+    def prune(self, now: float | None = None) -> list[Route]:
+        """Remove expired routes and expired source-table entries.
+
+        Returns the expired routes (in destination order). The
+        caller does NOT advertise retractions for them: expiry is
+        lazy and symmetric — every node expires the same route at
+        about the same time — so a retraction would add traffic for
+        no new information (see ``rmp/node.py``).
+        """
+        now = self._clock() if now is None else now
+        with self._lock:
+            return self._prune_locked(now)
+
+    def _prune_locked(self, now: float) -> list[Route]:
+        expired = [
+            route for route in self._routes.values()
+            if now > route.expires_at
+        ]
+        for route in expired:
+            del self._routes[route.destination]
+        expired_seen = [
+            dest for dest, expires_at in self._seen_expires_at.items()
+            if now > expires_at
+        ]
+        for dest in expired_seen:
+            del self._seen_seqno[dest]
+            del self._seen_expires_at[dest]
+        return sorted(expired, key=lambda r: r.destination)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._routes)
+
+
+# ---------------------------------------------------------------------------
+# Route-update frame: encode / decode / verify
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RouteUpdate:
+    """One signed route advertisement from a node to its neighbors.
+
+    `entries` are ``(destination_node_id, metric, seqno)`` triples:
+    the metric is the metric the sender advertises for that
+    destination (0 for itself), and the seqno is the destination's
+    sequence number. The receiver adds its own link cost before
+    storing a route (see ``RouteTable.update``).
+    """
+
+    signer_pubkey: bytes  # raw Ed25519 public key of the advertiser (32 bytes)
+    entries: tuple  # tuple of (destination hex str, metric int, seqno int)
+    signature: bytes = b""  # Ed25519 signature over signing_bytes() (64 bytes)
+
+    # -- creation -------------------------------------------------------
+
+    def signing_bytes(self) -> bytes:
+        """The bytes the signature covers: the marker, the signer key
+        and the entries, as canonical CBOR (deterministic, so any
+        implementation computes the same bytes). Entries are sorted
+        by destination, so the same table always signs the same
+        bytes no matter the order they were given in."""
+        ordered = sorted(self.entries, key=lambda e: e[0])
+        return cbor2.dumps(
+            {
+                _ROUTE_MARKER: ROUTE_MARKER,
+                _ROUTE_SIGNER: self.signer_pubkey,
+                _ROUTE_ENTRIES: [
+                    [bytes.fromhex(dest), metric, seqno]
+                    for dest, metric, seqno in ordered
+                ],
+            },
+            canonical=True,
+        )
+
+    def sign(self, sign_fn, signer_pubkey: bytes) -> "RouteUpdate":
+        """Return a copy signed by `sign_fn` (an Ed25519 signing
+        function, e.g. `Identity.sign`) with `signer_pubkey` the
+        signer's raw 32-byte public key."""
+        if len(signer_pubkey) != 32:
+            raise ValueError("signer public key must be 32 raw bytes")
+        return RouteUpdate(
+            signer_pubkey=signer_pubkey,
+            entries=self.entries,
+            signature=sign_fn(self.signing_bytes()),
+        )
+
+    def verify(self, sender_node_id: str) -> bool:
+        """True when this update genuinely comes from `sender_node_id`.
+
+        Two checks: the signer's public key must hash to the sender's
+        node_id (so an attacker signing with their own key cannot
+        impersonate a neighbor), and the Ed25519 signature must be
+        valid for these fields. Never raises — a bad update is simply
+        not trusted."""
+        if len(self.signer_pubkey) != 32 or len(self.signature) != 64:
+            return False
+        if crypto.node_id_from_public_key(self.signer_pubkey) != sender_node_id:
+            return False
+        try:
+            crypto.verify_signature(
+                self.signer_pubkey, self.signature, self.signing_bytes()
+            )
+            return True
+        except Exception:
+            return False
+
+    # -- encoding -------------------------------------------------------
+
+    def to_bytes(self) -> bytes:
+        """Encode the update as CBOR bytes for transmission."""
+        ordered = sorted(self.entries, key=lambda e: e[0])
+        return cbor2.dumps(
+            {
+                _ROUTE_MARKER: ROUTE_MARKER,
+                _ROUTE_SIGNER: self.signer_pubkey,
+                _ROUTE_ENTRIES: [
+                    [bytes.fromhex(dest), metric, seqno]
+                    for dest, metric, seqno in ordered
+                ],
+                _ROUTE_SIGNATURE: self.signature,
+            },
+            canonical=True,
+        )
+
+
+def encode_route_update(update: RouteUpdate) -> bytes:
+    """Encode a route update frame as CBOR bytes.
+
+    Raises ValueError for an unsigned update: updates are always
+    signed — an unsigned update never goes on the wire, so a
+    receiver never has to guess whether to trust one. Also raises
+    for more than MAX_ROUTES_PER_UPDATE entries: such a frame would
+    not fit a LoRa frame, and the sender must split the table
+    instead (see ``Node._advertise_entries``).
+    """
+    if len(update.signer_pubkey) != 32 or len(update.signature) != 64:
+        raise ValueError("route update must be signed before encoding (see RouteUpdate.sign)")
+    if len(update.entries) > MAX_ROUTES_PER_UPDATE:
+        raise ValueError(
+            f"route update has {len(update.entries)} entries, at most "
+            f"{MAX_ROUTES_PER_UPDATE} fit a LoRa frame — split the table"
+        )
+    return update.to_bytes()
+
+
+def decode_route_update(raw: bytes) -> RouteUpdate:
+    """Decode and validate one route-update frame (raises ValueError
+    if invalid).
+
+    Validation: CBOR map with the ``"RMP-ROUTE"`` marker, a 32-byte
+    signer key, a 64-byte signature, and at most
+    MAX_ROUTES_PER_UPDATE entries, each a 32-byte destination with a
+    metric in range and a sequence number >= 1, with no destination
+    twice. This checks structure only — whether the signature is
+    *genuine* is decided by `RouteUpdate.verify`, which needs the
+    expected sender node_id.
+    """
+    try:
+        data = cbor2.loads(raw)
+    except Exception as exc:
+        raise ValueError(f"route update is not valid CBOR: {exc}") from exc
+    if not isinstance(data, dict) or data.get(_ROUTE_MARKER) != ROUTE_MARKER:
+        raise ValueError("not a route update")
+    try:
+        signer_pubkey = data[_ROUTE_SIGNER]
+        entries_raw = data[_ROUTE_ENTRIES]
+        signature = data[_ROUTE_SIGNATURE]
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"invalid route update: {exc}") from exc
+    if not isinstance(signer_pubkey, bytes) or len(signer_pubkey) != 32:
+        raise ValueError("route update signer key must be 32 raw bytes")
+    if not isinstance(signature, bytes) or len(signature) != 64:
+        raise ValueError("route update signature must be 64 raw bytes")
+    if not isinstance(entries_raw, list) or len(entries_raw) > MAX_ROUTES_PER_UPDATE:
+        raise ValueError(
+            f"route update has {len(entries_raw) if isinstance(entries_raw, list) else '?'} "
+            f"entries, at most {MAX_ROUTES_PER_UPDATE} allowed"
+        )
+    entries = []
+    seen_dests: set[str] = set()
+    for entry in entries_raw:
+        if not isinstance(entry, list) or len(entry) != 3:
+            raise ValueError("route entry must be [destination, metric, seqno]")
+        dest_raw, metric, seqno = entry
+        if not isinstance(dest_raw, bytes) or len(dest_raw) != 32:
+            raise ValueError("route entry destination must be 32 raw bytes")
+        if (
+            isinstance(metric, bool)
+            or not isinstance(metric, int)
+            or metric < 0
+            or metric > INFINITY_METRIC
+        ):
+            raise ValueError(f"route entry metric out of range: {metric!r}")
+        if isinstance(seqno, bool) or not isinstance(seqno, int) or seqno < 1:
+            raise ValueError(f"route entry seqno out of range: {seqno!r}")
+        dest = dest_raw.hex()
+        if dest in seen_dests:
+            raise ValueError(f"route update lists {dest} twice")
+        seen_dests.add(dest)
+        entries.append((dest, metric, seqno))
+    return RouteUpdate(
+        signer_pubkey=signer_pubkey,
+        entries=tuple(entries),
+        signature=signature,
+    )
+
+
+def is_route_update(raw: bytes) -> bool:
+    """True if `raw` looks like a route-update frame (never raises).
+
+    JSON packets start with ``{``; CBOR packets, fragments, ACKs and
+    beacons have a different value at key 1. Anything that fails to
+    decode as a route update is simply not one.
+    """
+    if not raw or raw[:1] == b"{":
+        return False
+    try:
+        data = cbor2.loads(raw)
+    except Exception:
+        return False
+    return isinstance(data, dict) and data.get(_ROUTE_MARKER) == ROUTE_MARKER
