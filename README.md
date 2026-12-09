@@ -28,7 +28,7 @@
 > Since v0.6 there is also an **Android app** (Kotlin) with real BLE
 > and Wi-Fi Direct transports and a one-screen UI — the APK now
 > **builds here**, but it has **never been installed or run on a
-> phone**: the Kotlin core is verified (197 tests, byte-identical
+> phone**: the Kotlin core is verified (204 tests, byte-identical
 > wire format with Python). See
 > [`android/BUILD.md`](android/BUILD.md) and
 > [`docs/FIELD_TEST.md`](docs/FIELD_TEST.md). The radio transports in
@@ -64,7 +64,7 @@ This is an **open-source** project focused on the specification, architecture, a
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # 223 tests — all passing
+.venv/bin/python -m pytest -q           # 231 tests — all passing
 .venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward, LoRa fragmentation + reliable delivery + presence beacons and automatic E2EE + key rotation and revocation + distance-vector routing + routed fragments
 ```
 
@@ -140,7 +140,7 @@ android/        Android app (v0.6.0) — Kotlin, real radios; the APK
                 builds here (see android/BUILD.md), but it was never
                 installed or run on a phone
   core/          pure-Kotlin port of rmp/ (byte-identical wire format,
-                 197 tests) — MeshNode, Packet, Cbor, Crypto, Fragment,
+                 204 tests) — MeshNode, Packet, Cbor, Crypto, Fragment,
                  Ack, Presence, Rotation, Routing, Transport (interface)
   app/           BLE + Wi-Fi Direct transports, foreground MeshService,
                  one-screen UI (neighbors, inbox, send, SOS)
@@ -183,8 +183,8 @@ and delivered when it comes back.
 > [`docs/SPEC.md`](docs/SPEC.md) (section 8) and [`SECURITY.md`](SECURITY.md).
 
 ### 3. Universal Interoperability (The Appeal to the Giants)
-* **Open Ecosystem:** The protocol was designed to be agnostic. The long-term goal is for large messaging platforms such as **Meta (WhatsApp)**, **Telegram**, and banking apps to adopt and integrate RMP natively.
-* **Immediate Network Effect:** If Meta implements this protocol as a contingency layer in WhatsApp, billions of smartphones around the world would instantly become the largest safety and rescue network on the planet.
+* **Open Ecosystem:** The protocol was designed to be agnostic. The long-term goal is for large messaging platforms and banking apps to adopt and integrate RMP natively.
+* **Immediate Network Effect:** If a large messaging platform implements this protocol as a contingency layer in its most widely used app, billions of smartphones around the world would instantly become the largest safety and rescue network on the planet.
 
 ---
 
@@ -243,7 +243,7 @@ Details in [`docs/SPEC.md`](docs/SPEC.md) (section 10) and [`SECURITY.md`](SECUR
 * **Network and protocol engineers:** dynamic routing, ad-hoc networks, mesh protocols (BATMAN, OLSR, Babel), radio engineering.
 * **Cryptography and security specialists:** E2EE architecture, DoS prevention on the mesh, secure validation of offline transactions.
 * **Core developers (Rust, C++, Go):** a portable low-level engine for multiple operating systems.
-* **Open-source leaders and government/corporate relations:** standardization committees, Big Tech (Meta, Apple, Google), central banks.
+* **Open-source leaders and government/corporate relations:** standardization committees, the largest technology platforms, central banks.
 
 New to the codebase? Start with [`GOOD_FIRST_ISSUES.md`](GOOD_FIRST_ISSUES.md) — no mesh experience required.
 
@@ -253,7 +253,7 @@ New to the codebase? Start with [`GOOD_FIRST_ISSUES.md`](GOOD_FIRST_ISSUES.md) �
 
 If you are not a developer but believe in the cause:
 1. Leave a ⭐ **Star** on this repository to increase our relevance on GitHub.
-2. Share the project on professional networks (LinkedIn, X), tagging engineers and technology decision-makers at **Meta, Telegram, and large financial institutions**.
+2. Share the project on professional networks, tagging engineers and technology decision-makers at large messaging platforms and large financial institutions.
 3. Open an **Issue** with architecture ideas, related academic papers, or partnership suggestions.
 
 ---

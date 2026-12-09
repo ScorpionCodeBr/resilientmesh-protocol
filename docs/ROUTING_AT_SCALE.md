@@ -112,27 +112,25 @@ below).
 
 | nodes | mode | delivered | frag / msg | oracle frag | frag / oracle | ack / msg |
 |------:|------|----------:|-----------:|------------:|--------------:|----------:|
-| 10 | flooded | 24/24 | 269.7 | 10.2 | 26.4× | 28.9 |
+| 10 | flooded | 24/24 | 636.0 | 10.2 | 62.3× | 90.2 |
 | 10 | routed | 24/24 | 10.2 | 10.2 | 1.00× | 10.2 |
-| 25 | flooded | 22/24 | 1,012.5 | 13.0 | 78.0× | 49.6 |
+| 25 | flooded | 24/24 | 2,414.3 | 13.8 | 174.5× | 128.9 |
 | 25 | routed | 24/24 | 13.8 | 13.8 | 1.00× | 13.8 |
-| 50 | flooded | 12/24 | 2,117.6 | 12.2 | 172.9× | 60.6 |
+| 50 | flooded | 19/24 | 4,629.2 | 16.2 | 285.6× | 144.6 |
 | 50 | routed | 19/24 | 16.2 | 16.2 | 1.00× | 16.2 |
 
 Reading:
 
 1. **Routed fragments cost the oracle exactly** (1.00× at every
    size): 6 fragments × the shortest path, no more. Against
-   flooded fragments the saving is 26× at 10 nodes, 73× at 25 and
-   131× at 50 — far larger than the 5–25× for short packets, because
+   flooded fragments the saving is 62× at 10 nodes, 175× at 25 and
+   286× at 50 — far larger than the 5–25× for short packets, because
    a flooded long text pays the neighborhood flood *per fragment*,
    and every node that reassembles it re-broadcasts all of them.
    (The table is one measured run. The flooded rows vary from run to
-   run — the within-TTL loss below is probabilistic — while the
+   run in cost — the flood's dynamics are probabilistic — while the
    routed rows are stable: 1.00× at every size in both runs measured.
-   This run's flooded mode delivered 12/24 at 50 nodes, against
-   15/24 in the previous run; the delivered subset differs, which is
-   why its oracle frag reads 12.2 instead of 14.7.)
+   Delivery is now stable too: see point 3.)
 2. **Routed ACKs cost the oracle too.** A routed long message now
    costs one transmission per ACK per hop — exactly the same as its
    fragments (10.2, 13.8 and 16.2 ACK transmissions per delivered
@@ -140,22 +138,22 @@ Reading:
    one ACK per fragment (5 partial + 1 complete), each travelling
    the return path by unicast, and the origin stops it instead of
    re-flooding it. The total cost of a routed long message
-   (fragments + ACKs) is now 14.6× cheaper than flooded at 10 nodes,
-   38.5× at 25 and 67× at 50 — against 2.5× and 5.2× when ACKs still
+   (fragments + ACKs) is now 35.6× cheaper than flooded at 10 nodes,
+   92.1× at 25 and 147.3× at 50 — against 2.5× and 5.2× when ACKs still
    flooded (213–525 ACK transmissions per routed message then).
    Breadcrumbs help the flooded mode too: its ACKs fell from
-   287–790 per message to 29–61, because the ACK rides the reverse
+   287–790 per message to 90–145, because the ACK rides the reverse
    flood-tree path instead of flooding — the flood is still paid on
    the fragments, not on the ACKs.
-3. **Routed delivery within TTL is 100%; flooded is not.** At 50
-   nodes the routed mode delivered 19/24 (the 5 misses are pairs 6–7
-   hops apart, beyond TTL 5). The flooded mode delivered 12/24 in
-   this run (15/24 in the previous one): the same beyond-TTL pairs
-   *plus* the within-TTL pairs that the flood lost. That loss is the
-   TTL-mixing finding below — it is probabilistic (which pairs fail
-   changes from run to run), and the routed mode does not suffer it.
+3. **Delivery within TTL is now 100% in both modes.** At 50
+   nodes both modes delivered 19/24 (the 5 misses are pairs 6–7
+   hops apart, beyond TTL 5). The flooded mode no longer loses
+   within-TTL pairs: 19/19 within TTL, in all 3 seeds — the
+   TTL-mixing loss below is fixed (v0.8). Before the fix the flooded
+   mode delivered 12/24 in one run and 15/24 in another: the same
+   beyond-TTL pairs *plus* the within-TTL pairs that the flood lost.
 
-## The finding the fragment measurement made: TTL mixing (open)
+## The finding the fragment measurement made: TTL mixing (fixed in v0.8)
 
 While measuring routed fragments, the flooded mode lost within-TTL
 messages it should have delivered — 2–3 of the 18 within-TTL pairs at
@@ -169,41 +167,64 @@ time. The cause is in how fragments and TTL interact:
   The versions differ in exactly one byte (the TTL), so they
   fragment into nearly identical fragment sets — except the chunk
   that holds the TTL byte.
-* A relay's reassembler collects fragments **by packet_id only**: it
-  cannot tell which version a fragment came from. In a flood, a node
+* A relay's reassembler collected fragments **by packet_id only**: it
+  could not tell which version a fragment came from. In a flood, a node
   receives fragments of the same packet from several relays at once,
-  and its reassembly mixes versions — the TTL chunk from one version,
+  and its reassembly mixed versions — the TTL chunk from one version,
   the rest from another.
-* The reassembled packet is still *valid* (the signature does not
-  cover the TTL), but its TTL is **whichever version supplied the
+* The reassembled packet was still *valid* (the signature does not
+  cover the TTL), but its TTL was **whichever version supplied the
   TTL chunk** — arbitrary, not the hop count actually traveled. A
   diagnostic on the failing seed logged the same packet reassembled
   with TTLs from 0 to 5 at different nodes, and the same node
   reassembling it up to 6 times with different TTLs. A branch that
   reassembles a TTL-0 or TTL-1 mix dies early, and when every branch
   does, a message 4 hops away is lost.
-* Which pairs fail is probabilistic: the TTL byte lands in a
+* Which pairs failed was probabilistic: the TTL byte lands in a
   different fragment index depending on the packet bytes (encryption
   changes the ciphertext, which changes the split points), so the
-  loss changes from run to run with identical seeds — 2–3 within-TTL
+  loss changed from run to run with identical seeds — 2–3 within-TTL
   pairs lost at N=50 in both runs measured, different pairs each
   time. Short (unfragmented) packets never hit this: their TTL is
   carried in the packet itself, one version per hop, and the router's
   best-TTL rule handles the copies (see the fixed bug above).
 
-Routed fragments do not suffer it: each fragment travels one path,
+Routed fragments did not suffer it: each fragment travels one path,
 so a relay only ever sees one version and the reassembled TTL is the
 true hop count. The flood fallback (no route, or a dead next hop)
-still can — it is the same flooded path. The fix is fragment
-versioning: carry the TTL (or a per-hop version) in the fragment
-itself, so the reassembler only mixes fragments of the same version.
-That is a fragment-format change (new key, Kotlin mirror, new
-cross-language vectors), so it is the next step, not this batch. New
-tests: `tests/test_routing.py` (routed fragments: cost, fallback,
-no-route flood, reliable send) and `tests/test_scale.py` is unchanged;
-the demo's scenario 11 shows the same 500-character text flooded
-(108 fragment transmissions on a 6-node grid) vs routed (18).
-Python suite 214 → 218 tests, Kotlin `:core` 190 → 194, all passing.
+still could — it is the same flooded path.
+
+**The fix (v0.8, fragment versioning):** each fragment now carries
+the TTL of its packet version (CBOR key 8), and the reassembler
+keeps one partial reassembly per (packet_id, TTL) — fragments of
+different versions never mix, and the reassembled packet's TTL is
+the true hop count. A relay that reassembles a version re-fragments
+the forwarded packet with the decremented TTL, so the next hop's
+fragments carry the next version; fragments without key 8 (older
+implementations) still reassemble under their own version. Testing
+the fix found a second half of the bug: with versions, the *lowest*
+version usually completes first (it has the most copies in flight),
+so the destination often reassembles the dead TTL-0 copy before any
+live one — and remembering that completion as "already have it" made
+every later live version look like a duplicate fragment, so the
+message was never delivered. A TTL-0 completion is therefore not
+remembered and not ACKed: the router drops it without remembering it
+(like the v0.7 TTL-0 rule), so a later live version is still
+accepted. Measured after the fix: flooded delivery within TTL 5 is
+100% at 10, 25 and 50 nodes (19/19 within-TTL pairs at 50 nodes, in
+all 3 seeds and across repeated runs). The price is flood traffic:
+a node now forwards each version it completes, so flooded fragments
+cost ~2.2× more than before the fix (636, 2,414 and 4,629
+transmissions per delivered message at 10, 25 and 50 nodes, against
+270, 1,013 and 2,118) and flooded ACKs ~2.4× more (90, 129 and 145,
+against 29, 50 and 61). Routed fragments are unchanged — still
+exactly the oracle — because a routed fragment travels one path, so
+each relay sees one version. New tests: `tests/test_fragment.py`
+(versioning, snapshot, dead-version poisoning) and
+`tests/test_scale.py` (flooded fragments within TTL, N=50, all
+seeds); Kotlin mirror in `FragmentTest.kt`, `MeshNodeTest.kt` and
+`VectorsTest.kt`, with the vectors regenerated carrying key 8.
+Python suite 223 → 231 tests, Kotlin `:core` 197 → 204, all passing.
 
 ## What the numbers mean
 
@@ -272,7 +293,7 @@ has the same two router tests in `MeshNodeTest.kt`. Python suite
 
 ## Recommendation: a Babel-inspired distance-vector — decided and implemented
 
-Álesson approved the Babel-inspired distance-vector on 2026-12-08
+The Babel-inspired distance-vector was chosen on 2026-12-08
 (BATMAN and OLSR set aside), and it is implemented in v0.7
 (`rmp/routing.py`, `rmp/node.py`, `rmp/transports.py`; SPEC
 section 4.7; Kotlin port in `Routing.kt` / `MeshNode.kt`).

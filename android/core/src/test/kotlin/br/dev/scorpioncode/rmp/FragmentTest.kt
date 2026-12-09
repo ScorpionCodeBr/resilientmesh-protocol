@@ -223,4 +223,157 @@ class FragmentTest {
         assertNotNull(completed)
         assertEquals(packet, RmpPacket.fromBytes(completed!!))
     }
+
+    // -- fragment versioning (v0.8, SPEC 6.5): the TTL-mixing fix ----
+
+    /**
+     * The same packet as two TTL versions (TTL 5 and TTL 4). The TTL
+     * is not signed, so the two CBOR encodings differ in exactly the
+     * TTL byte — the same packet on the wire in two versions, exactly
+     * what a flood produces. Returns (packetId, cborTtl5, cborTtl4,
+     * ttlByteIndex).
+     */
+    private fun twoVersions(): TwoVersions {
+        val alice = Identity.generate("Alice")
+        val bob = Identity.generate("Bob")
+        val packet = RmpPacket(
+            PacketType.TEXT, alice.nodeId, alice.publicKeyBytes, bob.nodeId,
+            linkedMapOf("encrypted" to false, "text" to "x".repeat(500)),
+            packetId = packetId,
+        ).sign { alice.sign(it) }
+        val cbor5 = packet.toCbor()
+        val cbor4 = packet.copy(ttl = 4).toCbor()
+        val diff = cbor5.indices.filter { cbor5[it] != cbor4[it] }
+        assertEquals(1, diff.size, "versions must differ in one byte")
+        return TwoVersions(packetId, cbor5, cbor4, diff[0])
+    }
+
+    private data class TwoVersions(
+        val packetId: String,
+        val cbor5: ByteArray,
+        val cbor4: ByteArray,
+        val ttlByte: Int,
+    )
+
+    @Test
+    fun `fragment carries its ttl version`() {
+        val data = longCbor()
+        val fragments = fragmentBytes(data, packetId, ttl = 4)
+        assertEquals(6, fragments.size)
+        assertTrue(fragments.all { it.size <= MAX_FRAGMENT_BYTES })
+        for ((i, raw) in fragments.withIndex()) {
+            val decoded = decodeFragment(raw)
+            assertEquals(4, decoded.ttl)
+            assertEquals(i, decoded.index)
+            assertEquals(6, decoded.total)
+        }
+        // The TTL rides in the CBOR map as key 8 (visible on the wire).
+        val map = Cbor.decode(fragments[0]) as CborValue.Map
+        assertEquals(CborValue.IntVal(4), map.getInt(8))
+        // Without a TTL the fragment is legacy: no key 8, ttl is null.
+        val legacy = fragmentBytes(data, packetId)
+        assertNull(decodeFragment(legacy[0]).ttl)
+        assertNull((Cbor.decode(legacy[0]) as CborValue.Map).getInt(8))
+    }
+
+    @Test
+    fun `fragment with a bad ttl is rejected`() {
+        val fragments = fragmentBytes(longCbor(), packetId)
+        val good = decodeFragment(fragments[0])
+        for (badTtl in listOf(6, 99, -1)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                decodeFragment(
+                    encodeFragment(
+                        Fragment(good.packetId, 0, 6, good.data, ttl = badTtl),
+                    ),
+                )
+            }
+        }
+        val reassembler = FragmentReassembler()
+        assertNull(
+            reassembler.add(
+                encodeFragment(
+                    Fragment(good.packetId, 0, 6, good.data, ttl = 99),
+                ),
+            ),
+        )
+        assertEquals(0, reassembler.pendingCount())
+    }
+
+    @Test
+    fun `versions do not mix`() {
+        val (id, cbor5, cbor4, ttlByte) = twoVersions()
+        val frags5 = fragmentBytes(cbor5, id, ttl = 5)
+        val frags4 = fragmentBytes(cbor4, id, ttl = 4)
+        assertEquals(6, frags5.size)
+        assertEquals(6, frags4.size)
+        val ttlChunk = ttlByte / FRAGMENT_PAYLOAD_BYTES
+        val reassembler = FragmentReassembler()
+        // Interleave the versions, fragment by fragment — the flood's
+        // order — but hold back the TTL chunk of each version.
+        for (i in 0 until 6) {
+            if (i != ttlChunk) {
+                assertNull(reassembler.add(frags5[i]))
+                assertNull(reassembler.add(frags4[i]))
+            }
+        }
+        assertEquals(2, reassembler.pendingCount())
+        // Version 4's TTL chunk completes version 4 — with TTL 4 —
+        // and leaves version 5 open. (A mixing reassembler would
+        // have completed the packet here and freed everything.)
+        assertArrayEquals(cbor4, reassembler.add(frags4[ttlChunk]))
+        assertEquals(1, reassembler.pendingCount())
+        // Version 5's own TTL chunk completes version 5 — with TTL 5.
+        assertArrayEquals(cbor5, reassembler.add(frags5[ttlChunk]))
+        assertEquals(0, reassembler.pendingCount())
+    }
+
+    @Test
+    fun `versions complete independently`() {
+        val (id, cbor5, cbor4, _) = twoVersions()
+        val frags5 = fragmentBytes(cbor5, id, ttl = 5)
+        val frags4 = fragmentBytes(cbor4, id, ttl = 4)
+        val reassembler = FragmentReassembler()
+        for (raw in frags5.dropLast(1)) assertNull(reassembler.add(raw))
+        assertArrayEquals(cbor5, reassembler.add(frags5.last()))
+        for (raw in frags4.dropLast(1)) assertNull(reassembler.add(raw))
+        assertArrayEquals(cbor4, reassembler.add(frags4.last()))
+        assertEquals(0, reassembler.pendingCount())
+    }
+
+    @Test
+    fun `legacy fragments never mix with versioned`() {
+        val (id, cbor5, cbor4, _) = twoVersions()
+        val legacy = fragmentBytes(cbor5, id) // ttl = null
+        val versioned = fragmentBytes(cbor4, id, ttl = 4)
+        val reassembler = FragmentReassembler()
+        for (raw in legacy.dropLast(1)) assertNull(reassembler.add(raw))
+        for (raw in versioned.dropLast(1)) assertNull(reassembler.add(raw))
+        assertEquals(2, reassembler.pendingCount())
+        assertArrayEquals(cbor5, reassembler.add(legacy.last()))
+        assertEquals(1, reassembler.pendingCount())
+        assertArrayEquals(cbor4, reassembler.add(versioned.last()))
+        assertEquals(0, reassembler.pendingCount())
+    }
+
+    @Test
+    fun `snapshot picks version and best`() {
+        val (id, cbor5, cbor4, _) = twoVersions()
+        val frags5 = fragmentBytes(cbor5, id, ttl = 5)
+        val frags4 = fragmentBytes(cbor4, id, ttl = 4)
+        val reassembler = FragmentReassembler()
+        assertNull(reassembler.snapshot(id))
+        reassembler.add(frags5[0])
+        reassembler.add(frags5[1])
+        reassembler.add(frags4[0])
+        // Best version is 5 (2 fragments vs 1); each version snapshots alone.
+        assertEquals(6 to setOf(0, 1), reassembler.snapshot(id))
+        assertEquals(6 to setOf(0, 1), reassembler.snapshot(id, ttl = 5))
+        assertEquals(6 to setOf(0), reassembler.snapshot(id, ttl = 4))
+        assertNull(reassembler.snapshot(id, ttl = 3))
+        // Tie at 2 fragments each: the higher TTL (5) wins.
+        reassembler.add(frags4[1])
+        assertEquals(6 to setOf(0, 1), reassembler.snapshot(id))
+        assertEquals(6 to setOf(0, 1), reassembler.snapshot(id, ttl = 4))
+    }
 }

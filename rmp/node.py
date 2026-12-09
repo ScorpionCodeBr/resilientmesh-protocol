@@ -515,6 +515,9 @@ class Node:
             packet.packet_id,
             lora.max_payload_bytes,
             destination=packet.destination,
+            # Fragment versioning (v0.8): these fragments are the
+            # packet's first version — its TTL as created.
+            ttl=packet.ttl,
         )
         total = len(fragments)
         # The reliable LoRa path originates the packet here, not via
@@ -1217,9 +1220,13 @@ class Node:
             # — but only when the bitmap changed, so a duplicate
             # fragment does not trigger a repeat ACK. The ACK goes
             # straight back to the neighbor that delivered this
-            # fragment (the first step of the return path).
+            # fragment (the first step of the return path). The
+            # snapshot is this fragment's version (v0.8): the ACK
+            # answers the version that just arrived, not a mix.
             if fragment.destination == self.node_id:
-                snapshot = self._reassembler.snapshot(fragment.packet_id)
+                snapshot = self._reassembler.snapshot(
+                    fragment.packet_id, ttl=fragment.ttl
+                )
                 if snapshot is not None:
                     total, received = snapshot
                     if self._last_ack_sent.get(fragment.packet_id) != received:
@@ -1235,16 +1242,28 @@ class Node:
             return "invalid"
         if packet.destination == self.node_id:
             # Remember the completion, then confirm it: the sender
-            # stops retransmitting as soon as this ACK arrives.
-            self._remember_completed(packet.packet_id, fragment.total)
-            self._send_ack(
-                Ack(
-                    packet.packet_id,
-                    fragment.total,
-                    frozenset(range(fragment.total)),
-                ),
-                next_hop=from_node,
-            )
+            # stops retransmitting as soon as this ACK arrives — but
+            # only when the packet is ALIVE (TTL left). A TTL-0
+            # completion is a copy that died en route (v0.8: with
+            # fragment versioning the lowest version usually
+            # completes first — it has the most copies in flight —
+            # and remembering it would make every later, live
+            # version look like a duplicate fragment of a packet
+            # already had: the live versions would be swallowed by
+            # the `_completed_fragments` check above and the message
+            # never delivered). A dead copy is dropped by the router
+            # below without being remembered either, so a later live
+            # version is still accepted.
+            if packet.ttl > 0:
+                self._remember_completed(packet.packet_id, fragment.total)
+                self._send_ack(
+                    Ack(
+                        packet.packet_id,
+                        fragment.total,
+                        frozenset(range(fragment.total)),
+                    ),
+                    next_hop=from_node,
+                )
         return self._handle_packet(packet, from_node)
 
     def _deliver(self, packet: Packet) -> None:
@@ -1331,6 +1350,12 @@ class Node:
                         packet.packet_id,
                         profile.max_payload_bytes,
                         destination=packet.destination,
+                        # Fragment versioning (v0.8): this packet's
+                        # current TTL — the originator's for a new
+                        # packet, the decremented TTL for a packet a
+                        # relay forwards — so the next hop's fragments
+                        # carry the next version.
+                        ttl=packet.ttl,
                     ):
                         if route is not None:
                             # Routed fragment (v0.7): unicast to the

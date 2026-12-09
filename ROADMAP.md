@@ -103,7 +103,7 @@ limiting against DoS; no PKI/automatic key exchange.
   re-relayed (mirrored in the Kotlin `Router`, 164 `:core` tests).
 * **Distance-vector routing (Babel-inspired):** ✅ implemented in
   the Python reference and the Kotlin port (Dec/2026, 214 Python
-  tests, 190 Kotlin `:core` tests) — Álesson approved Babel on
+  tests, 190 Kotlin `:core` tests) — Babel was chosen on
   2026-12-08 (BATMAN and OLSR set aside). One route per destination
   (metric in Babel units: 256 per hop, infinity 65,535), Babel's
   feasibility condition, signed route-update frames to neighbors
@@ -131,14 +131,15 @@ limiting against DoS; no PKI/automatic key exchange.
   routed fragments cost exactly the oracle — 6 fragments × the
   shortest path — at 10, 25 and 50 nodes (10.2, 13.8 and 16.2
   transmissions per delivered 500-character text in the latest run,
-  against 270, 1,013 and 2,118 flooded). The measurement found a real bug in
-  *flooded* fragmentation (open, not this batch): fragments of
+  against 636, 2,414 and 4,629 flooded — the flood got more expensive
+  when fragments were versioned in v0.8, see below). The measurement
+  found a real bug in *flooded* fragmentation: fragments of
   different TTL versions of one packet mix in the reassembler (the
   TTL is not signed), so the reassembled TTL is arbitrary and the
-  flood lost 2–3 of 18 within-TTL pairs at 50 nodes — routed fragments
-  do not suffer it. Still open: fragment versioning to fix the TTL
-  mixing (carry the TTL in the fragment — a format change). See SPEC
-  sections 4.7/6.5 and `docs/ROUTING_AT_SCALE.md`.
+  flood lost 2–3 of 18 within-TTL pairs at 50 nodes — routed
+  fragments do not suffer it. Fixed in v0.8 by fragment versioning
+  (carry the TTL in the fragment). See SPEC sections 4.7/6.5 and
+  `docs/ROUTING_AT_SCALE.md`.
 * **Routed ACKs over LoRa:** ✅ implemented in the Python reference
   and the Kotlin port (Dec/2026, 223 Python tests, 197 Kotlin
   `:core` tests) — ACKs route back along the fragments' return path
@@ -156,9 +157,11 @@ limiting against DoS; no PKI/automatic key exchange.
   the same as its fragments (10.2, 13.8 and 16.2 ACK transmissions
   per delivered message at 10, 25 and 50 nodes, against 213–525 when
   ACKs still flooded); the total cost of a routed long message is
-  now 14.6× cheaper than flooded at 10 nodes, 38.5× at 25 and 67×
-  at 50. Breadcrumbs help the flooded mode too (its ACKs fell from
-  287–790 to 29–61 per message). Known limit: on Android the
+  now 35.6× cheaper than flooded at 10 nodes, 92.1× at 25 and 147.3×
+  at 50 (v0.8 measurement; it was 14.6×, 38.5× and 67× before
+  fragment versioning made the flood more expensive). Breadcrumbs
+  help the flooded mode too (its ACKs fell from 287–790 to 90–145
+  per message). Known limit: on Android the
   transports do not yet report who sent a frame, so ACKs still flood
   there until they do (`RmpTransport.startWithSender`). See SPEC
   section 6.6 and `docs/ROUTING_AT_SCALE.md`.
@@ -205,6 +208,39 @@ limiting against DoS; no PKI/automatic key exchange.
 * Pilot with the municipal Civil Defense: official channel with a real
   key, tested in a disaster drill.
 
+## v0.8 — Fragment versioning
+
+* **Fragment versioning (TTL-mixing fix):** ✅ done in the Python
+  reference and the Kotlin port (Dec/2026, 231 Python tests, 204
+  Kotlin `:core` tests) — each fragment carries the TTL of its packet
+  version (CBOR key 8) and the reassembler keeps one partial per
+  (packet_id, TTL), so fragments of different versions never mix and
+  the reassembled TTL is the true hop count; a relay re-fragments the
+  forwarded packet with the decremented TTL, and fragments without
+  key 8 (older implementations) still reassemble under their own
+  version. Testing the fix found a second half of the bug: with
+  versions, the lowest version usually completes first, so the
+  destination often reassembles the dead TTL-0 copy before any live
+  one — a TTL-0 completion is therefore not remembered and not ACKed,
+  so a later live version is still accepted. Measured
+  (`docs/ROUTING_AT_SCALE.md`,
+  `scripts/measure_routed_fragments.py`, 3 seeds × 8 pairs): flooded
+  delivery within TTL 5 is now 100% at 10, 25 and 50 nodes (19/19
+  within-TTL pairs at 50 nodes, against 16/19 before). The price is
+  flood traffic: a node now forwards each version it completes, so
+  flooded fragments cost ~2.2× more than before (636, 2,414 and
+  4,629 transmissions per delivered 500-character text at 10, 25 and
+  50 nodes, against 270, 1,013 and 2,118) and flooded ACKs ~2.4×
+  more (90, 129 and 145 per message, against 29, 50 and 61). Routed
+  fragments are unchanged — still exactly the oracle (10.2, 13.8 and
+  16.2) — so the total cost of a routed long message is now 35.6×
+  cheaper than flooded at 10 nodes, 92.1× at 25 and 147.3× at 50.
+  Still open: the flood's cost (a hold-before-forwarding timer could
+  forward only the best version, at the cost of latency), and
+  multi-hop retransmission of a single fragment (a relay that already
+  completed the packet cannot forward a lone retransmitted
+  fragment). See SPEC sections 6.5/6.6 and `docs/ROUTING_AT_SCALE.md`.
+
 ## v1.0 — Usable standard
 
 * Specification frozen and peer-reviewed (cryptography and networks).
@@ -213,7 +249,7 @@ limiting against DoS; no PKI/automatic key exchange.
 * Interoperability tested between independent implementations.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days.
-* Documentation for adoption by platforms (WhatsApp, Telegram, banks).
+* Documentation for adoption by large messaging platforms and banks.
 
 ## Ideas outside the roadmap (discuss first)
 

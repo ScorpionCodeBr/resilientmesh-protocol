@@ -24,7 +24,7 @@
 > custo medido igual ao caminho mais curto). Desde a v0.6 há também um **app Android** (Kotlin)
 > com transportes reais de BLE e Wi-Fi Direct e uma tela única — o APK
 > agora **compila aqui**, mas **nunca foi instalado nem rodado num
-> celular**: o núcleo Kotlin está verificado (197 testes,
+> celular**: o núcleo Kotlin está verificado (204 testes,
 > formato de fio idêntico ao Python). Ver
 > [`android/BUILD.md`](android/BUILD.md) e
 > [`docs/FIELD_TEST.md`](docs/FIELD_TEST.md). Os transportes de rádio
@@ -49,7 +49,7 @@ Este é um projeto **Open-Source** focado na especificação, arquitetura e impl
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # 223 testes — todos passam
+.venv/bin/python -m pytest -q           # 231 testes — todos passam
 .venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward, fragmentação LoRa, entrega confiável, beacons de presença e E2EE automático, rotação e revogação de chaves, roteamento distance-vector, fragmentos roteados
 ```
 
@@ -96,7 +96,7 @@ android/        app Android (v0.6.0) — Kotlin, rádios reais; o APK
                 compila aqui (ver android/BUILD.md), mas nunca foi
                 instalado nem rodado num celular
   core/          porte em Kotlin puro de rmp/ (formato de fio idêntico,
-                 197 testes) — MeshNode, Packet, Cbor, Crypto, Fragment,
+                 204 testes) — MeshNode, Packet, Cbor, Crypto, Fragment,
                  Ack, Presence, Rotation, Routing, Transport (interface)
   app/           transportes BLE + Wi-Fi Direct, MeshService em primeiro
                  plano, tela única (vizinhos, inbox, envio, SOS)
@@ -139,8 +139,8 @@ quando ele voltar.
 > [`docs/SPEC.md`](docs/SPEC.md) (seção 8) e [`SECURITY.md`](SECURITY.md).
 
 ### 3. Intercomunicabilidade Universal (O Apelo aos Gigantes)
-* **Ecossistema Aberto:** O protocolo foi desenhado para ser agnóstico. O objetivo de longo prazo é que grandes plataformas de mensageria, como **Meta (WhatsApp)**, **Telegram** e aplicativos bancários, adotem e integrem o RMP nativamente.
-* **Efeito de Rede Imediato:** Se a Meta implementar este protocolo como uma camada de contingência no WhatsApp, bilhões de smartphones no mundo se transformarão instantaneamente na maior rede de segurança e resgate do planeta.
+* **Ecossistema Aberto:** O protocolo foi desenhado para ser agnóstico. O objetivo de longo prazo é que grandes plataformas de mensageria e aplicativos bancários adotem e integrem o RMP nativamente.
+* **Efeito de Rede Imediato:** Se uma grande plataforma de mensageria implementar este protocolo como uma camada de contingência em seu aplicativo mais usado, bilhões de smartphones no mundo se transformarão instantaneamente na maior rede de segurança e resgate do planeta.
 
 ---
 
@@ -196,7 +196,7 @@ Procuramos perfis de alto nível para cofundar e desenvolver este ecossistema:
 * **Engenheiros de Redes e Protocolos:** Especialistas em roteamento dinâmico, redes ad-hoc, protocolos mesh (como BATMAN, OLSR, Babel) e engenharia de rádio.
 * **Especialistas em Criptografia e Segurança:** Para desenhar a arquitetura de criptografia ponta a ponta (E2EE), prevenção de ataques de negação de serviço (DoS) na malha mesh e validação segura de transações offline.
 * **Desenvolvedores Core (Rust, C++, Go):** Para construir a engine de baixo nível altamente eficiente e portátil para múltiplos sistemas operacionais.
-* **Líderes de Open Source e Relações Governamentais/Corporativas:** Para nos ajudar a levar esta especificação técnica até comitês de padronização, grandes Big Techs (Meta, Apple, Google) e bancos centrais.
+* **Líderes de Open Source e Relações Governamentais/Corporativas:** Para nos ajudar a levar esta especificação técnica até comitês de padronização, as maiores plataformas de tecnologia e bancos centrais.
 
 Leia [`CONTRIBUTING.md`](CONTRIBUTING.md) antes de abrir um PR.
 
@@ -206,7 +206,7 @@ Leia [`CONTRIBUTING.md`](CONTRIBUTING.md) antes de abrir um PR.
 
 Se você não é desenvolvedor, mas acredita na causa:
 1. Deixe uma ⭐ **Star** neste repositório para aumentar nossa relevância no GitHub.
-2. Compartilhe o projeto em redes profissionais (LinkedIn, X) marcando engenheiros e decisores de tecnologia da **Meta, Telegram e grandes instituições financeiras**.
+2. Compartilhe o projeto em redes profissionais marcando engenheiros e decisores de tecnologia de grandes plataformas de mensageria e grandes instituições financeiras.
 3. Abra uma **Issue** com ideias de arquitetura, artigos acadêmicos correlatos ou sugestões de parcerias.
 
 ---

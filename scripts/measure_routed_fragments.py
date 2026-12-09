@@ -163,6 +163,7 @@ def run_size(n: int, seed: int, routed: bool) -> dict:
             node.send_beacon()
 
     sent = delivered = 0
+    within_ttl = delivered_within_ttl = 0
     frag_per_delivered: list[int] = []
     ack_per_delivered: list[int] = []
     oracle_per_delivered: list[int] = []
@@ -174,6 +175,10 @@ def run_size(n: int, seed: int, routed: bool) -> dict:
         n_frags = len(fragment_bytes(packet.to_cbor(), packet.packet_id))
         got_it = any(p.packet_id == packet.packet_id for p in by_id[dst].inbox)
         sent += 1
+        if dist <= 5:  # DEFAULT_TTL: pairs farther apart cannot be reached
+            within_ttl += 1
+            if got_it:
+                delivered_within_ttl += 1
         if got_it:
             delivered += 1
             frag_per_delivered.append(fragments.get(packet.packet_id, 0))
@@ -186,6 +191,11 @@ def run_size(n: int, seed: int, routed: bool) -> dict:
         "sent": sent,
         "delivered": delivered,
         "delivery_rate": delivered / sent,
+        "within_ttl": within_ttl,
+        "delivered_within_ttl": delivered_within_ttl,
+        "delivery_rate_within_ttl": (
+            delivered_within_ttl / within_ttl if within_ttl else 1.0
+        ),
         "mean_frag_per_delivered": (
             statistics.fmean(frag_per_delivered) if frag_per_delivered else 0.0
         ),
@@ -214,6 +224,10 @@ def run_all(sizes=SIZES, seeds=SEEDS) -> dict:
                 "delivered": sum(r["delivered"] for r in runs),
                 "delivery_rate": statistics.fmean(
                     r["delivery_rate"] for r in runs
+                ),
+                "within_ttl": sum(r["within_ttl"] for r in runs),
+                "delivered_within_ttl": sum(
+                    r["delivered_within_ttl"] for r in runs
                 ),
                 "mean_frag_per_delivered": statistics.fmean(
                     r["mean_frag_per_delivered"] for r in delivered_runs
@@ -255,8 +269,8 @@ def main() -> int:
     print("Jittered grid, ~8 neighbors/node, lossless LoRa, TTL 5.")
     print("Each row averages 3 seeds x 8 random pairs.")
     print()
-    _print_table("Flooded fragments (v0.3-v0.7 behavior):", results["flood"])
-    _print_table("Routed fragments (v0.7, this batch):", results["routed"])
+    _print_table("Flooded fragments (v0.8: fragment versioning):", results["flood"])
+    _print_table("Routed fragments (v0.7, unchanged in v0.8):", results["routed"])
     print("Reading: 'frag/msg' is fragment transmissions per delivered")
     print("message; 'oracle' is fragments x the shortest path (the")
     print("lower bound — one unicast per fragment per hop). Routed")

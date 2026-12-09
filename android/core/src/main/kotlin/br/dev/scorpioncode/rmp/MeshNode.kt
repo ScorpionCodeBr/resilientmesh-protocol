@@ -399,7 +399,7 @@ class MeshNode(
                 note = "packet fits one LoRa frame: sent best-effort, delivery unknown",
             )
         }
-        val fragments = fragmentBytes(cbor, packet.packetId, lora.maxPayloadBytes, destination = packet.destination)
+        val fragments = fragmentBytes(cbor, packet.packetId, lora.maxPayloadBytes, destination = packet.destination, ttl = packet.ttl)
         val total = fragments.size
         // The reliable LoRa path originates the packet here, not via
         // `send`: note it as sent (see `noteSent`), so ACKs for it
@@ -1047,7 +1047,7 @@ class MeshNode(
             // straight back to the neighbor that delivered this
             // fragment (the first step of the return path).
             if (fragment.destination == nodeId) {
-                val snapshot = reassembler.snapshot(fragment.packetId)
+                val snapshot = reassembler.snapshot(fragment.packetId, ttl = fragment.ttl)
                 if (snapshot != null) {
                     val (total, received) = snapshot
                     val alreadySent = synchronized(lock) { lastAckSent[fragment.packetId] }
@@ -1066,9 +1066,20 @@ class MeshNode(
         }
         if (packet.destination == nodeId) {
             // Remember the completion, then confirm it: the sender
-            // stops retransmitting as soon as this ACK arrives.
-            rememberCompleted(packet.packetId, fragment.total)
-            sendAck(Ack(packet.packetId, fragment.total, (0 until fragment.total).toSet()), nextHop = fromNode)
+            // stops retransmitting as soon as this ACK arrives — but
+            // only when the packet is ALIVE (TTL left). A TTL-0
+            // completion is a copy that died en route (v0.8: with
+            // fragment versioning the lowest version usually
+            // completes first — it has the most copies in flight —
+            // and remembering it would make every later, live
+            // version look like a duplicate fragment of a packet
+            // already had). A dead copy is dropped by the router
+            // below without being remembered either, so a later live
+            // version is still accepted.
+            if (packet.ttl > 0) {
+                rememberCompleted(packet.packetId, fragment.total)
+                sendAck(Ack(packet.packetId, fragment.total, (0 until fragment.total).toSet()), nextHop = fromNode)
+            }
         }
         return handlePacket(packet)
     }
@@ -1171,7 +1182,7 @@ class MeshNode(
                 // to broadcasting, like a single-frame packet.
                 var anyUnicastOk = false
                 var anyBroadcastOk = false
-                for (frag in fragmentBytes(raw, packet.packetId, transport.maxPayloadBytes, destination = packet.destination)) {
+                for (frag in fragmentBytes(raw, packet.packetId, transport.maxPayloadBytes, destination = packet.destination, ttl = packet.ttl)) {
                     if (route != null && transport.supportsUnicast) {
                         if (transport.unicast(frag, route.nextHop)) {
                             anyUnicastOk = true

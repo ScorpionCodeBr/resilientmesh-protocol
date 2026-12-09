@@ -7,6 +7,7 @@ back together, and the original signed packet must arrive intact.
 
 import random
 
+import cbor2
 import pytest
 
 from rmp import crypto
@@ -319,3 +320,224 @@ def test_remontagem_incompleta_nao_entrega():
     assert b.inbox == []
     assert b.receive(frags[-1], via="lora", from_node=a.node_id) == "delivered"
     assert len(b.inbox) == 1
+
+
+# ---------------------------------------------------------------------------
+# Fragment versioning (v0.8, SPEC 6.5): the TTL-mixing fix
+# ---------------------------------------------------------------------------
+
+def _two_versions(text_len=500):
+    """The same packet as two TTL versions (TTL 5 and TTL 4).
+
+    The TTL is not signed, so the two CBOR encodings differ in
+    exactly the TTL byte — the same packet on the wire in two
+    versions, exactly what a flood produces (originator's TTL-5
+    version, a relay's TTL-4 version). Returns
+    ``(packet_id, cbor_ttl5, cbor_ttl4)``.
+    """
+    ident = Identity.generate("sender")
+    dest = Identity.generate("dest").node_id
+    pkt5 = Packet(
+        type=PacketType.TEXT,
+        origin=ident.node_id,
+        origin_pubkey=ident.public_key_bytes,
+        destination=dest,
+        payload={"encrypted": False, "text": "x" * text_len},
+        ttl=5,
+    )
+    pkt5.sign(ident.sign)
+    pkt4 = Packet(
+        type=PacketType.TEXT,
+        origin=ident.node_id,
+        origin_pubkey=ident.public_key_bytes,
+        destination=dest,
+        payload={"encrypted": False, "text": "x" * text_len},
+        ttl=4,
+        packet_id=pkt5.packet_id,
+        timestamp=pkt5.timestamp,
+    )
+    pkt4.sign(ident.sign)
+    cbor5, cbor4 = pkt5.to_cbor(), pkt4.to_cbor()
+    diff = [i for i in range(len(cbor5)) if cbor5[i] != cbor4[i]]
+    assert len(diff) == 1, f"versions must differ in one byte, got {diff}"
+    return pkt5.packet_id, cbor5, cbor4, diff[0]
+
+
+def test_fragment_carries_ttl_version():
+    """fragment_bytes(ttl=...) writes key 8; decode reads it back."""
+    _ident, pkt, cbor = _signed_long_packet(500)
+    frags = fragment_bytes(cbor, pkt.packet_id, ttl=4)
+    assert len(frags) == 6
+    assert all(len(f) <= MAX_FRAGMENT_BYTES for f in frags)
+    for i, frag in enumerate(frags):
+        decoded = decode_fragment(frag)
+        assert decoded.ttl == 4
+        assert decoded.index == i
+        assert decoded.total == 6
+    # The TTL rides in the CBOR map as key 8 (visible on the wire).
+    assert cbor2.loads(frags[0])[8] == 4
+    # Without a TTL the fragment is legacy: no key 8, ttl is None.
+    legacy = fragment_bytes(cbor, pkt.packet_id)
+    assert decode_fragment(legacy[0]).ttl is None
+    assert 8 not in cbor2.loads(legacy[0])
+
+
+def test_fragment_ttl_out_of_range_rejected():
+    """A fragment claiming TTL 6 (or -1) is rejected at decode."""
+    _ident, pkt, cbor = _signed_long_packet(500)
+    frags = fragment_bytes(cbor, pkt.packet_id)
+    good = decode_fragment(frags[0])
+    for bad_ttl in (6, 99, -1):
+        forged = encode_fragment(
+            Fragment(good.packet_id, 0, 6, good.data, ttl=bad_ttl)
+        )
+        with pytest.raises(ValueError):
+            decode_fragment(forged)
+    reassembler = FragmentReassembler()
+    assert reassembler.add(
+        encode_fragment(Fragment(good.packet_id, 0, 6, good.data, ttl=99))
+    ) is None
+    assert reassembler.pending_count() == 0
+
+
+def test_versions_do_not_mix():
+    """Fragments of two TTL versions reassemble separately — never mixed.
+
+    The pre-v0.8 bug: the reassembler collected by packet_id only,
+    so the TTL chunk of one version could land in the other's
+    reassembly and the rebuilt packet's TTL was arbitrary. Now each
+    version completes on its own bytes. The distinguishing check is
+    the pending count: after version 4 completes, version 5 is
+    still open (a mixing reassembler would have consumed it).
+    """
+    packet_id, cbor5, cbor4, ttl_byte = _two_versions()
+    frags5 = fragment_bytes(cbor5, packet_id, ttl=5)
+    frags4 = fragment_bytes(cbor4, packet_id, ttl=4)
+    assert len(frags5) == len(frags4) == 6
+    ttl_chunk = ttl_byte // 118  # the fragment holding the TTL byte
+    reassembler = FragmentReassembler()
+    # Interleave the versions, fragment by fragment — the flood's
+    # order — but hold back the TTL chunk of each version.
+    for i in range(6):
+        if i != ttl_chunk:
+            assert reassembler.add(frags5[i]) is None
+            assert reassembler.add(frags4[i]) is None
+    assert reassembler.pending_count() == 2
+    # Version 4's TTL chunk completes version 4 — with TTL 4 — and
+    # leaves version 5 open. (A mixing reassembler would have
+    # completed the packet here and freed everything.)
+    assert reassembler.add(frags4[ttl_chunk]) == cbor4
+    assert reassembler.pending_count() == 1
+    # Version 5's own TTL chunk completes version 5 — with TTL 5.
+    assert reassembler.add(frags5[ttl_chunk]) == cbor5
+    assert reassembler.pending_count() == 0
+
+
+def test_versions_complete_independently():
+    """Each TTL version completes with exactly its own bytes."""
+    packet_id, cbor5, cbor4, _ttl_byte = _two_versions()
+    frags5 = fragment_bytes(cbor5, packet_id, ttl=5)
+    frags4 = fragment_bytes(cbor4, packet_id, ttl=4)
+    reassembler = FragmentReassembler()
+    # Feed all of version 5 first, then all of version 4.
+    for frag in frags5[:-1]:
+        assert reassembler.add(frag) is None
+    assert reassembler.add(frags5[-1]) == cbor5
+    for frag in frags4[:-1]:
+        assert reassembler.add(frag) is None
+    assert reassembler.add(frags4[-1]) == cbor4
+    assert reassembler.pending_count() == 0
+
+
+def test_legacy_fragments_never_mix_with_versioned():
+    """Fragments without key 8 reassemble apart from versioned ones."""
+    packet_id, cbor5, cbor4, _ttl_byte = _two_versions()
+    legacy = fragment_bytes(cbor5, packet_id)  # ttl=None
+    versioned = fragment_bytes(cbor4, packet_id, ttl=4)
+    reassembler = FragmentReassembler()
+    for frag in legacy[:-1]:
+        assert reassembler.add(frag) is None
+    for frag in versioned[:-1]:
+        assert reassembler.add(frag) is None
+    assert reassembler.pending_count() == 2
+    assert reassembler.add(legacy[-1]) == cbor5
+    assert reassembler.pending_count() == 1
+    assert reassembler.add(versioned[-1]) == cbor4
+    assert reassembler.pending_count() == 0
+
+
+def test_snapshot_picks_version_and_best():
+    """snapshot(packet_id, ttl=...) picks one version; without a TTL
+    it picks the best — most fragments, ties toward the highest TTL."""
+    packet_id, cbor5, cbor4, _ttl_byte = _two_versions()
+    frags5 = fragment_bytes(cbor5, packet_id, ttl=5)
+    frags4 = fragment_bytes(cbor4, packet_id, ttl=4)
+    reassembler = FragmentReassembler()
+    assert reassembler.snapshot(packet_id) is None
+    reassembler.add(frags5[0])
+    reassembler.add(frags5[1])
+    reassembler.add(frags4[0])
+    # Best version is 5 (2 fragments vs 1); each version snapshots alone.
+    assert reassembler.snapshot(packet_id) == (6, frozenset({0, 1}))
+    assert reassembler.snapshot(packet_id, ttl=5) == (6, frozenset({0, 1}))
+    assert reassembler.snapshot(packet_id, ttl=4) == (6, frozenset({0}))
+    assert reassembler.snapshot(packet_id, ttl=3) is None
+    # Tie at 2 fragments each: the higher TTL (5) wins.
+    reassembler.add(frags4[1])
+    assert reassembler.snapshot(packet_id) == (6, frozenset({0, 1}))
+    assert reassembler.snapshot(packet_id, ttl=4) == (6, frozenset({0, 1}))
+
+
+def test_dead_version_does_not_poison_live_version():
+    """A TTL-0 completion must not block a later live version.
+
+    With versioning the lowest version usually completes first (it
+    has the most copies in flight), so the destination often
+    reassembles the dead TTL-0 copy before any live one. Before
+    this fix the dead completion was remembered as "already have
+    it", and every fragment of every live version was answered
+    with a full ACK instead of reassembled — the message was never
+    delivered even though live versions kept arriving.
+    """
+    _medium, a, b = _lora_nodes()
+    text = "x" * 500
+    _ident, pkt, _cbor5 = _signed_long_packet(500, destination=b.node_id)
+    # The same packet as a dead TTL-0 version (same packet_id, same
+    # signature — the TTL is not signed) and as a live TTL-4 version
+    # (what a relay one hop out would forward).
+    pkt0 = Packet(
+        type=PacketType.TEXT,
+        origin=pkt.origin,
+        origin_pubkey=pkt.origin_pubkey,
+        destination=pkt.destination,
+        payload=pkt.payload,
+        ttl=0,
+        packet_id=pkt.packet_id,
+        timestamp=pkt.timestamp,
+    )
+    pkt0.sign(_ident.sign)
+    pkt4 = Packet(
+        type=PacketType.TEXT,
+        origin=pkt.origin,
+        origin_pubkey=pkt.origin_pubkey,
+        destination=pkt.destination,
+        payload=pkt.payload,
+        ttl=4,
+        packet_id=pkt.packet_id,
+        timestamp=pkt.timestamp,
+    )
+    pkt4.sign(_ident.sign)
+    cbor0, cbor4 = pkt0.to_cbor(), pkt4.to_cbor()
+    dead = fragment_bytes(cbor0, pkt.packet_id, ttl=0)
+    live = fragment_bytes(cbor4, pkt.packet_id, ttl=4)
+    # The dead version arrives first, complete: nothing is delivered.
+    for frag in dead:
+        b.receive(frag, via="lora", from_node=a.node_id)
+    assert b.inbox == []
+    assert pkt.packet_id not in b._completed_fragments
+    # The live version still delivers, exactly once.
+    for frag in live[:-1]:
+        assert b.receive(frag, via="lora", from_node=a.node_id) == "fragment"
+    assert b.receive(live[-1], via="lora", from_node=a.node_id) == "delivered"
+    assert len(b.inbox) == 1
+    assert b.inbox[0].payload["text"] == text

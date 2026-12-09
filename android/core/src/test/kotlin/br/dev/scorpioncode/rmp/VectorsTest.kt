@@ -142,6 +142,9 @@ class VectorsTest {
             assertEquals((fragVector["index"] as Long).toInt(), fragment.index)
             assertEquals((fragVector["total"] as Long).toInt(), fragment.total)
             assertEquals(fragVector["destination"] as String, fragment.destination)
+            // Fragment versioning (v0.8): the vector fragments carry
+            // the packet's TTL (5, as created) in key 8.
+            assertEquals((fragVector["ttl"] as Long).toInt(), fragment.ttl)
             completed = reassembler.add(raw) ?: completed
         }
         assertNotNull(completed)

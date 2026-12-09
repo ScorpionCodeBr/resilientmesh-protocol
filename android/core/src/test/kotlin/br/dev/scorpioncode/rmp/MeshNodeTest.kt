@@ -318,6 +318,41 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `dead fragment version does not poison a live version`() {
+        // With fragment versioning (v0.8) the lowest version usually
+        // completes first (it has the most copies in flight), so the
+        // destination often reassembles the dead TTL-0 copy before
+        // any live one. The dead completion must not be remembered
+        // as "already have it", or every fragment of every live
+        // version would be answered with a full ACK instead of
+        // reassembled — and the message never delivered.
+        val medium = FakeMedium()
+        val alice = loraNode("alice", medium, "bob")
+        val bob = loraNode("bob", medium, "alice")
+        val text = "x".repeat(500)
+        val packet = RmpPacket(
+            PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes, bob.nodeId,
+            linkedMapOf("encrypted" to false, "text" to text),
+        ).sign { alice.identity.sign(it) }
+        // The same packet as a dead TTL-0 version and as a live
+        // TTL-4 version (what a relay one hop out would forward).
+        val dead = fragmentBytes(packet.copy(ttl = 0).toCbor(), packet.packetId, ttl = 0)
+        val live = fragmentBytes(packet.copy(ttl = 4).toCbor(), packet.packetId, ttl = 4)
+        assertEquals(6, dead.size)
+        assertEquals(6, live.size)
+        // The dead version arrives first, complete: nothing is delivered.
+        for (frag in dead) bob.receive(frag, fromNode = alice.nodeId)
+        assertEquals(0, bob.inbox.size)
+        // The live version still delivers, exactly once.
+        for (frag in live.dropLast(1)) {
+            assertEquals("fragment", bob.receive(frag, fromNode = alice.nodeId))
+        }
+        assertEquals("delivered", bob.receive(live.last(), fromNode = alice.nodeId))
+        assertEquals(1, bob.inbox.size)
+        assertEquals(text, bob.inbox[0].payload["text"])
+    }
+
+    @Test
     fun `better ttl copy is relayed again`() {
         // Bob first hears a packet with TTL 1 left and relays a dead
         // copy; when the same packet arrives with TTL 5 left, Bob relays

@@ -729,6 +729,8 @@ router sees it.
 | `7` | destination `node_id`, 32 raw bytes — present for unicast packets
 (v0.4, so the destination can ACK a partial reassembly), omitted for
 broadcasts |
+| `8` | TTL of the packet version this fragment belongs to (v0.8,
+fragment versioning — see below), omitted for legacy fragments |
 
 Rules:
 
@@ -746,6 +748,50 @@ Rules:
 * **TTL counts hops, not fragments.** A relay reassembles, then
   routes the packet once, decreasing the TTL by 1 — not once per
   fragment.
+* **Fragment versioning (v0.8).** The TTL is not signed (section
+  6.1), so one packet exists in several versions on the wire at
+  once (TTL 5 from the originator, TTL 4 from a relay, and so on),
+  differing in one byte. Before v0.8 the reassembler collected
+  fragments by packet_id only and mixed the versions — the
+  reassembled packet's TTL was whichever version supplied the TTL
+  chunk, not the hop count actually traveled, and a branch that
+  reassembled a TTL-0 or TTL-1 mix died early (at 50 nodes the
+  flood lost 2–3 of 18 within-TTL pairs this way). Each fragment
+  now carries its version's TTL (key 8), and the reassembler keeps
+  one partial reassembly per (packet_id, TTL): fragments of
+  different versions never mix, and the reassembled packet's TTL
+  is the true hop count. A relay that reassembles a version then
+  re-fragments the forwarded packet with the decremented TTL, so
+  the next hop's fragments carry the next version. Fragments
+  without key 8 (older implementations) still reassemble, keyed
+  under their own version, and never mix with versioned fragments
+  of the same packet. The TTL is not covered by the packet
+  signature (it never was) or by the fragment CRC: a tampered TTL
+  only moves a fragment to another version's partial, where it can
+  never complete a packet whose signature verifies — the worst
+  case is a wasted partial, bounded by the DoS limits below. A
+  second half of the fix, found while testing versioning: with
+  versions, the *lowest* version usually completes first (it has
+  the most copies in flight), so the destination often reassembles
+  the dead TTL-0 copy before any live one — and remembering that
+  completion as "already have it" made every later live version
+  look like a duplicate fragment, so the message was never
+  delivered. A TTL-0 completion is therefore not remembered and
+  not ACKed: the router drops it without remembering it (like the
+  v0.7 TTL-0 rule), so a later live version is still accepted.
+  Measured (`docs/ROUTING_AT_SCALE.md`,
+  `scripts/measure_routed_fragments.py`, 3 seeds × 8 pairs):
+  flooded delivery within TTL 5 is now 100% at 10, 25 and 50 nodes
+  (19/19 within-TTL pairs at 50 nodes, against 16/19 before). The
+  price is flood traffic: a node now forwards each version it
+  completes (each better copy is re-relayed, like the v0.7
+  best-TTL rule), so flooded fragments cost ~2.2× more than before
+  (636, 2,414 and 4,629 transmissions per delivered 500-character
+  text at 10, 25 and 50 nodes, against 270, 1,013 and 2,118) and
+  flooded ACKs ~2.4× more (90, 129 and 145 per message, against
+  29, 50 and 61). Routed fragments are unchanged — still exactly
+  the oracle (10.2, 13.8, 16.2) — because a routed fragment
+  travels one path, so each relay sees one version.
 * **Incomplete reassemblies expire.** After 60 seconds without
   completion, the partial reassembly is discarded and its memory freed.
 * **DoS limits.** At most 16 simultaneous incomplete reassemblies,
@@ -777,26 +823,21 @@ Rules:
   `scripts/measure_routed_fragments.py`, 3 seeds × 8 pairs): routed
   fragments cost exactly the oracle — 6 fragments × the shortest
   path — at 10, 25 and 50 nodes (10.2, 13.8 and 16.2 transmissions
-  per delivered 500-character text), against 270, 1,013 and 2,118
-  flooded. The ACKs that answer the fragments route back along the
-  fragments' return path (breadcrumbs, v0.7 — see section 6.6): one
-  transmission per ACK per hop, the same as the fragments (10.2,
-  13.8 and 16.2 ACK transmissions per delivered message, against
-  213–525 when ACKs still flooded).
-* **Flooded fragments mix TTL versions (open bug, found by the
-  measurement above).** The TTL is not signed (section 6.1), so a
-  packet exists in several versions on the wire at once (TTL 5 from
-  the originator, TTL 4 from a relay, and so on), differing in one
-  byte. A reassembler collects fragments by packet_id only and
-  cannot tell the versions apart, so in a flood it mixes them — and
-  the reassembled packet's TTL is whichever version supplied the
-  TTL chunk, not the hop count actually traveled. A branch that
-  reassembles a TTL-0 or TTL-1 mix dies early; at 50 nodes the flood
-  lost 2–3 of 18 within-TTL pairs this way (different pairs each run —
-  the loss is probabilistic). Routed fragments do not suffer it (one
-  path, one version). The fix is fragment versioning — carry the TTL
-  in the fragment — a format change, so it is the next step, not this
-  batch. See `docs/ROUTING_AT_SCALE.md`.
+  per delivered 500-character text), against 636, 2,414 and 4,629
+  flooded (v0.8; the flood got more expensive when fragments were
+  versioned — see the versioning bullet below). The ACKs that answer
+  the fragments route back along the fragments' return path
+  (breadcrumbs, v0.7 — see section 6.6): one transmission per ACK
+  per hop, the same as the fragments (10.2, 13.8 and 16.2 ACK
+  transmissions per delivered message, against 90, 129 and 145
+  when they flood).
+* **Flooded fragments mixed TTL versions (fixed in v0.8, see the
+  versioning bullet above).** Before the fix the reassembler
+  collected fragments by packet_id only and could not tell the
+  versions apart, so in a flood it mixed them — the reassembled
+  packet's TTL was whichever version supplied the TTL chunk, not
+  the hop count actually traveled. Routed fragments never suffered
+  it (one path, one version). See `docs/ROUTING_AT_SCALE.md`.
 
 ---
 
@@ -1181,6 +1222,38 @@ docs/SPEC.md           this document
 
 ## 13. Changelog
 
+### v0.8 (Dec/2026) — Fragment versioning (TTL-mixing fix)
+
+* **Fragment versioning** (`rmp/fragment.py`, `rmp/node.py`,
+  sections 6.5/6.6): each fragment now carries the TTL of its
+  packet version (CBOR key 8), and the reassembler keeps one partial
+  reassembly per (packet_id, TTL) — fragments of different versions
+  never mix, so the reassembled packet's TTL is the true hop count.
+  A relay re-fragments the forwarded packet with the decremented
+  TTL. Fragments without key 8 (older implementations) still
+  reassemble under their own version. The fix also closes a second
+  half of the bug, found while testing versioning: with versions,
+  the lowest version usually completes first (it has the most copies
+  in flight), so the destination often reassembles the dead TTL-0
+  copy before any live one — and remembering that completion as
+  "already have it" made every later live version look like a
+  duplicate fragment. A TTL-0 completion is therefore not remembered
+  and not ACKed. Measured (`docs/ROUTING_AT_SCALE.md`,
+  `scripts/measure_routed_fragments.py`, 3 seeds × 8 pairs): flooded
+  delivery within TTL 5 is now 100% at 10, 25 and 50 nodes (19/19
+  within-TTL pairs at 50 nodes, against 16/19 before). The price is
+  flood traffic: a node now forwards each version it completes, so
+  flooded fragments cost ~2.2× more than before (636, 2,414 and
+  4,629 transmissions per delivered 500-character text at 10, 25 and
+  50 nodes) and flooded ACKs ~2.4× more (90, 129 and 145 per
+  message). Routed fragments are unchanged — still exactly the
+  oracle. 8 new Python tests (231 total) and 7 new Kotlin `:core`
+  tests (204 total); the Kotlin port mirrors the versioning
+  (`Fragment.kt`, `MeshNode.kt`) and the cross-language vectors were
+  regenerated carrying key 8. Demo scenario 11 shows the same
+  500-character text flooded (204 fragment transmissions on a 6-node
+  grid, against 108 before versioning) vs routed (18, unchanged).
+
 ### v0.7 (in progress, Dec/2026) — DoS defenses (partial, Python reference)
 
 * **Distance-vector routing (Babel-inspired)** (`rmp/routing.py`,
@@ -1230,11 +1303,10 @@ docs/SPEC.md           this document
   versions of one packet are on the wire at once): the reassembled
   TTL is arbitrary, branches die early, and the flood lost 2–3 of 18
   within-TTL pairs at 50 nodes — routed fragments do not suffer it
-  (one path, one version). The fix is fragment versioning (carry the
-  TTL in the fragment), a format change left as the next step; the
-  ACKs that answer fragments now route back along the fragments'
-  return path (breadcrumbs — see the entry below): one transmission
-  per ACK per hop, the same as the fragments. 4
+  (one path, one version). Fixed in v0.8 (see the v0.8 entry above):
+  fragment versioning. The ACKs that answer fragments now route back
+  along the fragments' return path (breadcrumbs — see the entry
+  below): one transmission per ACK per hop, the same as the fragments. 4
   new routing tests (218 Python total, 194 Kotlin `:core` total);
   the Kotlin port mirrors the fragment routing in `MeshNode.kt`
   (`transmit`, `transmitFragments`, `RmpTransport.unicast`). Demo
@@ -1278,7 +1350,7 @@ docs/SPEC.md           this document
   shortest path; delivery within TTL 5 is 100% at every size, while
   overall delivery falls as pairs end up more than 5 hops apart. The
   evaluation recommends a Babel-inspired distance-vector as the next
-  implementation — approved by Álesson on 2026-12-08 and implemented
+  implementation — approved on 2026-12-08 and implemented
   in v0.7 (see the entry above; BATMAN and OLSR stay on the table). The simulation also found and fixed a flooding bug: a
   node that first heard a packet via a long detour remembered the dead
   (TTL 0) copy and discarded the live one as a duplicate, losing

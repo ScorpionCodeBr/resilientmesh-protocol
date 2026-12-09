@@ -144,7 +144,7 @@ def main() -> None:
 
     vectors: dict = {
         "version": 1,
-        "generator": "android/scripts/gen_vectors.py (rmp v0.7)",
+        "generator": "android/scripts/gen_vectors.py (rmp v0.8)",
         "keys": {
             "alice_signing_pubkey_hex": alice.public_key_bytes.hex(),
             "alice_encryption_pubkey_hex": alice.encryption_public_key_bytes.hex(),
@@ -300,7 +300,12 @@ def main() -> None:
         packet_id="c0" * 16, timestamp=FIXED_TS,
     )
     long_cbor = long_packet.to_cbor()
-    frags = fragment_bytes(long_cbor, long_packet.packet_id, destination=bob.node_id)
+    # Fragment versioning (v0.8): the vectors carry the packet's TTL
+    # (5, as created) in every fragment, like a real originator.
+    frags = fragment_bytes(
+        long_cbor, long_packet.packet_id,
+        destination=bob.node_id, ttl=long_packet.ttl,
+    )
     from rmp.fragment import decode_fragment
 
     vectors["fragments"] = {
@@ -319,6 +324,7 @@ def main() -> None:
                 "index": decode_fragment(frag).index,
                 "total": decode_fragment(frag).total,
                 "destination": decode_fragment(frag).destination,
+                "ttl": decode_fragment(frag).ttl,
             }
             for frag in frags
         ],

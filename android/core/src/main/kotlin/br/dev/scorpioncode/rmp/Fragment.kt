@@ -5,10 +5,12 @@ import java.util.zip.CRC32
 // ---------------------------------------------------------------------------
 // RMP fragmentation with reassembly (see docs/SPEC.md, section 6.5).
 //
-// A fragment is a CBOR map of its own (keys 1-7): marker "RMP-FRAG",
+// A fragment is a CBOR map of its own (keys 1-8): marker "RMP-FRAG",
 // packet_id (16 raw bytes), index, total, chunk (<=118 bytes), CRC32
 // of the chunk (zlib CRC32), destination node_id (32 raw bytes,
-// unicast only, omitted for broadcasts). The signature is checked on
+// unicast only, omitted for broadcasts), TTL of the packet version
+// the fragment belongs to (key 8, v0.8 fragment versioning —
+// omitted for legacy fragments). The signature is checked on
 // the whole reassembled packet, never on fragments.
 // ---------------------------------------------------------------------------
 
@@ -44,13 +46,16 @@ data class Fragment(
     val data: ByteArray,
     /** Hex node_id of the destination (v0.4); null for broadcasts. */
     val destination: String? = null,
+    /** TTL of the packet version this fragment belongs to (v0.8,
+     * fragment versioning); null for legacy fragments. */
+    val ttl: Int? = null,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is Fragment) return false
         return packetId == other.packetId && index == other.index &&
             total == other.total && data.contentEquals(other.data) &&
-            destination == other.destination
+            destination == other.destination && ttl == other.ttl
     }
 
     override fun hashCode(): Int {
@@ -59,6 +64,7 @@ data class Fragment(
         result = 31 * result + total
         result = 31 * result + data.contentHashCode()
         result = 31 * result + (destination?.hashCode() ?: 0)
+        result = 31 * result + (ttl ?: -1)
         return result
     }
 }
@@ -89,6 +95,13 @@ fun encodeFragment(fragment: Fragment): ByteArray {
     if (destination != null && destination != BROADCAST_DESTINATION) {
         entries.add(CborValue.IntVal(7) to CborValue.Bytes(destination.hexToBytes()))
     }
+    // Fragment versioning (v0.8): the TTL of the packet version
+    // this fragment belongs to, so the reassembler only mixes
+    // fragments of the same version. Omitted for legacy fragments.
+    val ttl = fragment.ttl
+    if (ttl != null) {
+        entries.add(CborValue.IntVal(8) to CborValue.IntVal(ttl.toLong()))
+    }
     return Cbor.encode(CborValue.Map(entries))
 }
 
@@ -97,6 +110,9 @@ fun encodeFragment(fragment: Fragment): ByteArray {
  * if invalid): CBOR map with the "RMP-FRAG" marker, a 16-byte
  * packet_id, `0 <= index < total`, `1 <= total` within the cap, a
  * chunk no larger than the payload size, and a matching CRC32.
+ * Key 8 (TTL, v0.8) is optional: when present it must be within
+ * `0..DEFAULT_TTL`; a fragment without it is a legacy fragment
+ * (`ttl` is null).
  */
 fun decodeFragment(raw: ByteArray): Fragment {
     val data = try {
@@ -119,9 +135,18 @@ fun decodeFragment(raw: ByteArray): Fragment {
         val crc = (data.getInt(6) as? CborValue.IntVal)?.value
             ?: throw IllegalArgumentException("missing CRC")
         val destinationRaw = data.getInt(7) as? CborValue.Bytes
+        val ttlValue = data.getInt(8)
+        val ttlRaw = when {
+            ttlValue == null -> null
+            ttlValue is CborValue.IntVal -> ttlValue.value.toInt()
+            else -> throw IllegalArgumentException("fragment TTL must be an integer")
+        }
         if (packetIdRaw.size != 16) throw IllegalArgumentException("fragment packet_id must be 16 raw bytes")
         if (destinationRaw != null && destinationRaw.value.size != 32) {
             throw IllegalArgumentException("fragment destination must be 32 raw bytes")
+        }
+        if (ttlRaw != null && (ttlRaw < 0 || ttlRaw > DEFAULT_TTL)) {
+            throw IllegalArgumentException("fragment TTL out of range: $ttlRaw")
         }
         if (total < 1 || total > MAX_FRAGMENTS_PER_PACKET) {
             throw IllegalArgumentException("fragment total out of range: $total")
@@ -141,6 +166,7 @@ fun decodeFragment(raw: ByteArray): Fragment {
             total = total,
             data = chunk,
             destination = destinationRaw?.value?.toHex(),
+            ttl = ttlRaw,
         )
     } catch (e: IllegalArgumentException) {
         throw e
@@ -170,12 +196,21 @@ fun needsFragmentation(data: ByteArray, maxBytes: Int = MAX_FRAGMENT_BYTES): Boo
  * Split encoded packet `data` into fragments of at most `maxBytes`.
  * Returns the fragments as encoded CBOR bytes, in order. The chunk
  * size shrinks automatically if a fragment ever comes out too large.
+ *
+ * `ttl` (v0.8) is the TTL of the packet version being fragmented:
+ * it is written into every fragment (key 8), so the reassembler
+ * only mixes fragments of the same version. Pass the packet's
+ * current TTL — the originator's for a new packet, the decremented
+ * TTL for a packet a relay forwards. Omit it only for legacy
+ * fragments (or for callers that merely count fragments without
+ * transmitting them).
  */
 fun fragmentBytes(
     data: ByteArray,
     packetId: String,
     maxBytes: Int = MAX_FRAGMENT_BYTES,
     destination: String? = null,
+    ttl: Int? = null,
 ): List<ByteArray> {
     require(data.isNotEmpty()) { "cannot fragment empty data" }
     var chunkSize = FRAGMENT_PAYLOAD_BYTES
@@ -194,7 +229,7 @@ fun fragmentBytes(
             )
         }
         val encoded = chunks.mapIndexed { i, chunk ->
-            encodeFragment(Fragment(packetId, i, total, chunk, destination))
+            encodeFragment(Fragment(packetId, i, total, chunk, destination, ttl))
         }
         if (encoded.all { it.size <= maxBytes } || chunkSize <= 16) {
             return encoded
@@ -207,6 +242,7 @@ fun fragmentBytes(
 
 private class Partial(
     val total: Int,
+    val ttl: Int?,
     val receivedAt: Long, // monotonic clock (millis), first fragment
 ) {
     val chunks = HashMap<Int, ByteArray>()
@@ -217,6 +253,13 @@ private class Partial(
 
 /**
  * Collects fragments and rebuilds the original encoded packet.
+ *
+ * Versioning (v0.8): partials are keyed by (packetId, TTL), so
+ * fragments of different TTL versions of the same packet never
+ * mix — the reassembled packet's TTL is the true hop count. A
+ * packet exists in at most `DEFAULT_TTL + 1` versions on the wire
+ * (TTL 5 down to 0), so versioning adds at most 6 partials per
+ * packet, all still bounded by the limits below.
  *
  * Limits (all enforced — this is the DoS protection):
  * - `maxConcurrent`: simultaneous incomplete reassemblies. When
@@ -236,7 +279,7 @@ class FragmentReassembler(
     val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
-    private val partials = LinkedHashMap<String, Partial>()
+    private val partials = LinkedHashMap<Pair<String, Int?>, Partial>()
 
     @Synchronized
     fun add(raw: ByteArray): ByteArray? {
@@ -246,18 +289,22 @@ class FragmentReassembler(
             return null // not a fragment, or corrupt: ignore
         }
         expireLocked()
-        var partial = partials[fragment.packetId]
+        // Versioned reassembly (v0.8): one partial per
+        // (packetId, TTL) — fragments of different versions of the
+        // same packet never mix.
+        val key = fragment.packetId to fragment.ttl
+        var partial = partials[key]
         if (partial == null) {
             if (partials.size >= maxConcurrent) return null
-            partial = Partial(fragment.total, clock())
-            partials[fragment.packetId] = partial
+            partial = Partial(fragment.total, fragment.ttl, clock())
+            partials[key] = partial
         }
         if (fragment.total != partial.total) return null // conflicting fragment count: ignore
         if (fragment.index in partial.chunks) return null // duplicate fragment: harmless, ignore
         if (bytesHeldLocked() + fragment.data.size > maxTotalBytes) return null
         partial.chunks[fragment.index] = fragment.data
         if (!partial.isComplete()) return null
-        partials.remove(fragment.packetId)
+        partials.remove(key)
         val out = ByteArray(partial.chunks.values.sumOf { it.size })
         var offset = 0
         for (i in 0 until partial.total) {
@@ -275,11 +322,11 @@ class FragmentReassembler(
     private fun expireLocked(now: Long? = null): Int {
         val current = now ?: clock()
         val expired = partials.filter { current - it.value.receivedAt > timeoutMs }.keys.toList()
-        for (packetId in expired) partials.remove(packetId)
+        for (key in expired) partials.remove(key)
         return expired.size
     }
 
-    /** How many incomplete reassemblies are held right now. */
+    /** How many incomplete reassemblies are held right now (one per (packetId, TTL) version). */
     @Synchronized
     fun pendingCount(): Int = partials.size
 
@@ -288,11 +335,29 @@ class FragmentReassembler(
      * the ACK sender: the destination reports exactly which fragments
      * it holds. Returns null when nothing has arrived for this packet
      * (or it already completed).
+     *
+     * With a `ttl`, the snapshot is that version's (v0.8): the
+     * caller ACKs the version whose fragment just arrived. Without
+     * one, the best version's — the most fragments received, ties
+     * broken toward the highest TTL.
      */
     @Synchronized
-    fun snapshot(packetId: String): Pair<Int, Set<Int>>? {
-        val partial = partials[packetId] ?: return null
-        return partial.total to partial.chunks.keys.toSet()
+    fun snapshot(packetId: String, ttl: Int? = null): Pair<Int, Set<Int>>? {
+        if (ttl != null) {
+            val partial = partials[packetId to ttl] ?: return null
+            return partial.total to partial.chunks.keys.toSet()
+        }
+        // Best version: most fragments received, ties broken toward
+        // the highest TTL (the version that traveled the fewest
+        // hops). A legacy partial (TTL null) ranks below any
+        // versioned one.
+        val best = partials.entries
+            .filter { it.key.first == packetId }
+            .maxWithOrNull(
+                compareBy({ it.value.chunks.size }, { it.value.ttl ?: -1 }),
+            )
+            ?.value ?: return null
+        return best.total to best.chunks.keys.toSet()
     }
 
     private fun bytesHeldLocked(): Int = partials.values.sumOf { it.bytesHeld() }

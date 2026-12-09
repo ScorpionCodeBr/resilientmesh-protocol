@@ -24,6 +24,35 @@ Design decisions (read before changing this file):
   | `7` | destination `node_id`, 32 raw bytes — present for unicast
           packets (v0.4, so the destination can ACK partial
           reassemblies), omitted for broadcasts |
+  | `8` | TTL of the packet version this fragment belongs to (v0.8,
+          fragment versioning — see below), omitted for legacy
+          fragments created without one |
+
+* **v0.8: fragments carry the TTL of their packet version.** The
+  TTL is not signed (a relay must be able to decrement it — see
+  SPEC section 6.1), so one packet exists in several versions on
+  the wire at once: TTL 5 from the originator, TTL 4 from a relay,
+  and so on, differing in exactly one byte. Before v0.8 the
+  reassembler collected fragments by packet_id only and mixed the
+  versions — the reassembled packet's TTL was whichever version
+  supplied the TTL chunk, not the hop count actually traveled, and
+  a branch that reassembled a TTL-0 or TTL-1 mix died early (at 50
+  nodes the flood lost 2–3 of 18 within-TTL pairs this way). Each
+  fragment now carries its version's TTL (key 8), and the
+  reassembler keeps one partial reassembly per (packet_id, TTL):
+  fragments of different versions never mix, and the reassembled
+  packet's TTL is the true hop count. A relay that reassembles a
+  version then re-fragments the forwarded packet with the
+  decremented TTL (``Node._transmit`` passes ``packet.ttl``), so
+  the next hop's fragments carry the next version. Fragments
+  without key 8 (older implementations) still reassemble, keyed
+  under TTL ``None`` — they never mix with versioned fragments of
+  the same packet. The TTL is not covered by the packet signature
+  (it never was), and it is not covered by the fragment CRC either:
+  a tampered TTL only moves a fragment to another version's
+  partial, where it can never complete a packet whose signature
+  verifies — the worst case is a wasted partial, bounded by the
+  DoS limits below.
 
 * **The signature is checked on the whole packet, not on fragments.**
   The original packet is signed once, as a whole, before it is split.
@@ -69,6 +98,8 @@ from dataclasses import dataclass, field
 
 import cbor2
 
+from rmp.packet import DEFAULT_TTL
+
 # CBOR map keys of a fragment (see the module docstring).
 _FRAG_MARKER = 1
 _FRAG_PACKET_ID = 2
@@ -77,6 +108,7 @@ _FRAG_TOTAL = 4
 _FRAG_DATA = 5
 _FRAG_CRC = 6
 _FRAG_DESTINATION = 7
+_FRAG_TTL = 8
 
 #: Marker that identifies a fragment (a packet has the int ``2`` here).
 FRAGMENT_MARKER = "RMP-FRAG"
@@ -122,6 +154,10 @@ class Fragment:
     destination: str | None = None  # hex node_id of the destination (v0.4);
         # None for broadcasts and for fragments created without one —
         # those can never be ACKed, only reassembled (v0.3 behavior).
+    ttl: int | None = None  # TTL of the packet version this fragment
+        # belongs to (v0.8, fragment versioning); None for legacy
+        # fragments created without one — those reassemble under
+        # their own version key and never mix with versioned ones.
 
 
 def _packet_id_to_bytes(packet_id: str) -> bytes:
@@ -146,6 +182,11 @@ def encode_fragment(fragment: Fragment) -> bytes:
         # Broadcast ("*") has no single destination to ACK: omit it.
         if fragment.destination != "*":
             data[_FRAG_DESTINATION] = bytes.fromhex(fragment.destination)
+    if fragment.ttl is not None:
+        # Fragment versioning (v0.8): the TTL of the packet version
+        # this fragment belongs to, so the reassembler only mixes
+        # fragments of the same version. Omitted for legacy fragments.
+        data[_FRAG_TTL] = fragment.ttl
     return cbor2.dumps(data)
 
 
@@ -157,7 +198,9 @@ def decode_fragment(raw: bytes) -> Fragment:
     the cap, a chunk no larger than the payload size, and a CRC32 that
     matches the chunk. A corrupt fragment is rejected here — it never
     reaches the reassembler. Key 7 (destination, v0.4) is optional:
-    when present it must be 32 raw bytes.
+    when present it must be 32 raw bytes. Key 8 (TTL, v0.8) is
+    optional too: when present it must be within ``0..DEFAULT_TTL``;
+    a fragment without it is a legacy fragment (``ttl`` is None).
     """
     try:
         data = cbor2.loads(raw)
@@ -172,6 +215,7 @@ def decode_fragment(raw: bytes) -> Fragment:
         chunk = data[_FRAG_DATA]
         crc = int(data[_FRAG_CRC])
         destination_raw = data.get(_FRAG_DESTINATION)
+        ttl_raw = data.get(_FRAG_TTL)
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"invalid fragment: {exc}") from exc
     if not isinstance(packet_id_raw, bytes) or len(packet_id_raw) != 16:
@@ -182,6 +226,11 @@ def decode_fragment(raw: bytes) -> Fragment:
         not isinstance(destination_raw, bytes) or len(destination_raw) != 32
     ):
         raise ValueError("fragment destination must be 32 raw bytes")
+    if ttl_raw is not None:
+        if not isinstance(ttl_raw, int) or isinstance(ttl_raw, bool):
+            raise ValueError("fragment TTL must be an integer")
+        if ttl_raw < 0 or ttl_raw > DEFAULT_TTL:
+            raise ValueError(f"fragment TTL out of range: {ttl_raw}")
     if total < 1 or total > MAX_FRAGMENTS_PER_PACKET:
         raise ValueError(f"fragment total out of range: {total}")
     if index < 0 or index >= total:
@@ -196,6 +245,7 @@ def decode_fragment(raw: bytes) -> Fragment:
         total=total,
         data=chunk,
         destination=destination_raw.hex() if destination_raw is not None else None,
+        ttl=ttl_raw if ttl_raw is not None else None,
     )
 
 
@@ -229,6 +279,7 @@ def fragment_bytes(
     packet_id: str,
     max_bytes: int = MAX_FRAGMENT_BYTES,
     destination: str | None = None,
+    ttl: int | None = None,
 ) -> list[bytes]:
     """Split encoded packet `data` into fragments of at most `max_bytes`.
 
@@ -243,6 +294,14 @@ def fragment_bytes(
     written into every fragment so the destination can ACK a partial
     reassembly (see ``rmp/ack.py``). Omit it for broadcasts (no one
     ACKs a broadcast) or for fragments that never need ACKs.
+
+    `ttl` (v0.8) is the TTL of the packet version being fragmented:
+    it is written into every fragment (key 8), so the reassembler
+    only mixes fragments of the same version. Pass the packet's
+    current TTL — the originator's for a new packet, the
+    decremented TTL for a packet a relay forwards. Omit it only
+    for legacy fragments (or for callers that merely count
+    fragments without transmitting them).
     """
     if not data:
         raise ValueError("cannot fragment empty data")
@@ -258,7 +317,9 @@ def fragment_bytes(
                 f"{MAX_FRAGMENTS_PER_PACKET}"
             )
         encoded = [
-            encode_fragment(Fragment(packet_id, i, total, chunk, destination))
+            encode_fragment(
+                Fragment(packet_id, i, total, chunk, destination, ttl)
+            )
             for i, chunk in enumerate(chunks)
         ]
         if all(len(frag) <= max_bytes for frag in encoded) or chunk_size <= 16:
@@ -272,9 +333,16 @@ def fragment_bytes(
 
 @dataclass
 class _Partial:
-    """Fragments received so far for one packet."""
+    """Fragments received so far for one packet version.
+
+    Keyed by (packet_id, TTL) in ``FragmentReassembler`` (v0.8):
+    each TTL version of a packet has its own partial, so fragments
+    of different versions never mix. ``ttl`` is None for legacy
+    fragments created without key 8.
+    """
 
     total: int
+    ttl: int | None
     received_at: float  # monotonic clock, first fragment
     chunks: dict[int, bytes] = field(default_factory=dict)
 
@@ -285,8 +353,23 @@ class _Partial:
         return len(self.chunks) == self.total
 
 
+def _snapshot_rank(partial: _Partial) -> tuple[int, int]:
+    """Rank of a partial for ``snapshot``'s best-version choice:
+    most fragments first, ties broken toward the highest TTL (the
+    version that traveled the fewest hops). A legacy partial
+    (TTL None) ranks below any versioned one."""
+    return (len(partial.chunks), partial.ttl if partial.ttl is not None else -1)
+
+
 class FragmentReassembler:
     """Collects fragments and rebuilds the original encoded packet.
+
+    Versioning (v0.8): partials are keyed by (packet_id, TTL), so
+    fragments of different TTL versions of the same packet never
+    mix — the reassembled packet's TTL is the true hop count. A
+    packet exists in at most ``DEFAULT_TTL + 1`` versions on the
+    wire (TTL 5 down to 0), so versioning adds at most 6 partials
+    per packet, all still bounded by the limits below.
 
     Limits (all enforced — this is the DoS protection):
     * `max_concurrent`: simultaneous incomplete reassemblies. When
@@ -317,7 +400,7 @@ class FragmentReassembler:
         self.max_total_bytes = max_total_bytes
         self.timeout_seconds = timeout_seconds
         self._clock = clock
-        self._partials: dict[str, _Partial] = {}
+        self._partials: dict[tuple[str, int | None], _Partial] = {}
         self._lock = threading.Lock()
 
     # -- main entry point ------------------------------------------------
@@ -338,15 +421,21 @@ class FragmentReassembler:
             return None  # not a fragment, or corrupt: ignore
         with self._lock:
             self.expire_locked()
-            partial = self._partials.get(fragment.packet_id)
+            # Versioned reassembly (v0.8): one partial per
+            # (packet_id, TTL) — fragments of different versions of
+            # the same packet never mix.
+            key = (fragment.packet_id, fragment.ttl)
+            partial = self._partials.get(key)
             if partial is None:
-                # A new packet: check the room first (DoS protection).
+                # A new packet version: check the room first (DoS protection).
                 if len(self._partials) >= self.max_concurrent:
                     return None
                 partial = _Partial(
-                    total=fragment.total, received_at=self._clock()
+                    total=fragment.total,
+                    ttl=fragment.ttl,
+                    received_at=self._clock(),
                 )
-                self._partials[fragment.packet_id] = partial
+                self._partials[key] = partial
             if fragment.total != partial.total:
                 return None  # conflicting fragment count: ignore
             if fragment.index in partial.chunks:
@@ -360,7 +449,7 @@ class FragmentReassembler:
             if not partial.is_complete():
                 return None
             # Complete: join in order and forget the reassembly.
-            del self._partials[fragment.packet_id]
+            del self._partials[key]
             return b"".join(partial.chunks[i] for i in range(partial.total))
 
     # -- expiry and inspection ----------------------------------------------
@@ -375,32 +464,53 @@ class FragmentReassembler:
         """``expire`` without taking the lock (callers must hold it)."""
         now = self._clock() if now is None else now
         expired = [
-            packet_id
-            for packet_id, partial in self._partials.items()
+            key
+            for key, partial in self._partials.items()
             if now - partial.received_at > self.timeout_seconds
         ]
-        for packet_id in expired:
-            del self._partials[packet_id]
+        for key in expired:
+            del self._partials[key]
         return len(expired)
 
     def pending_count(self) -> int:
-        """How many incomplete reassemblies are held right now."""
+        """How many incomplete reassemblies are held right now
+        (one per (packet_id, TTL) version — see the class docstring)."""
         with self._lock:
             return len(self._partials)
 
-    def snapshot(self, packet_id: str) -> tuple[int, frozenset[int]] | None:
+    def snapshot(
+        self, packet_id: str, ttl: int | None = None
+    ) -> tuple[int, frozenset[int]] | None:
         """What has arrived for one packet: ``(total, {indices})``.
 
         Used by the ACK sender (v0.4, see ``rmp/ack.py``): the
         destination reports exactly which fragments it holds, so the
         sender resends only the missing ones. Returns None when
         nothing has arrived for this packet (or it already completed).
+
+        With a `ttl`, the snapshot is that version's (v0.8): the
+        caller ACKs the version whose fragment just arrived. Without
+        one, the best version's — the most fragments received,
+        ties broken toward the highest TTL (the version that
+        traveled the fewest hops).
         """
         with self._lock:
-            partial = self._partials.get(packet_id)
-            if partial is None:
+            if ttl is not None:
+                partial = self._partials.get((packet_id, ttl))
+                if partial is None:
+                    return None
+                return (partial.total, frozenset(partial.chunks))
+            best: _Partial | None = None
+            for (pid, _version_ttl), partial in self._partials.items():
+                if pid != packet_id:
+                    continue
+                if best is None or _snapshot_rank(
+                    partial
+                ) > _snapshot_rank(best):
+                    best = partial
+            if best is None:
                 return None
-            return (partial.total, frozenset(partial.chunks))
+            return (best.total, frozenset(best.chunks))
 
     def _bytes_held_locked(self) -> int:
         return sum(partial.bytes_held() for partial in self._partials.values())

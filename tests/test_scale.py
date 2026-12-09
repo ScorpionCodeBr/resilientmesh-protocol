@@ -8,7 +8,9 @@ one as a duplicate. The scale simulation found it; these tests pin
 the fixed behavior down.
 """
 
+from scripts.measure_routed_fragments import run_size as run_fragment_size
 from scripts.scale_sim import (
+    SEEDS,
     bfs_distance,
     build_network,
     converge_routes,
@@ -116,3 +118,24 @@ def test_flooding_costs_more_than_shortest_path():
     result = run_size(25, seed=23)
     assert result["delivered"] > 0
     assert result["mean_tx_per_delivered"] > result["mean_oracle_hops"]
+
+
+def test_flooded_fragments_delivery_within_ttl_is_complete():
+    """Flooded long texts within TTL 5 are all delivered (v0.8 fix).
+
+    Before fragment versioning the flood lost 2–3 of the 18
+    within-TTL pairs at 50 nodes: a reassembler mixed fragments of
+    different TTL versions of the same packet, and a branch that
+    reassembled a TTL-0 or TTL-1 mix died early. With each fragment
+    carrying its version's TTL, the mix cannot happen, and a flooded
+    500-character text reaches every pair within TTL 5 on a lossless
+    medium — the same guarantee short packets already had.
+    """
+    for seed in SEEDS:
+        result = run_fragment_size(50, seed=seed, routed=False)
+        assert result["within_ttl"] > 0
+        assert result["delivered_within_ttl"] == result["within_ttl"], (
+            f"seed {seed}: flooded fragments lost "
+            f"{result['within_ttl'] - result['delivered_within_ttl']} "
+            f"of {result['within_ttl']} within-TTL pairs"
+        )
