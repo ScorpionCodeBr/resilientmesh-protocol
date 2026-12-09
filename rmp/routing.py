@@ -31,10 +31,17 @@ Design decisions (read before changing this file):
   neighbor, and only from a neighbor it already knows from its
   presence beacons — an update from a stranger is ignored.
 * **Metric: one perfect hop costs 256, infinity is 65535.** Babel's
-  units, not hop count: a lossy link can later cost more than a clean
-  one (ETX-like), without changing the frame or the table. For now
-  every link costs 256 — the simulated links are lossless, and
-  measuring link quality is future work (see SPEC section 4.7).
+  units, not hop count. The cost of a link is ETX-like: the node
+  measures the beacon-reception ratio of each neighbor (a gap in the
+  strictly increasing beacon counter means beacons were lost —
+  ``rmp/presence.py``, no extra traffic) and the link costs
+  ``256 / ratio``, capped at 4096 (a link that delivers 1 beacon in
+  16, the worst the window can measure). A lossy direct link can
+  therefore cost more than a clean two-hop path, and the route table
+  prefers the clean path. A new neighbor is assumed good (ratio 1.0
+  after its first beacon) until its beacons prove otherwise. The
+  frame and the table never change: the metric already had room for
+  a lossy link.
 * **Sequence numbers keep it loop-free (Babel's feasibility
   condition).** Each route carries the sequence number of the node
   it leads to. An update is accepted when its sequence number is
@@ -48,6 +55,18 @@ Design decisions (read before changing this file):
   better metric for the same generation. Stale routes do not need a
   sequence number to die: they expire after 90 s without a refresh
   (three update rounds, the same as neighbor expiry).
+* **A refresh may re-cost a route, never re-route it.** When the
+  same neighbor re-advertises the same destination at the same
+  advertised metric, only this node's measured link cost may have
+  moved — so the stored metric is updated to the new link cost in
+  place (a degrading link gets more expensive at once instead of
+  waiting for the route to expire). The next hop never changes on
+  a refresh and the neighbor's advertised metric must be unchanged,
+  so a metric increase from a neighbor is still rejected: counting
+  to infinity stays impossible. The honest limit is downstream: a
+  neighbor that learned this route keeps the old lower metric until
+  the route expires or a new sequence number arrives, because it
+  rejects a higher metric for the same generation (see SPEC 4.7).
 * **Retractions are one-shot, with the route's own sequence number.**
   When a node loses a route — its next hop vanished from the
   neighbor table — it advertises that destination once with metric
@@ -113,6 +132,7 @@ Design decisions (read before changing this file):
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -120,6 +140,7 @@ from dataclasses import dataclass
 import cbor2
 
 from rmp import crypto
+from rmp.presence import LINK_QUALITY_WINDOW
 
 # CBOR map keys of a route-update frame (see the module docstring).
 _ROUTE_MARKER = 1
@@ -146,6 +167,36 @@ MAX_ROUTES_PER_UPDATE = 2
 #: over a perfect link costs 256, so a lossy link can later cost
 #: more without changing the frame or the table).
 LINK_COST = 256
+
+#: Largest cost one link may have: a link that delivers 1 beacon in
+#: LINK_QUALITY_WINDOW (the worst the window can measure) costs
+#: LINK_COST * LINK_QUALITY_WINDOW — 16 perfect hops for one bad
+#: hop. A worse link is unusable, and the neighbor expires on
+#: silence anyway (see ``link_cost_for_quality``).
+MAX_LINK_COST = LINK_COST * LINK_QUALITY_WINDOW  # 4096
+
+
+def link_cost_for_quality(reception_ratio: float | None) -> int:
+    """The link cost for a measured beacon-reception ratio (ETX-like).
+
+    A perfect link (ratio 1.0) costs LINK_COST (256); a link that
+    delivers half its beacons costs twice that, and so on — the cost
+    is the expected number of transmissions per successful delivery
+    (ETX), in Babel units, rounded up. ``None`` (no beacons measured
+    yet — the neighbor is unknown) costs LINK_COST: a new neighbor
+    is assumed good until proven otherwise, exactly as Babel assumes
+    a new link is good. The cost is capped at MAX_LINK_COST (a
+    1-in-16 link). Raises ValueError for a ratio outside [0, 1].
+    """
+    if reception_ratio is None:
+        return LINK_COST
+    if not 0.0 <= reception_ratio <= 1.0:
+        raise ValueError(
+            f"reception ratio must be between 0 and 1, got {reception_ratio!r}"
+        )
+    if reception_ratio <= 0.0:
+        return MAX_LINK_COST
+    return min(MAX_LINK_COST, math.ceil(LINK_COST / reception_ratio))
 
 #: Metric that means "no route" — a retraction (Babel's infinity).
 INFINITY_METRIC = 65_535
@@ -183,6 +234,10 @@ class Route:
     seqno: int  # sequence number of the route's origin (loop freedom)
     metric: int  # cost of the path (LINK_COST per perfect hop)
     expires_at: float  # monotonic time when this route dies without refresh
+    # The measured cost of the first hop (this node's link to the
+    # next hop, ETX-like — see ``link_cost_for_quality``): a refresh
+    # re-costs the route when only this moved (see ``RouteTable.update``).
+    link_cost: int = LINK_COST
 
 
 class RouteTable:
@@ -263,6 +318,7 @@ class RouteTable:
         seqno: int,
         advertised_metric: int,
         now: float | None = None,
+        link_cost: int = LINK_COST,
     ) -> str:
         """Apply one advertised route. Returns one of:
 
@@ -270,7 +326,10 @@ class RouteTable:
           (newer sequence number, or same sequence number with a
           lower metric);
         * ``"refreshed"`` — the same route again (same sequence
-          number, same metric, same next hop): only the expiry moved;
+          number, same next hop): only the expiry moved — or the
+          metric was re-costed because this node's measured link
+          cost moved while the neighbor's advertised metric did not
+          (see the module docstring);
         * ``"retracted"`` — a retraction (metric infinity) removed
           the route (or confirmed it is gone);
         * ``"rejected"`` — stale, malformed, a route to self, or
@@ -279,8 +338,10 @@ class RouteTable:
           route and no source-table entry (nothing to do).
 
         `advertised_metric` is the metric as the neighbor advertised
-        it; the stored metric adds this node's link cost
-        (``LINK_COST``), except for a retraction (infinity stays
+        it; the stored metric adds this node's measured link cost
+        to that neighbor (`link_cost`, ETX-like — see
+        ``link_cost_for_quality``; LINK_COST when the link was never
+        measured), except for a retraction (infinity stays
         infinity). A route's own sequence number is the origin's,
         not the neighbor's.
         """
@@ -301,6 +362,13 @@ class RouteTable:
                 or not isinstance(advertised_metric, int)
                 or advertised_metric < 0
                 or advertised_metric > INFINITY_METRIC
+            ):
+                return "rejected"
+            if (
+                isinstance(link_cost, bool)
+                or not isinstance(link_cost, int)
+                or link_cost < 1
+                or link_cost > MAX_LINK_COST
             ):
                 return "rejected"
 
@@ -336,15 +404,28 @@ class RouteTable:
                     # advertisement from the same generation is
                     # stale and must not resurrect it.
                     return "rejected"
-                if advertised_metric + LINK_COST < current.metric:
+                new_metric = advertised_metric + link_cost
+                if new_metric < current.metric:
                     return self._store_locked(
                         destination, next_hop, seqno,
-                        advertised_metric + LINK_COST, now,
+                        new_metric, now, link_cost,
                     )
-                if (
-                    advertised_metric + LINK_COST == current.metric
-                    and next_hop == current.next_hop
+                if next_hop == current.next_hop and (
+                    new_metric == current.metric
+                    # The neighbor's advertised metric is unchanged
+                    # (it equals what this route was stored with) —
+                    # only this node's measured link cost moved.
+                    or advertised_metric == current.metric - current.link_cost
                 ):
+                    # A refresh from the same neighbor. The metric is
+                    # re-costed in place when only the link cost
+                    # moved — a degrading link gets more expensive at
+                    # once instead of waiting for the route to
+                    # expire. A higher metric advertised by the
+                    # neighbor is still rejected below: counting to
+                    # infinity stays impossible.
+                    current.link_cost = link_cost
+                    current.metric = new_metric
                     current.expires_at = now + self.expiry_s
                     # A refresh extends the source entry too: while
                     # the route is live, a stale advertisement from
@@ -359,11 +440,12 @@ class RouteTable:
                 return "rejected"  # table full
             return self._store_locked(
                 destination, next_hop, seqno,
-                advertised_metric + LINK_COST, now,
+                advertised_metric + link_cost, now, link_cost,
             )
 
     def _store_locked(
-        self, destination: str, next_hop: str, seqno: int, metric: int, now: float
+        self, destination: str, next_hop: str, seqno: int, metric: int, now: float,
+        link_cost: int = LINK_COST,
     ) -> str:
         """Store a route (caller holds the lock and checked feasibility)."""
         self._routes[destination] = Route(
@@ -372,6 +454,7 @@ class RouteTable:
             seqno=seqno,
             metric=metric,
             expires_at=now + self.expiry_s,
+            link_cost=link_cost,
         )
         self._seen_seqno[destination] = seqno
         self._seen_expires_at[destination] = now + self.expiry_s

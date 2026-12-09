@@ -121,6 +121,32 @@ class SimulatedMedium:
         self._nodes: dict[str, dict] = {}  # node_id -> {"node", "x", "y", "online"}
         self.deliveries: list[DeliveryRecord] = []
         self._lock = threading.Lock()
+        # Per-pair loss rates, as {frozenset({a, b}): rate}: a link
+        # that is bad in one direction is bad in both (interference
+        # and obstruction do not care which way the frame travels).
+        # Simulation only — the real world has no such knob — so the
+        # link-quality measurement (``rmp/presence.py``) can be tested
+        # against a link that is measurably worse than the rest.
+        self._link_loss: dict[frozenset, float] = {}
+
+    def set_link_loss(self, a: str, b: str, loss_rate: float) -> None:
+        """Make the link between nodes `a` and `b` lose frames at
+        `loss_rate` (0.0 to 1.0), overriding the profile's loss rate
+        for that pair only. Simulation only: use it to model a bad
+        link (interference, obstruction) and measure whether routing
+        avoids it. Pass 0.0 to restore the profile's loss rate."""
+        if not 0.0 <= loss_rate <= 1.0:
+            raise ValueError(f"loss rate must be between 0 and 1, got {loss_rate!r}")
+        with self._lock:
+            if loss_rate == 0.0:
+                self._link_loss.pop(frozenset((a, b)), None)
+            else:
+                self._link_loss[frozenset((a, b))] = loss_rate
+
+    def _loss_rate_for(self, sender_id: str, other_id: str, profile: TransportProfile) -> float:
+        """The loss rate for one pair: the per-pair rate when set,
+        the profile's rate otherwise."""
+        return self._link_loss.get(frozenset((sender_id, other_id)), profile.loss_rate)
 
     # -- registration ----------------------------------------------------------
 
@@ -218,7 +244,7 @@ class SimulatedMedium:
                     self._record(packet_id, sender_id, other_id, profile.name,
                                 latency, False, "node offline")
                     continue
-                if self._rng.random() < profile.loss_rate:
+                if self._rng.random() < self._loss_rate_for(sender_id, other_id, profile):
                     self._record(packet_id, sender_id, other_id, profile.name,
                                 latency, False, "lost (simulated loss)")
                     continue
@@ -274,7 +300,7 @@ class SimulatedMedium:
                 self._record(packet_id, sender_id, target_id, profile.name,
                             latency, False, "node offline")
                 return set()
-            if self._rng.random() < profile.loss_rate:
+            if self._rng.random() < self._loss_rate_for(sender_id, target_id, profile):
                 self._record(packet_id, sender_id, target_id, profile.name,
                             latency, False, "lost (simulated loss)")
                 return set()

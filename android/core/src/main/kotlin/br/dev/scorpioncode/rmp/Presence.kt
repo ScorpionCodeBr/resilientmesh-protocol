@@ -14,6 +14,15 @@ package br.dev.scorpioncode.rmp
 // strictly increase per node (replay protection). Rate limiting
 // happens BEFORE verification: a frame arriving less than 0.5 s after
 // the previous frame from the same node is dropped without verifying.
+//
+// Beacons also measure link quality (v0.7, ETX-like): the counter is
+// strictly increasing, so a gap between two accepted beacons means
+// beacons were lost on that link. The neighbor table keeps the
+// reception of the last LINK_QUALITY_WINDOW expected beacons per
+// neighbor (NeighborTable.linkQuality) and the router turns the ratio
+// into a link cost (Routing.kt): a link that delivers half its
+// beacons costs twice a perfect one. No frame changes: the counter
+// was already in the beacon.
 // ---------------------------------------------------------------------------
 
 /** Marker that identifies a beacon frame. */
@@ -42,6 +51,16 @@ const val MAX_FUTURE_SKEW_S = 300.0
 
 /** How many distinct senders the rate limiter tracks. */
 const val MAX_TRACKED_SENDERS = 1024
+
+/**
+ * How many beacons a node was expected to send the link-quality
+ * window covers (see [NeighborTable.linkQuality]): a node that
+ * received 1 of the last 16 expected beacons measures a reception
+ * ratio of 1/16 — the worst the window can report. 16 beacons is 8
+ * minutes at the default 30 s interval: long enough to be a real
+ * measurement, short enough to notice a link that degrades.
+ */
+const val LINK_QUALITY_WINDOW = 16
 
 // -- beacon frame -------------------------------------------------------------
 
@@ -277,6 +296,12 @@ class NeighborTable(
     // limiter). Updated on EVERY frame, even a dropped one, so a
     // continuous flood keeps being dropped.
     private val lastFrameAt = LinkedHashMap<String, Long>()
+    // Link-quality measurement (v0.7, ETX-like): per neighbor, the
+    // reception of the last LINK_QUALITY_WINDOW beacons it was
+    // expected to send (true = received, false = missed, oldest
+    // first). Kept apart from NeighborInfo, which is the public
+    // record of what a node knows about a neighbor.
+    private val receptionWindows = HashMap<String, ArrayDeque<Boolean>>()
 
     @Synchronized
     fun update(beacon: Beacon, now: Long? = null): String {
@@ -301,6 +326,21 @@ class NeighborTable(
             pruneLocked(current)
             if (neighbors.size >= maxNeighbors) return "table-full"
         }
+        // Link-quality measurement: the counter gap since the last
+        // accepted beacon is the beacons this link lost. The window
+        // keeps the last LINK_QUALITY_WINDOW expected beacons (missed
+        // ones first, then this one received); a huge gap (the
+        // neighbor was silent for a long time) only fills the window
+        // once — older misses fell off it anyway.
+        val reception = receptionWindows.getOrPut(beacon.nodeId) {
+            ArrayDeque<Boolean>()
+        }
+        if (existing != null) {
+            val missed = beacon.counter - existing.counter - 1
+            repeat(minOf(missed, LINK_QUALITY_WINDOW)) { reception.addLast(false) }
+        }
+        reception.addLast(true)
+        while (reception.size > LINK_QUALITY_WINDOW) reception.removeFirst()
         neighbors[beacon.nodeId] = NeighborInfo(
             nodeId = beacon.nodeId,
             encryptionPubkey = beacon.encryptionPubkey,
@@ -318,11 +358,17 @@ class NeighborTable(
 
     /** Remove one neighbor immediately (e.g. its key was revoked — see `Rotation.kt`). Returns true when it was listed. */
     @Synchronized
-    fun remove(nodeId: String): Boolean = neighbors.remove(nodeId) != null
+    fun remove(nodeId: String): Boolean {
+        receptionWindows.remove(nodeId)
+        return neighbors.remove(nodeId) != null
+    }
 
     private fun pruneLocked(now: Long): List<String> {
         val expired = neighbors.filter { now - it.value.lastSeen > expiryMs }.keys.toList()
-        for (nodeId in expired) neighbors.remove(nodeId)
+        for (nodeId in expired) {
+            neighbors.remove(nodeId)
+            receptionWindows.remove(nodeId)
+        }
         return expired
     }
 
@@ -332,6 +378,32 @@ class NeighborTable(
 
     /** The neighbor's X25519 public key, or null when unknown. */
     fun encryptionKey(nodeId: String): ByteArray? = get(nodeId)?.encryptionPubkey
+
+    /**
+     * The fraction of [nodeId]'s beacons received over the last
+     * [LINK_QUALITY_WINDOW] expected beacons (1.0 = every beacon
+     * arrived, 0.0625 = 1 of the last 16 did), or null when the
+     * neighbor is unknown.
+     *
+     * This is the ETX-like link-quality measurement (v0.7): the
+     * beacon counter is strictly increasing, so a gap between two
+     * accepted beacons means beacons were lost on that link — no
+     * extra traffic is needed to measure it. A fresh neighbor
+     * measures 1.0 (one beacon received, none missed yet): a new
+     * link is assumed good until proven otherwise, exactly as Babel
+     * assumes. The window starts at the first beacon received, so
+     * beacons lost before the neighbor was discovered are invisible
+     * and the ratio can overstate a bad link at first; the estimate
+     * converges as the window fills, and routes are re-costed on
+     * every refresh (see `Routing.kt`), so a route learned too
+     * cheaply is corrected within a few advertisement rounds.
+     */
+    @Synchronized
+    fun linkQuality(nodeId: String): Double? {
+        val window = receptionWindows[nodeId] ?: return null
+        if (window.isEmpty()) return null
+        return window.count { it }.toDouble() / window.size
+    }
 
     /** All known neighbors (copy). */
     @Synchronized

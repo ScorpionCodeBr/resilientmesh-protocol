@@ -28,6 +28,20 @@ class PresenceTest {
         )
     }
 
+    /**
+     * A neighbor table that never rate-limits, so a test can send
+     * many beacons on the frozen fake clock without advancing it.
+     */
+    private fun beaconTable(clock: FakeClock): NeighborTable {
+        return NeighborTable(
+            beaconIntervalS = 10.0,
+            missedIntervals = 3,
+            minBeaconGapS = 0.0,
+            clock = { clock() },
+            wallClockMs = { 1_796_000_000_000L },
+        )
+    }
+
     @Test
     fun `beacon round trip and verify`() {
         val alice = Identity.generate("Ana")
@@ -161,6 +175,88 @@ class PresenceTest {
         val newer = Beacon.create(alice, counter = 3, timestampUs = 1_796_000_000_000_000L)
         assertEquals("accepted", table.update(newer))
         assertEquals(3, table.get(alice.nodeId)!!.counter)
+    }
+
+    // -- link quality: beacon reception measures the link (v0.7, ETX-like) --
+
+    @Test
+    fun `link quality of a perfect link is one`() {
+        val clock = FakeClock()
+        val table = beaconTable(clock)
+        val alice = Identity.generate("Ana")
+        for (counter in 1..5) {
+            assertEquals(
+                "accepted",
+                table.update(Beacon.create(alice, counter = counter, timestampUs = 1_796_000_000_000_000L)),
+            )
+        }
+        assertEquals(1.0, table.linkQuality(alice.nodeId)!!, 0.0)
+    }
+
+    @Test
+    fun `link quality counts missed beacons`() {
+        val clock = FakeClock()
+        val table = beaconTable(clock)
+        val alice = Identity.generate("Ana")
+        // Beacons 1, 2, then 5: beacons 3 and 4 were lost on the link.
+        for (counter in listOf(1, 2, 5)) {
+            assertEquals(
+                "accepted",
+                table.update(Beacon.create(alice, counter = counter, timestampUs = 1_796_000_000_000_000L)),
+            )
+        }
+        assertEquals(3.0 / 5.0, table.linkQuality(alice.nodeId)!!, 1e-9)
+    }
+
+    @Test
+    fun `link quality window forgets old misses`() {
+        val clock = FakeClock()
+        val table = beaconTable(clock)
+        val alice = Identity.generate("Ana")
+        // A bad start: beacons 1, 2, then 5 (3 of 5 received).
+        for (counter in listOf(1, 2, 5)) {
+            assertEquals(
+                "accepted",
+                table.update(Beacon.create(alice, counter = counter, timestampUs = 1_796_000_000_000_000L)),
+            )
+        }
+        assertEquals(3.0 / 5.0, table.linkQuality(alice.nodeId)!!, 1e-9)
+        // Sixteen more beacons, all received: the window (16 expected
+        // beacons) now holds only received ones — the old misses fell off.
+        for (counter in 6..21) {
+            assertEquals(
+                "accepted",
+                table.update(Beacon.create(alice, counter = counter, timestampUs = 1_796_000_000_000_000L)),
+            )
+        }
+        assertEquals(1.0, table.linkQuality(alice.nodeId)!!, 0.0)
+    }
+
+    @Test
+    fun `link quality of an unknown neighbor is null`() {
+        val clock = FakeClock()
+        val table = beaconTable(clock)
+        assertNull(table.linkQuality("nobody"))
+    }
+
+    @Test
+    fun `link quality survives replay rejection`() {
+        // A replayed beacon (counter not larger) changes nothing — not
+        // the counter, not the reception window.
+        val clock = FakeClock()
+        val table = beaconTable(clock)
+        val alice = Identity.generate("Ana")
+        for (counter in listOf(1, 2, 5)) {
+            assertEquals(
+                "accepted",
+                table.update(Beacon.create(alice, counter = counter, timestampUs = 1_796_000_000_000_000L)),
+            )
+        }
+        assertEquals(
+            "replay",
+            table.update(Beacon.create(alice, counter = 5, timestampUs = 1_796_000_000_000_000L)),
+        )
+        assertEquals(3.0 / 5.0, table.linkQuality(alice.nodeId)!!, 1e-9)
     }
 
     @Test

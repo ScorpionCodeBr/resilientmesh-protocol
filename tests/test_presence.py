@@ -143,6 +143,68 @@ def test_beacon_received_returns_beacon():
 
 
 # ---------------------------------------------------------------------------
+# Link quality: beacon reception measures the link (v0.7, ETX-like)
+# ---------------------------------------------------------------------------
+
+def _beacon_table(clock: FakeClock) -> NeighborTable:
+    """A neighbor table that never rate-limits, so a test can send
+    many beacons on the fake clock without advancing it."""
+    return NeighborTable(clock=clock, min_beacon_gap_s=0.0)
+
+
+def test_link_quality_perfect_link_is_one():
+    clock = FakeClock()
+    table = _beacon_table(clock)
+    alice = Identity.generate("Ana")
+    for counter in range(1, 6):
+        assert table.update(Beacon.create(alice, counter=counter)) == "accepted"
+    assert table.link_quality(alice.node_id) == 1.0
+
+
+def test_link_quality_counts_missed_beacons():
+    clock = FakeClock()
+    table = _beacon_table(clock)
+    alice = Identity.generate("Ana")
+    # Beacons 1, 2, then 5: beacons 3 and 4 were lost on the link.
+    for counter in (1, 2, 5):
+        assert table.update(Beacon.create(alice, counter=counter)) == "accepted"
+    assert table.link_quality(alice.node_id) == pytest.approx(3 / 5)
+
+
+def test_link_quality_window_forgets_old_misses():
+    clock = FakeClock()
+    table = _beacon_table(clock)
+    alice = Identity.generate("Ana")
+    # A bad start: beacons 1, 2, then 5 (3 of 5 received).
+    for counter in (1, 2, 5):
+        assert table.update(Beacon.create(alice, counter=counter)) == "accepted"
+    assert table.link_quality(alice.node_id) == pytest.approx(3 / 5)
+    # Sixteen more beacons, all received: the window (16 expected
+    # beacons) now holds only received ones — the old misses fell off.
+    for counter in range(6, 22):
+        assert table.update(Beacon.create(alice, counter=counter)) == "accepted"
+    assert table.link_quality(alice.node_id) == 1.0
+
+
+def test_link_quality_unknown_neighbor_is_none():
+    clock = FakeClock()
+    table = _beacon_table(clock)
+    assert table.link_quality("nobody") is None
+
+
+def test_link_quality_survives_replay_rejection():
+    # A replayed beacon (counter not larger) changes nothing — not
+    # the counter, not the reception window.
+    clock = FakeClock()
+    table = _beacon_table(clock)
+    alice = Identity.generate("Ana")
+    for counter in (1, 2, 5):
+        assert table.update(Beacon.create(alice, counter=counter)) == "accepted"
+    assert table.update(Beacon.create(alice, counter=5)) == "replay"
+    assert table.link_quality(alice.node_id) == pytest.approx(3 / 5)
+
+
+# ---------------------------------------------------------------------------
 # Expiry: silence removes the neighbor (and its key)
 # ---------------------------------------------------------------------------
 

@@ -25,12 +25,14 @@ from rmp.presence import Beacon, NeighborTable
 from rmp.routing import (
     INFINITY_METRIC,
     LINK_COST,
+    MAX_LINK_COST,
     MAX_ROUTES_PER_UPDATE,
     RouteTable,
     RouteUpdate,
     decode_route_update,
     encode_route_update,
     is_route_update,
+    link_cost_for_quality,
 )
 from rmp.ack import is_ack
 from rmp.fragment import fragment_bytes, is_fragment
@@ -71,14 +73,19 @@ class FakeClock:
         self.now += seconds
 
 
-def make_routed_node(name, medium, clock, x=0.0, y=0.0):
-    """A node whose presence table and route table share `clock`."""
+def make_routed_node(name, medium, clock, x=0.0, y=0.0, min_beacon_gap_s=0.5):
+    """A node whose presence table and route table share `clock`.
+
+    `min_beacon_gap_s` is 0.5 s by default (the real rate limit); pass
+    0.0 when a test sends many beacons on the frozen fake clock, so
+    the receiver does not rate-limit them.
+    """
     identity = Identity.generate(name)
     node = Node(
         identity,
         medium=medium,
         profiles=[WIFI_LOSSLESS],
-        presence=NeighborTable(clock=clock),
+        presence=NeighborTable(clock=clock, min_beacon_gap_s=min_beacon_gap_s),
         route_table=RouteTable(identity.node_id, clock=clock),
     )
     medium.set_position(node.node_id, x, y)
@@ -251,6 +258,96 @@ def test_table_stores_route_with_link_cost():
     assert route.seqno == 1
 
 
+# ---------------------------------------------------------------------------
+# Link cost: ETX-like, from the measured beacon-reception ratio
+# ---------------------------------------------------------------------------
+
+def test_link_cost_for_quality():
+    assert link_cost_for_quality(None) == LINK_COST  # unmeasured: assume good
+    assert link_cost_for_quality(1.0) == LINK_COST
+    assert link_cost_for_quality(0.5) == 2 * LINK_COST
+    assert link_cost_for_quality(0.25) == 4 * LINK_COST
+    assert link_cost_for_quality(0.1) == 2560  # ceil(256 / 0.1)
+    assert link_cost_for_quality(1 / 16) == MAX_LINK_COST  # worst measurable
+    assert link_cost_for_quality(0.01) == MAX_LINK_COST  # capped, not infinite
+    assert link_cost_for_quality(0.0) == MAX_LINK_COST
+    with pytest.raises(ValueError):
+        link_cost_for_quality(1.5)
+    with pytest.raises(ValueError):
+        link_cost_for_quality(-0.1)
+
+
+def test_table_stores_route_with_measured_link_cost():
+    clock = FakeClock()
+    table = RouteTable("self", clock=clock)
+    assert table.update("dest", "next", 1, 0, link_cost=512) == "accepted"
+    route = table.lookup("dest")
+    assert route.metric == 512  # advertised 0 + the measured link
+    assert route.link_cost == 512
+
+
+def test_table_rejects_bad_link_cost():
+    clock = FakeClock()
+    table = RouteTable("self", clock=clock)
+    assert table.update("dest", "next", 1, 0, link_cost=0) == "rejected"
+    assert table.update("dest", "next", 1, 0, link_cost=MAX_LINK_COST + 1) == "rejected"
+    assert table.update("dest", "next", 1, 0, link_cost=True) == "rejected"
+    assert table.lookup("dest") is None
+
+
+def test_refresh_recosts_route_when_link_degrades():
+    clock = FakeClock()
+    table = RouteTable("self", clock=clock)
+    assert table.update("dest", "next", 1, 0, link_cost=LINK_COST) == "accepted"
+    assert table.lookup("dest").metric == LINK_COST
+    # The same neighbor re-advertises the same destination at the
+    # same advertised metric, but this node's link to it degraded:
+    # the route is re-costed in place instead of waiting for expiry.
+    assert table.update("dest", "next", 1, 0, link_cost=1024) == "refreshed"
+    route = table.lookup("dest")
+    assert route.metric == 1024
+    assert route.link_cost == 1024
+    assert route.next_hop == "next"  # re-costed, never re-routed
+
+
+def test_refresh_recosts_route_when_link_improves():
+    clock = FakeClock()
+    table = RouteTable("self", clock=clock)
+    assert table.update("dest", "next", 1, 0, link_cost=1024) == "accepted"
+    # The same neighbor re-advertises the same destination at the
+    # same advertised metric, but this node's link to it improved:
+    # the strictly better metric is accepted (a new best route).
+    assert table.update("dest", "next", 1, 0, link_cost=LINK_COST) == "accepted"
+    assert table.lookup("dest").metric == LINK_COST
+    assert table.lookup("dest").link_cost == LINK_COST
+
+
+def test_refresh_still_rejects_metric_increase_from_neighbor():
+    # A higher metric *advertised by the neighbor* is still rejected,
+    # even from the same next hop: counting to infinity stays
+    # impossible. Only this node's own link cost may raise a metric.
+    clock = FakeClock()
+    table = RouteTable("self", clock=clock)
+    assert table.update("dest", "next", 1, 0) == "accepted"
+    assert table.update("dest", "next", 1, 256) == "rejected"
+    assert table.lookup("dest").metric == LINK_COST
+
+
+def test_refresh_recosting_lets_a_better_path_win():
+    # The direct link degrades, so the route through another neighbor
+    # — advertised at the same time, at a higher metric — wins.
+    clock = FakeClock()
+    table = RouteTable("self", clock=clock)
+    assert table.update("dest", "direct", 1, 0, link_cost=LINK_COST) == "accepted"
+    assert table.lookup("dest").next_hop == "direct"
+    assert table.update("dest", "direct", 1, 0, link_cost=1024) == "refreshed"
+    assert table.lookup("dest").metric == 1024
+    assert table.update("dest", "relay", 1, 256, link_cost=LINK_COST) == "accepted"
+    route = table.lookup("dest")
+    assert route.next_hop == "relay"
+    assert route.metric == 2 * LINK_COST
+
+
 def test_table_rejects_self_routes():
     clock = FakeClock()
     alice = Identity.generate("Alice")
@@ -380,6 +477,47 @@ def test_routes_converge_on_a_chain():
     assert c.routes.lookup(a.node_id).metric == 2 * LINK_COST
     assert b.routes.lookup(a.node_id).metric == LINK_COST
     assert b.routes.lookup(c.node_id).metric == LINK_COST
+
+
+def test_lossy_direct_link_routes_via_clean_relay():
+    """ETX: a lossy direct link costs more than a clean two-hop path.
+
+    Triangle A-B-C, all three pairs in range: A-B and B-C are clean,
+    but the A-C link loses 75% of frames. After enough beacons to
+    measure the A-C link as lossy, A must route to C via B (2 x 256)
+    instead of directly (256 / ~0.25 = ~1024) — and the message must
+    arrive, instead of being lost on the shortcut 3 times out of 4.
+    """
+    medium = SimulatedMedium(seed=2)
+    clock = FakeClock()
+    a = make_routed_node("A", medium, clock, 0, 0, min_beacon_gap_s=0.0)
+    b = make_routed_node("B", medium, clock, 0, 60, min_beacon_gap_s=0.0)
+    c = make_routed_node("C", medium, clock, 60, 0, min_beacon_gap_s=0.0)
+    medium.set_link_loss(a.node_id, c.node_id, 0.75)
+    # Beacon rounds first, so the link quality is measured before any
+    # route is learned; then advertise until routes converge — and a
+    # few rounds more, so the metrics settle (a route learned in the
+    # first round can still be re-costed once the quality is known,
+    # exactly as the scale simulation's 3-round convergence does).
+    for _ in range(16):
+        for node in (a, b, c):
+            node.send_beacon()
+    converge([a, b, c])
+    for _ in range(3):
+        for node in (a, b, c):
+            node.advertise_routes()
+    quality = a.presence.link_quality(c.node_id)
+    assert quality is not None and quality < 0.5
+    route = a.routes.lookup(c.node_id)
+    assert route.next_hop == b.node_id
+    assert route.metric == 2 * LINK_COST
+    # The message travels the clean path: all 10 arrive.
+    delivered = 0
+    for _ in range(10):
+        packet = a.send_text(c.node_id, "via the clean path")
+        if any(p.packet_id == packet.packet_id for p in c.inbox):
+            delivered += 1
+    assert delivered == 10
 
 
 def test_routed_message_costs_one_transmission_per_hop():

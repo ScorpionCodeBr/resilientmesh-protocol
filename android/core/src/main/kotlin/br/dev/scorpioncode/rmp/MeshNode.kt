@@ -777,11 +777,22 @@ class MeshNode(
         // accepted only from a node in the presence table.
         if (senderId !in presence) return emptyList()
         if (!update.verify(senderId)) return emptyList()
+        // The cost of the link this update arrived on, from the
+        // beacons measured from this neighbor (ETX-like, v0.7): a
+        // lossy direct link costs more than a clean two-hop path, so
+        // the table prefers the clean path. Unknown neighbors cannot
+        // reach this code (only current neighbors may advertise), so
+        // the quality is always measured — null still falls back to
+        // LINK_COST inside linkCostForQuality.
+        val linkCost = linkCostForQuality(presence.linkQuality(senderId))
         val changed = ArrayList<RouteEntry>()
         for (entry in update.entries) {
             if (entry.destination == nodeId) continue // never route to self via a neighbor
             val before = routes.lookup(entry.destination)
-            val result = routes.update(entry.destination, senderId, entry.seqno, entry.metric)
+            val result = routes.update(
+                entry.destination, senderId, entry.seqno, entry.metric,
+                linkCost = linkCost,
+            )
             val after = routes.lookup(entry.destination)
             if (result == "accepted" && after != null) {
                 if (before == null) {

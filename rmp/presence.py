@@ -41,13 +41,25 @@ Design decisions (read before changing this file):
   that still holds the old entry rejects the restarted node's beacons
   (counter went backwards) until that entry expires — at most 90 s
   later. Persisting the counter across restarts is future work.
+* **Beacons measure link quality (v0.7, ETX-like).** The counter is
+  strictly increasing, so a gap between two accepted beacons means
+  beacons were lost on that link. The neighbor table keeps the
+  reception of the last ``LINK_QUALITY_WINDOW`` expected beacons per
+  neighbor (``NeighborTable.link_quality``) and the router turns the
+  ratio into a link cost (``rmp/routing.py``): a link that delivers
+  half its beacons costs twice a perfect one, so routes prefer clean
+  paths over lossy shortcuts. No frame changes: the counter was
+  already in the beacon. A beacon dropped by this node's own rate
+  limiter still counts as missed — in practice beacons arrive 30 s
+  apart and the 0.5 s gap never triggers for a legitimate neighbor.
 """
 
 from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 
 import cbor2
 
@@ -100,6 +112,14 @@ MAX_FUTURE_SKEW_S = 300.0
 #: flood of beacons from many fake identities cannot grow memory
 #: without limit (oldest sender forgotten first).
 MAX_TRACKED_SENDERS = 1_024
+
+#: How many beacons a node was expected to send the link-quality
+#: window covers (see ``NeighborTable.link_quality``): a node that
+#: received 1 of the last 16 expected beacons measures a reception
+#: ratio of 1/16 — the worst the window can report. 16 beacons is 8
+#: minutes at the default 30 s interval: long enough to be a real
+#: measurement, short enough to notice a link that degrades.
+LINK_QUALITY_WINDOW = 16
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +310,12 @@ class NeighborInfo:
     counter: int  # counter of the newest accepted beacon
     timestamp_us: int  # wall-clock timestamp of that beacon
     last_seen: float  # monotonic time of the newest accepted beacon
+    # Reception of the last LINK_QUALITY_WINDOW beacons this neighbor
+    # was expected to send (True = received, False = missed, oldest
+    # first): the link-quality measurement (see
+    # ``NeighborTable.link_quality``). Carried over on every accepted
+    # beacon; a fresh neighbor starts with one received beacon.
+    reception: deque = field(default_factory=lambda: deque([True], maxlen=LINK_QUALITY_WINDOW))
 
 
 class NeighborTable:
@@ -367,6 +393,20 @@ class NeighborTable:
                 self._prune_locked(now)
                 if len(self._neighbors) >= self.max_neighbors:
                     return "table-full"
+            # Link-quality measurement: the counter gap since the last
+            # accepted beacon is the beacons this link lost. The
+            # window keeps the last LINK_QUALITY_WINDOW expected
+            # beacons (missed ones first, then this one received); a
+            # huge gap (the neighbor was silent for a long time) only
+            # fills the window once — older misses fell off it anyway.
+            if existing is not None:
+                reception = deque(existing.reception, maxlen=LINK_QUALITY_WINDOW)
+                missed = beacon.counter - existing.counter - 1
+                for _ in range(min(missed, LINK_QUALITY_WINDOW)):
+                    reception.append(False)
+                reception.append(True)
+            else:
+                reception = deque([True], maxlen=LINK_QUALITY_WINDOW)
             self._neighbors[beacon.node_id] = NeighborInfo(
                 node_id=beacon.node_id,
                 encryption_pubkey=beacon.encryption_pubkey,
@@ -374,6 +414,7 @@ class NeighborTable:
                 counter=beacon.counter,
                 timestamp_us=beacon.timestamp_us,
                 last_seen=now,
+                reception=reception,
             )
             return "accepted"
 
@@ -419,6 +460,31 @@ class NeighborTable:
         """The neighbor's X25519 public key, or None when unknown."""
         info = self.get(node_id)
         return info.encryption_pubkey if info is not None else None
+
+    def link_quality(self, node_id: str) -> float | None:
+        """The fraction of `node_id`'s beacons received over the last
+        ``LINK_QUALITY_WINDOW`` expected beacons (1.0 = every beacon
+        arrived, 0.0625 = 1 of the last 16 did), or None when the
+        neighbor is unknown.
+
+        This is the ETX-like link-quality measurement (v0.7): the
+        beacon counter is strictly increasing, so a gap between two
+        accepted beacons means beacons were lost on that link — no
+        extra traffic is needed to measure it. A fresh neighbor
+        measures 1.0 (one beacon received, none missed yet): a new
+        link is assumed good until proven otherwise, exactly as Babel
+        assumes. The window starts at the first beacon received, so
+        beacons lost before the neighbor was discovered are invisible
+        and the ratio can overstate a bad link at first; the estimate
+        converges as the window fills, and routes are re-costed on
+        every refresh (see ``rmp/routing.py``), so a route learned
+        too cheaply is corrected within a few advertisement rounds.
+        """
+        with self._lock:
+            info = self._neighbors.get(node_id)
+            if info is None or not info.reception:
+                return None
+            return sum(info.reception) / len(info.reception)
 
     def all(self) -> list[NeighborInfo]:
         """All known neighbors (copy)."""

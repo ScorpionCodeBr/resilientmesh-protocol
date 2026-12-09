@@ -209,6 +209,98 @@ class RoutingTest {
         assertEquals(1, route.seqno)
     }
 
+    // -- link cost: ETX-like, from the measured beacon-reception ratio --
+
+    @Test
+    fun `link cost for quality`() {
+        assertEquals(LINK_COST, linkCostForQuality(null)) // unmeasured: assume good
+        assertEquals(LINK_COST, linkCostForQuality(1.0))
+        assertEquals(2 * LINK_COST, linkCostForQuality(0.5))
+        assertEquals(4 * LINK_COST, linkCostForQuality(0.25))
+        assertEquals(2560, linkCostForQuality(0.1)) // ceil(256 / 0.1)
+        assertEquals(MAX_LINK_COST, linkCostForQuality(1.0 / 16.0)) // worst measurable
+        assertEquals(MAX_LINK_COST, linkCostForQuality(0.01)) // capped, not infinite
+        assertEquals(MAX_LINK_COST, linkCostForQuality(0.0))
+        assertThrows<IllegalArgumentException> { linkCostForQuality(1.5) }
+        assertThrows<IllegalArgumentException> { linkCostForQuality(-0.1) }
+    }
+
+    @Test
+    fun `table stores route with measured link cost`() {
+        val clock = FakeClock()
+        val table = RouteTable("self", clock = { clock.nowMs })
+        assertEquals("accepted", table.update("dest", "next", 1, 0, linkCost = 512))
+        val route = table.lookup("dest")
+        assertEquals(512, route!!.metric) // advertised 0 + the measured link
+        assertEquals(512, route.linkCost)
+    }
+
+    @Test
+    fun `table rejects bad link cost`() {
+        val clock = FakeClock()
+        val table = RouteTable("self", clock = { clock.nowMs })
+        assertEquals("rejected", table.update("dest", "next", 1, 0, linkCost = 0))
+        assertEquals("rejected", table.update("dest", "next", 1, 0, linkCost = MAX_LINK_COST + 1))
+        assertNull(table.lookup("dest"))
+    }
+
+    @Test
+    fun `refresh recosts route when link degrades`() {
+        val clock = FakeClock()
+        val table = RouteTable("self", clock = { clock.nowMs })
+        assertEquals("accepted", table.update("dest", "next", 1, 0, linkCost = LINK_COST))
+        assertEquals(LINK_COST, table.lookup("dest")!!.metric)
+        // The same neighbor re-advertises the same destination at the
+        // same advertised metric, but this node's link to it degraded:
+        // the route is re-costed in place instead of waiting for expiry.
+        assertEquals("refreshed", table.update("dest", "next", 1, 0, linkCost = 1024))
+        val route = table.lookup("dest")!!
+        assertEquals(1024, route.metric)
+        assertEquals(1024, route.linkCost)
+        assertEquals("next", route.nextHop) // re-costed, never re-routed
+    }
+
+    @Test
+    fun `refresh recosts route when link improves`() {
+        val clock = FakeClock()
+        val table = RouteTable("self", clock = { clock.nowMs })
+        assertEquals("accepted", table.update("dest", "next", 1, 0, linkCost = 1024))
+        // The same neighbor re-advertises the same destination at the
+        // same advertised metric, but this node's link to it improved:
+        // the strictly better metric is accepted (a new best route).
+        assertEquals("accepted", table.update("dest", "next", 1, 0, linkCost = LINK_COST))
+        assertEquals(LINK_COST, table.lookup("dest")!!.metric)
+        assertEquals(LINK_COST, table.lookup("dest")!!.linkCost)
+    }
+
+    @Test
+    fun `refresh still rejects metric increase from neighbor`() {
+        // A higher metric *advertised by the neighbor* is still rejected,
+        // even from the same next hop: counting to infinity stays
+        // impossible. Only this node's own link cost may raise a metric.
+        val clock = FakeClock()
+        val table = RouteTable("self", clock = { clock.nowMs })
+        assertEquals("accepted", table.update("dest", "next", 1, 0))
+        assertEquals("rejected", table.update("dest", "next", 1, 256))
+        assertEquals(LINK_COST, table.lookup("dest")!!.metric)
+    }
+
+    @Test
+    fun `refresh recosting lets a better path win`() {
+        // The direct link degrades, so the route through another neighbor
+        // — advertised at the same time, at a higher metric — wins.
+        val clock = FakeClock()
+        val table = RouteTable("self", clock = { clock.nowMs })
+        assertEquals("accepted", table.update("dest", "direct", 1, 0, linkCost = LINK_COST))
+        assertEquals("direct", table.lookup("dest")!!.nextHop)
+        assertEquals("refreshed", table.update("dest", "direct", 1, 0, linkCost = 1024))
+        assertEquals(1024, table.lookup("dest")!!.metric)
+        assertEquals("accepted", table.update("dest", "relay", 1, 256, linkCost = LINK_COST))
+        val route = table.lookup("dest")!!
+        assertEquals("relay", route.nextHop)
+        assertEquals(2 * LINK_COST, route.metric)
+    }
+
     @Test
     fun `table rejects self routes`() {
         val clock = FakeClock()

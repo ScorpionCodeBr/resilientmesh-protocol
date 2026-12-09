@@ -483,9 +483,17 @@ destination more than 5 hops away is still unreachable (see
 
 **The route table.** One route per destination: next hop, sequence
 number, metric. The metric is in Babel units — one perfect hop
-costs 256 (`LINK_COST`), infinity is 65,535. Every link costs 256
-for now; measuring link quality (ETX-like) is future work. A node
-advertises its own route at metric 0; each hop adds 256.
+costs 256 (`LINK_COST`), infinity is 65,535. The cost of a link is
+ETX-like: a node measures the beacon-reception ratio of each
+neighbor (a gap in the strictly increasing beacon counter means
+beacons were lost — section 4.4, no extra traffic) and the link
+costs `256 / ratio`, capped at 4,096 (a link that delivers 1 beacon
+in 16, the worst the 16-beacon window can measure). A node
+advertises its own route at metric 0; each hop adds its own link
+cost — so a lossy direct link can cost more than a clean two-hop
+path, and the table prefers the clean path (see
+`docs/ROUTING_AT_SCALE.md`). A new neighbor is assumed good (ratio
+1.0 after its first beacon) until its beacons prove otherwise.
 
 **The feasibility condition (loop freedom).** An update is accepted
 when its sequence number is *newer* than anything seen for that
@@ -493,9 +501,20 @@ destination, or the *same* sequence number with a strictly lower
 metric (or an equal metric from the same next hop, which only
 refreshes the expiry). The sequence number changes only when the
 origin restarts (back to 1) or retracts — never periodically — so a
-metric can never count upward around a loop. This is Babel's rule,
-simplified: no periodic sequence numbers, no link-quality
-estimation, no source-specific routing.
+metric can never count upward around a loop. One exception, and it
+is not a loop risk: when the same neighbor re-advertises the same
+destination at the same advertised metric, only this node's
+measured link cost may have moved, so the stored metric is
+re-costed in place (a degrading link gets more expensive at once
+instead of waiting for the route to expire). The next hop never
+changes on a refresh, and a higher metric *advertised by the
+neighbor* is still rejected. This is Babel's rule, simplified: no
+periodic sequence numbers, no source-specific routing. The honest
+limit is downstream: a neighbor that learned this route keeps the
+old lower metric until the route expires or a new sequence number
+arrives, because it rejects a higher metric for the same
+generation — so a metric *increase* propagates slowly, one expiry
+window at a time.
 
 **The route-update frame.** A signed CBOR link-layer frame, like a
 beacon or an ACK — not a packet — so it is never forwarded and has
@@ -537,9 +556,22 @@ propagates about one hop per periodic round, so after the 3
 convergence rounds the simulation uses, routes at 200 nodes can sit
 far from shortest (12 hops for an 8-hop destination, 43 for a
 9-hop one — `docs/ROUTING_AT_SCALE.md`), and a 6-hop route for a
-4-hop destination is killed by TTL 5. Convergence rounds should
-scale with the network diameter, or metric improvements should
-trigger updates too — the next routing step.
+4-hop destination is killed by TTL 5. Measured
+(`scripts/measure_churn.py`, `docs/ROUTING_AT_SCALE.md`): TTL-5
+delivery is 100% at every size once the TTL-relevant routes have
+settled — 5 rounds at 25–200 nodes, far fewer than the ~15 a
+200-node mesh needs for its farthest routes, because a route only
+matters if a within-TTL pair uses it. Under churn, a dead relay is
+detected in 4 rounds (120 s: 90 s expiry plus one advertisement
+round), metrics re-settle in ~9–12 rounds at 25–50 nodes, a
+newcomer joins in ~4–6 rounds, and delivery after reconvergence is
+complete. One gap remains: messages sent the moment the relay dies
+delivered 18/19 within TTL at 50 nodes — a message whose route
+dies with its relay can be lost even though a live path within TTL
+exists, and the mechanism is not fully diagnosed. Convergence
+rounds should scale with the network diameter, or metric
+improvements should trigger updates too — the next routing step,
+now with the churn numbers to weigh it against.
 
 **Retractions and expiry.** A route lives 90 s without refresh
 (`DEFAULT_ROUTE_EXPIRY_S`). When a neighbor is lost (section 4.4,
@@ -983,8 +1015,11 @@ the app had never been compiled or run at the time. That changed on
 machine and `:app:assembleDebug` succeeded, producing a signed debug
 APK (see `android/BUILD.md`). The app has still never run on a real
 phone. Nothing in this section is a field result — it is a design
-plus a test script (`docs/FIELD_TEST.md`). Run the field test before
-repeating any of it as fact.
+plus a test script (`docs/FIELD_TEST.md`). No hardware is available
+to this project, so there is no field test to run — until hardware
+exists, the hardware claims are validated from public datasheets
+instead (`docs/HARDWARE_EXPECTATIONS.md`), and nothing in this
+section should be repeated as fact on the basis of a field result.
 
 * **Same protocol, second implementation.** The `:core` module is a
   pure-Kotlin port of the Python reference (`rmp/`) with

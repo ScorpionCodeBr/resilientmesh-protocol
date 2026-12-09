@@ -117,9 +117,58 @@ limiting against DoS; no PKI/automatic key exchange.
   route's metric had settled); delivery within TTL 5 is 100% at
   10–100 nodes and 6/7 at 200 nodes (a 6-hop route for a 4-hop pair
   was killed by TTL 5 — metrics settle about one hop per periodic
-  round, so 3 rounds do not cover a ~20-hop diameter). Still open: ETX-like link
-  quality (every link costs 256 today), TTL-5 reach (routing fixes cost, not reach), convergence under
-  churn. See SPEC section 4.7 and `docs/ROUTING_AT_SCALE.md`.
+  round, so 3 rounds do not cover a ~20-hop diameter). Measured
+  since (`scripts/measure_churn.py`, Dec/2026, 253 Python tests,
+  219 Kotlin `:core` tests): TTL-relevant routes settle in ~5
+  rounds at 25–200 nodes, and with them settled delivery within
+  TTL 5 is 100% at every size — the 6/7 at 200 nodes was unsettled
+  metrics, not TTL; overall delivery there is 7/24 only because
+  41% of random pairs are within 5 hops at all (the topological
+  ceiling: 100% at 25 nodes, 92% at 50, 66% at 100). See SPEC
+  section 4.7 and `docs/ROUTING_AT_SCALE.md`.
+* **ETX-like link quality:** ✅ done in the Python reference and the Kotlin port
+  (Dec/2026, 244 Python tests, 216 Kotlin `:core` tests) — a node measures the
+  beacon-reception ratio of each neighbor (a gap in the strictly increasing
+  beacon counter means beacons were lost — no extra traffic, no frame change)
+  and the link costs 256 / ratio, capped at 4,096 (a link that delivers 1
+  beacon in 16, the worst the 16-beacon window can measure); a new neighbor
+  is assumed good until its beacons prove otherwise. A refresh re-costs a
+  route in place when only the local link cost moved — the next hop never
+  changes on a refresh, and a higher metric advertised by the neighbor is
+  still rejected, so counting to infinity stays impossible. Measured
+  (`scripts/measure_link_quality.py`, 3 seeds × 10 messages): a triangle
+  with a 75%-loss direct link and a clean two-hop path — the direct route
+  costs ~1024 against 512 via the relay, so the router takes the clean
+  path; 2.0 transmissions per message against 4.8 with a flat cost (2.4×
+  cheaper); delivery 100% in both modes (the flood fallback rescues a lost
+  direct send). Still open: the window starts at the first beacon received,
+  so a bad link can look good for the first minutes, and a metric increase
+  propagates slowly downstream (a neighbor keeps the old lower metric until
+  the route expires). See SPEC section 4.7 and `docs/ROUTING_AT_SCALE.md`.
+* **Convergence under churn and TTL-5 reach:** ✅ measured in the Python
+  reference and the Kotlin port (Dec/2026, 253 Python tests, 219 Kotlin
+  `:core` tests) — `scripts/measure_churn.py` + `docs/ROUTING_AT_SCALE.md`,
+  3 seeds × 8 pairs per size: converge a mesh from scratch, kill the
+  busiest relay, send messages the moment it dies, then add a newcomer.
+  Reachability converges in 1 round and metrics in ~4–6 rounds from
+  scratch (about one round per hop of diameter); the dead relay is
+  detected in 4 rounds (120 s: 90 s neighbor expiry plus one
+  advertisement round); metrics re-settle in 9.3 rounds at 25 nodes and
+  12.3 at 50; a newcomer joins in 3.7–5.7 rounds; delivery after
+  reconvergence is complete (24/24, 19/19 within TTL). Messages sent
+  the moment the relay dies deliver 24/24 within TTL at 25 nodes and
+  18/19 at 50 (flood fallback, 4.0–4.5 transmissions per delivered
+  message) — the one loss is a real gap, mechanism not fully diagnosed
+  (see `docs/ROUTING_AT_SCALE.md`). TTL-5 reach with settled routes:
+  delivery within TTL is 100% at 25, 50, 100 and 200 nodes at exactly
+  the oracle cost (2.2, 2.7, 4.1, 3.4 transmissions per delivered
+  message). No hardware testing is available for this project, so
+  field behaviour is inferred from datasheets instead of measured on
+  phones: `docs/HARDWARE_EXPECTATIONS.md` (LoRa time-on-air, duty
+  cycle, battery, Android background limits) is the validation path
+  until hardware exists — the field-test script
+  (`docs/FIELD_TEST.md`) stays written but unassigned. See SPEC
+  section 4.7 and `docs/ROUTING_AT_SCALE.md`.
 * **Routed fragments over LoRa:** ✅ implemented in the Python
   reference and the Kotlin port (Dec/2026, 218 Python tests, 194
   Kotlin `:core` tests) — a fragmented unicast packet with a known

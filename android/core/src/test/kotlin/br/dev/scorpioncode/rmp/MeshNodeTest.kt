@@ -875,6 +875,207 @@ class MeshNodeTest {
         assertTrue(carol.inbox.any { it.packetId == packet.packetId })
     }
 
+    // -- convergence under churn (v0.7) ----------------------------------
+
+    /** One advertisement round: 30 s pass, every live node beacons
+     * (which prunes silent neighbors and retracts their routes) and
+     * then advertises its routes. Mirrors scripts/measure_churn.py
+     * (one round = one 30 s beacon interval, the protocol's clock). */
+    private fun advertiseRound(
+        nodes: Map<String, MeshNode>, live: Set<String>, clock: FakeClockMs,
+    ) {
+        clock.advance(30_000)
+        for ((name, node) in nodes) if (name in live) node.sendBeacon()
+        for ((name, node) in nodes) if (name in live) node.advertiseRoutes()
+    }
+
+    /** The loraGrid links as an explicit topology map (BFS oracle). */
+    private val gridLinks = mapOf(
+        "alice" to setOf("bob", "eve"),
+        "bob" to setOf("alice", "carol", "eve", "frank"),
+        "carol" to setOf("bob", "dave", "eve", "frank"),
+        "dave" to setOf("carol", "frank"),
+        "eve" to setOf("alice", "bob", "carol", "frank"),
+        "frank" to setOf("bob", "carol", "dave", "eve"),
+    )
+
+    /** BFS distance on the explicit link map (topology only). */
+    private fun bfsDistance(
+        links: Map<String, Set<String>>, src: String, dst: String,
+    ): Int? {
+        if (src == dst) return 0
+        val seen = mutableSetOf(src)
+        val queue = ArrayDeque<Pair<String, Int>>()
+        queue.add(src to 0)
+        while (queue.isNotEmpty()) {
+            val (cur, dist) = queue.removeFirst()
+            for (nb in links[cur].orEmpty()) {
+                if (nb == dst) return dist + 1
+                if (nb !in seen) {
+                    seen.add(nb)
+                    queue.add(nb to dist + 1)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun allRoutable(
+        nodes: Map<String, MeshNode>, live: Set<String>,
+    ): Boolean = live.all { src ->
+        live.all { dst ->
+            src == dst || nodes[src]!!.routes.lookup(nodes[dst]!!.nodeId) != null
+        }
+    }
+
+    /** One pair's route is optimal: its metric equals the shortest
+     * path (256/hop). A separate function (not a nested `all`) so
+     * the early returns below are unambiguous. */
+    private fun pairOptimal(
+        nodes: Map<String, MeshNode>,
+        links: Map<String, Set<String>>,
+        src: String,
+        dst: String,
+    ): Boolean {
+        if (src == dst) return true
+        val dist = bfsDistance(links, src, dst) ?: return false
+        val route = nodes[src]!!.routes.lookup(nodes[dst]!!.nodeId)
+        return route != null && route.metric == LINK_COST * dist
+    }
+
+    /** Every live route's metric equals the shortest path (256/hop). */
+    private fun allOptimal(
+        nodes: Map<String, MeshNode>,
+        links: Map<String, Set<String>>,
+        live: Set<String>,
+    ): Boolean = live.all { src ->
+        live.all { dst -> pairOptimal(nodes, links, src, dst) }
+    }
+
+    @Test
+    fun `routes settle to optimal in about diameter rounds`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val nodes = loraGrid(medium, clock)
+        val live = nodes.keys.toSet()
+        var reachableRound: Int? = null
+        var optimalRound: Int? = null
+        for (round in 1..12) {
+            advertiseRound(nodes, live, clock)
+            if (reachableRound == null && allRoutable(nodes, live)) {
+                reachableRound = round
+            }
+            if (optimalRound == null && allOptimal(nodes, gridLinks, live)) {
+                optimalRound = round
+            }
+            if (reachableRound != null && optimalRound != null) break
+        }
+        // Reachability converges in one triggered round; the metrics
+        // take about one round per hop of diameter (3 here) to settle.
+        assertEquals(1, reachableRound)
+        assertNotNull(optimalRound)
+        assertTrue(optimalRound!! in 2..5)
+    }
+
+    @Test
+    fun `dead relay is detected and routed around`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val nodes = loraGrid(medium, clock)
+        val live = nodes.keys.toMutableSet()
+        for (round in 1..6) {
+            advertiseRound(nodes, live, clock)
+            if (allRoutable(nodes, live) && allOptimal(nodes, gridLinks, live)) break
+        }
+        assertTrue(allOptimal(nodes, gridLinks, live))
+        // Kill carol, the busiest relay on this grid: alice-dave has
+        // an alternate branch through eve/frank, so the mesh must
+        // route around the hole instead of going dark.
+        medium.setOnline("carol", false)
+        live.remove("carol")
+        val carolId = nodes["carol"]!!.nodeId
+        val alice = nodes["alice"]!!
+        val dave = nodes["dave"]!!
+        // Gap: a message sent the moment carol dies still arrives —
+        // the unicast to the dead next hop fails and floods instead.
+        val gap = alice.sendText(dave.nodeId, "gap probe")
+        assertTrue(dave.inbox.any { it.packetId == gap.packetId })
+        val liveLinks = gridLinks
+            .mapValues { (_, v) -> v - "carol" }
+            .filterKeys { it in live }
+        var detectedRound: Int? = null
+        var reachableRound: Int? = null
+        var optimalRound: Int? = null
+        for (round in 1..12) {
+            advertiseRound(nodes, live, clock)
+            if (detectedRound == null && live.all { name ->
+                    nodes[name]!!.routes.allRoutes()
+                        .none { it.nextHop == carolId }
+                }
+            ) {
+                detectedRound = round
+            }
+            if (reachableRound == null && allRoutable(nodes, live)) {
+                reachableRound = round
+            }
+            if (optimalRound == null && allOptimal(nodes, liveLinks, live)) {
+                optimalRound = round
+            }
+            if (
+                detectedRound != null && reachableRound != null
+                && optimalRound != null
+            ) break
+        }
+        // Detection is neighbor expiry: 90 s of silence, pruned on
+        // the next round — 4 rounds (120 s) after the last beacon.
+        assertEquals(4, detectedRound)
+        assertNotNull(reachableRound)
+        assertTrue(reachableRound!! <= 5)
+        assertNotNull(optimalRound)
+        assertTrue(optimalRound!! <= 12)
+        // Delivery after reconvergence, and no route mentions carol.
+        val after = alice.sendText(dave.nodeId, "after reconvergence")
+        assertTrue(dave.inbox.any { it.packetId == after.packetId })
+        assertTrue(
+            live.all { name ->
+                nodes[name]!!.routes.allRoutes()
+                    .none { it.nextHop == carolId }
+            },
+        )
+    }
+
+    @Test
+    fun `newcomer joins the routing`() {
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val nodes = loraGrid(medium, clock).toMutableMap()
+        val live = nodes.keys.toMutableSet()
+        for (round in 1..6) {
+            advertiseRound(nodes, live, clock)
+            if (allRoutable(nodes, live) && allOptimal(nodes, gridLinks, live)) break
+        }
+        assertTrue(allOptimal(nodes, gridLinks, live))
+        // Grace joins at the edge, linked to dave only.
+        val grace = routedLoraNode("grace", medium, clock, "dave")
+        nodes["grace"] = grace
+        live.add("grace")
+        val joinedLinks = gridLinks.toMutableMap()
+        joinedLinks["dave"] = gridLinks["dave"]!! + "grace"
+        joinedLinks["grace"] = setOf("dave")
+        var joinedRound: Int? = null
+        for (round in 1..12) {
+            advertiseRound(nodes, live, clock)
+            if (allRoutable(nodes, live) && allOptimal(nodes, joinedLinks, live)) {
+                joinedRound = round
+                break
+            }
+        }
+        assertNotNull(joinedRound)
+        assertTrue(joinedRound!! <= 6)
+        val packet = nodes["alice"]!!.sendText(grace.nodeId, "welcome, grace")
+        assertTrue(grace.inbox.any { it.packetId == packet.packetId })
+    }
+
     // -- routed fragments over LoRa (v0.7) -------------------------------
 
     private fun routedLoraNode(

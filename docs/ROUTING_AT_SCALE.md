@@ -337,23 +337,199 @@ concern the path through their sender; TTL still caps the hop count
 at 5. The scale simulation measures the routed cost against the
 same oracle — see the routed table below.
 
+## Measured results: ETX-like link quality (v0.7)
+
+Same method, same seeds — but the question is different: when the
+direct link is bad and a clean two-hop path exists, does the router
+choose the clean path? The scenario is a triangle A-B-C, all three
+pairs in range, where the A-C link loses 75% of frames, plus six
+bystander nodes in range of A (out of range of C) that relay a flood
+without ever carrying a message to C — so a flood costs ~8
+transmissions here, the way it does in a real mesh, instead of 2.
+The two modes are flat cost (every link 256, as before) vs ETX
+(measured link cost: 256 / beacon-reception ratio), in
+`scripts/measure_link_quality.py`. "quality" is the fraction of C's
+beacons A received; "tx/msg" is transmissions per message sent.
+
+| seed | mode | quality | next hop | metric | delivered | tx / msg |
+|-----:|------|--------:|---------:|-------:|----------:|---------:|
+| 11 | flat | 0.33 | C | 256 | 10/10 | 7.3 |
+| 11 | etx | 0.33 | B | 512 | 10/10 | 2.0 |
+| 23 | flat | 0.17 | C | 256 | 10/10 | 5.2 |
+| 23 | etx | 0.17 | B | 512 | 10/10 | 2.0 |
+| 37 | flat | 1.00 | B | 512 | 10/10 | 2.0 |
+| 37 | etx | 1.00 | B | 512 | 10/10 | 2.0 |
+
+Reading:
+
+1. **ETX routes around the bad link; flat cost does not.** With a
+   flat cost the direct link always looks cheapest whenever it is
+   known (256 < 512), so A sends straight into the 75%-loss link.
+   With the measured cost the direct route costs ~1024 (256 / ~0.25)
+   against 512 via B, so A routes via B from the start.
+2. **Delivery is 100% in both modes — the flood fallback rescues a
+   lost direct unicast**, so ETX does not buy delivery here. What it
+   buys is cost: a lost direct send is rescued by a flood that wakes
+   every bystander (~8 transmissions), so flat cost averages 4.8
+   transmissions per message against 2.0 for ETX — 2.4× cheaper.
+3. **Seed 37 shows the limit.** A never received C's route updates
+   there (the lossy link ate them), so no direct route existed and
+   both modes routed via B. ETX only helps where the bad link is
+   actually known — a link too lossy to advertise over is also too
+   lossy to be chosen, so the failure mode is benign.
+4. **The measurement is noisy at first.** The quality window starts
+   at the first beacon received, so beacons lost before discovery
+   are invisible and a bad link can look better than it is for the
+   first minutes (one seed measured 0.63 over its first window).
+   Routes are re-costed on every refresh, so a route learned too
+   cheaply is corrected within a few advertisement rounds — but a
+   message sent in that window still takes the lossy shortcut (and
+   is rescued by the flood fallback).
+
+## Measured results: convergence under churn and TTL-5 reach (v0.7)
+
+Same method, same seeds — but the question is different: what
+happens when the mesh changes? The scenario
+(`scripts/measure_churn.py`, `tests/test_churn.py`) converges a
+mesh from scratch, kills the busiest relay (most betweenness over
+all ordered pairs), sends messages the moment it dies, waits for
+the mesh to notice and re-settle, then adds a newcomer at the
+east edge. One round is one 30 s beacon interval. "detect" is
+rounds until no live node mentions the dead relay in its presence
+table or routes via it; "reconv" is rounds until every live
+route's metric is optimal again; "join" is rounds until the
+newcomer routes both ways and every live route is optimal.
+Delivery counts are summed over the 3 seeds; rounds are averaged.
+
+| nodes | diam | conv | opt | gap deliv | gap tx | detect | reconv | after | join |
+|------:|-----:|-----:|----:|----------:|-------:|-------:|-------:|------:|-----:|
+| 25 | 5.0 | 1.0 | 4.3 | 24/24 | 4.0 | 4.0 | 9.3 | 24/24 | 3.7 |
+| 50 | 7.3 | 1.0 | 6.3 | 18/19 | 4.5 | 4.0 | 12.3 | 19/19 | 5.7 |
+
+Reading:
+
+1. **Reachability converges in one round; metrics take about a
+   round per hop of diameter.** From scratch, every node can reach
+   every other after 1 advertisement round at both sizes, and
+   metrics are optimal after 4.3 rounds at 25 nodes (diameter 5)
+   and 6.3 at 50 (diameter 7.3) — the same one-hop-per-round
+   settling the routed table showed, now measured as a function of
+   diameter instead of a fixed 3 rounds.
+2. **A dead relay is detected in 4 rounds — 120 s.** The 90 s
+   neighbor expiry plus one advertisement round: three missed
+   beacons, then the retraction round. That is the floor the
+   protocol guarantees, on a lossless link; on a lossy link a live
+   neighbor can miss three beacons and be pruned while alive, so
+   120 s is the best case, not the typical one.
+3. **Reconvergence costs more rounds than convergence.** After
+   the kill, metrics are optimal again after 9.3 rounds at 25
+   nodes and 12.3 at 50 — roughly twice the from-scratch time.
+   The detection round only removes the dead relay; the better
+   paths around the hole still propagate one hop per round, and
+   the hole sits in the middle of the mesh, so the longest
+   re-routed path is longer than the diameter from scratch. Each
+   reconvergence round costs the same order of route-update frames
+   as a convergence round (measured: 5,600 frames for 3 rounds at
+   50 nodes), so a 12-round reconvergence is several times the
+   control traffic of the initial convergence.
+4. **Messages sent the moment the relay dies mostly arrive —
+   but not all.** The gap probe delivers 24/24 within TTL at 25
+   nodes and 18/19 at 50, at flood cost (4.0–4.5 transmissions
+   per delivered message, against the ~2.5 oracle). The one loss
+   (seed 23: live distance 5, pre-kill route 5 hops via the
+   victim; the flood fallback ran — 11 transmissions — and the
+   packet never arrived) is a real gap in the flood-during-churn
+   behaviour, not a measurement artifact: a message whose route
+   dies with its relay can be lost even though a live path within
+   TTL exists. The mechanism is not fully diagnosed (see the open
+   item below). After reconvergence, delivery within TTL is
+   complete again (24/24, 19/19).
+5. **A newcomer joins in 3.7–5.7 rounds (~2–3 minutes).** The
+   join time is set by the same one-hop-per-round metric settling:
+   the newcomer's routes must propagate inward and the mesh's
+   routes to it outward. That assumes the newcomer is beaconing
+   and its neighbors are awake — a phone in Doze is not heard
+   until it wakes (see `docs/HARDWARE_EXPECTATIONS.md`).
+
+## Measured results: TTL-5 reach with settled routes (v0.7)
+
+The earlier routed table converged for exactly 3 rounds, which
+left metrics unsettled at large N and lost a message at 200 nodes
+(6/7 within TTL). This measurement
+(`scripts/measure_churn.py`, same seeds) converges until every
+route a within-TTL pair needs is optimal ("ttl-settled"), then
+sends. "topo" is the fraction of 400 random pairs within 5 hops
+at all (BFS) — the ceiling no routing can lift. "reach" is rounds
+to reachability.
+
+| nodes | diam | topo ≤ 5 | reach | ttl-settled | delivered | deliv ≤ TTL | tx/deliv | oracle |
+|------:|-----:|---------:|------:|------------:|----------:|------------:|---------:|-------:|
+| 25 | 5.0 | 100% | 1.0 | 4.0 | 24/24 | 100% | 2.2 | 2.2 |
+| 50 | 7.3 | 92% | 1.0 | 5.0 | 19/24 | 100% | 2.7 | 2.7 |
+| 100 | 10.0 | 66% | 1.0 | 5.0 | 19/24 | 100% | 4.1 | 4.1 |
+| 200 | 14.7 | 41% | 1.0 | 5.0 | 7/24 | 100% | 3.4 | 3.4 |
+
+Reading:
+
+1. **The 6/7 at N=200 was unsettled metrics, not TTL.** With
+   TTL-relevant routes settled (5 rounds — far fewer than the
+   ~15 a 200-node mesh needs for its farthest routes, because a
+   route only matters if a within-TTL pair uses it), delivery
+   within TTL is 100% at every size, at exactly the oracle cost.
+   The earlier loss is fully explained: a 6-hop route for a
+   4-hop pair, killed by TTL 5.
+2. **Overall delivery falls with size because the topology does,
+   not because routing fails.** At 200 nodes only 41% of random
+   pairs are within 5 hops on this grid (66% at 100, 92% at 50,
+   100% at 25), so overall delivery is 7/24 there — every pair
+   within TTL delivers, every pair beyond it cannot. Routing
+   fixes cost, not reach: the ceiling is geometric, and lifting
+   it means a larger TTL (which grows the flood when a route is
+   missing) or longer hops (LoRa range — see
+   `docs/HARDWARE_EXPECTATIONS.md`).
+3. **Settling only the TTL-relevant routes is cheap in rounds
+   and expensive in frames.** Five rounds at 200 nodes is ~100,000
+   route-update frames at the measured rate (~20,000 per round) —
+   the same control-traffic problem the routed table documents,
+   now with a number attached to the fix that made delivery
+   complete.
+
 ## Open items and limits
 
 * **TTL still caps reach.** Routing fixes cost, not reach: pairs
-  more than 5 hops apart are still undeliverable. A larger TTL (or
-  no TTL for routed packets) is a separate decision — it trades
-  reach against flood cost when a route is missing.
+  more than 5 hops apart are still undeliverable. Measured
+  (churn/reach section above): the topological ceiling is 100% of
+  random pairs within 5 hops at 25 nodes, 92% at 50, 66% at 100
+  and 41% at 200 — so overall delivery at 200 nodes is 7/24
+  even though delivery within TTL is 100% at every size. A larger
+  TTL (or no TTL for routed packets) is a separate decision — it
+  trades reach against flood cost when a route is missing.
 * **Metrics settle slowly at large N.** An improvement propagates
   about one hop per periodic round, so 3 convergence rounds leave
   routes far from shortest at 200 nodes (up to 43 hops for a 9-hop
-  destination) and can cost a delivery within TTL. Convergence
-  rounds should scale with the network diameter, or metric
-  improvements should trigger updates too (trading control traffic
-  for faster settling — see SPEC section 4.7).
-* **Link quality is not measured yet.** Every link costs 256 today;
-  an ETX-like metric (based on observed delivery) would suit
-  LoRa/BLE far better than hop count, and RMP already measures
-  per-link loss in its transports. That is the next routing step.
+  destination) and can cost a delivery within TTL. Measured
+  (churn/reach section above): TTL-relevant routes settle in
+  ~5 rounds at every size, and with them settled delivery within
+  TTL is 100% even at 200 nodes — the far routes still take
+  ~diameter rounds, but they do not matter for TTL-5 delivery.
+  Convergence rounds should scale with the network diameter, or
+  metric improvements should trigger updates too (trading control
+  traffic for faster settling — see SPEC section 4.7). Reconvergence
+  after a relay dies takes ~9–12 rounds at 25–50 nodes, about
+  twice the from-scratch time.
+* **Link quality: measured (v0.7, ETX-like).** A node measures the
+  beacon-reception ratio of each neighbor (a gap in the strictly
+  increasing beacon counter means beacons were lost) and the link
+  costs 256 / ratio, capped at 4,096. Measured
+  (`scripts/measure_link_quality.py`, triangle with a 75%-loss
+  direct link and a clean two-hop path): the direct route costs
+  ~1024 against 512 via the relay, so the router takes the clean
+  path and a message costs 2.0 transmissions instead of 4.8 with a
+  flat cost. Still open: the window starts at the first beacon
+  received, so a bad link can look good for the first minutes; and
+  a metric *increase* propagates slowly downstream (a neighbor
+  keeps the old lower metric until the route expires — see SPEC
+  section 4.7).
 * **Routed ACKs: done (v0.7).** ACKs route back along the fragments'
   return path (breadcrumbs — see SPEC section 6.6): the destination
   unicasts each ACK to the neighbor that delivered the fragment, and
@@ -377,8 +553,18 @@ same oracle — see the routed table below.
   Routed fragments avoid it (one path, one version). The fix is
   fragment versioning — carry the TTL in the fragment — see the
   finding above.
-* Mobility and churn are not modeled (static grid, all nodes online).
-  Babel's convergence under churn needs its own test.
+* **Convergence under churn: measured (v0.7).** Kill the busiest
+  relay, add a node — see the churn section above
+  (`scripts/measure_churn.py`): detected in 4 rounds (120 s),
+  reconverged in 9.3 rounds at 25 nodes and 12.3 at 50, newcomer
+  joins in 3.7–5.7 rounds, delivery after reconvergence complete.
+  Still open: the gap probe lost 1 of 19 within-TTL pairs at 50
+  nodes (seed 23: live distance 5, pre-kill route via the victim;
+  the flood fallback ran, 11 transmissions, and the packet never
+  arrived). The mechanism is not fully diagnosed — a message whose
+  route dies with its relay can be lost even though a live path
+  within TTL exists. Mobility (nodes moving, not just dying and
+  joining) is still not modeled.
 * **Store staleness (corner case, known):** when a packet is stored
   for later delivery, the store keeps the first copy; a better-TTL
   copy arriving later does not replace it, so a retry may send the

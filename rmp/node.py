@@ -66,6 +66,7 @@ from rmp.routing import (
     decode_route_update,
     encode_route_update,
     is_route_update,
+    link_cost_for_quality,
 )
 from rmp.store import PacketStore
 from rmp.transports import (
@@ -918,11 +919,21 @@ class Node:
         if not update.verify(sender_id):
             return
         changed: list[tuple[str, int, int]] = []
+        # The cost of the link this update arrived on, from the
+        # beacons measured from this neighbor (ETX-like, v0.7): a
+        # lossy direct link costs more than a clean two-hop path, so
+        # the table prefers the clean path. Unknown neighbors cannot
+        # reach this code (only current neighbors may advertise), so
+        # the quality is always measured — None still falls back to
+        # LINK_COST inside link_cost_for_quality.
+        link_cost = link_cost_for_quality(self.presence.link_quality(sender_id))
         for destination, metric, seqno in update.entries:
             if destination == self.node_id:
                 continue  # never route to self via a neighbor
             before = self.routes.lookup(destination)
-            result = self.routes.update(destination, sender_id, seqno, metric)
+            result = self.routes.update(
+                destination, sender_id, seqno, metric, link_cost=link_cost
+            )
             after = self.routes.lookup(destination)
             if result == "accepted" and after is not None:
                 # Triggered update only when the route is NEW: a

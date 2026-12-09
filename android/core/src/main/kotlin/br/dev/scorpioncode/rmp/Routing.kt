@@ -31,9 +31,16 @@ package br.dev.scorpioncode.rmp
 //   key hashes to the sender's node_id and verify the signature.
 //   Updates are never forwarded (there is no TTL field at all).
 // * Metric: one perfect hop costs 256, infinity is 65535 (Babel's
-//   units: a lossy link can later cost more than a clean one).
-//   Every link costs 256 for now — measuring link quality is future
-//   work.
+//   units: a lossy link can later cost more than a clean one). The
+//   cost of a link is ETX-like: the node measures the
+//   beacon-reception ratio of each neighbor (a gap in the strictly
+//   increasing beacon counter means beacons were lost — `Presence.kt`,
+//   no extra traffic) and the link costs 256 / ratio, capped at 4096
+//   (a link that delivers 1 beacon in 16, the worst the window can
+//   measure). A new neighbor is assumed good (ratio 1.0 after its
+//   first beacon) until its beacons prove otherwise. The frame and
+//   the table never change: the metric already had room for a lossy
+//   link.
 // * Sequence numbers keep it loop-free (Babel's feasibility
 //   condition): an update is accepted when its sequence number is
 //   newer than anything seen for that destination, or when the
@@ -50,6 +57,18 @@ package br.dev.scorpioncode.rmp
 //   generation, so a stale finite advertisement cannot resurrect
 //   the route; the entry itself expires after 90 s, so a live
 //   destination is re-learned at most one expiry window later.
+// * A refresh may re-cost a route, never re-route it. When the same
+//   neighbor re-advertises the same destination at the same
+//   advertised metric, only this node's measured link cost may have
+//   moved — so the stored metric is updated to the new link cost in
+//   place (a degrading link gets more expensive at once instead of
+//   waiting for the route to expire). The next hop never changes on
+//   a refresh and the neighbor's advertised metric must be unchanged,
+//   so a metric increase from a neighbor is still rejected: counting
+//   to infinity stays impossible. The honest limit is downstream: a
+//   neighbor that learned this route keeps the old lower metric until
+//   the route expires or a new sequence number arrives, because it
+//   rejects a higher metric for the same generation (see SPEC 4.7).
 // * Triggered updates are damped: a node advertises changed entries
 //   at once only when the route is NEW or was RETRACTED. A better
 //   path to a known destination rides the next periodic
@@ -80,6 +99,36 @@ const val MAX_ROUTES_PER_UPDATE = 2
 /** Cost of one perfect link, in metric units (Babel's units). */
 const val LINK_COST = 256
 
+/**
+ * Largest cost one link may have: a link that delivers 1 beacon in
+ * [LINK_QUALITY_WINDOW] (the worst the window can measure) costs
+ * LINK_COST * LINK_QUALITY_WINDOW — 16 perfect hops for one bad
+ * hop. A worse link is unusable, and the neighbor expires on
+ * silence anyway (see [linkCostForQuality]).
+ */
+const val MAX_LINK_COST = LINK_COST * LINK_QUALITY_WINDOW // 4096
+
+/**
+ * The link cost for a measured beacon-reception ratio (ETX-like).
+ *
+ * A perfect link (ratio 1.0) costs LINK_COST (256); a link that
+ * delivers half its beacons costs twice that, and so on — the cost
+ * is the expected number of transmissions per successful delivery
+ * (ETX), in Babel units, rounded up. Null (no beacons measured yet
+ * — the neighbor is unknown) costs LINK_COST: a new neighbor is
+ * assumed good until proven otherwise, exactly as Babel assumes a
+ * new link is good. The cost is capped at MAX_LINK_COST (a 1-in-16
+ * link). Throws IllegalArgumentException for a ratio outside [0, 1].
+ */
+fun linkCostForQuality(receptionRatio: Double?): Int {
+    if (receptionRatio == null) return LINK_COST
+    require(receptionRatio in 0.0..1.0) {
+        "reception ratio must be between 0 and 1, got $receptionRatio"
+    }
+    if (receptionRatio <= 0.0) return MAX_LINK_COST
+    return minOf(MAX_LINK_COST, kotlin.math.ceil(LINK_COST / receptionRatio).toInt())
+}
+
 /** Metric that means "no route" — a retraction (Babel's infinity). */
 const val INFINITY_METRIC = 65535
 
@@ -106,9 +155,15 @@ data class Route(
     /** Sequence number of the route's origin (loop freedom). */
     val seqno: Int,
     /** Cost of the path (LINK_COST per perfect hop). */
-    val metric: Int,
+    var metric: Int,
     /** Monotonic time (ms) when this route dies without refresh. */
     var expiresAtMs: Long,
+    /**
+     * The measured cost of the first hop (this node's link to the
+     * next hop, ETX-like — see [linkCostForQuality]): a refresh
+     * re-costs the route when only this moved (see [RouteTable.update]).
+     */
+    var linkCost: Int = LINK_COST,
 )
 
 /** One entry of a route update: (destination node_id, metric, seqno). */
@@ -162,13 +217,18 @@ class RouteTable(
     /**
      * Apply one advertised route. Returns "accepted" (a new route,
      * or a strictly better one), "refreshed" (the same route again:
-     * only the expiry moved), "retracted" (a retraction removed the
-     * route), "rejected" (stale, malformed, a route to self, or the
-     * table is full), or "ignored" (a retraction for a destination
-     * with no route — the source table was still updated).
+     * only the expiry moved — or the metric was re-costed because
+     * this node's measured link cost moved while the neighbor's
+     * advertised metric did not), "retracted" (a retraction removed
+     * the route), "rejected" (stale, malformed, a route to self, or
+     * the table is full), or "ignored" (a retraction for a
+     * destination with no route — the source table was still
+     * updated).
      * `advertisedMetric` is the metric as the neighbor advertised
-     * it; the stored metric adds this node's link cost (LINK_COST),
-     * except for a retraction (infinity stays infinity).
+     * it; the stored metric adds this node's measured link cost to
+     * that neighbor (`linkCost`, ETX-like — see
+     * [linkCostForQuality]; LINK_COST when the link was never
+     * measured), except for a retraction (infinity stays infinity).
      */
     @Synchronized
     fun update(
@@ -177,12 +237,14 @@ class RouteTable(
         seqno: Int,
         advertisedMetric: Int,
         nowMs: Long? = null,
+        linkCost: Int = LINK_COST,
     ): String {
         val now = nowMs ?: clock()
         if (destination in selfIds || destination == ownNodeId) return "rejected"
         if (nextHop in selfIds || nextHop == ownNodeId) return "rejected"
         if (seqno < 1) return "rejected"
         if (advertisedMetric < 0 || advertisedMetric > INFINITY_METRIC) return "rejected"
+        if (linkCost < 1 || linkCost > MAX_LINK_COST) return "rejected"
 
         // A source-table entry that expired no longer counts: the
         // destination is re-learnable from scratch.
@@ -207,10 +269,26 @@ class RouteTable(
         if (seen != null && seqno == seen) {
             val current = routes[destination]
                 ?: return "rejected" // route gone, generation remembered: stale
-            if (advertisedMetric + LINK_COST < current.metric) {
-                return storeLocked(destination, nextHop, seqno, advertisedMetric + LINK_COST, now)
+            val newMetric = advertisedMetric + linkCost
+            if (newMetric < current.metric) {
+                return storeLocked(destination, nextHop, seqno, newMetric, now, linkCost)
             }
-            if (advertisedMetric + LINK_COST == current.metric && nextHop == current.nextHop) {
+            if (nextHop == current.nextHop && (
+                newMetric == current.metric
+                // The neighbor's advertised metric is unchanged (it
+                // equals what this route was stored with) — only
+                // this node's measured link cost moved.
+                || advertisedMetric == current.metric - current.linkCost
+            )) {
+                // A refresh from the same neighbor. The metric is
+                // re-costed in place when only the link cost moved —
+                // a degrading link gets more expensive at once
+                // instead of waiting for the route to expire. A
+                // higher metric advertised by the neighbor is still
+                // rejected below: counting to infinity stays
+                // impossible.
+                current.linkCost = linkCost
+                current.metric = newMetric
                 current.expiresAtMs = now + expiryMs
                 // A refresh extends the source entry too: while the
                 // route is live, a stale advertisement from an older
@@ -223,15 +301,16 @@ class RouteTable(
         // Newer generation than anything seen (or the first one): it
         // wins even with a worse metric — genuinely newer information.
         if (destination !in routes && routes.size >= maxRoutes) return "rejected"
-        return storeLocked(destination, nextHop, seqno, advertisedMetric + LINK_COST, now)
+        return storeLocked(destination, nextHop, seqno, advertisedMetric + linkCost, now, linkCost)
     }
 
     private fun storeLocked(
         destination: String, nextHop: String, seqno: Int, metric: Int, now: Long,
+        linkCost: Int = LINK_COST,
     ): String {
         routes[destination] = Route(
             destination = destination, nextHop = nextHop, seqno = seqno,
-            metric = metric, expiresAtMs = now + expiryMs,
+            metric = metric, expiresAtMs = now + expiryMs, linkCost = linkCost,
         )
         seenSeqno[destination] = seqno
         seenExpiresAtMs[destination] = now + expiryMs
