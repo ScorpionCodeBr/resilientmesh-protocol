@@ -17,8 +17,8 @@ as the project grows.
 ## How to get started
 
 ```bash
-git clone https://github.com/ScorpionCodeBr/Mensageiro-Peer-to-Peer-via-rede-Mesh-wifi-bluetooth.git
-cd Mensageiro-Peer-to-Peer-via-rede-Mesh-wifi-bluetooth
+git clone https://github.com/ScorpionCodeBr/resilientmesh-protocol.git
+cd resilientmesh-protocol
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m pytest -q        # everything must pass
 .venv/bin/python scripts/demo_mesh.py  # demo must work

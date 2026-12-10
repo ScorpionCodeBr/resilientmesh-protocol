@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
   - name: Security vulnerability — report privately
-    url: https://github.com/ScorpionCodeBr/Mensageiro-Peer-to-Peer-via-rede-Mesh-wifi-bluetooth/blob/main/SECURITY.md
+    url: https://github.com/ScorpionCodeBr/resilientmesh-protocol/blob/main/SECURITY.md
     about: Do NOT open a public issue with vulnerability details. See SECURITY.md for how to report it privately.
   - name: Question or discussion
-    url: https://github.com/ScorpionCodeBr/Mensageiro-Peer-to-Peer-via-rede-Mesh-wifi-bluetooth/issues
+    url: https://github.com/ScorpionCodeBr/resilientmesh-protocol/issues
     about: Open a blank issue and describe your question — the maintainers will answer.

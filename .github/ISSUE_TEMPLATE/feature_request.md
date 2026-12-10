@@ -28,6 +28,6 @@ is misunderstood as doing more. -->
 
 ## Checklist
 
-- [ ] I checked [ROADMAP.md](https://github.com/ScorpionCodeBr/Mensageiro-Peer-to-Peer-via-rede-Mesh-wifi-bluetooth/blob/main/ROADMAP.md) — this is not already planned (or I explain why the plan should change).
-- [ ] I read [SECURITY.md](https://github.com/ScorpionCodeBr/Mensageiro-Peer-to-Peer-via-rede-Mesh-wifi-bluetooth/blob/main/SECURITY.md) and this does not weaken the threat model.
+- [ ] I checked [ROADMAP.md](https://github.com/ScorpionCodeBr/resilientmesh-protocol/blob/main/ROADMAP.md) — this is not already planned (or I explain why the plan should change).
+- [ ] I read [SECURITY.md](https://github.com/ScorpionCodeBr/resilientmesh-protocol/blob/main/SECURITY.md) and this does not weaken the threat model.
 - [ ] This does not present a simulated transport as real (see CONTRIBUTING.md, rule 3).

@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
-[![Stars](https://img.shields.io/github/stars/ScorpionCodeBr/Mensageiro-Peer-to-Peer-via-rede-Mesh-wifi-bluetooth?style=social)](https://github.com/ScorpionCodeBr/Mensageiro-Peer-to-Peer-via-rede-Mesh-wifi-bluetooth/stargazers)
+[![Stars](https://img.shields.io/github/stars/ScorpionCodeBr/resilientmesh-protocol?style=social)](https://github.com/ScorpionCodeBr/resilientmesh-protocol/stargazers)
 
 **When the cell towers go down, your phone should still be able to call for help.** RMP is an open, decentralized hybrid mesh protocol (Wi-Fi/Bluetooth/LoRa) that turns everyday devices into an emergency messaging network — no carriers, no servers, no internet required.
 

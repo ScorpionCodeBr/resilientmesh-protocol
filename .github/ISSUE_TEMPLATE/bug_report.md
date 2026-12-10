@@ -33,5 +33,5 @@ assignees: []
 
 ## Checklist
 
-- [ ] I read the [honest limitations](https://github.com/ScorpionCodeBr/Mensageiro-Peer-to-Peer-via-rede-Mesh-wifi-bluetooth/blob/main/README.md#-honest-limitations) — this is not a known v0.1 limitation.
+- [ ] I read the [honest limitations](https://github.com/ScorpionCodeBr/resilientmesh-protocol/blob/main/README.md#-honest-limitations) — this is not a known v0.1 limitation.
 - [ ] I did not include private keys, `.pem` files, or anyone's personal data.
