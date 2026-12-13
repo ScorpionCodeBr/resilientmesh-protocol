@@ -204,7 +204,12 @@ class Router:
         for packet in self.store.pending_for(destination):
             self.store.mark_attempt(packet.packet_id)
             reached = self._transmit(packet.forwarded())
-            if destination in reached:
+            # A broadcast has no single destination to reach: reaching
+            # any neighbor hands it to the mesh (which floods it on),
+            # so the stored copy has done its job.
+            if destination in reached or (
+                destination == BROADCAST_DESTINATION and reached
+            ):
                 self.store.remove(packet.packet_id)
                 delivered.append(packet.packet_id)
         return delivered

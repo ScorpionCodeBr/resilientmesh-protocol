@@ -349,10 +349,30 @@ class MeshNode(
         return packet.sign { identity.sign(it) }
     }
 
+    /**
+     * Originate a packet: mark it seen (so it is not reprocessed
+     * when it comes back through the mesh) and transmit it.
+     *
+     * When nobody at all was reached (no neighbor in range, every
+     * radio refused the frame), the packet is stored for
+     * store-and-forward (SPEC section 4.3) instead of vanishing:
+     * the origin is the one node that knows for certain the message
+     * went nowhere, and a relay can only store what it heard. The
+     * stored copy is retried when the destination (or, for a
+     * broadcast/SOS, any neighbor) appears. When at least one
+     * neighbor was reached the origin does NOT store: the relay
+     * that heard it owns the retry, and an origin copy would linger
+     * in the queue long after delivery, evicting packets that
+     * still need it.
+     */
     private fun send(packet: RmpPacket): Set<String> {
         noteSent(packet.packetId)
         router.markSeen(packet.packetId)
-        return transmit(packet)
+        val reached = transmit(packet)
+        if (reached.isEmpty()) {
+            store.add(packet)
+        }
+        return reached
     }
 
     /** Remember that this node originated `packetId` (v0.7, routed
@@ -624,7 +644,12 @@ class MeshNode(
             neighbors.add(fromNode)
             fresh
         }
-        if (isNew) router.retryPending(fromNode)
+        if (isNew) {
+            router.retryPending(fromNode)
+            // A new neighbor is also the first chance to hand over a
+            // broadcast/SOS stored when nobody was in range.
+            router.retryPending(BROADCAST_DESTINATION)
+        }
     }
 
     private fun handlePacket(packet: RmpPacket): String {
@@ -750,7 +775,10 @@ class MeshNode(
             contactKeys[beacon.nodeId] = beacon.encryptionPubkey
             fresh
         }
-        if (isNew) router.retryPending(beacon.nodeId)
+        if (isNew) {
+            router.retryPending(beacon.nodeId)
+            router.retryPending(BROADCAST_DESTINATION)
+        }
     }
 
     // -- distance-vector routing (v0.7, SPEC section 4.7) -----------------
@@ -1438,7 +1466,12 @@ class Router(
         for (packet in store.pendingFor(destination)) {
             store.markAttempt(packet.packetId)
             val reached = transmitFn(packet.forwarded())
-            if (destination in reached) {
+            // A broadcast has no single destination to reach: reaching
+            // any neighbor hands it to the mesh (which floods it on),
+            // so the stored copy has done its job.
+            if (destination in reached ||
+                (destination == BROADCAST_DESTINATION && reached.isNotEmpty())
+            ) {
                 store.remove(packet.packetId)
                 delivered.add(packet.packetId)
             }

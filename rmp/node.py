@@ -368,11 +368,26 @@ class Node:
     def _send(self, packet: Packet) -> set[str]:
         """Originate a packet: mark it as seen (so it is not reprocessed
         when it comes back through the mesh) and transmit it on all
-        transports."""
+        transports.
+
+        When nobody at all was reached (no neighbor in range, every
+        radio refused the frame), the packet is stored for
+        store-and-forward (SPEC section 4.3) instead of vanishing:
+        the origin is the one node that knows for certain the message
+        went nowhere, and a relay can only store what it heard. The
+        stored copy is retried when the destination (or, for a
+        broadcast/SOS, any neighbor) appears. When at least one
+        neighbor was reached the origin does NOT store: the relay
+        that heard it owns the retry, and an origin copy would linger
+        in the queue long after delivery, evicting packets that
+        still need it."""
         with self._lock:
             self._note_sent(packet.packet_id)
             self.router.mark_seen(packet.packet_id)
-            return self._transmit(packet)
+            reached = self._transmit(packet)
+            if not reached:
+                self.store.add(packet)
+            return reached
 
     def _note_sent(self, packet_id: str) -> None:
         """Remember that this node originated `packet_id` (v0.7,
@@ -726,6 +741,9 @@ class Node:
         self.neighbors.add(from_node)
         if is_new:
             self.router.retry_pending(from_node)
+            # A new neighbor is also the first chance to hand over a
+            # broadcast/SOS stored when nobody was in range.
+            self.router.retry_pending(BROADCAST_DESTINATION)
 
     def _handle_packet(self, packet: Packet, from_node: str | None) -> str:
         """A fully decoded packet: note the neighbor, then route it.
@@ -848,6 +866,7 @@ class Node:
         self._contact_keys[beacon.node_id] = beacon.encryption_pubkey
         if is_new:
             self.router.retry_pending(beacon.node_id)
+            self.router.retry_pending(BROADCAST_DESTINATION)
 
     # -- distance-vector routing (v0.7, SPEC section 4.7) -----------------
 

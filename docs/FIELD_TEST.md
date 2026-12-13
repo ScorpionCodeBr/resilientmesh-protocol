@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 10:43 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 11:14 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -174,15 +174,28 @@
 > permissions with private keys inside. The save now writes a 0600
 > temp file in the same directory, fsyncs, and renames it over the
 > target, in both the Python reference and the Kotlin port;
-> inference from the code, not a phone measurement) —
-> 3,399,073 bytes,
-> md5 `674c4b33ddcc6808b4d84c9b5a4637a4`,
-> sha256 `269bc5923295115717e2859c28fa1ce5872244b48a9496add1e6bd6461b290ee`.
-> Verified before the rebuild: 269 Python tests and 226 Kotlin
+> inference from the code, not a phone measurement), and the
+> origin store-and-forward fix (a message or SOS sent with nobody
+> in range — before the other phone was discovered, or with every
+> radio refusing the frame — used to vanish: store-and-forward
+> applied only at relays, and a relay can only store what it
+> heard, while the sending screen cleared the text as if it had
+> left the phone. The origin now stores the packet when the
+> transmission reached nobody at all and retries it when the
+> destination appears — for an SOS, when any neighbor appears.
+> So in this test, a text sent too early is no longer lost: it
+> should arrive once the other phone is discovered, within the
+> store's 24 h bound. Inference from the code, not a phone
+> measurement) —
+> 3,399,162 bytes,
+> md5 `bd6bc7089d53bb817033b7ef9baadf10`,
+> sha256 `990394773eaa5f6d5826e3a70d8ecc7907aa2df9b51da0c5096cd2aed786e3f5`.
+> Verified before the rebuild: 272 Python tests and 228 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-13 10:24 build predates
-> the atomic identity-save fix; the 2026-12-13 09:49 build also predates
+> Do not use an older APK copy (the 2026-12-13 10:43 build predates
+> the origin store-and-forward fix; the 2026-12-13 10:24 build also
+> predates the atomic identity-save fix; the 2026-12-13 09:49 build also predates
 > the BLE subscription-counter fix; the 2026-12-13 09:23 build also
 > predates the inbox-snapshot fix; the 2026-12-13 08:46 build also predates
 > the identity-backup fix; the 2026-12-13 08:16 build also predates

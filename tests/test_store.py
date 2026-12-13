@@ -217,3 +217,52 @@ def test_router_stores_best_ttl_copy():
     assert b.receive(live.to_bytes()) == "stored"
     assert len(b.store.pending_for(d.node_id)) == 1
     assert b.store.pending_for(d.node_id)[0].ttl == 5
+
+
+def test_origin_stores_unicast_when_nobody_in_range():
+    """A message originated with nobody in range is stored at the
+    origin (SPEC 4.3) instead of vanishing, and goes out when the
+    destination appears."""
+    from rmp.transports import SimulatedMedium
+
+    medium = SimulatedMedium(seed=1)
+    a = make_node("A", medium=medium)
+    b = make_node("B", medium=medium)
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 500, 0)  # out of range
+    pkt = a.send_text(b.node_id, "hello B, later")
+    assert pkt.packet_id in a.store
+    assert b.inbox == []
+    # B walks into range and speaks: A retries what it stored for B.
+    medium.set_position(b.node_id, 10, 0)
+    b.send_text(a.node_id, "I'm here")
+    assert any(p.packet_id == pkt.packet_id for p in b.inbox)
+    assert pkt.packet_id not in a.store
+
+
+def test_origin_stores_sos_when_nobody_in_range():
+    """An SOS originated with nobody in range is stored and handed
+    to the first neighbor that appears, then leaves the store."""
+    from rmp.transports import SimulatedMedium
+
+    medium = SimulatedMedium(seed=1)
+    a = make_node("A", medium=medium)
+    b = make_node("B", medium=medium)
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 500, 0)
+    sos = a.send_sos("help needed")
+    assert sos.packet_id in a.store
+    medium.set_position(b.node_id, 10, 0)
+    b.send_text(a.node_id, "I'm here")
+    assert any(p.packet_id == sos.packet_id for p in b.inbox)
+    assert sos.packet_id not in a.store
+
+
+def test_origin_does_not_store_when_a_neighbor_heard_it():
+    """When a relay heard the packet, the relay owns the retry; the
+    origin keeps no copy that would linger after delivery."""
+    medium, a, b, c = make_chain()
+    medium.set_online(c.node_id, False)
+    pkt = a.send_text(c.node_id, "via B")
+    assert pkt.packet_id not in a.store
+    assert pkt.packet_id in b.store

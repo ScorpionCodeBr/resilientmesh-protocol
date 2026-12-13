@@ -680,6 +680,44 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `origin stores unicast and sos when nobody is in range`() {
+        // A message originated with nobody in range is stored at the
+        // origin (SPEC 4.3) instead of vanishing, and goes out when
+        // the destination (unicast) or any neighbor (SOS) appears.
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium)
+        val bob = wifiNode("bob", medium)
+        medium.setOnline("bob", false) // nobody in range to hear Alice
+        val packet = alice.sendText(bob.nodeId, "hello Bob, later")
+        val sos = alice.sendSos("help needed")
+        assertEquals(2, alice.store.size())
+        assertEquals(0, bob.inbox.size)
+        // Bob appears (link + beacon): Alice retries both stored
+        // packets -- the unicast for Bob, the SOS for any neighbor.
+        medium.setOnline("bob", true)
+        medium.link("alice", "bob")
+        bob.sendBeacon()
+        assertTrue(bob.inbox.any { it.packetId == packet.packetId })
+        assertTrue(bob.inbox.any { it.packetId == sos.packetId })
+        assertEquals(0, alice.store.size())
+    }
+
+    @Test
+    fun `origin does not store when a neighbor heard it`() {
+        // When a relay heard the packet, the relay owns the retry;
+        // the origin keeps no copy that would linger after delivery.
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        val carol = wifiNode("carol", medium) // unreachable from both
+        alice.sendBeacon()
+        bob.sendBeacon()
+        val packet = alice.sendText(carol.nodeId, "via Bob")
+        assertFalse(packet.packetId in alice.store)
+        assertTrue(packet.packetId in bob.store)
+    }
+
+    @Test
     fun `onMessage callback fires on delivery`() {
         val medium = FakeMedium()
         val received = ArrayList<RmpPacket>()

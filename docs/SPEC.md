@@ -233,6 +233,22 @@ neighbor sent something (discovery) or via an explicit attempt
   fragmented unicast packets, `send_text_reliable` adds ACKs and
   retransmission on top (section 6.6) and stores the packet when it
   gives up, so a later retry can still deliver it.
+* Fixed (Dec/2026): a packet originated with nobody in range is
+  stored at the origin instead of vanishing. Store-and-forward used
+  to apply only at relays — a relay can only store what it heard,
+  so a message (or SOS) sent before any neighbor was discovered, or
+  with every radio refusing the frame, went nowhere and was kept
+  nowhere, while the sending screen cleared the text as if it had
+  left the phone. Now the origin stores the packet when the
+  transmission reached nobody at all, and retries it when the
+  destination appears (for a broadcast/SOS, when any neighbor
+  appears; reaching any neighbor hands a broadcast to the mesh and
+  removes the stored copy). When at least one neighbor was reached
+  the origin does not store: the relay that heard it owns the
+  retry, and an origin copy would linger in the queue after
+  delivery, evicting packets that still need it. Stored broadcasts
+  expire with the same 24 h bound — a day-old SOS is not retried
+  forever.
 * Fixed (Dec/2026): the store keeps the best copy of a packet — a
   copy arriving later with more TTL left replaces the stored one
   (`rmp/store.py`, `PacketStore.add`; mirrored in the Kotlin
