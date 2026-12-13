@@ -352,10 +352,23 @@
 > treated exactly like an onFailure: reported, forming flag
 > released, reconnect scheduled, caller timers still run.
 > Inference from the WifiP2pManager contract, not a phone
-> measurement) —
+> measurement), and the stale-GATT-callback fix (a disconnect or
+> MTU callback for a BLE connection already dropped and replaced
+> acted on the replacement link for the same peer: the stale
+> disconnect removed the healthy new link by address, so
+> broadcast stopped writing to it while its connection stayed up,
+> and the stale MTU callback stored the old connection's MTU for
+> a link still at the default 23 and enqueued its subscription
+> before its own MTU exchange finished, so the subscription
+> write collided with the exchange, was refused through the
+> bounded retries and dropped — peer-to-us notifications never
+> started, BLE working one way. Both callbacks now check the
+> connection's identity, like the service-discovery, write and
+> descriptor callbacks already did. Inference from the GATT
+> callback contract, not a phone measurement) —
 > 3,404,839 bytes,
-> md5 `d9a70a2fdf2b36b391278d5f8a1d7fd5`,
-> sha256 `700c768b6abc27134a1a23c4f809fb0625c4cf18c67693a3e68bdaa2ed20b709`.
+> md5 `10722052c1474a61d010cc5afe8593b6`,
+> sha256 `1431b661f7b89c6afce8caf4e624c2afd7d71f3a5337db7120db1aa99c3febaf`.
 > Verified before the rebuild: 283 Python tests and 243 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK. The non-JSON-constants fix (2026-12-13:
@@ -367,11 +380,12 @@
 > the literals now, and a non-finite float can still arrive over
 > CBOR. Inference from the decoder contracts, not a phone
 > measurement) changed no Android main code at the time; that
-> build is superseded by the Wi-Fi Direct synchronous-refusal
-> rebuild above (2026-12-13 18:52 -03, `:core:test
+> build is superseded by the stale-GATT-callback
+> rebuild above (2026-12-13 19:21 -03, `:core:test
 > :app:assembleDebug` BUILD SUCCESSFUL, apksigner verify OK,
 > sha256 above).
-> Do not use an older APK copy (the 2026-12-13 18:20 build predates
+> Do not use an older APK copy (the 2026-12-13 18:52 build predates
+> the stale-GATT-callback fix; the 2026-12-13 18:20 build also predates
 > the Wi-Fi Direct synchronous-refusal fix; the 2026-12-13 17:54 build also predates
 > the BLE scan-retry fix; the 2026-12-13 17:20 build also predates
 > the non-canonical CBOR frame fix; the 2026-12-13 16:44 build also predates

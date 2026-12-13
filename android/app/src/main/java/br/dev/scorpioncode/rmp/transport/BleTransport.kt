@@ -392,14 +392,25 @@ class BleTransport(
                     )
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                val link = clientLinks.remove(address)
+                // A stale disconnect for a connection already dropped
+                // and replaced (the next scan window reconnected to
+                // the same peer before this callback arrived) must
+                // not evict the replacement: removing by address
+                // alone took the healthy new link out of clientLinks
+                // — broadcast() stopped writing to it while its
+                // connection stayed up, its MTU was forgotten, and
+                // the scan opened yet another connection to the same
+                // peer. Only the registered link's own disconnect
+                // removes it; a stale one just closes its own GATT.
+                val link = clientLinks[address]
                 if (link != null && link.gatt === gatt) {
+                    clientLinks.remove(address)
                     synchronized(link) {
                         link.closed = true
                         link.queue.clear()
                     }
+                    peerMtu.remove(address)
                 }
-                peerMtu.remove(address)
                 gatt.close()
             }
         }
@@ -495,6 +506,20 @@ class BleTransport(
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            // A stale MTU callback for a connection already dropped
+            // and replaced must not act on the replacement link:
+            // storing the old connection's MTU (up to 512) for a
+            // link still at the default 23 lets broadcast() queue
+            // frames the new link cannot carry whole, and enqueueing
+            // its subscription now — before its own MTU exchange
+            // finishes — puts a second outstanding GATT operation on
+            // it, so the subscription write is refused; after the
+            // bounded retries it is dropped and peer -> us
+            // notifications never start, the classic "BLE works one
+            // way" failure. The replacement's own onMtuChanged
+            // enqueues its subscription at the right time.
+            val link = clientLinks[gatt.device.address]
+            if (link == null || link.gatt !== gatt) return
             // Store the MTU the peer actually granted. broadcast()
             // refuses frames larger than mtu - 3 (ATT opcode + handle)
             // for that peer instead of silently truncating them.
