@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 05:42 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 06:13 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -59,13 +59,23 @@
 > existed, so unicast stayed dead until STOP/START; a clean socket
 > close scheduled nothing at all. The uplink now retries itself
 > with backoff while the phone is still a client of the group,
-> and gives up loudly after 12 tries) —
-> 3,277,449 bytes,
-> md5 `879bbc8b2aef5957467cd87dde16dc0b`,
-> sha256 `aaa704679c91bed1fa3f3cb9caa008dbf16b504012e81a19af7c6707fd5062cf`.
+> and gives up loudly after 12 tries), and the BLE subscription
+> fix (on connecting to a peer, the app requested a larger MTU
+> and immediately wrote the notification-subscription descriptor
+> — but the Android GATT client allows only one outstanding
+> operation per connection, so the subscription write could be
+> refused and dropped, and the peer's notifications to this
+> phone would silently go nowhere: BLE appearing to work one
+> way only. The subscription now waits for the MTU exchange to
+> finish, and a refused subscription is reported instead of
+> swallowed) —
+> 3,316,703 bytes,
+> md5 `6f2129bd27fbbb2554132ea5934aa125`,
+> sha256 `9bd4af7af5269b46237aeb8d136ec4a1bf8f025b1331ae174232999108567a67`.
 > Verified before the rebuild: 268 Python tests and 224 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 05:14 build predates
+> Do not use an older APK copy (the 2026-12-13 05:42 build predates
+> the BLE subscription fix; the 2026-12-13 05:14 build also predates
 > the uplink-retry fix; the 2026-12-13 04:44 build also predates
 > the main-thread send fix; the 2026-12-13 04:13 build also predates
 > the degraded-start fix; the 2026-12-13 03:41 build also predates

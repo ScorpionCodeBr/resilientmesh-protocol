@@ -123,6 +123,13 @@ class BleTransport(
     private val peerMtu = ConcurrentHashMap<String, Int>()
     // Peers subscribed to our GATT server characteristic (peripheral).
     private val subscribers = ConcurrentHashMap<String, BluetoothDevice>()
+    // Peers whose CCCD subscription write is waiting for the MTU
+    // exchange to finish (see onServicesDiscovered): the Android
+    // GATT client allows only one outstanding operation per
+    // connection, so the subscription must not be written while
+    // requestMtu is still pending.
+    private val pendingSubscriptions =
+        java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
     private var gattServer: BluetoothGattServer? = null
     private var serverCharacteristic: BluetoothGattCharacteristic? = null
@@ -285,6 +292,7 @@ class BleTransport(
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 clientGatts.remove(address)
                 peerMtu.remove(address)
+                pendingSubscriptions.remove(address)
                 gatt.close()
             }
         }
@@ -307,16 +315,23 @@ class BleTransport(
             // without this a 512-byte frame can never be written in
             // one ATT packet. requestMtu is best-effort: the peer may
             // grant less, and onMtuChanged reports what we got.
-            if (!gatt.requestMtu(REQUESTED_MTU)) {
+            //
+            // The CCCD subscription write must wait for that MTU
+            // exchange: the Android GATT client allows only ONE
+            // outstanding operation per connection, so writing the
+            // descriptor while requestMtu is pending is refused
+            // (writeDescriptor returns false / the write is dropped)
+            // and the peer never learns we subscribed — its
+            // notifications to us silently go nowhere, the classic
+            // "BLE works one way" failure. Subscribe from
+            // onMtuChanged instead; only when requestMtu itself is
+            // refused outright (no exchange will happen) is it safe
+            // to subscribe immediately.
+            if (gatt.requestMtu(REQUESTED_MTU)) {
+                pendingSubscriptions.add(gatt.device.address)
+            } else {
                 peerMtu[gatt.device.address] = DEFAULT_MTU
-            }
-            // Subscribe to the peer's notifications so frames flow
-            // peer -> us as well as us -> peer.
-            gatt.setCharacteristicNotification(characteristic, true)
-            val cccd = characteristic.getDescriptor(CCCD_UUID)
-            if (cccd != null) {
-                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                gatt.writeDescriptor(cccd)
+                subscribeToPeer(gatt)
             }
         }
 
@@ -328,6 +343,31 @@ class BleTransport(
                 peerMtu[gatt.device.address] = mtu
             } else {
                 peerMtu[gatt.device.address] = DEFAULT_MTU
+            }
+            // The MTU exchange is done, so the GATT client is free
+            // for the next operation: now write the CCCD subscription
+            // that onServicesDiscovered deferred.
+            if (pendingSubscriptions.remove(gatt.device.address)) {
+                subscribeToPeer(gatt)
+            }
+        }
+
+        // Subscribe to the peer's notifications so frames flow
+        // peer -> us as well as us -> peer. Call only when no other
+        // GATT operation is outstanding on this connection.
+        @SuppressLint("MissingPermission")
+        private fun subscribeToPeer(gatt: BluetoothGatt) {
+            val characteristic = gatt.getService(SERVICE_UUID)
+                ?.getCharacteristic(FRAME_CHARACTERISTIC_UUID) ?: return
+            gatt.setCharacteristicNotification(characteristic, true)
+            val cccd = characteristic.getDescriptor(CCCD_UUID) ?: return
+            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            if (!gatt.writeDescriptor(cccd)) {
+                onError(
+                    "BLE subscription write to ${gatt.device.address} " +
+                        "was refused; frames from that peer may not " +
+                        "arrive over BLE."
+                )
             }
         }
 
@@ -528,6 +568,7 @@ class BleTransport(
         }
         clientGatts.clear()
         peerMtu.clear()
+        pendingSubscriptions.clear()
         subscribers.clear()
         try {
             gattServer?.close()
