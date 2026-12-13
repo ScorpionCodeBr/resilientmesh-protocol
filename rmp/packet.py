@@ -197,21 +197,52 @@ class Packet:
     def from_dict(cls, data: dict[str, Any]) -> "Packet":
         """Rebuild a packet from a dictionary (raises ValueError if a
         required field is missing or the type is unknown)."""
+        # Field types are exact, never coerced. Coercion was a second
+        # spelling of the signed content: origin/destination/
+        # packet_id/timestamp as JSON numbers stringified to the
+        # signed strings, a payload as a list of pairs dict()ed to
+        # the signed object, ttl as "5"/5.9/true int()ed to a hop
+        # count, version true == 1 — all accepted and verified
+        # here, all rejected by the Android decoder, so one node
+        # relayed what the other dropped (SPEC section 2.2).
+        def _str_field(name: str) -> str:
+            value = data[name]
+            if not isinstance(value, str):
+                raise ValueError(f"{name} is not a string")
+            return value
+
+        def _int_field(name: str) -> int:
+            value = data[name]
+            # bool is an int subclass; a float, even integral, is a
+            # second spelling of the integer the encoder writes.
+            if type(value) is not int or not -(2**31) <= value < 2**31:
+                raise ValueError(f"{name} is not an integer in range")
+            return value
+
         try:
-            version = data["version"]
+            version = _int_field("version")
             if version != PROTOCOL_VERSION:
                 raise ValueError(f"unsupported protocol version: {version}")
-            pkt_type = PacketType(data["type"])
-            signature = _b64decode(data["signature"]) if data.get("signature") else None
+            pkt_type = PacketType(_str_field("type"))
+            raw_signature = data.get("signature")
+            if raw_signature is None:
+                signature = None
+            elif isinstance(raw_signature, str) and raw_signature:
+                signature = _b64decode(raw_signature)
+            else:
+                raise ValueError("signature is not a base64 string or null")
+            payload = data["payload"]
+            if not isinstance(payload, dict):
+                raise ValueError("payload is not an object")
             return cls(
                 type=pkt_type,
-                origin=str(data["origin"]),
+                origin=_str_field("origin"),
                 origin_pubkey=_b64decode(data["origin_pubkey"]),
-                destination=str(data["destination"]),
-                payload=dict(data["payload"]),
-                ttl=int(data["ttl"]),
-                packet_id=str(data["packet_id"]),
-                timestamp=str(data["timestamp"]),
+                destination=_str_field("destination"),
+                payload=dict(payload),
+                ttl=_int_field("ttl"),
+                packet_id=_str_field("packet_id"),
+                timestamp=_str_field("timestamp"),
                 signature=signature,
             )
         except (KeyError, TypeError, ValueError) as exc:

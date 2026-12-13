@@ -128,6 +128,40 @@ def test_from_bytes_rejects_noncanonical_base64():
                 Packet.from_bytes(json.dumps(data).encode())
 
 
+def test_from_bytes_rejects_coerced_field_types():
+    # Field types are exact, never coerced: numbers stringified to
+    # the signed origin/destination/packet_id/timestamp, a payload
+    # as a list of pairs dict()ed to the signed object, ttl as
+    # "5"/5.9/true int()ed to a hop count and version true == 1
+    # were all accepted and verified here, while the Android
+    # decoder rejects every one — one node relayed what the other
+    # dropped. A float spelling of an integer (5.0) and a
+    # non-string/empty signature are malformed the same way.
+    import json
+
+    ident, pkt = _signed_packet()
+    mutations = [
+        ("origin", 123),
+        ("destination", 456),
+        ("packet_id", 789),
+        ("timestamp", 2026),
+        ("payload", [["text", "hi"]]),
+        ("ttl", "5"),
+        ("ttl", 5.9),
+        ("ttl", 5.0),
+        ("ttl", True),
+        ("version", True),
+        ("version", 1.0),
+        ("signature", 123),
+        ("signature", ""),
+    ]
+    for field, value in mutations:
+        data = pkt.to_dict()
+        data[field] = value
+        with pytest.raises(ValueError):
+            Packet.from_bytes(json.dumps(data).encode())
+
+
 def test_from_bytes_rejeita_versao_desconhecida():
     ident, pkt = _signed_packet()
     data = pkt.to_dict()

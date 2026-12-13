@@ -123,6 +123,15 @@ padding and non-zero trailing bits are a second spelling of the same
 signed bytes, and decoders disagree on them (one discards junk, the
 other rejects the packet), so a non-canonical spelling is malformed
 and must be rejected.
+Field types in the JSON encoding are exact and must never be coerced:
+`origin`, `destination`, `packet_id` and `timestamp` are strings,
+`payload` is an object, `version` and `ttl` are integers (a float
+spelling such as `5.0` is malformed, as are `"5"`, `5.9` and `true`),
+and `signature` is a base64 string or null (an empty string is not a
+second spelling of null). Coercion once made the same signed content
+reachable through numbers stringified to the signed strings and a
+payload written as a list of pairs — accepted and verified by one
+implementation, rejected by the other.
 
 ### 2.1 Message types and `payload`
 

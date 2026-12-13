@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 14:52 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 15:52 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -278,14 +278,26 @@
 > now well-formed, in both implementations, for the packet
 > fields, the encrypted-text envelope and a payment intent's
 > signature. Inference from the decoder contracts, not a phone
-> measurement) —
-> 3,404,164 bytes,
-> md5 `e17404de51fe60a1a7d5b89315552caf`,
-> sha256 `a0a40af1c019e18f71461c446f197ba484e60c8c279a08ac56b7324f17f55d04`.
-> Verified before the rebuild: 276 Python tests and 238 Kotlin
+> measurement), and the coerced-field-types fix (JSON field types
+> were coerced in the Python reference: `origin`, `destination`,
+> `packet_id` and `timestamp` as numbers stringified to the signed
+> strings, a payload written as a list of pairs was dict()ed to the
+> signed object, `ttl` as `"5"`, `5.9` or `true` was int()ed to a
+> hop count and `version: true` compared equal to 1 — accepted and
+> signature-verified there, rejected by this app, so one node would
+> relay what the other drops; a float spelling of an integer
+> (`"ttl": 5.0`) and a non-string or empty `signature` were second
+> spellings the same way. Field types are now exact in both
+> implementations, never coerced. Inference from the decoder
+> contracts, not a phone measurement) —
+> 3,290,224 bytes,
+> md5 `427cd24f59e939a6ece0bed4aefca90f`,
+> sha256 `2926b09a2286c952a2f3f2a18bf59b1e6ab16d796be9393a0973701d7e006ac0`.
+> Verified before the rebuild: 277 Python tests and 239 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-13 14:52 build predates
+> Do not use an older APK copy (the 2026-12-13 15:30 build predates
+> the coerced-field-types fix; the 2026-12-13 14:52 build also predates
 > the canonical-base64 fix; the 2026-12-13 14:25 build predates
 > the duplicate JSON key fix; the 2026-12-13 13:48 build also predates
 > the duplicate CBOR map-key fix; the 2026-12-13 13:14 build also predates

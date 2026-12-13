@@ -233,6 +233,38 @@ class PacketTest {
     }
 
     @Test
+    fun `fromDict rejects coerced field types`() {
+        // Field types are exact, never coerced (SPEC section 2.2):
+        // a float spelling of an integer, a numeric string field, a
+        // payload as a list of pairs and a non-string/empty
+        // signature are malformed — the Python reference once
+        // coerced all of these to the signed content and verified
+        // packets this decoder dropped.
+        val alice = alice()
+        val packet = textPacket(alice, bob().nodeId, "Hello!")
+        val mutations: List<Pair<String, Any?>> = listOf(
+            "origin" to 123L,
+            "destination" to 456L,
+            "packet_id" to 789L,
+            "timestamp" to 2026L,
+            "payload" to listOf(listOf("text", "hi")),
+            "ttl" to "5",
+            "ttl" to 5.9,
+            "ttl" to 5.0,
+            "ttl" to true,
+            "version" to true,
+            "version" to 1.0,
+            "signature" to 123L,
+            "signature" to "",
+        )
+        for ((field, value) in mutations) {
+            val dict = packet.toDict().toMutableMap()
+            dict[field] = value
+            assertThrows(IllegalArgumentException::class.java) { RmpPacket.fromDict(dict) }
+        }
+    }
+
+    @Test
     fun `fromCbor rejects unknown version`() {
         val alice = alice()
         val packet = textPacket(alice, bob().nodeId, "Hello!")

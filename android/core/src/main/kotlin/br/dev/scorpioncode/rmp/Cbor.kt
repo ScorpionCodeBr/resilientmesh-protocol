@@ -92,31 +92,23 @@ internal fun Long.toIntExact(field: String): Int {
     return toInt()
 }
 
-/** [toIntExact] for a JSON number: only an integral value in range. */
+/**
+ * [toIntExact] for a JSON number: an integer in range, never a
+ * float. A float spelling (`"ttl": 5.0`, `"version": 1.0`) is a
+ * second spelling of the integer the encoder writes, and field
+ * types are exact, never coerced (SPEC section 2.2) — the Python
+ * reference rejects it too.
+ */
 internal fun Number.toIntExact(field: String): Int = when (this) {
-    is Double, is Float -> {
-        val value = toDouble()
-        if (!value.isFinite() || value % 1.0 != 0.0 ||
-            value < Int.MIN_VALUE.toDouble() || value > Int.MAX_VALUE.toDouble()
-        ) {
-            throw IllegalArgumentException("$field out of range: $this")
-        }
-        value.toInt()
-    }
+    is Double, is Float ->
+        throw IllegalArgumentException("$field is not an integer: $this")
     else -> toLong().toIntExact(field)
 }
 
-/** This JSON number as a [Long], or malformed input when not integral. */
+/** This JSON number as a [Long], or malformed input when not an integer. */
 internal fun Number.toLongExact(field: String): Long = when (this) {
-    is Double, is Float -> {
-        val value = toDouble()
-        if (!value.isFinite() || value % 1.0 != 0.0 ||
-            value < -9223372036854775808.0 || value >= 9223372036854775808.0
-        ) {
-            throw IllegalArgumentException("$field out of range: $this")
-        }
-        value.toLong()
-    }
+    is Double, is Float ->
+        throw IllegalArgumentException("$field is not an integer: $this")
     else -> toLong()
 }
 

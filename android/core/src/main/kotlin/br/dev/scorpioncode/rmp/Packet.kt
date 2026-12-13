@@ -230,8 +230,20 @@ class RmpPacket(
                     throw IllegalArgumentException("unsupported protocol version: $version")
                 }
                 val pktType = PacketType.fromWireName(data["type"] as? String ?: throw IllegalArgumentException("missing type"))
-                val signatureRaw = data["signature"] as? String
-                val signature = if (!signatureRaw.isNullOrEmpty()) signatureRaw.base64ToBytes() else null
+                // Field types are exact, never coerced (SPEC section
+                // 2.2): a non-string signature is malformed, not an
+                // unsigned packet, and "" is a second spelling of
+                // the null the encoder writes for unsigned.
+                val signature = when (val signatureRaw = data["signature"]) {
+                    null -> null
+                    is String ->
+                        if (signatureRaw.isEmpty()) {
+                            throw IllegalArgumentException("signature is not a base64 string or null")
+                        } else {
+                            signatureRaw.base64ToBytes()
+                        }
+                    else -> throw IllegalArgumentException("signature is not a base64 string or null")
+                }
                 return RmpPacket(
                     type = pktType,
                     origin = data["origin"] as? String ?: throw IllegalArgumentException("missing origin"),
