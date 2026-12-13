@@ -1023,8 +1023,12 @@ class BleTransport(
             link.subscriptionEnqueued = true
             // Ahead of frame writes queued while the MTU exchange
             // was still running: subscribing first is what opens
-            // the peer -> us notification path.
-            link.queue.addFirst(ClientOp.Subscribe)
+            // the peer -> us notification path. A fresh instance per
+            // link: the refusal counter lives on the operation, so
+            // a shared singleton would accumulate refusals across
+            // peers and restarts and eventually drop every future
+            // subscription on its first refusal.
+            link.queue.addFirst(ClientOp.Subscribe())
         }
         drainClientQueue(address, link)
     }
@@ -1075,11 +1079,31 @@ class BleTransport(
                         }
                     }
                     if (!retry) {
-                        onError(
-                            "BLE operation to $address was refused " +
-                                "$MAX_GATT_OP_ATTEMPTS times; dropping " +
-                                "one queued frame for that peer."
-                        )
+                        if (op is ClientOp.Subscribe) {
+                            // A dropped subscription must still open
+                            // the write gate: frame writes wait for
+                            // subscriptionDone, so leaving it false
+                            // wedges this link's queue forever —
+                            // broadcast() keeps reporting frames
+                            // handed off while none is ever written.
+                            // The write path does not depend on the
+                            // subscription; only peer -> us
+                            // notifications do.
+                            synchronized(link) { link.subscriptionDone = true }
+                            onError(
+                                "BLE subscription to $address was " +
+                                    "refused $MAX_GATT_OP_ATTEMPTS " +
+                                    "times; frames from that peer may " +
+                                    "not arrive over BLE, but writes " +
+                                    "to it continue."
+                            )
+                        } else {
+                            onError(
+                                "BLE operation to $address was refused " +
+                                    "$MAX_GATT_OP_ATTEMPTS times; dropping " +
+                                    "one queued frame for that peer."
+                            )
+                        }
                         continue
                     }
                     val posted = worker?.postDelayed(
@@ -1262,12 +1286,16 @@ class BleTransport(
         var closed = false
     }
 
-    /** One queued GATT client operation; [attempts] counts refusals. */
+    /**
+     * One queued GATT client operation; [attempts] counts refusals.
+     * [Subscribe] is a class, not an object: its counter must be
+     * per link, or refusals accumulate across peers and restarts.
+     */
     private sealed class ClientOp {
         var attempts = 0
 
         class Write(val data: ByteArray) : ClientOp()
-        object Subscribe : ClientOp()
+        class Subscribe : ClientOp()
     }
 
     /** One queued server notification. */

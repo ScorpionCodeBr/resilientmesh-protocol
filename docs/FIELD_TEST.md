@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 09:49 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 10:24 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -153,14 +153,27 @@
 > moment the test was succeeding; `inbox` now returns a snapshot
 > copy taken under the node lock — like `presence.all()` already
 > did — and the refresh takes one snapshot for both the count and
-> the listing) —
-> 3,398,062 bytes,
-> md5 `2a4ad8b82ae6469e577b3403719bc14c`,
-> sha256 `af092d36eef253ba30d244f90d3592b376095e38e124352dba61920408588fd3`.
+> the listing), and the BLE subscription-counter fix (the queued
+> CCCD subscription operation was a shared singleton carrying its
+> own refusal counter, so refusals accumulated across peers and
+> restarts: after five refusals in total, every later subscription
+> was dropped on its first refusal — and a dropped subscription
+> left the link's write gate closed forever, because frame writes
+> wait for the subscription to finish, so that peer's queue wedged
+> while broadcasts still reported frames handed off. The
+> subscription is now a fresh operation per link, and a dropped
+> one opens the write gate: writes to the peer continue, only
+> notifications from it may not arrive. Inference from the code,
+> not a phone measurement) —
+> 3,286,952 bytes,
+> md5 `13164d6101456eea36b066683d9aaded`,
+> sha256 `12a2fe3db91d45b2eba61fce04fc8a0a03c41f9095ea2b24b1032699ce4f51b8`.
 > Verified before the rebuild: 268 Python tests and 225 Kotlin
-> `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 09:23 build predates
-> the inbox-snapshot fix; the 2026-12-13 08:46 build also predates
+> `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
+> apksigner verify OK.
+> Do not use an older APK copy (the 2026-12-13 09:49 build predates
+> the BLE subscription-counter fix; the 2026-12-13 09:23 build also
+> predates the inbox-snapshot fix; the 2026-12-13 08:46 build also predates
 > the identity-backup fix; the 2026-12-13 08:16 build also predates
 > the notification-permission fix; the 2026-12-13 07:46 build also
 > predates the Wi-Fi Direct formation-timeout fix; the 2026-12-13 07:17
