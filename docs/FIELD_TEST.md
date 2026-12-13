@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 06:46 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 07:17 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -83,13 +83,26 @@
 > write callbacks; notifications queue the same way behind
 > onNotificationSent and are refused for a peer whose negotiated
 > MTU cannot carry the frame whole. Inference from the Android
-> GATT contract, not a phone measurement) —
-> 3,322,823 bytes,
-> md5 `9d26a0c1f0bdffa78983fa2d45ad3ff7`,
-> sha256 `180792f53fc3553f23fbad77f648330522d960532ec698e1d7809da744ed76ee`.
+> GATT contract, not a phone measurement), and the Wi-Fi Direct
+> relay-server retry fix (the group owner's relay server — the
+> only path unicast rides in this build — set `reuseAddress`
+> after binding, which is a no-op, and a failed bind killed it
+> for the rest of the group with no retry: after STOP/START, a
+> lone-group dissolve, or a Wi-Fi toggle, the previous socket
+> can still hold the port, the client uplink's retries then
+> give up, and unicast stays dead until STOP/START. The server
+> now sets `reuseAddress` before binding and retries a failed
+> bind/accept with backoff while this phone is still group
+> owner, giving up loudly after 12 tries; a stale server thread
+> from a previous group no longer reports or retries. Inference
+> from the socket contract, not a phone measurement) —
+> 3,284,657 bytes,
+> md5 `5a341ddc8452b629ebff52bd09d46699`,
+> sha256 `128c070846caa234bff8dc866a28af8814a6f0a50bef75e0bb768b95b2a72f2f`.
 > Verified before the rebuild: 268 Python tests and 224 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 06:13 build predates
+> Do not use an older APK copy (the 2026-12-13 06:46 build predates
+> the relay-server retry fix; the 2026-12-13 06:13 build also predates
 > the BLE operation-queue fix; the 2026-12-13 05:42 build also predates
 > the BLE subscription fix; the 2026-12-13 05:14 build also predates
 > the uplink-retry fix; the 2026-12-13 04:44 build also predates

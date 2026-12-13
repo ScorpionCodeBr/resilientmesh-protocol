@@ -132,6 +132,14 @@ class WifiDirectTransport(
     // NetworkOnMainThreadException otherwise).
     private var serverSocket: ServerSocket? = null
     private var serverThread: Thread? = null
+
+    // Relay-server generation. closeAllSockets() bumps it, so a
+    // server thread from a previous group (or a previous
+    // STOP/START) can tell it is stale: its accept() failing
+    // because stop closed its socket must not be reported as a
+    // fresh failure, and it must not retry a bind for a group
+    // this phone no longer owns.
+    private val serverGeneration = AtomicInteger(0)
     private val clientSockets = ConcurrentHashMap<String, Socket>()
     private var uplinkSocket: Socket? = null
     private var uplinkOut: DataOutputStream? = null
@@ -720,25 +728,96 @@ class WifiDirectTransport(
 
     private fun startRelayServer() {
         if (serverThread?.isAlive == true) return
+        val generation = serverGeneration.incrementAndGet()
         val thread = Thread({
-            try {
-                val server = ServerSocket(PORT).apply { reuseAddress = true }
-                serverSocket = server
-                Log.i(TAG, "Wi-Fi Direct relay server listening on port $PORT.")
-                while (running && !server.isClosed) {
-                    val socket = server.accept()
-                    // One thread per client: a slow or dead client must
-                    // never block the relay for everyone else.
-                    Thread({ serveClient(socket) }, "rmp-wd-client").start()
+            // The relay server is the only path unicast rides in
+            // this build, so a bind failure must not kill it for
+            // the rest of the group: nothing re-calls
+            // startRelayServer while the group stays formed, and
+            // the client's uplink retries give up after
+            // MAX_UPLINK_RETRY_ATTEMPTS. A bind can fail in
+            // ordinary field-test moves — STOP/START, the
+            // lone-group dissolve, a Wi-Fi toggle — because the
+            // previous server socket (or its accepted connections)
+            // can still hold the port in TIME_WAIT. Two fixes:
+            // reuseAddress is set BEFORE bind (setting it after
+            // ServerSocket(PORT) has already bound is a no-op),
+            // and a failed bind/accept retries with backoff while
+            // this phone is still group owner, giving up loudly
+            // after MAX_SERVER_ATTEMPTS. Inference from the
+            // socket contract, not a phone measurement.
+            var failures = 0
+            while (isCurrentServer(generation)) {
+                var server: ServerSocket? = null
+                try {
+                    server = ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(PORT))
+                    }
+                    serverSocket = server
+                    Log.i(TAG, "Wi-Fi Direct relay server listening on port $PORT.")
+                    if (failures > 0) {
+                        // Clear the stale error the retries reported:
+                        // the relay is listening again, and a warning
+                        // that outlives its cause reads as a failed
+                        // test on the status screen.
+                        failures = 0
+                        onStatus(
+                            "Wi-Fi Direct relay server is listening again."
+                        )
+                    }
+                    while (isCurrentServer(generation) && !server.isClosed) {
+                        val socket = server.accept()
+                        failures = 0
+                        // One thread per client: a slow or dead client must
+                        // never block the relay for everyone else.
+                        Thread({ serveClient(socket) }, "rmp-wd-client").start()
+                    }
+                } catch (e: IOException) {
+                    if (!isCurrentServer(generation)) break
+                    failures++
+                    if (failures > MAX_SERVER_ATTEMPTS) {
+                        onError(
+                            "Wi-Fi Direct relay server failed " +
+                                "$MAX_SERVER_ATTEMPTS times (${e.message}); " +
+                                "giving up. STOP and START the mesh to " +
+                                "try again."
+                        )
+                        break
+                    }
+                    onError(
+                        "Wi-Fi Direct relay server failed (${e.message}); " +
+                            "retrying (attempt $failures)."
+                    )
+                    try {
+                        Thread.sleep(
+                            minOf(
+                                SERVER_RETRY_INITIAL_DELAY_MS *
+                                    (1L shl (failures - 1)),
+                                SERVER_RETRY_MAX_DELAY_MS,
+                            )
+                        )
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                } finally {
+                    if (serverSocket === server) serverSocket = null
+                    try {
+                        server?.close()
+                    } catch (_: IOException) {
+                    }
                 }
-            } catch (e: IOException) {
-                if (running) onError("Wi-Fi Direct relay server died: ${e.message}")
             }
         }, "rmp-wd-server")
         thread.isDaemon = true
-        thread.start()
         serverThread = thread
+        thread.start()
     }
+
+    /** True while [generation] is the live relay server for our group. */
+    private fun isCurrentServer(generation: Int): Boolean =
+        running && grouped && isGroupOwner &&
+            serverGeneration.get() == generation
 
     private fun serveClient(socket: Socket) {
         val key = socket.remoteSocketAddress?.toString() ?: socket.hashCode().toString()
@@ -907,6 +986,12 @@ class WifiDirectTransport(
     }
 
     private fun closeAllSockets() {
+        // Invalidate the relay-server thread first: closing its
+        // socket below makes accept() throw, and the generation
+        // check is how it knows that was a stop, not a failure
+        // to retry (or report) — including when a new group has
+        // already restarted the transport.
+        serverGeneration.incrementAndGet()
         closeUplink()
         clientSockets.values.forEach { closeQuietly(it) }
         clientSockets.clear()
@@ -1001,6 +1086,15 @@ class WifiDirectTransport(
 
         /** Give up retrying the client uplink after this many tries. */
         const val MAX_UPLINK_RETRY_ATTEMPTS: Int = 12
+
+        /** First relay-server retry delay; doubled up to the cap. */
+        const val SERVER_RETRY_INITIAL_DELAY_MS: Long = 1_000L
+
+        /** Maximum delay between relay-server retries. */
+        const val SERVER_RETRY_MAX_DELAY_MS: Long = 15_000L
+
+        /** Give up retrying the relay server after this many tries. */
+        const val MAX_SERVER_ATTEMPTS: Int = 12
 
         /** Interval between lone-group-owner checks. */
         const val ALONE_CHECK_MS: Long = 15_000L
