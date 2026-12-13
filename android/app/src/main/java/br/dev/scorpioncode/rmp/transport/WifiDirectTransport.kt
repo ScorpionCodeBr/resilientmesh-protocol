@@ -151,6 +151,12 @@ class WifiDirectTransport(
     private var uplinkAddress: InetAddress? = null
     private val uplinkConnecting = AtomicBoolean(false)
 
+    // Uplink retry state (see scheduleUplinkRetry): attempts since
+    // the uplink last connected, and a guard so the reader thread,
+    // a failed broadcast and a failed connect cannot stack retries.
+    private val uplinkRetryAttempts = AtomicInteger(0)
+    private val uplinkRetryScheduled = AtomicBoolean(false)
+
     // Set while a group is being formed, so a second create/connect
     // attempt cannot race the first.
     private val formingGroup = AtomicBoolean(false)
@@ -382,6 +388,8 @@ class WifiDirectTransport(
         formingGroup.set(false)
         aloneChecks.set(0)
         aloneWatchdogScheduled.set(false)
+        uplinkRetryAttempts.set(0)
+        uplinkRetryScheduled.set(false)
         worker?.removeCallbacksAndMessages(null)
         workerThread?.quitSafely()
         workerThread = null
@@ -428,8 +436,16 @@ class WifiDirectTransport(
             val socket = uplinkSocket
             if (out == null || socket == null || socket.isClosed) return false
             if (!writeFrame(socket, data)) {
+                // The group may still exist with a dead socket
+                // (the group owner restarted its relay, or the
+                // socket timed out): retry the uplink itself.
+                // scheduleReconnect would not help here — it only
+                // re-forms a group, and grouped is still true, so
+                // it would discover peers and then do nothing,
+                // leaving unicast dead until STOP/START.
+                val address = groupOwnerAddress
                 closeUplink()
-                scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+                if (address != null) scheduleUplinkRetry(address)
                 return false
             }
             true
@@ -549,6 +565,7 @@ class WifiDirectTransport(
                 grouped = false
                 isGroupOwner = false
                 groupOwnerAddress = null
+                uplinkRetryAttempts.set(0)
                 closeAllSockets()
                 scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
             }
@@ -780,6 +797,7 @@ class WifiDirectTransport(
                 }
                 socket = connected
                 uplinkSocket = connected
+                uplinkRetryAttempts.set(0)
                 // Connect phase over: from here the existing-socket
                 // check above is the duplicate guard, and a group
                 // change must be free to start a fresh uplink.
@@ -794,7 +812,6 @@ class WifiDirectTransport(
             } catch (e: IOException) {
                 if (running) {
                     onError("Wi-Fi Direct uplink to GO failed: ${e.message}")
-                    scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
                 }
             } finally {
                 // Only a failed connect still holds the connecting
@@ -804,10 +821,73 @@ class WifiDirectTransport(
                 // Close only our own socket: if a newer uplink has
                 // replaced it, that one stays up.
                 closeUplink(socket)
+                // Retry the uplink while we are still a client of
+                // this group. This covers the group-formation race
+                // (both phones get the connection broadcast at
+                // about the same moment; the client can connect
+                // before the group owner's relay server is
+                // listening and be refused) and a reader that ends
+                // because the group owner closed the socket. The
+                // old code called scheduleReconnect here, which
+                // only re-forms a group — grouped is still true,
+                // so it discovered peers, created nothing, and
+                // unicast (Wi-Fi Direct only in this build) stayed
+                // dead until STOP/START. A clean reader exit
+                // scheduled nothing at all. Inference from the
+                // code, not a phone measurement.
+                if (running && grouped && !isGroupOwner &&
+                    groupOwnerAddress == address && uplinkSocket == null
+                ) {
+                    scheduleUplinkRetry(address)
+                }
             }
         }, "rmp-wd-uplink")
         thread.isDaemon = true
         thread.start()
+    }
+
+    /**
+     * Retries the client uplink to [address] with backoff while this
+     * phone is still a client of that group. One retry chain at a
+     * time; the attempt counter resets on a successful connect, so
+     * a group that forms cleanly never carries old failures. Gives
+     * up loudly after [MAX_UPLINK_RETRY_ATTEMPTS] — a group owner
+     * that never accepts a socket is a real failure the field test
+     * must record, not a silent retry loop.
+     */
+    private fun scheduleUplinkRetry(address: InetAddress) {
+        if (!running || !grouped || isGroupOwner) return
+        if (groupOwnerAddress != address) return
+        if (!uplinkRetryScheduled.compareAndSet(false, true)) return
+        val attempt = uplinkRetryAttempts.incrementAndGet()
+        if (attempt > MAX_UPLINK_RETRY_ATTEMPTS) {
+            uplinkRetryScheduled.set(false)
+            onError(
+                "Wi-Fi Direct uplink to the group owner failed " +
+                    "$MAX_UPLINK_RETRY_ATTEMPTS times; giving up. " +
+                    "STOP and START the mesh to try again."
+            )
+            return
+        }
+        // 1s, 2s, 4s ... capped: the first retry only has to
+        // outlast the group owner's relay server starting to
+        // listen, so it comes quickly.
+        val delay = minOf(
+            UPLINK_RETRY_INITIAL_DELAY_MS * (1L shl (attempt - 1)),
+            UPLINK_RETRY_MAX_DELAY_MS,
+        )
+        val posted = worker?.postDelayed(
+            {
+                uplinkRetryScheduled.set(false)
+                if (running && grouped && !isGroupOwner &&
+                    groupOwnerAddress == address && uplinkSocket == null
+                ) {
+                    connectUplink(address)
+                }
+            },
+            delay,
+        )
+        if (posted != true) uplinkRetryScheduled.set(false)
     }
 
     /** Closes the current uplink, or [only] when given and still current. */
@@ -912,6 +992,15 @@ class WifiDirectTransport(
 
         /** Give up reconnecting after this many attempts (loudly). */
         const val MAX_RECONNECT_ATTEMPTS: Int = 5
+
+        /** First client-uplink retry delay; doubled up to the cap. */
+        const val UPLINK_RETRY_INITIAL_DELAY_MS: Long = 1_000L
+
+        /** Maximum delay between client-uplink retries. */
+        const val UPLINK_RETRY_MAX_DELAY_MS: Long = 15_000L
+
+        /** Give up retrying the client uplink after this many tries. */
+        const val MAX_UPLINK_RETRY_ATTEMPTS: Int = 12
 
         /** Interval between lone-group-owner checks. */
         const val ALONE_CHECK_MS: Long = 15_000L

@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 05:14 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 05:42 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -52,13 +52,21 @@
 > writer does not catch, so every unicast from this screen would
 > have failed with a "Send failed" toast before a byte left the
 > phone; sends now run on a single background thread in tap order
-> and report back on the screen) —
-> 3,383,485 bytes,
-> md5 `ae1cb54f57fecd47976b60805c8ff591`,
-> sha256 `064a7587a622e6fb77bb055eae6517b7afcd35bd4b6751639bdc9daca93873ae`.
+> and report back on the screen), and the Wi-Fi Direct uplink-retry
+> fix (the client phone could connect to the group owner before
+> its relay server was listening, be refused, and never retry —
+> the reconnect path only re-forms a group, and the group already
+> existed, so unicast stayed dead until STOP/START; a clean socket
+> close scheduled nothing at all. The uplink now retries itself
+> with backoff while the phone is still a client of the group,
+> and gives up loudly after 12 tries) —
+> 3,277,449 bytes,
+> md5 `879bbc8b2aef5957467cd87dde16dc0b`,
+> sha256 `aaa704679c91bed1fa3f3cb9caa008dbf16b504012e81a19af7c6707fd5062cf`.
 > Verified before the rebuild: 268 Python tests and 224 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 04:44 build predates
+> Do not use an older APK copy (the 2026-12-13 05:14 build predates
+> the uplink-retry fix; the 2026-12-13 04:44 build also predates
 > the main-thread send fix; the 2026-12-13 04:13 build also predates
 > the degraded-start fix; the 2026-12-13 03:41 build also predates
 > the radio-toggle recovery fix; the 2026-12-13 03:12 build also
