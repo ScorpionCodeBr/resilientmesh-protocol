@@ -116,6 +116,13 @@ class BleTransport(
     private var workerThread: HandlerThread? = null
     private var worker: Handler? = null
 
+    // True while the last scan-window start threw and a retry is
+    // pending (see startScanWindow): the first window that starts
+    // cleanly after it reports recovery, so the error the failure
+    // put on the status screen does not outlive its cause.
+    @Volatile
+    private var scanStartFailed = false
+
     // Peers we connected to as a GATT client (central), keyed by
     // address. Each link owns the queue of GATT operations for that
     // connection (see ClientLink): the Android GATT client allows
@@ -776,6 +783,7 @@ class BleTransport(
         gattServer = null
         serverCharacteristic = null
         lastBeacon = null
+        scanStartFailed = false
         // onReceive and the state receiver survive stopInternal():
         // they are what lets a Bluetooth toggle restart BLE.
         // stop() clears both.
@@ -945,8 +953,34 @@ class BleTransport(
         try {
             scanner.startScan(listOf(filter), settings, scanCallback)
         } catch (e: Exception) {
-            onError("BLE scan could not start: ${e.message}")
+            // A throwing startScan (permission revoked mid-test, the
+            // Bluetooth stack busy or restarting) used to return
+            // without scheduling anything: the duty-cycle timer below
+            // is the only thing that ever starts another window, so
+            // BLE discovery stayed dead until STOP/START while
+            // advertising and the GATT server kept the mesh looking
+            // alive — test 1 failing with no radio reason. (The
+            // onScanFailed callback path never had this hole: its
+            // window timer is already running.) Retry on the normal
+            // duty cycle instead; stopInternal removes the pending
+            // retry with every other worker callback, and a Bluetooth
+            // toggle restarts through startInternal with a fresh
+            // scanner. Inference from the scanner contract, not a
+            // phone measurement.
+            scanStartFailed = true
+            onError(
+                "BLE scan could not start: ${e.message}; " +
+                    "retrying in ${(SCAN_WINDOW_MS + SCAN_REST_MS) / 1000} s."
+            )
+            worker?.postDelayed(
+                { startScanWindow(scanner) },
+                SCAN_WINDOW_MS + SCAN_REST_MS,
+            )
             return
+        }
+        if (scanStartFailed) {
+            scanStartFailed = false
+            onStatus("BLE scan restarted.")
         }
         // Duty cycle: SCAN_WINDOW_MS on, SCAN_REST_MS off. Two reasons:
         // battery (the radio is the expensive part), and Android 7+

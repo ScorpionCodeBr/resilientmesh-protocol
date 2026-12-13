@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 17:54 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 18:20 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -333,10 +333,17 @@
 > `undefined`, invalid UTF-8 and nesting past 64 levels are now
 > malformed in both implementations, in every CBOR frame.
 > Inference from the decoder contracts, not a phone
+> measurement), and the BLE scan-retry fix (a scan window whose
+> start threw — permission revoked mid-test, Bluetooth stack busy
+> or restarting — returned without scheduling another window, so
+> BLE discovery stayed dead until STOP/START while advertising
+> kept the mesh looking alive; the window now retries on the
+> normal 30 s duty cycle and reports recovery when a window starts
+> cleanly again. Inference from the scanner contract, not a phone
 > measurement) —
 > 3,404,839 bytes,
-> md5 `99363e996dce76b1a45be317a4b8a18e`,
-> sha256 `79a63043d1296cb027f0f846b92e2fc827dd1381fdfc3af1214684cd79f1cd31`.
+> md5 `c7ac61ac380faa4af5c82dcea89143b3`,
+> sha256 `6d54829ebc7fbce953350f5ed1d1c84e761e29a47abe03eafe1781dda775c380`.
 > Verified before the rebuild: 283 Python tests and 243 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK. The non-JSON-constants fix (2026-12-13:
@@ -348,11 +355,12 @@
 > the literals now, and a non-finite float can still arrive over
 > CBOR. Inference from the decoder contracts, not a phone
 > measurement) changed no Android main code at the time; that
-> build is superseded by the non-canonical CBOR frame
-> rebuild above (2026-12-13 17:54 -03, `:core:test
+> build is superseded by the BLE scan-retry
+> rebuild above (2026-12-13 18:20 -03, `:core:test
 > :app:assembleDebug` BUILD SUCCESSFUL, apksigner verify OK,
 > sha256 above).
-> Do not use an older APK copy (the 2026-12-13 17:20 build predates
+> Do not use an older APK copy (the 2026-12-13 17:54 build predates
+> the BLE scan-retry fix; the 2026-12-13 17:20 build also predates
 > the non-canonical CBOR frame fix; the 2026-12-13 16:44 build also predates
 > the fragment/ACK coerced-field-types fix; the 2026-12-13 16:14 build also predates
 > the CBOR coerced-field-types fix; the 2026-12-13 15:30 build also predates
