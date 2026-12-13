@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 14:25 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 14:52 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -258,14 +258,24 @@
 > applied to fragment, ACK, beacon, route-update, rotation and
 > revocation frames. A repeated key is now malformed input in
 > both implementations. Inference from the decoder contracts,
-> not a phone measurement) —
-> 3,290,228 bytes,
-> md5 `377f414fc0aabce9967677bb47aaf0bf`,
-> sha256 `7bcf7fd96036847360f5b22b56dde4605d8f6fa1a3c6940fcc1c8669eabead36`.
-> Verified before the rebuild: 274 Python tests and 236 Kotlin
+> not a phone measurement), and the
+> duplicate JSON key fix (the JSON encoding had the same ambiguity
+> the CBOR fix closed: a JSON object repeating a key — a second
+> `"ttl"` entry, or a second `"text"` inside the payload — was
+> accepted, and first-entry vs last-entry parsers read different
+> values from the same signed bytes, signature verifying either
+> way since TTL is not signed. A repeated JSON key is now
+> malformed input in both implementations, at any nesting level.
+> Inference from the decoder contracts, not a phone
+> measurement) —
+> 3,404,104 bytes,
+> md5 `8d36507646d3d319ddd8dc78491b3e7b`,
+> sha256 `e94e277fc75ec8b2a6bff5725d9c61e2e2fe8887c995a7f7c326179c77e2b0f6`.
+> Verified before the rebuild: 275 Python tests and 237 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-13 13:48 build predates
+> Do not use an older APK copy (the 2026-12-13 14:25 build predates
+> the duplicate JSON key fix; the 2026-12-13 13:48 build also predates
 > the duplicate CBOR map-key fix; the 2026-12-13 13:14 build also predates
 > the aliased-integer-field fix; the 2026-12-13 12:44 build also predates
 > the oversized CBOR length fix; the 2026-12-13 12:13 build also predates

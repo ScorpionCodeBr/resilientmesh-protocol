@@ -216,9 +216,32 @@ class Packet:
 
         if is_cbor(raw):
             return cls.from_cbor(raw)
+        def _no_duplicate_keys(pairs):
+            # A repeated key is ambiguous: JSON parsers disagree on
+            # whether the first or the last entry wins, so the same
+            # signed packet once read TTL 5 under one convention and
+            # TTL 0 under the other (TTL is not signed, so the
+            # signature verified either way) — the JSON twin of the
+            # duplicate CBOR map-key rule (SPEC section 2.2).
+            # Rejecting the frame is the only reading every
+            # implementation shares, at any nesting level.
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError(f"duplicate JSON key: {key!r}")
+                obj[key] = value
+            return obj
+
         try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            data = json.loads(
+                raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys
+            )
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            RecursionError,
+            ValueError,
+        ) as exc:
             # RecursionError: a peer can nest JSON arrays tens of
             # thousands deep inside one frame; that is malformed
             # input to reject, not a crash to propagate into the

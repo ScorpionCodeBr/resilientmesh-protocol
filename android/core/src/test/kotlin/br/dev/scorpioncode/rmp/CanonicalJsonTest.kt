@@ -138,6 +138,21 @@ class CanonicalJsonTest {
     }
 
     @Test
+    fun `json parser rejects duplicate keys instead of picking a side`() {
+        // Parsers disagree on first-vs-last wins, so a signed packet
+        // with a second "ttl" entry read TTL 5 under one convention
+        // and TTL 0 under the other, signature verifying either way
+        // (TTL is not signed). Malformed input, like a duplicate
+        // CBOR map key — nested objects included.
+        assertThrows(IllegalArgumentException::class.java) {
+            JsonParser.parse("""{"ttl": 0, "ttl": 5}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            JsonParser.parse("""{"payload": {"text": "evil", "text": "hi"}}""")
+        }
+    }
+
+    @Test
     fun `timestamps convert to micros and back`() {
         assertEquals(1_795_996_800_000_000L, timestampToMicros("2026-11-30T00:00:00+00:00"))
         assertEquals("2026-12-07T12:00:00+00:00", microsToTimestamp(timestampToMicros("2026-12-07T12:00:00+00:00")))

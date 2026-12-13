@@ -111,7 +111,11 @@ a first-entry lookup and a dict's last-entry-wins read different
 values from the same bytes — so a signed packet carrying a second
 `ttl` entry once read TTL 5 in one implementation and TTL 0 in the
 other, with the signature verifying in both (TTL is not signed).
-Rejecting the frame is the only reading both sides share.
+Rejecting the frame is the only reading both sides share. The same
+rule holds for the JSON encoding: a JSON object with a repeated key —
+at the top level or nested in the payload — is malformed and must be
+rejected, for the same reason (first-entry vs last-entry parsers read
+different TTLs and different payloads from the same signed bytes).
 
 ### 2.1 Message types and `payload`
 

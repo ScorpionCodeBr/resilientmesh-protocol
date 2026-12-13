@@ -83,6 +83,23 @@ def test_from_bytes_rejects_json_nested_deep_enough_to_overflow_recursion():
         Packet.from_bytes(raw)
 
 
+def test_from_bytes_rejects_duplicate_json_keys():
+    # A repeated key is ambiguous: parsers disagree on first-vs-last
+    # wins, so this signed packet read TTL 5 under one convention and
+    # TTL 0 under the other, signature verifying either way (TTL is
+    # not signed). Malformed input, like a duplicate CBOR map key —
+    # at the top level and nested in the payload alike.
+    ident, pkt = _signed_packet(ttl=5)
+    raw = pkt.to_bytes().decode()
+    for dup in (
+        '{"ttl": 0, ' + raw[1:],
+        raw[:-1] + ', "ttl": 0}',
+        raw.replace('"text": "hi"', '"text": "evil", "text": "hi"'),
+    ):
+        with pytest.raises(ValueError):
+            Packet.from_bytes(dup.encode())
+
+
 def test_from_bytes_rejeita_versao_desconhecida():
     ident, pkt = _signed_packet()
     data = pkt.to_dict()

@@ -261,6 +261,18 @@ object JsonParser {
                 }
                 pos++
                 val value = parseValue(depth + 1)
+                // A repeated key is ambiguous: JSON parsers disagree
+                // on whether the first or the last entry wins, so the
+                // same signed packet once read TTL 5 under one
+                // convention and TTL 0 under the other (TTL is not
+                // signed, so the signature verified either way) —
+                // the JSON twin of the duplicate CBOR map-key rule
+                // (SPEC section 2.2). Rejecting the frame is the only
+                // reading every implementation shares, at any
+                // nesting level.
+                if (map.containsKey(key)) {
+                    throw IllegalArgumentException("duplicate JSON key: $key")
+                }
                 map[key] = value
                 skipWhitespace()
                 when {
