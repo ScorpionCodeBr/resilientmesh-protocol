@@ -102,6 +102,15 @@ class CborTest {
     }
 
     @Test
+    fun `decode rejects nesting deep enough to overflow the stack`() {
+        // 0x81 is a one-element array: 10,000 of them nest 10,000
+        // deep. Untrusted wire frames must fail as malformed input,
+        // not as StackOverflowError escaping the frame parsers.
+        val raw = ByteArray(10_001) { if (it < 10_000) 0x81.toByte() else 0 }
+        assertThrows(IllegalArgumentException::class.java) { Cbor.decode(raw) }
+    }
+
+    @Test
     fun `half float conversion round trips`() {
         // Every exactly-representable half value converts back exactly.
         for (bits in listOf(0x0000, 0x3C00, 0x3E00, 0xBC00, 0x7C00, 0xFC00, 0x0400, 0x0001)) {

@@ -190,6 +190,17 @@ fun compareCodePoints(a: String, b: String): Int {
  * [IllegalArgumentException] on malformed input.
  */
 object JsonParser {
+    /**
+     * Deepest nesting [parse] accepts. JSON packets arrive from
+     * untrusted peers: without a bound, a packet whose payload is
+     * tens of thousands of nested arrays recursed until
+     * StackOverflowError — an Error, so the packet parser's
+     * `catch (e: Exception)` missed it and the radio callback
+     * died. Real RMP packets nest a handful of levels; 64 is
+     * generous headroom, not a protocol limit.
+     */
+    private const val MAX_PARSE_DEPTH = 64
+
     fun parse(text: String): JsonValue {
         val parser = Parser(text)
         val value = parser.parseValue()
@@ -207,12 +218,17 @@ object JsonParser {
             while (pos < text.length && text[pos] in " \t\n\r") pos++
         }
 
-        fun parseValue(): JsonValue {
+        fun parseValue(depth: Int = 0): JsonValue {
+            if (depth > MAX_PARSE_DEPTH) {
+                throw IllegalArgumentException(
+                    "JSON nesting deeper than $MAX_PARSE_DEPTH levels"
+                )
+            }
             skipWhitespace()
             if (pos >= text.length) throw IllegalArgumentException("unexpected end of JSON input")
             return when (val c = text[pos]) {
-                '{' -> parseObject()
-                '[' -> parseArray()
+                '{' -> parseObject(depth)
+                '[' -> parseArray(depth)
                 '"' -> parseString()
                 't' -> parseLiteral("true", true)
                 'f' -> parseLiteral("false", false)
@@ -228,7 +244,7 @@ object JsonParser {
             return value
         }
 
-        private fun parseObject(): LinkedHashMap<String, JsonValue> {
+        private fun parseObject(depth: Int): LinkedHashMap<String, JsonValue> {
             pos++ // '{'
             val map = LinkedHashMap<String, JsonValue>()
             skipWhitespace()
@@ -244,7 +260,7 @@ object JsonParser {
                     throw IllegalArgumentException("expected ':' in object at $pos")
                 }
                 pos++
-                val value = parseValue()
+                val value = parseValue(depth + 1)
                 map[key] = value
                 skipWhitespace()
                 when {
@@ -258,7 +274,7 @@ object JsonParser {
             }
         }
 
-        private fun parseArray(): List<JsonValue> {
+        private fun parseArray(depth: Int): List<JsonValue> {
             pos++ // '['
             val list = ArrayList<JsonValue>()
             skipWhitespace()
@@ -267,7 +283,7 @@ object JsonParser {
                 return list
             }
             while (true) {
-                list.add(parseValue())
+                list.add(parseValue(depth + 1))
                 skipWhitespace()
                 when {
                     pos < text.length && text[pos] == ',' -> pos++

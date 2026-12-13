@@ -131,6 +131,10 @@ class CanonicalJsonTest {
         assertThrows(IllegalArgumentException::class.java) { JsonParser.parse("{\"a\": }") }
         assertThrows(IllegalArgumentException::class.java) { JsonParser.parse("[1, 2") }
         assertThrows(IllegalArgumentException::class.java) { JsonParser.parse("{\"a\": 1} extra") }
+        // Nesting deep enough to overflow the stack is malformed
+        // input, not a StackOverflowError escaping the packet parser.
+        val nested = "{\"x\":" + "[".repeat(10_000) + "]".repeat(10_000) + "}"
+        assertThrows(IllegalArgumentException::class.java) { JsonParser.parse(nested) }
     }
 
     @Test

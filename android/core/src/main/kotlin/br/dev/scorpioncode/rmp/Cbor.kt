@@ -90,6 +90,17 @@ fun cborMapOf(vararg entries: Pair<CborValue, CborValue>): CborValue.Map =
  *   canonical mode (RFC 7049 section 3.9).
  */
 object Cbor {
+    /**
+     * Deepest nesting [decode] accepts. Wire frames are untrusted:
+     * without a bound, a frame of repeated one-element arrays (a
+     * Wi-Fi Direct frame can carry ~1 MB of them) recursed until
+     * StackOverflowError — an Error, so the `catch (e: Exception)`
+     * guards in every frame parser and `is*` check missed it and
+     * the radio callback died. Real RMP frames nest a handful of
+     * levels; 64 is generous headroom, not a protocol limit.
+     */
+    private const val MAX_DECODE_DEPTH = 64
+
     fun encode(value: CborValue, canonical: Boolean = false): ByteArray {
         val out = ByteArrayOutputStream()
         writeValue(out, value, canonical)
@@ -279,7 +290,12 @@ object Cbor {
             }
         }
 
-        fun readValue(): CborValue {
+        fun readValue(depth: Int = 0): CborValue {
+            if (depth > MAX_DECODE_DEPTH) {
+                throw IllegalArgumentException(
+                    "CBOR nesting deeper than $MAX_DECODE_DEPTH levels"
+                )
+            }
             val initial = readByte()
             val major = initial ushr 5
             val additional = initial and 0x1F
@@ -293,19 +309,19 @@ object Cbor {
                 3 -> CborValue.Text(readBytes(readLength(additional).toInt()).toString(Charsets.UTF_8))
                 4 -> {
                     val n = readLength(additional).toInt()
-                    CborValue.Array(List(n) { readValue() })
+                    CborValue.Array(List(n) { readValue(depth + 1) })
                 }
                 5 -> {
                     val n = readLength(additional).toInt()
                     val entries = ArrayList<Pair<CborValue, CborValue>>(n)
                     repeat(n) {
-                        val k = readValue()
-                        val v = readValue()
+                        val k = readValue(depth + 1)
+                        val v = readValue(depth + 1)
                         entries.add(k to v)
                     }
                     CborValue.Map(entries)
                 }
-                6 -> readValue() // tag: ignore the tag, decode the item
+                6 -> readValue(depth + 1) // tag: ignore the tag, decode the item
                 7 -> when (additional) {
                     20 -> CborValue.Bool(false)
                     21 -> CborValue.Bool(true)

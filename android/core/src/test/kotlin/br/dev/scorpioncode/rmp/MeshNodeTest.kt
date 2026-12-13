@@ -541,6 +541,23 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `deeply nested frames are invalid instead of overflowing the stack`() {
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        // CBOR: 10,000 one-element arrays nested inside each other.
+        val nestedCbor = ByteArray(10_001) { if (it < 10_000) 0x81.toByte() else 0 }
+        assertEquals("invalid", bob.receive(nestedCbor))
+        // JSON: the same nesting inside an object value.
+        val nestedJson = "{\"x\":" + "[".repeat(10_000) +
+            "]".repeat(10_000) + "}"
+        assertEquals("invalid", bob.receive(nestedJson.toByteArray(Charsets.UTF_8)))
+        // The node is unharmed: the next genuine message still arrives.
+        alice.sendText(bob.nodeId, "Still here!")
+        assertEquals(1, bob.inbox.size)
+    }
+
+    @Test
     fun `beacon discovery enables automatic e2ee`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "bob")

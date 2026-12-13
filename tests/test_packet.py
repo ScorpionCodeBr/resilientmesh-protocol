@@ -74,6 +74,15 @@ def test_from_bytes_rejeita_json_invalido():
         Packet.from_bytes(b"this is not json")
 
 
+def test_from_bytes_rejects_json_nested_deep_enough_to_overflow_recursion():
+    # A peer can nest JSON arrays tens of thousands deep in one
+    # frame. That must surface as an invalid packet (ValueError),
+    # not as RecursionError escaping into the transport callback.
+    raw = b'{"x":' + b"[" * 100_000 + b"]" * 100_000 + b"}"
+    with pytest.raises(ValueError):
+        Packet.from_bytes(raw)
+
+
 def test_from_bytes_rejeita_versao_desconhecida():
     ident, pkt = _signed_packet()
     data = pkt.to_dict()

@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 12:13 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 12:44 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -213,14 +213,26 @@
 > in the BLE transport, so the bounded retry recovers or drops
 > the operation and opens the write gate, and only the in-flight
 > peer's callback releases the notification queue. Inference
-> from the Android GATT contract, not a phone measurement) —
-> 3,399,504 bytes,
-> md5 `e333848f9c139648a1377dea062b6e63`,
-> sha256 `857d1694f9ebb34acedd0db4bc28cb227ebbf6f01aa4e670b7961e7008c5f89d`.
-> Verified before the rebuild: 272 Python tests and 230 Kotlin
+> from the Android GATT contract, not a phone measurement), and
+> the deeply nested frame fix (the CBOR and JSON decoders
+> recursed without a depth bound, so one frame nested tens of
+> thousands of arrays deep — a Wi-Fi Direct frame can carry
+> that many — overflowed the stack, and StackOverflowError is
+> an Error, so the frame parsers' exception guards missed it
+> and the radio callback died instead of the frame being
+> dropped as invalid; both decoders now refuse nesting deeper
+> than 64 levels as malformed input, and the Python reference
+> rejects the same JSON shape instead of propagating
+> RecursionError. Inference from the decoder contracts, not a
+> phone measurement) —
+> 3,399,891 bytes,
+> md5 `0d841f405714a06a6b92a81efe9e9d21`,
+> sha256 `1ad66b1b6fbe1776d119d83724d747d3c4d84dc1d11122b1ca5c3153e3358b71`.
+> Verified before the rebuild: 273 Python tests and 232 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-13 11:46 build predates
+> Do not use an older APK copy (the 2026-12-13 12:13 build predates
+> the deeply nested frame fix; the 2026-12-13 11:46 build also predates
 > the BLE GATT-queue wedge fix; the 2026-12-13 11:14 build also predates
 > the throwing-transport fix; the 2026-12-13 10:43 build also predates
 > the origin store-and-forward fix; the 2026-12-13 10:24 build also

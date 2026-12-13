@@ -218,7 +218,11 @@ class Packet:
             return cls.from_cbor(raw)
         try:
             data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            # RecursionError: a peer can nest JSON arrays tens of
+            # thousands deep inside one frame; that is malformed
+            # input to reject, not a crash to propagate into the
+            # transport callback that delivered the frame.
             raise ValueError(f"packet is not valid JSON: {exc}") from exc
         if not isinstance(data, dict):
             raise ValueError("packet is not a JSON object")
