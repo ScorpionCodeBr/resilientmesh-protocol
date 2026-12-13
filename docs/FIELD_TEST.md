@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 03:12 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 03:41 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -28,13 +28,20 @@
 > wait-and-retry note under the 2-phone minimum path; frame
 > writes to the same socket are also serialized so concurrent
 > broadcasts/relays cannot interleave bytes and corrupt the
-> stream) —
-> 3,305,729 bytes,
-> md5 `09841431dad489704a23f8e72a97ee54`,
-> sha256 `6f1e25224206aed3242afd088f14a16239e1da3d819f25d9457ef5a984e32bd4`.
+> stream), and the duplicate-uplink fix (Android can repeat the
+> Wi-Fi Direct connection broadcast for the same group; each
+> repeat used to spawn another uplink socket to the group owner,
+> and the older socket's cleanup then closed the newer healthy
+> one, silently killing unicast — the uplink is now idempotent
+> per group owner and a reader thread closes only its own
+> socket) —
+> 3,272,353 bytes,
+> md5 `303e2b438c50aa3c672aa5374bb37c44`,
+> sha256 `59b1b5a1b2a89fc94e8230304969ea0d3dfd953ac4444651024c29974c4546b9`.
 > Verified before the rebuild: 268 Python tests and 222 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 02:41 build predates
+> Do not use an older APK copy (the 2026-12-13 03:12 build predates
+> the duplicate-uplink fix; the 2026-12-13 02:41 build also predates
 > the rival-groups fix; the 2026-12-12 21:12 build also predates
 > the failed-start retry fix; the 2026-12-12 09:09 build also
 > predates the destination-spinner fix; the 2026-12-10 build also

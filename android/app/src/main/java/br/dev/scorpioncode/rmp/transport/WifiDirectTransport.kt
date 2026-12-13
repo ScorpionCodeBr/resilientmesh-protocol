@@ -122,6 +122,21 @@ class WifiDirectTransport(
     private var uplinkSocket: Socket? = null
     private var uplinkOut: DataOutputStream? = null
 
+    // Uplink identity guard. Android can deliver the
+    // CONNECTION_CHANGED broadcast more than once for the same
+    // group; without this guard each repeat spawned another uplink
+    // socket to the group owner, overwrote uplinkSocket, and when
+    // the older socket's reader thread finally exited its cleanup
+    // closed whichever socket uplinkSocket then pointed at — the
+    // new, healthy one. Unicast rides Wi-Fi Direct only in this
+    // build, so that read in the field as "test 2 failed" for no
+    // radio reason. connectUplink is therefore idempotent for the
+    // same group-owner address, and a reader thread only ever
+    // closes its own socket.
+    @Volatile
+    private var uplinkAddress: InetAddress? = null
+    private val uplinkConnecting = AtomicBoolean(false)
+
     // Set while a group is being formed, so a second create/connect
     // attempt cannot race the first.
     private val formingGroup = AtomicBoolean(false)
@@ -667,18 +682,40 @@ class WifiDirectTransport(
     // ---- Sockets: uplink (client) -----------------------------------------
 
     private fun connectUplink(address: InetAddress) {
+        // Idempotent per group owner (see uplinkAddress): a repeat
+        // connection broadcast for the group we are already in —
+        // or already connecting to — must not spawn a second
+        // uplink socket.
+        val existing = uplinkSocket
+        if (existing != null && !existing.isClosed && uplinkAddress == address) {
+            return
+        }
+        // A live uplink to a DIFFERENT group owner is stale (the
+        // group changed under us): close it so its reader exits
+        // instead of delivering frames from the old group.
+        if (existing != null && uplinkAddress != address) {
+            closeUplink(existing)
+        }
+        if (!uplinkConnecting.compareAndSet(false, true)) return
+        uplinkAddress = address
         val thread = Thread({
+            var socket: Socket? = null
             try {
-                val socket = Socket().apply {
+                val connected = Socket().apply {
                     // 5s connect timeout: a GO that never answers
                     // must not block this thread forever.
                     connect(InetSocketAddress(address, PORT), CONNECT_TIMEOUT_MS)
                 }
-                uplinkSocket = socket
-                uplinkOut = DataOutputStream(socket.getOutputStream())
+                socket = connected
+                uplinkSocket = connected
+                // Connect phase over: from here the existing-socket
+                // check above is the duplicate guard, and a group
+                // change must be free to start a fresh uplink.
+                uplinkConnecting.set(false)
+                uplinkOut = DataOutputStream(connected.getOutputStream())
                 Log.i(TAG, "Wi-Fi Direct uplink connected to GO $address:$PORT.")
-                val input = DataInputStream(socket.getInputStream())
-                while (running && !socket.isClosed) {
+                val input = DataInputStream(connected.getInputStream())
+                while (running && !connected.isClosed) {
                     val frame = readFrame(input) ?: break
                     onReceive?.invoke(frame)
                 }
@@ -688,14 +725,25 @@ class WifiDirectTransport(
                     scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
                 }
             } finally {
-                closeUplink()
+                // Only a failed connect still holds the connecting
+                // flag; a connected reader cleared it above and
+                // must not clear a newer connect's flag here.
+                if (socket == null) uplinkConnecting.set(false)
+                // Close only our own socket: if a newer uplink has
+                // replaced it, that one stays up.
+                closeUplink(socket)
             }
         }, "rmp-wd-uplink")
         thread.isDaemon = true
         thread.start()
     }
 
-    private fun closeUplink() {
+    /** Closes the current uplink, or [only] when given and still current. */
+    private fun closeUplink(only: Socket? = null) {
+        if (only != null && uplinkSocket !== only) {
+            closeQuietly(only)
+            return
+        }
         try {
             uplinkOut?.close()
         } catch (_: IOException) {
@@ -703,6 +751,7 @@ class WifiDirectTransport(
         uplinkOut = null
         closeQuietly(uplinkSocket)
         uplinkSocket = null
+        uplinkAddress = null
     }
 
     private fun closeAllSockets() {
