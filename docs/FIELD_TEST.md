@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 20:19 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 20:43 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -378,7 +378,17 @@
 > that fails is likewise logged instead of escaping into the radio
 > callbacks and delivery path that report through it. Inference
 > from the Android 14 foreground-service contract, not a phone
-> measurement), and the frame-delivery guard fix (both radios
+> measurement), and the GATT entry-point guard fix (connecting to a scanned
+> peer, answering a GATT write/subscription request, and closing a
+> disconnected GATT link all ran unguarded on binder threads, so a
+> throw from the Bluetooth stack — permission revoked mid-test, or
+> the stack tearing down as Bluetooth is switched off — escaped the
+> callback and could kill the process mid-test; a throw now counts
+> as a refusal: no link is registered and the next scan window
+> retries the peer, a failed write response is dropped, and a
+> failed close loses only the handle. Inference from the GATT
+> client/server contracts, not a phone measurement), and the
+> frame-delivery guard fix (both radios
 > handed received frames to the protocol layer unguarded, so one
 > throw while handling a frame took the radio callback down with
 > it: on BLE it escaped the scan callback before the peer was
@@ -393,9 +403,9 @@
 > the write response, the socket and the relay loop all carry
 > on. Inference from the callback and socket contracts, not a
 > phone measurement) —
-> 3,292,084 bytes,
-> md5 `480a0094d689c1baaa3d3f3c8f850352`,
-> sha256 `5fee0da0326c626159d9bafff5b77c3b4ef297925c6433ee0fd619af8ccadcbb`.
+> 3,341,476 bytes,
+> md5 `5a09a1d0b387f79f478e88085c582cfb`,
+> sha256 `33855378041b56f2e9c08fa78035b447b1a579df14b6e84b152766e5e3fc5699`.
 > Verified before the rebuild: 283 Python tests and 243 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK. The non-JSON-constants fix (2026-12-13:
@@ -407,11 +417,12 @@
 > the literals now, and a non-finite float can still arrive over
 > CBOR. Inference from the decoder contracts, not a phone
 > measurement) changed no Android main code at the time; that
-> build is superseded by the frame-delivery-guard
-> rebuild above (2026-12-13 20:19 -03, `:core:test
+> build is superseded by the GATT entry-point-guard
+> rebuild above (2026-12-13 20:43 -03, `:core:test
 > :app:assembleDebug` BUILD SUCCESSFUL, apksigner verify OK,
 > sha256 above).
-> Do not use an older APK copy (the 2026-12-13 19:46 build predates
+> Do not use an older APK copy (the 2026-12-13 20:19 build predates
+> the GATT entry-point guard fix; the 2026-12-13 19:46 build also predates
 > the frame-delivery guard fix; the 2026-12-13 19:21 build also predates
 > the foreground-service refusal fix; the 2026-12-13 18:52 build also predates
 > the stale-GATT-callback fix; the 2026-12-13 18:20 build also predates

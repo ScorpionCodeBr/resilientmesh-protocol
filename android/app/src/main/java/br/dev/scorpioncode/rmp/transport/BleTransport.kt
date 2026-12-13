@@ -343,9 +343,7 @@ class BleTransport(
                 // with status BluetoothGatt.GATT_SUCCESS. If the peer
                 // used WRITE_TYPE_DEFAULT it waits for this response;
                 // never answering it stalls the peer's next write.
-                gattServer?.sendResponse(
-                    device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value
-                )
+                sendGattResponse(device, requestId, offset, value)
             }
         }
 
@@ -374,10 +372,37 @@ class BleTransport(
                 }
             }
             if (responseNeeded) {
-                gattServer?.sendResponse(
-                    device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value
-                )
+                sendGattResponse(device, requestId, offset, value)
             }
+        }
+    }
+
+    /**
+     * Answer one GATT server request. sendResponse can throw
+     * instead of returning false (SecurityException when the
+     * Bluetooth permission was revoked mid-test, a stack tearing
+     * down as Bluetooth is switched off): unguarded, the throw
+     * escaped this binder-thread callback, where an unhandled
+     * exception can kill the process mid-test — the frame was
+     * already delivered, so the only casualty would be the app
+     * itself. A failed response is logged and dropped; the peer's
+     * write times out on its side and its queue retries or drops
+     * that one operation. Inference from the GATT server contract,
+     * not a phone measurement.
+     */
+    @SuppressLint("MissingPermission")
+    private fun sendGattResponse(
+        device: BluetoothDevice,
+        requestId: Int,
+        offset: Int,
+        value: ByteArray,
+    ) {
+        try {
+            gattServer?.sendResponse(
+                device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "BLE sendResponse threw; response dropped.", e)
         }
     }
 
@@ -440,7 +465,15 @@ class BleTransport(
                     }
                     peerMtu.remove(address)
                 }
-                gatt.close()
+                try {
+                    gatt.close()
+                } catch (e: Exception) {
+                    // A dying stack must not take this binder-thread
+                    // callback down with it (see sendGattResponse):
+                    // the link is already out of clientLinks, so a
+                    // failed close loses nothing but the handle.
+                    Log.w(TAG, "BLE gatt.close threw for $address.", e)
+                }
             }
         }
 
@@ -1056,22 +1089,50 @@ class BleTransport(
     @SuppressLint("MissingPermission")
     private fun connectAsClient(device: BluetoothDevice) {
         if (!running) return
-        // Scan callbacks can arrive on more than one binder thread:
-        // the check-and-insert is one critical section, so two
-        // callbacks for the same peer cannot open two connections.
-        synchronized(clientLinks) {
-            if (clientLinks.containsKey(device.address)) return
-            if (clientLinks.size >= MAX_GATT_CONNECTIONS) return
-            // autoConnect = false: we want a connection now, not a
-            // background auto-connect that lingers. TRANSPORT_LE
-            // forces the LE transport on dual-mode phones; without
-            // it Android may try Bluetooth Classic first.
-            val gatt = device.connectGatt(
-                appContext, false, gattClientCallback,
-                BluetoothDevice.TRANSPORT_LE,
-            ) ?: return
-            clientLinks[device.address] = ClientLink(gatt)
-            peerMtu[device.address] = DEFAULT_MTU
+        // Reading the address and connectGatt can both throw
+        // instead of refusing cleanly (SecurityException when the
+        // Bluetooth permission was revoked between the scan result
+        // and the connect, a stack tearing down as Bluetooth is
+        // switched off): unguarded, the throw escaped the scan
+        // callback on its binder thread, where an unhandled
+        // exception can kill the process mid-test. A throw is a
+        // refusal: no link is registered, so the next scan window
+        // retries the peer from scratch. Inference from the GATT
+        // client contract, not a phone measurement.
+        var failure: String? = null
+        try {
+            val address = device.address
+            // Scan callbacks can arrive on more than one binder
+            // thread: the check-and-insert is one critical
+            // section, so two callbacks for the same peer cannot
+            // open two connections.
+            synchronized(clientLinks) {
+                if (clientLinks.containsKey(address)) return
+                if (clientLinks.size >= MAX_GATT_CONNECTIONS) return
+                // autoConnect = false: we want a connection now,
+                // not a background auto-connect that lingers.
+                // TRANSPORT_LE forces the LE transport on dual-mode
+                // phones; without it Android may try Bluetooth
+                // Classic first.
+                val gatt = device.connectGatt(
+                    appContext, false, gattClientCallback,
+                    BluetoothDevice.TRANSPORT_LE,
+                ) ?: return
+                clientLinks[address] = ClientLink(gatt)
+                peerMtu[address] = DEFAULT_MTU
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "BLE connectAsClient threw.", e)
+            failure = e.message ?: e.toString()
+        }
+        // Reported outside the lock: onError reaches the
+        // notification manager, which must not run while scan
+        // callbacks contend for clientLinks.
+        if (failure != null) {
+            onError(
+                "BLE connection to a scanned peer could not start " +
+                    "($failure); the next scan window retries."
+            )
         }
     }
 
