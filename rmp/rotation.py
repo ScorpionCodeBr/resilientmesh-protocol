@@ -293,7 +293,7 @@ class RotationAnnouncement:
         for that, so the caller can tell "malformed" from "forged".
         """
         try:
-            data = cbor2.loads(raw)
+            data = cbor2.loads(raw, allow_duplicate_keys=False)
         except Exception as exc:
             raise ValueError(f"rotation is not valid CBOR: {exc}") from exc
         if not isinstance(data, dict) or data.get(_ROT_MARKER) != ROTATION_MARKER:
@@ -345,7 +345,7 @@ def is_rotation(raw: bytes) -> bool:
     if not raw or raw[:1] == b"{":
         return False
     try:
-        data = cbor2.loads(raw)
+        data = cbor2.loads(raw, allow_duplicate_keys=False)
     except Exception:
         return False
     return isinstance(data, dict) and data.get(_ROT_MARKER) == ROTATION_MARKER
@@ -499,7 +499,7 @@ class Revocation:
         "forged".
         """
         try:
-            data = cbor2.loads(raw)
+            data = cbor2.loads(raw, allow_duplicate_keys=False)
         except Exception as exc:
             raise ValueError(f"revocation is not valid CBOR: {exc}") from exc
         if not isinstance(data, dict) or data.get(_REV_MARKER) != REVOCATION_MARKER:
@@ -551,7 +551,7 @@ def is_revocation(raw: bytes) -> bool:
     if not raw or raw[:1] == b"{":
         return False
     try:
-        data = cbor2.loads(raw)
+        data = cbor2.loads(raw, allow_duplicate_keys=False)
     except Exception:
         return False
     return isinstance(data, dict) and data.get(_REV_MARKER) == REVOCATION_MARKER

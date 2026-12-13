@@ -320,7 +320,7 @@ def decode_ack(raw: bytes) -> Ack:
     the expected destination node_id.
     """
     try:
-        data = cbor2.loads(raw)
+        data = cbor2.loads(raw, allow_duplicate_keys=False)
     except Exception as exc:
         raise ValueError(f"ACK is not valid CBOR: {exc}") from exc
     if not isinstance(data, dict) or data.get(_ACK_MARKER) != ACK_MARKER:
@@ -368,7 +368,7 @@ def is_ack(raw: bytes) -> bool:
     if not raw or raw[:1] == b"{":
         return False
     try:
-        data = cbor2.loads(raw)
+        data = cbor2.loads(raw, allow_duplicate_keys=False)
     except Exception:
         return False
     return isinstance(data, dict) and data.get(_ACK_MARKER) == ACK_MARKER

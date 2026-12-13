@@ -104,6 +104,15 @@ Two things are deliberately NOT in the CBOR map:
   verifies. `Packet.from_bytes` tells the encodings apart by the first
   byte (`{` = JSON, anything else = CBOR).
 
+A CBOR map with a **repeated key** is malformed and must be rejected,
+in packets and in every other CBOR frame (fragments, ACKs, beacons,
+route updates, rotations, revocations). Decoders disagree on repeats —
+a first-entry lookup and a dict's last-entry-wins read different
+values from the same bytes — so a signed packet carrying a second
+`ttl` entry once read TTL 5 in one implementation and TTL 0 in the
+other, with the signature verifying in both (TTL is not signed).
+Rejecting the frame is the only reading both sides share.
+
 ### 2.1 Message types and `payload`
 
 | Type | `payload` | Use |

@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 13:48 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 14:25 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -248,14 +248,25 @@
 > integer and rejects those frames, so the two implementations
 > disagreed on the same bytes. Every integer field now rejects
 > out-of-range values instead of aliasing them. Inference from
-> the decoder contracts, not a phone measurement) —
-> 3,400,660 bytes,
-> md5 `23ed994c05f3d77736bfcd2ae6a98b23`,
-> sha256 `b3ac4a44ca8f8ba7d9ac84ebc79aa53e5d5cc86730e4e80d3024e968fa2021c6`.
-> Verified before the rebuild: 273 Python tests and 235 Kotlin
+> the decoder contracts, not a phone measurement), and the
+> duplicate CBOR map-key fix (a frame whose CBOR map repeats a
+> key was ambiguous: this app's decoder took the first entry,
+> the Python reference's dict kept the last, so a signed packet
+> with a second TTL entry read TTL 5 here and TTL 0 there —
+> signature verifying in both, since TTL is not signed — and
+> one node would relay what the other drops; the same ambiguity
+> applied to fragment, ACK, beacon, route-update, rotation and
+> revocation frames. A repeated key is now malformed input in
+> both implementations. Inference from the decoder contracts,
+> not a phone measurement) —
+> 3,290,228 bytes,
+> md5 `377f414fc0aabce9967677bb47aaf0bf`,
+> sha256 `7bcf7fd96036847360f5b22b56dde4605d8f6fa1a3c6940fcc1c8669eabead36`.
+> Verified before the rebuild: 274 Python tests and 236 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-13 13:14 build predates
+> Do not use an older APK copy (the 2026-12-13 13:48 build predates
+> the duplicate CBOR map-key fix; the 2026-12-13 13:14 build also predates
 > the aliased-integer-field fix; the 2026-12-13 12:44 build also predates
 > the oversized CBOR length fix; the 2026-12-13 12:13 build also predates
 > the deeply nested frame fix; the 2026-12-13 11:46 build also predates

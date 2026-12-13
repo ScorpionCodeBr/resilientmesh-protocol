@@ -236,6 +236,43 @@ class CborTest {
     }
 
     @Test
+    fun `decode rejects duplicate map keys instead of picking a side`() {
+        // {1: 2, 1: 3}: this decoder's lookups take the first entry,
+        // a dict-based decoder keeps the last, so the same frame
+        // meant different things on the two implementations — a
+        // signed packet with a second TTL entry read TTL 5 here
+        // and TTL 0 in the Python reference (the signature still
+        // verified in both, TTL is not signed). A repeated key is
+        // malformed input now, at any nesting level, and even when
+        // the repeat uses a non-shortest encoding of the same key
+        // (0x01 and 0x1801 are both the integer 1).
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("a201020103".hexToBytes())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("a2616101616102".hexToBytes()) // {"a": 1, "a": 2}
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("a101a201020103".hexToBytes()) // nested duplicate
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("a20102180103".hexToBytes())
+        }
+        // End to end: a real packet with a duplicate TTL entry
+        // appended (map header 0xa9 -> 0xaa, then key 6 = 0).
+        val alice = Identity.generate("Alice")
+        val bob = Identity.generate("Bob")
+        val packet = RmpPacket(
+            PacketType.TEXT, alice.nodeId, alice.publicKeyBytes, bob.nodeId,
+            linkedMapOf("encrypted" to false, "text" to "hi"),
+        ).sign { alice.sign(it) }
+        val raw = packet.toCbor()
+        val dup = byteArrayOf(0xAA.toByte()) + raw.copyOfRange(1, raw.size) +
+            byteArrayOf(0x06, 0x00)
+        assertThrows(IllegalArgumentException::class.java) { RmpPacket.fromBytes(dup) }
+    }
+
+    @Test
     fun `half float conversion round trips`() {
         // Every exactly-representable half value converts back exactly.
         for (bits in listOf(0x0000, 0x3C00, 0x3E00, 0xBC00, 0x7C00, 0xFC00, 0x0400, 0x0001)) {

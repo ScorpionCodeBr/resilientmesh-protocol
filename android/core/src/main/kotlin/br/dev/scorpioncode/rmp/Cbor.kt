@@ -392,8 +392,21 @@ object Cbor {
                 5 -> {
                     val n = readCount(additional, 2)
                     val entries = ArrayList<Pair<CborValue, CborValue>>()
+                    val seenKeys = HashSet<CborValue>()
                     repeat(n) {
                         val k = readValue(depth + 1)
+                        // A repeated key makes the frame ambiguous:
+                        // this decoder's lookups take the first entry,
+                        // a dict-based decoder (the Python reference)
+                        // keeps the last, so the same signed packet
+                        // read TTL 5 here and TTL 0 there — one node
+                        // relays what the other drops. Reject the
+                        // frame instead of picking a side; the Python
+                        // reference rejects it too
+                        // (allow_duplicate_keys=False).
+                        if (!seenKeys.add(k)) {
+                            throw IllegalArgumentException("duplicate CBOR map key: $k")
+                        }
                         val v = readValue(depth + 1)
                         entries.add(k to v)
                     }

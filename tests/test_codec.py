@@ -257,3 +257,22 @@ def test_cbor_origem_e_derivada_da_chave():
     assert 4 in data  # origin_pubkey is present
     assert crypto.node_id_from_public_key(data[4]) == pkt.origin
     assert Packet.from_cbor(pkt.to_cbor()).origin == pkt.origin
+
+
+def test_cbor_chave_duplicada_e_rejeitada():
+    """A repeated CBOR map key is malformed, not last-one-wins.
+
+    The Kotlin decoder's lookups take the first entry while a dict
+    keeps the last, so a signed packet with a second TTL entry read
+    TTL 5 on Android and TTL 0 here (the signature verified in both:
+    TTL is not signed) — one node relays what the other drops. Both
+    implementations now reject the frame.
+    """
+    _, pkt = _signed_packet(
+        destination=_real_destination(), payload={"encrypted": False, "text": "hi"}
+    )
+    raw = pkt.to_cbor()
+    assert raw[0] == 0xA9  # 9-entry map
+    dup = bytes([0xAA]) + raw[1:] + bytes([0x06, 0x00])  # second TTL = 0
+    with pytest.raises(ValueError):
+        Packet.from_cbor(dup)

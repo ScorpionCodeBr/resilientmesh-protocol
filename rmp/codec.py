@@ -262,7 +262,7 @@ def encode_packet(packet: Packet) -> bytes:
 def decode_packet(raw: bytes) -> Packet:
     """Decode a CBOR packet (raises ValueError if it is not a valid one)."""
     try:
-        data = cbor2.loads(raw)
+        data = cbor2.loads(raw, allow_duplicate_keys=False)
     except Exception as exc:
         raise ValueError(f"packet is not valid CBOR: {exc}") from exc
     if not isinstance(data, dict):
