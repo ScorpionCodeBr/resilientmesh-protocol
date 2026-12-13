@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 07:46 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 08:16 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -109,14 +109,28 @@
 > cleared, disconnected, reason reported — so the next scan
 > window reconnects from scratch, and a later successful
 > subscription clears the stale warning. Inference from the
-> Android GATT contract, not a phone measurement) —
-> 3,331,309 bytes,
-> md5 `0a3d647b397ac340aba7d51bcc7e8f9d`,
-> sha256 `5e740ad31092a33d26674315b6e9e4b24ed28565c872be1ef41bd5b5e673d841`.
+> Android GATT contract, not a phone measurement), and the
+> Wi-Fi Direct formation-timeout fix (a connect/create request
+> that Android accepted but that never formed a group — the
+> invitation declined or expired on the other phone, with no
+> connection broadcast following — used to leave the forming
+> flag set forever: peer discovery returned early, the
+> create-our-own-group timer could not claim the flag, and
+> Wi-Fi Direct, the only radio unicast rides in this build,
+> stayed dead until STOP/START with nothing on the status
+> screen saying why; each formation attempt now times out
+> after 45 s, cancels the pending invitation, reports the
+> reason, and retries discovery, and a group that then forms
+> clears the stale warning. Inference from the WifiP2pManager
+> contract, not a phone measurement) —
+> 3,331,869 bytes,
+> md5 `d614e7e51a776c1c2298bcd0d563c8a1`,
+> sha256 `a8bd6a4e3abed77003df6c3716b6d3dd275b2a94150a8d9a0e1036b7edc9edf9`.
 > Verified before the rebuild: 268 Python tests and 224 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 07:17 build predates
-> the BLE service-discovery wedge fix; the 2026-12-13 06:46 build
+> Do not use an older APK copy (the 2026-12-13 07:46 build predates
+> the Wi-Fi Direct formation-timeout fix; the 2026-12-13 07:17
+> build also predates the BLE service-discovery wedge fix; the 2026-12-13 06:46 build
 > also predates the relay-server retry fix; the 2026-12-13 06:13
 > build also predates
 > the BLE operation-queue fix; the 2026-12-13 05:42 build also predates

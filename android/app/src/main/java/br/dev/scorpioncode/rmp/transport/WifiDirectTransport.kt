@@ -166,8 +166,20 @@ class WifiDirectTransport(
     private val uplinkRetryScheduled = AtomicBoolean(false)
 
     // Set while a group is being formed, so a second create/connect
-    // attempt cannot race the first.
+    // attempt cannot race the first. Every formation attempt also
+    // arms a timeout (see beginForming): connect()/createGroup()
+    // onSuccess only means the request was accepted — the group
+    // itself forms asynchronously and is confirmed by the
+    // connection broadcast. If the peer declines the invitation or
+    // it expires, that broadcast may never come, and without a
+    // timeout formingGroup would stay set forever: onPeersAvailable
+    // returns early, the create-our-own-group timer cannot claim
+    // the flag, and Wi-Fi Direct — the only radio unicast rides in
+    // this build — stays dead until STOP/START with nothing on the
+    // status screen saying why. The generation counter keeps a
+    // stale timeout from cancelling a newer attempt.
     private val formingGroup = AtomicBoolean(false)
+    private val formingGeneration = AtomicInteger(0)
 
     // Lone-group-owner watchdog (see scheduleAloneGroupWatchdog):
     // consecutive checks with zero clients, and a guard so repeated
@@ -368,7 +380,7 @@ class WifiDirectTransport(
         // window, create our own group and become the hub.
         worker?.postDelayed(
             {
-                if (running && !grouped && formingGroup.compareAndSet(false, true)) {
+                if (running && !grouped && beginForming()) {
                     createGroup()
                 }
             },
@@ -394,6 +406,7 @@ class WifiDirectTransport(
         isGroupOwner = false
         groupOwnerAddress = null
         formingGroup.set(false)
+        formingGeneration.incrementAndGet()
         aloneChecks.set(0)
         aloneWatchdogScheduled.set(false)
         uplinkRetryAttempts.set(0)
@@ -462,6 +475,50 @@ class WifiDirectTransport(
 
     // ---- Group formation -------------------------------------------------
 
+    /**
+     * Claims the forming flag for one create/connect attempt and
+     * arms its timeout. Returns false when an attempt is already
+     * in flight. The timeout is the only exit when the request was
+     * accepted (onSuccess) but the group never forms and no
+     * connection broadcast follows — a declined or expired
+     * invitation on the peer is the ordinary field-test case.
+     * Inference from the WifiP2pManager contract, not a phone
+     * measurement: this has not run on a real phone yet.
+     */
+    private fun beginForming(): Boolean {
+        if (!formingGroup.compareAndSet(false, true)) return false
+        val generation = formingGeneration.incrementAndGet()
+        val posted = worker?.postDelayed(
+            {
+                if (generation != formingGeneration.get()) return@postDelayed
+                if (!running || grouped) return@postDelayed
+                if (!formingGroup.compareAndSet(true, false)) {
+                    return@postDelayed
+                }
+                onError(
+                    "Wi-Fi Direct group did not form within " +
+                        "${FORMING_TIMEOUT_MS / 1000} s (invitation " +
+                        "declined or expired?); retrying discovery."
+                )
+                // Cancel the pending invitation so it cannot form
+                // a group later, on top of the retry below.
+                try {
+                    channel?.let { manager?.cancelConnect(it, null) }
+                } catch (_: Exception) {
+                }
+                scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+            },
+            FORMING_TIMEOUT_MS,
+        )
+        if (posted != true) {
+            // No worker to time the attempt out (transport
+            // stopping): do not leave the flag claimed.
+            formingGroup.set(false)
+            return false
+        }
+        return true
+    }
+
     @SuppressLint("MissingPermission")
     private fun discoverPeers() {
         val manager = this.manager ?: return
@@ -502,7 +559,7 @@ class WifiDirectTransport(
                 it.status == WifiP2pDevice.CONNECTED
             }
             ?: return
-        formingGroup.set(true)
+        if (!beginForming()) return
         connectTo(groupOwner)
     }
 
@@ -583,6 +640,20 @@ class WifiDirectTransport(
         formingGroup.set(false)
         reconnectAttempts.set(0)
         aloneChecks.set(0)
+        if (!grouped) {
+            // A formed group proves this radio recovered, so clear
+            // any stale error an earlier timed-out or failed
+            // formation reported — otherwise the status screen
+            // keeps warning about a failure that already healed
+            // and the field test records a working radio as
+            // broken. (The service keeps a degraded-start warning
+            // across onStatus, so this cannot hide a radio that
+            // never started.)
+            onStatus(
+                "Wi-Fi Direct group formed " +
+                    "(${if (info.isGroupOwner) "group owner" else "client"})."
+            )
+        }
         grouped = true
         isGroupOwner = info.isGroupOwner
         groupOwnerAddress = if (info.isGroupOwner) null else info.groupOwnerAddress
@@ -669,9 +740,7 @@ class WifiDirectTransport(
         discoverPeers()
         worker?.postDelayed(
             {
-                if (running && !grouped &&
-                    formingGroup.compareAndSet(false, true)
-                ) {
+                if (running && !grouped && beginForming()) {
                     createGroup()
                 }
             },
@@ -705,9 +774,7 @@ class WifiDirectTransport(
                 discoverPeers()
                 worker?.postDelayed(
                     {
-                        if (running && !grouped &&
-                            formingGroup.compareAndSet(false, true)
-                        ) {
+                        if (running && !grouped && beginForming()) {
                             createGroup()
                         }
                     },
@@ -1068,6 +1135,14 @@ class WifiDirectTransport(
 
         /** How long to discover peers before creating our own group. */
         const val DISCOVERY_WINDOW_MS: Long = 8_000L
+
+        /**
+         * How long one create/connect attempt may stay unconfirmed
+         * before it is abandoned and retried (see beginForming).
+         * Generous on purpose: joining a group can wait on a human
+         * accepting the invitation on the other phone.
+         */
+        const val FORMING_TIMEOUT_MS: Long = 45_000L
 
         /** First reconnect delay; doubled on each attempt up to the cap. */
         const val RECONNECT_INITIAL_DELAY_MS: Long = 2_000L
