@@ -1,7 +1,12 @@
 package br.dev.scorpioncode.rmp
 
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermission
 import java.security.KeyFactory
 import java.security.KeyPair
@@ -65,20 +70,61 @@ class Identity(
      * whoever holds this file can impersonate you on the network.
      */
     fun save(path: Path): Path {
-        path.parent?.let { Files.createDirectories(it) }
         val blob = StringBuilder()
         blob.append(pemEncode("PRIVATE KEY", signingKeyPair.private.encoded))
         blob.append(pemEncode("PRIVATE KEY", encryptionKeyPair.private.encoded))
-        Files.write(path, blob.toString().toByteArray(Charsets.US_ASCII))
+        val bytes = blob.toString().toByteArray(Charsets.US_ASCII)
+        // Write to a fresh temp file in the same directory, restrict
+        // it to 0600 before any key material lands in it, fsync, then
+        // rename over the target. Writing the target in place (the
+        // old code) truncated it first: a crash or battery death
+        // mid-save left a torn identity file, and MeshService answers
+        // an unreadable identity by silently generating a new one —
+        // the phone would come back with a different node_id and the
+        // field test would read it as a discovery failure. The
+        // rename also replaces a pre-existing target wholesale, so a
+        // target that was world-readable does not keep its old
+        // permissions, and a symlink target is replaced, not followed.
+        val dir = path.toAbsolutePath().parent
+        Files.createDirectories(dir)
+        val tmp = Files.createTempFile(dir, path.fileName.toString() + ".", ".tmp")
+        try {
+            restrictToOwner(tmp)
+            FileChannel.open(tmp, StandardOpenOption.WRITE).use { channel ->
+                val buffer = ByteBuffer.wrap(bytes)
+                while (buffer.hasRemaining()) {
+                    channel.write(buffer)
+                }
+                channel.force(true)
+            }
+            try {
+                Files.move(
+                    tmp, path,
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (e: AtomicMoveNotSupportedException) {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            // No-op after a successful move (the temp name is gone);
+            // removes the partial temp file after a failed save so
+            // key material never lingers in a stray file.
+            runCatching { Files.deleteIfExists(tmp) }
+        }
+        restrictToOwner(path)
+        return path
+    }
+
+    private fun restrictToOwner(file: Path) {
         try {
             Files.setPosixFilePermissions(
-                path,
+                file,
                 setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
             )
         } catch (e: UnsupportedOperationException) {
             // Non-POSIX filesystem: permissions cannot be restricted.
         }
-        return path
     }
 
     override fun toString(): String {

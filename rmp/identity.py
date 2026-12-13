@@ -90,12 +90,38 @@ class Identity:
                 format=serialization.PrivateFormat.PKCS8,
                 encryption_algorithm=serialization.NoEncryption(),
             )
-        # OSError if it cannot write; restricted permissions set before writing.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # Write to a fresh temp file in the same directory, then rename
+        # over the target. Truncating the target in place (the old code)
+        # meant a crash or power loss mid-save left a torn identity file
+        # — and the Android service answers an unreadable identity by
+        # silently generating a new one, so the node would come back
+        # with a different node_id and nobody would know why. The temp
+        # file is created 0600 by mkstemp before any key material lands
+        # in it, and the rename also replaces a pre-existing target
+        # wholesale: a target that was 0644 does not keep its old
+        # permissions (os.open's mode only applies on creation), and a
+        # symlink target is replaced, not followed.
+        import tempfile
+
+        fd, tmp_name = tempfile.mkstemp(
+            dir=path.parent, prefix=path.name + ".", suffix=".tmp"
+        )
         try:
-            os.write(fd, blob)
-        finally:
+            view = memoryview(blob)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
             os.close(fd)
+            fd = -1
+            os.replace(tmp_name, path)
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         return path
 
     @classmethod

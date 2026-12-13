@@ -83,6 +83,27 @@ def test_identidade_salva_e_carregada(tmp_path):
     crypto.verify_signature(ident.public_key_bytes, sig, b"test")
 
 
+def test_salvar_sobre_arquivo_permissivo_restaura_0600(tmp_path):
+    """Overwriting a world-readable identity file must not keep 0644.
+
+    save() used to truncate the target in place: os.open's 0o600 mode
+    only applies when the file is created, so a pre-existing 0644
+    target stayed world-readable with private keys inside, and a
+    crash mid-write left a torn file. The save now goes through a
+    0600 temp file renamed over the target, leaving no temp behind.
+    """
+    import os
+
+    path = tmp_path / "ana.pem"
+    path.write_text("old identity")
+    os.chmod(path, 0o644)
+    ident = Identity.generate("ana")
+    ident.save(path)
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    assert Identity.load(path).node_id == ident.node_id
+    assert [p.name for p in tmp_path.iterdir()] == ["ana.pem"]
+
+
 def test_arquivo_de_identidade_invalido_rejeitado(tmp_path):
     path = tmp_path / "bad.pem"
     path.write_text("not a key")

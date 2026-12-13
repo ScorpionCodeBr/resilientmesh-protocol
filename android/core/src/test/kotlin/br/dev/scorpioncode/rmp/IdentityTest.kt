@@ -69,6 +69,41 @@ class IdentityTest {
     }
 
     @Test
+    fun `save over a world-readable file restores 0600 and leaves no temp file`() {
+        // save() used to truncate the target in place and chmod only
+        // after writing: a crash mid-save left a torn identity (which
+        // MeshService silently replaces with a fresh node_id), and a
+        // pre-existing world-readable target held private keys at its
+        // old permissions until the chmod. The save now writes a 0600
+        // temp file in the same directory and renames it over.
+        val dir = Files.createTempDirectory("rmp-identity-overwrite")
+        val path = dir.resolve("identity.pem")
+        Files.writeString(path, "old identity")
+        Files.setPosixFilePermissions(
+            path,
+            setOf(
+                java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
+                java.nio.file.attribute.PosixFilePermission.GROUP_READ,
+                java.nio.file.attribute.PosixFilePermission.OTHERS_READ,
+            ),
+        )
+        val identity = Identity.generate()
+        identity.save(path)
+        assertEquals(
+            setOf(
+                java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
+            ),
+            Files.getPosixFilePermissions(path),
+        )
+        assertEquals(identity.nodeId, Identity.load(path).nodeId)
+        Files.list(dir).use { entries ->
+            assertEquals(listOf("identity.pem"), entries.map { it.fileName.toString() }.toList())
+        }
+    }
+
+    @Test
     fun `load rejects a file without two keys`() {
         val dir = Files.createTempDirectory("rmp-identity-bad")
         val path = dir.resolve("bad.pem")

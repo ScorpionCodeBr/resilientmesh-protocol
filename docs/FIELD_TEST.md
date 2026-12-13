@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 10:24 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 10:43 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -164,14 +164,25 @@
 > subscription is now a fresh operation per link, and a dropped
 > one opens the write gate: writes to the peer continue, only
 > notifications from it may not arrive. Inference from the code,
-> not a phone measurement) —
-> 3,286,952 bytes,
-> md5 `13164d6101456eea36b066683d9aaded`,
-> sha256 `12a2fe3db91d45b2eba61fce04fc8a0a03c41f9095ea2b24b1032699ce4f51b8`.
-> Verified before the rebuild: 268 Python tests and 225 Kotlin
+> not a phone measurement), and the atomic identity-save fix
+> (saving `identity.pem` truncated the file in place and only
+> restricted its permissions after writing: a crash or battery
+> death mid-save left a torn identity, which the service silently
+> replaces with a fresh one — the phone would return with a
+> different `node_id` and the test would read it as a discovery
+> failure — and a pre-existing world-readable target kept its old
+> permissions with private keys inside. The save now writes a 0600
+> temp file in the same directory, fsyncs, and renames it over the
+> target, in both the Python reference and the Kotlin port;
+> inference from the code, not a phone measurement) —
+> 3,399,073 bytes,
+> md5 `674c4b33ddcc6808b4d84c9b5a4637a4`,
+> sha256 `269bc5923295115717e2859c28fa1ce5872244b48a9496add1e6bd6461b290ee`.
+> Verified before the rebuild: 269 Python tests and 226 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-13 09:49 build predates
+> Do not use an older APK copy (the 2026-12-13 10:24 build predates
+> the atomic identity-save fix; the 2026-12-13 09:49 build also predates
 > the BLE subscription-counter fix; the 2026-12-13 09:23 build also
 > predates the inbox-snapshot fix; the 2026-12-13 08:46 build also predates
 > the identity-backup fix; the 2026-12-13 08:16 build also predates
