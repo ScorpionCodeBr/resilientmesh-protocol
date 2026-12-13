@@ -117,11 +117,13 @@ class TransportManager(
     fun broadcast(data: ByteArray): Boolean {
         if (data.size > ble.maxPayloadBytes) {
             // Large frame: Wi-Fi Direct only (see routing rule above).
-            return wifiDirect.broadcast(data)
+            return runCatching { wifiDirect.broadcast(data) }.getOrDefault(false)
         }
-        // Small frame: BLE first, Wi-Fi Direct as fallback.
-        if (ble.broadcast(data)) return true
-        return wifiDirect.broadcast(data)
+        // Small frame: BLE first, Wi-Fi Direct as fallback. A radio
+        // that throws (permission revoked, stack died) counts as a
+        // refusal, never as a reason to skip the surviving radio.
+        if (runCatching { ble.broadcast(data) }.getOrDefault(false)) return true
+        return runCatching { wifiDirect.broadcast(data) }.getOrDefault(false)
     }
 
     /**

@@ -208,6 +208,35 @@ class FailingTransport(
     override fun broadcast(data: ByteArray): Boolean = false
 }
 
+/**
+ * A transport that starts fine but throws on every transmission —
+ * a radio whose permission was revoked mid-test, or whose stack
+ * died after start. The node must treat a throw as a refusal and
+ * keep using the surviving transports.
+ */
+class ThrowingTransport(
+    override val name: String,
+) : RmpTransport {
+    // Large enough that a text packet is actually attempted on it.
+    override val maxPayloadBytes: Int = 1_000_000
+    override val supportsUnicast: Boolean = true
+    var broadcastAttempts = 0
+        private set
+
+    override fun start(onReceive: (ByteArray) -> Unit) {}
+
+    override fun stop() {}
+
+    override fun broadcast(data: ByteArray): Boolean {
+        broadcastAttempts += 1
+        throw SecurityException("permission revoked")
+    }
+
+    override fun unicast(data: ByteArray, targetNodeId: String): Boolean {
+        throw SecurityException("permission revoked")
+    }
+}
+
 class MeshNodeTest {
 
     private fun wifiNode(name: String, medium: FakeMedium, vararg links: String): MeshNode {
@@ -1649,5 +1678,46 @@ class MeshNodeTest {
             alice.receive(encodeRouteUpdate(signedUpdate(bob.identity, listOf(RouteEntry(ghost, 0, 1))))),
         )
         assertNull(alice.routes.lookup(ghost))
+    }
+
+    @Test
+    fun `a transport that throws on transmit does not block the other radio`() {
+        // A radio can start healthy and start throwing later — its
+        // permission revoked in Settings mid-test, or the Bluetooth
+        // stack dying under it. The throw must count as a refusal:
+        // before this, it escaped transmit(), the surviving radio
+        // was never attempted, the send failed on screen, and on
+        // the relay path it crashed the receiving thread.
+        val medium = FakeMedium()
+        val throwing = ThrowingTransport("ble")
+        val alice = MeshNode(
+            identity = Identity.generate("alice"),
+            transports = listOf(
+                throwing,
+                FakeTransport("wifi-direct", 1_000_000, medium, "alice"),
+            ),
+        )
+        val bob = wifiNode("bob", medium, "alice")
+        medium.link("alice", "bob")
+        val packet = alice.sendText(bob.nodeId, "hello over the surviving radio")
+        assertTrue(throwing.broadcastAttempts > 0)
+        assertTrue(bob.inbox.any { it.packetId == packet.packetId })
+        // Beacons ride broadcastRaw, not transmit: same isolation.
+        alice.sendBeacon()
+        assertTrue(bob.presence.all().any { it.nodeId == alice.nodeId })
+    }
+
+    @Test
+    fun `when every transport throws the packet is stored not lost`() {
+        // Reached nobody (every radio threw): the origin stores the
+        // packet for store-and-forward instead of the exception
+        // eating it before the store ever saw it.
+        val alice = MeshNode(
+            identity = Identity.generate("alice"),
+            transports = listOf(ThrowingTransport("ble")),
+        )
+        val packet = alice.sendText("f".repeat(64), "anyone out there?")
+        assertEquals(1, alice.store.size())
+        assertTrue(packet.packetId in alice.store)
     }
 }

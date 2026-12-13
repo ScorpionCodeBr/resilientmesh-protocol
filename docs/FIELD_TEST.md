@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 11:14 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 11:46 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -186,14 +186,25 @@
 > So in this test, a text sent too early is no longer lost: it
 > should arrive once the other phone is discovered, within the
 > store's 24 h bound. Inference from the code, not a phone
-> measurement) —
-> 3,399,162 bytes,
-> md5 `bd6bc7089d53bb817033b7ef9baadf10`,
-> sha256 `990394773eaa5f6d5826e3a70d8ecc7907aa2df9b51da0c5096cd2aed786e3f5`.
-> Verified before the rebuild: 272 Python tests and 228 Kotlin
+> measurement), and the throwing-transport fix (a radio that
+> started healthy and started throwing later — its permission
+> revoked in Settings mid-test, or the Bluetooth stack dying
+> under it — used to take the whole send down with it: the
+> exception escaped the transmit path, the surviving radio was
+> never attempted, the packet was never stored for
+> store-and-forward, and on the relay path it crashed the thread
+> that received the frame. A throwing transport now counts as a
+> refusing one, so the other radio still carries the frame and a
+> packet reached by nobody is stored. Inference from the Android
+> radio contract, not a phone measurement) —
+> 3,399,504 bytes,
+> md5 `d82486cda183a5ff25aa93f0d9d03583`,
+> sha256 `86692c0e5732afe196025b1273073a6d4fea1a0dad1ce5722d3f98e136a56c42`.
+> Verified before the rebuild: 272 Python tests and 230 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-13 10:43 build predates
+> Do not use an older APK copy (the 2026-12-13 11:14 build predates
+> the throwing-transport fix; the 2026-12-13 10:43 build also predates
 > the origin store-and-forward fix; the 2026-12-13 10:24 build also
 > predates the atomic identity-save fix; the 2026-12-13 09:49 build also predates
 > the BLE subscription-counter fix; the 2026-12-13 09:23 build also

@@ -532,9 +532,9 @@ class MeshNode(
         val route = routeTo(destination)
         for (index in indices) {
             if (route != null && transport.supportsUnicast) {
-                if (transport.unicast(fragments[index], route.nextHop)) continue
+                if (unicastSafely(transport, fragments[index], route.nextHop)) continue
             }
-            transport.broadcast(fragments[index])
+            broadcastSafely(transport, fragments[index])
         }
     }
 
@@ -978,11 +978,32 @@ class MeshNode(
 
     // -- ACKs (v0.4, SPEC section 6.6) ---------------------------------------
 
+    /**
+     * Broadcast on one transport, treating a throw as a refusal.
+     * A radio can start healthy and start throwing later — its
+     * permission revoked in Settings mid-test, or the Bluetooth
+     * stack dying under it (SecurityException / IllegalStateException
+     * out of the Android radio APIs). Uncaught, that throw escaped
+     * [transmit]: the surviving radio was never attempted, the send
+     * failed on screen instead of riding the other radio, the packet
+     * was never stored for store-and-forward, and on the relay path
+     * it crashed the thread that received the frame. A refused frame
+     * is an ordinary outcome here; a throwing radio must not be
+     * worse than a refusing one. Inference from the Android radio
+     * contract, not a phone measurement.
+     */
+    private fun broadcastSafely(transport: RmpTransport, raw: ByteArray): Boolean =
+        runCatching { transport.broadcast(raw) }.getOrDefault(false)
+
+    /** Unicast on one transport, treating a throw as a refusal (see [broadcastSafely]). */
+    private fun unicastSafely(transport: RmpTransport, raw: ByteArray, targetNodeId: String): Boolean =
+        runCatching { transport.unicast(raw, targetNodeId) }.getOrDefault(false)
+
     /** Transmit raw bytes (an ACK frame or a beacon) on all transports that can carry them. */
     private fun broadcastRaw(raw: ByteArray) {
         for (transport in transports) {
             if (raw.size > transport.maxPayloadBytes) continue
-            transport.broadcast(raw)
+            broadcastSafely(transport, raw)
         }
     }
 
@@ -1000,7 +1021,7 @@ class MeshNode(
         for (transport in transports) {
             if (raw.size > transport.maxPayloadBytes) continue
             if (!transport.supportsUnicast) continue
-            if (transport.unicast(raw, targetNodeId)) reached = true
+            if (unicastSafely(transport, raw, targetNodeId)) reached = true
         }
         return reached
     }
@@ -1284,7 +1305,7 @@ class MeshNode(
             val fragmented = isLoraLike && raw.size > transport.maxPayloadBytes
             var fallbackNextHop: String? = null
             if (route != null && !fragmented && transport.supportsUnicast) {
-                if (transport.unicast(raw, route.nextHop)) {
+                if (unicastSafely(transport, raw, route.nextHop)) {
                     reached.add(route.nextHop)
                     continue // delivered to the next hop: next transport
                 }
@@ -1302,7 +1323,7 @@ class MeshNode(
                 fallbackNextHop = route.nextHop
             }
             if (raw.size <= transport.maxPayloadBytes) {
-                if (transport.broadcast(raw)) {
+                if (broadcastSafely(transport, raw)) {
                     synchronized(lock) {
                         reached.addAll(neighbors)
                         fallbackNextHop?.let { reached.remove(it) }
@@ -1321,7 +1342,7 @@ class MeshNode(
                 var anyBroadcastOk = false
                 for (frag in fragmentBytes(raw, packet.packetId, transport.maxPayloadBytes, destination = packet.destination, ttl = packet.ttl)) {
                     if (route != null && transport.supportsUnicast) {
-                        if (transport.unicast(frag, route.nextHop)) {
+                        if (unicastSafely(transport, frag, route.nextHop)) {
                             anyUnicastOk = true
                             continue
                         }
@@ -1331,10 +1352,10 @@ class MeshNode(
                         // reassembler keys on (packet_id, TTL)).
                         // Record the relayed TTL before broadcasting.
                         router.noteRelayedTtl(packet.packetId, DEFAULT_TTL)
-                        if (transport.broadcast(encodeFragment(decodeFragment(frag).copy(ttl = DEFAULT_TTL)))) anyBroadcastOk = true
+                        if (broadcastSafely(transport, encodeFragment(decodeFragment(frag).copy(ttl = DEFAULT_TTL)))) anyBroadcastOk = true
                         continue
                     }
-                    if (transport.broadcast(frag)) anyBroadcastOk = true
+                    if (broadcastSafely(transport, frag)) anyBroadcastOk = true
                 }
                 if (anyUnicastOk) reached.add(route!!.nextHop)
                 if (anyBroadcastOk) synchronized(lock) {
