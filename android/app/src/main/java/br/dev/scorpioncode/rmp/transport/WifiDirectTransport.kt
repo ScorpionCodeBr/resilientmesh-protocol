@@ -519,6 +519,25 @@ class WifiDirectTransport(
         return true
     }
 
+    // The WifiP2pManager calls below (discoverPeers, requestPeers,
+    // createGroup, connect) can also throw synchronously instead of
+    // reporting through onFailure — a runtime permission revoked
+    // mid-test (SecurityException), a channel the framework has
+    // already torn down, a busy stack. Unguarded, that throw escaped
+    // on whichever thread called in: the broadcast receiver and the
+    // peer-list listener run on the main thread, the reconnect and
+    // dissolve timers on the worker, so one synchronous refusal
+    // crashed the app outright — and where it did not, it skipped
+    // the caller's next step (the create-our-own-group timer armed
+    // after discoverPeers, the forming flag createGroup/connectTo
+    // had just claimed), leaving Wi-Fi Direct, the only radio
+    // unicast rides in this build, dead until STOP/START or the
+    // 45 s forming timeout. A synchronous throw is therefore
+    // treated exactly like an onFailure: reported, forming flag
+    // released, reconnect scheduled where onFailure schedules one,
+    // and the caller's timers still run. Inference from the
+    // WifiP2pManager contract, not a phone measurement.
+
     @SuppressLint("MissingPermission")
     private fun discoverPeers() {
         val manager = this.manager ?: return
@@ -527,17 +546,21 @@ class WifiDirectTransport(
         // Discovery is best-effort: a failed discoverPeers (busy
         // radio, throttled by the system) is reported and retried by
         // the reconnect timer instead of crashing start().
-        manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                Log.i(TAG, "Wi-Fi Direct peer discovery started.")
-            }
+        try {
+            manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    Log.i(TAG, "Wi-Fi Direct peer discovery started.")
+                }
 
-            override fun onFailure(reason: Int) {
-                // Reason 1 = P2P_UNSUPPORTED, 2 = BUSY, 0 = ERROR.
-                // BUSY is transient; the reconnect timer retries.
-                onError("Wi-Fi Direct peer discovery failed (reason $reason).")
-            }
-        })
+                override fun onFailure(reason: Int) {
+                    // Reason 1 = P2P_UNSUPPORTED, 2 = BUSY, 0 = ERROR.
+                    // BUSY is transient; the reconnect timer retries.
+                    onError("Wi-Fi Direct peer discovery failed (reason $reason).")
+                }
+            })
+        } catch (e: Exception) {
+            onError("Wi-Fi Direct peer discovery could not start: ${e.message}")
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -545,7 +568,11 @@ class WifiDirectTransport(
         val manager = this.manager ?: return
         val channel = this.channel ?: return
         if (!running) return
-        manager.requestPeers(channel, peerListListener)
+        try {
+            manager.requestPeers(channel, peerListListener)
+        } catch (e: Exception) {
+            onError("Wi-Fi Direct peer request could not start: ${e.message}")
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -565,36 +592,63 @@ class WifiDirectTransport(
 
     @SuppressLint("MissingPermission")
     private fun createGroup() {
-        val manager = this.manager ?: return
-        val channel = this.channel ?: return
-        if (!running) return
-        manager.createGroup(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                // Group creation is async: the connection broadcast
-                // confirms it and starts the relay server.
-                Log.i(TAG, "Wi-Fi Direct group creation requested.")
-            }
-
-            override fun onFailure(reason: Int) {
-                formingGroup.set(false)
-                // Reason 2 (BUSY) usually means a group already
-                // exists — for example another phone created one a
-                // moment ago. Re-discover and try to join it instead
-                // of creating a second group.
-                onError("Wi-Fi Direct group creation failed (reason $reason).")
-                if (running) {
-                    discoverPeers()
-                    scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+        val manager = this.manager
+        val channel = this.channel
+        if (!running) {
+            formingGroup.set(false)
+            return
+        }
+        if (manager == null || channel == null) {
+            // beginForming already claimed the flag for this attempt;
+            // returning with it claimed wedges formation until the
+            // 45 s timeout for a refusal known right now.
+            formingGroup.set(false)
+            onError("Wi-Fi Direct group creation could not start: no channel.")
+            scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+            return
+        }
+        try {
+            manager.createGroup(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    // Group creation is async: the connection broadcast
+                    // confirms it and starts the relay server.
+                    Log.i(TAG, "Wi-Fi Direct group creation requested.")
                 }
-            }
-        })
+
+                override fun onFailure(reason: Int) {
+                    formingGroup.set(false)
+                    // Reason 2 (BUSY) usually means a group already
+                    // exists — for example another phone created one a
+                    // moment ago. Re-discover and try to join it instead
+                    // of creating a second group.
+                    onError("Wi-Fi Direct group creation failed (reason $reason).")
+                    if (running) {
+                        discoverPeers()
+                        scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+                    }
+                }
+            })
+        } catch (e: Exception) {
+            formingGroup.set(false)
+            onError("Wi-Fi Direct group creation could not start: ${e.message}")
+            if (running) scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+        }
     }
 
     @SuppressLint("MissingPermission")
     private fun connectTo(device: WifiP2pDevice) {
-        val manager = this.manager ?: return
-        val channel = this.channel ?: return
-        if (!running) return
+        val manager = this.manager
+        val channel = this.channel
+        if (!running) {
+            formingGroup.set(false)
+            return
+        }
+        if (manager == null || channel == null) {
+            formingGroup.set(false)
+            onError("Wi-Fi Direct connect could not start: no channel.")
+            scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+            return
+        }
         // groupOwnerIntent is 0-15: 0 means "I least want to be the
         // group owner", 15 means "I most want to be". When joining an
         // existing group the value is ignored (the GO is already
@@ -603,21 +657,27 @@ class WifiDirectTransport(
         // (deviceAddress + groupOwnerIntent) is the pre-API-29 style;
         // confirm it still works on API 34, or switch to
         // WifiP2pConfig.Builder (API 29+) if the fields are ignored.
-        val config = WifiP2pConfig().apply {
-            deviceAddress = device.deviceAddress
-            groupOwnerIntent = 0
-        }
-        manager.connect(channel, config, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                Log.i(TAG, "Wi-Fi Direct connect requested to ${device.deviceAddress}.")
+        try {
+            val config = WifiP2pConfig().apply {
+                deviceAddress = device.deviceAddress
+                groupOwnerIntent = 0
             }
+            manager.connect(channel, config, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    Log.i(TAG, "Wi-Fi Direct connect requested to ${device.deviceAddress}.")
+                }
 
-            override fun onFailure(reason: Int) {
-                formingGroup.set(false)
-                onError("Wi-Fi Direct connect failed (reason $reason).")
-                if (running) scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
-            }
-        })
+                override fun onFailure(reason: Int) {
+                    formingGroup.set(false)
+                    onError("Wi-Fi Direct connect failed (reason $reason).")
+                    if (running) scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+                }
+            })
+        } catch (e: Exception) {
+            formingGroup.set(false)
+            onError("Wi-Fi Direct connect could not start: ${e.message}")
+            if (running) scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+        }
     }
 
     private fun onConnectionInfo(info: WifiP2pInfo) {

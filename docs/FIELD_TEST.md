@@ -340,10 +340,22 @@
 > kept the mesh looking alive; the window now retries on the
 > normal 30 s duty cycle and reports recovery when a window starts
 > cleanly again. Inference from the scanner contract, not a phone
+> measurement), and the Wi-Fi Direct synchronous-refusal fix
+> (discoverPeers/requestPeers/createGroup/connect can throw
+> synchronously instead of reporting through onFailure —
+> permission revoked mid-test, a channel the framework already
+> tore down; unguarded, the throw crashed the app from the
+> main-thread receiver/listener or the worker timers, and where
+> it did not it skipped the caller's next step and left the
+> forming flag claimed until the 45 s timeout, killing the only
+> radio unicast rides in this build. A synchronous throw is now
+> treated exactly like an onFailure: reported, forming flag
+> released, reconnect scheduled, caller timers still run.
+> Inference from the WifiP2pManager contract, not a phone
 > measurement) —
 > 3,404,839 bytes,
-> md5 `c7ac61ac380faa4af5c82dcea89143b3`,
-> sha256 `6d54829ebc7fbce953350f5ed1d1c84e761e29a47abe03eafe1781dda775c380`.
+> md5 `d9a70a2fdf2b36b391278d5f8a1d7fd5`,
+> sha256 `700c768b6abc27134a1a23c4f809fb0625c4cf18c67693a3e68bdaa2ed20b709`.
 > Verified before the rebuild: 283 Python tests and 243 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK. The non-JSON-constants fix (2026-12-13:
@@ -355,11 +367,12 @@
 > the literals now, and a non-finite float can still arrive over
 > CBOR. Inference from the decoder contracts, not a phone
 > measurement) changed no Android main code at the time; that
-> build is superseded by the BLE scan-retry
-> rebuild above (2026-12-13 18:20 -03, `:core:test
+> build is superseded by the Wi-Fi Direct synchronous-refusal
+> rebuild above (2026-12-13 18:52 -03, `:core:test
 > :app:assembleDebug` BUILD SUCCESSFUL, apksigner verify OK,
 > sha256 above).
-> Do not use an older APK copy (the 2026-12-13 17:54 build predates
+> Do not use an older APK copy (the 2026-12-13 18:20 build predates
+> the Wi-Fi Direct synchronous-refusal fix; the 2026-12-13 17:54 build also predates
 > the BLE scan-retry fix; the 2026-12-13 17:20 build also predates
 > the non-canonical CBOR frame fix; the 2026-12-13 16:44 build also predates
 > the fragment/ACK coerced-field-types fix; the 2026-12-13 16:14 build also predates
