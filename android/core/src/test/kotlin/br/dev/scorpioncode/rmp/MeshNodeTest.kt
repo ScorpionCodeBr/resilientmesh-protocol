@@ -552,6 +552,10 @@ class MeshNodeTest {
         val nestedJson = "{\"x\":" + "[".repeat(10_000) +
             "]".repeat(10_000) + "}"
         assertEquals("invalid", bob.receive(nestedJson.toByteArray(Charsets.UTF_8)))
+        // CBOR: a 5-byte header declaring a two-billion-element
+        // array. Trusting the declared length pre-allocated the
+        // list (OutOfMemoryError) instead of dropping the frame.
+        assertEquals("invalid", bob.receive("9a7fffffff".hexToBytes()))
         // The node is unharmed: the next genuine message still arrives.
         alice.sendText(bob.nodeId, "Still here!")
         assertEquals(1, bob.inbox.size)

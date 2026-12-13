@@ -111,6 +111,39 @@ class CborTest {
     }
 
     @Test
+    fun `decode rejects lengths the remaining bytes cannot hold`() {
+        // A 5-byte header declaring a two-billion-element array (or
+        // map): trusting it pre-allocated the list and died with
+        // OutOfMemoryError — an Error, escaping the frame parsers —
+        // instead of failing as malformed input.
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("9a7fffffff".hexToBytes())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("ba7fffffff".hexToBytes())
+        }
+        // Nested arrays each declaring ~a whole frame of elements:
+        // allocation must follow decoded elements, not declarations.
+        val nested = "9a000f4240".repeat(64).hexToBytes()
+        assertThrows(IllegalArgumentException::class.java) { Cbor.decode(nested) }
+        // A length past 2^32 truncated through toInt() and aliased a
+        // small valid length: bytes/text/array of "2^32 + 1" items
+        // with one item present decoded as if the length were 1.
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("5b000000010000000141".hexToBytes())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("7b000000010000000161".hexToBytes())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("9b000000010000000100".hexToBytes())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("bb00000001000000010000".hexToBytes())
+        }
+    }
+
+    @Test
     fun `half float conversion round trips`() {
         // Every exactly-representable half value converts back exactly.
         for (bits in listOf(0x0000, 0x3C00, 0x3E00, 0xBC00, 0x7C00, 0xFC00, 0x0400, 0x0001)) {

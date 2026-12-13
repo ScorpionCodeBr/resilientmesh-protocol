@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 12:44 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 13:14 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -224,14 +224,26 @@
 > than 64 levels as malformed input, and the Python reference
 > rejects the same JSON shape instead of propagating
 > RecursionError. Inference from the decoder contracts, not a
-> phone measurement) —
-> 3,399,891 bytes,
-> md5 `0d841f405714a06a6b92a81efe9e9d21`,
-> sha256 `1ad66b1b6fbe1776d119d83724d747d3c4d84dc1d11122b1ca5c3153e3358b71`.
-> Verified before the rebuild: 273 Python tests and 232 Kotlin
+> phone measurement), and the oversized CBOR length fix (the
+> Kotlin CBOR decoder trusted a frame's declared array/map
+> length and pre-allocated that list, so a 5-byte header
+> declaring two billion elements died with OutOfMemoryError —
+> an Error, escaping the frame parsers' exception guards —
+> instead of being dropped as invalid; a length past 2^32 also
+> truncated and aliased a small valid length. Declared lengths
+> are now checked against the bytes that actually remain, and
+> lists grow as elements decode, never by declaration. The
+> Python reference was already safe here — its CBOR library
+> rejects such headers without allocating. Inference from the
+> decoder contract, not a phone measurement) —
+> 3,400,099 bytes,
+> md5 `9019fd515e1adc8fe14d2bbef0f26f59`,
+> sha256 `cf6b07275408621b0da856de51dc3c0a9d75e149d0c17cbfdbdadd5324bda2b8`.
+> Verified before the rebuild: 273 Python tests and 233 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-13 12:13 build predates
+> Do not use an older APK copy (the 2026-12-13 12:44 build predates
+> the oversized CBOR length fix; the 2026-12-13 12:13 build also predates
 > the deeply nested frame fix; the 2026-12-13 11:46 build also predates
 > the BLE GATT-queue wedge fix; the 2026-12-13 11:14 build also predates
 > the throwing-transport fix; the 2026-12-13 10:43 build also predates

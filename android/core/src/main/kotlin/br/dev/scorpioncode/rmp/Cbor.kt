@@ -261,8 +261,33 @@ object Cbor {
         }
 
         private fun readBytes(n: Int): ByteArray {
-            if (pos + n > bytes.size) throw IllegalArgumentException("unexpected end of CBOR data")
+            if (n < 0 || n > bytes.size - pos) {
+                throw IllegalArgumentException("unexpected end of CBOR data")
+            }
             return bytes.copyOfRange(pos, pos + n).also { pos += n }
+        }
+
+        /**
+         * A declared length/count, checked against the bytes that
+         * actually remain. Wire frames are untrusted: a 5-byte header
+         * can declare a two-billion-element array, and trusting it
+         * pre-allocated that list — OutOfMemoryError, an Error the
+         * frame parsers' `catch (e: Exception)` guards miss, from a
+         * frame smaller than a beacon. A length past 2^32 also
+         * truncated through `toInt()` and aliased a small valid
+         * length. Every element needs at least [bytesPerItem] bytes
+         * on the wire (1 for bytes/text/array items, 2 for a map
+         * entry), so a count beyond the remaining bytes is malformed
+         * before anything is allocated.
+         */
+        private fun readCount(additional: Int, bytesPerItem: Int): Int {
+            val count = readLength(additional)
+            if (count > (bytes.size - pos) / bytesPerItem) {
+                throw IllegalArgumentException(
+                    "CBOR length $count exceeds the remaining data"
+                )
+            }
+            return count.toInt()
         }
 
         private fun readLength(additional: Int): Long {
@@ -305,15 +330,21 @@ object Cbor {
                     val n = readLength(additional)
                     CborValue.IntVal(-1 - n)
                 }
-                2 -> CborValue.Bytes(readBytes(readLength(additional).toInt()))
-                3 -> CborValue.Text(readBytes(readLength(additional).toInt()).toString(Charsets.UTF_8))
+                2 -> CborValue.Bytes(readBytes(readCount(additional, 1)))
+                3 -> CborValue.Text(readBytes(readCount(additional, 1)).toString(Charsets.UTF_8))
                 4 -> {
-                    val n = readLength(additional).toInt()
-                    CborValue.Array(List(n) { readValue(depth + 1) })
+                    val n = readCount(additional, 1)
+                    // Grow as elements actually decode, never
+                    // pre-allocate the declared count: nested arrays
+                    // each declaring ~the whole frame would otherwise
+                    // hold one frame-sized list per nesting level.
+                    val items = ArrayList<CborValue>()
+                    repeat(n) { items.add(readValue(depth + 1)) }
+                    CborValue.Array(items)
                 }
                 5 -> {
-                    val n = readLength(additional).toInt()
-                    val entries = ArrayList<Pair<CborValue, CborValue>>(n)
+                    val n = readCount(additional, 2)
+                    val entries = ArrayList<Pair<CborValue, CborValue>>()
                     repeat(n) {
                         val k = readValue(depth + 1)
                         val v = readValue(depth + 1)
