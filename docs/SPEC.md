@@ -123,7 +123,18 @@ padding and non-zero trailing bits are a second spelling of the same
 signed bytes, and decoders disagree on them (one discards junk, the
 other rejects the packet), so a non-canonical spelling is malformed
 and must be rejected.
-Field types in the JSON encoding are exact and must never be coerced:
+Field types in both encodings are exact and must never be coerced.
+In CBOR that means: version, type code, `ttl` and the timestamp are
+CBOR integers (not `2.0`, `"5"`, `5.9` or `true`; `ttl` also fits a
+signed 32-bit int), packet_id/destination are bytes or text (never an
+integer to stringify), TEXT/SOS text, BROADCAST text/category and a
+LOCATION note are text, BROADCAST `official` is a boolean (not `1` or
+`"yes"`), the encrypted-text envelope is exactly three byte strings,
+and key 9 is always present (null when unsigned — a missing key is
+not a second spelling of unsigned). The CBOR decoder once coerced
+all of these to the signed content and verified packets the other
+implementation dropped, exactly as the JSON decoder had.
+In the JSON encoding:
 `origin`, `destination`, `packet_id` and `timestamp` are strings,
 `payload` is an object, `version` and `ttl` are integers (a float
 spelling such as `5.0` is malformed, as are `"5"`, `5.9` and `true`),

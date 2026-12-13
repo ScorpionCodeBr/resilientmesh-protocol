@@ -359,4 +359,89 @@ class PacketTest {
         val b = a.copy(signature = null)
         assertArrayEquals(a.canonicalSigningBytes(), b.canonicalSigningBytes())
     }
+
+    @Test
+    fun `fromCbor rejects coerced field types`() {
+        // Field types are exact in CBOR too, never coerced (SPEC
+        // section 2.2): the Python reference once int()ed/str()ed/
+        // bool()ed version 2.0, ttl "5"/5.9/true, a float/string
+        // timestamp, integer ids, a TEXT payload of integer 123
+        // (the signed text "123") and a BROADCAST official of
+        // 1/"yes" (the signed true), and verified packets this
+        // decoder dropped. A missing signature key, a non-text
+        // LOCATION note and an envelope with extra items were
+        // second spellings this decoder once accepted instead.
+        val alice = alice()
+        val packet = textPacket(alice, bob().nodeId, "123")
+        val base = Cbor.decode(packet.toCbor()) as CborValue.Map
+        fun mutated(key: Long, value: CborValue?): ByteArray {
+            val entries = base.entries.filter { it.first != CborValue.IntVal(key) } +
+                listOfNotNull(value?.let { CborValue.IntVal(key) to it })
+            return Cbor.encode(CborValue.Map(entries))
+        }
+        val mutations: List<Pair<Long, CborValue?>> = listOf(
+            1L to CborValue.FloatVal(2.0),
+            2L to CborValue.Bool(true),
+            2L to CborValue.FloatVal(0.0),
+            3L to CborValue.IntVal(123),
+            5L to CborValue.IntVal(123),
+            6L to CborValue.Text("5"),
+            6L to CborValue.FloatVal(5.9),
+            6L to CborValue.FloatVal(5.0),
+            6L to CborValue.Bool(true),
+            6L to CborValue.IntVal(1L shl 31),
+            7L to CborValue.FloatVal(1797190573849836.0),
+            7L to CborValue.Text("1797190573849836"),
+            8L to CborValue.IntVal(123),
+            8L to CborValue.Array(listOf(CborValue.Bytes(byteArrayOf(1)))),
+            8L to CborValue.Array(
+                listOf(
+                    CborValue.Bytes(byteArrayOf(1)), CborValue.Bytes(byteArrayOf(2)),
+                    CborValue.Bytes(byteArrayOf(3)), CborValue.Bytes(byteArrayOf(4)),
+                ),
+            ),
+            9L to null, // missing signature key is not unsigned
+        )
+        for ((key, value) in mutations) {
+            assertThrows(IllegalArgumentException::class.java) {
+                RmpPacket.fromBytes(mutated(key, value))
+            }
+        }
+        // BROADCAST official/text/category and LOCATION note.
+        val broadcast = RmpPacket(
+            PacketType.BROADCAST, alice.nodeId, alice.publicKeyBytes, BROADCAST_DESTINATION,
+            linkedMapOf("text" to "hi", "category" to "alert", "official" to true),
+        ).sign { alice.sign(it) }
+        val bcBase = Cbor.decode(broadcast.toCbor()) as CborValue.Map
+        val bcPayload = (bcBase.getInt(8) as CborValue.Map).entries
+        for ((payloadKey, value) in listOf(
+            1L to CborValue.IntVal(123), 2L to CborValue.IntVal(123),
+            3L to CborValue.IntVal(1), 3L to CborValue.Text("yes"),
+        )) {
+            val payload = CborValue.Map(
+                bcPayload.filter { it.first != CborValue.IntVal(payloadKey) } +
+                    (CborValue.IntVal(payloadKey) to value),
+            )
+            val entries = bcBase.entries.filter { it.first != CborValue.IntVal(8) } +
+                (CborValue.IntVal(8) to payload)
+            assertThrows(IllegalArgumentException::class.java) {
+                RmpPacket.fromBytes(Cbor.encode(CborValue.Map(entries)))
+            }
+        }
+        val location = RmpPacket(
+            PacketType.LOCATION, alice.nodeId, alice.publicKeyBytes, bob().nodeId,
+            linkedMapOf("latitude" to 0.0, "longitude" to 0.0, "note" to ""),
+        ).sign { alice.sign(it) }
+        val locBase = Cbor.decode(location.toCbor()) as CborValue.Map
+        val locPayload = (locBase.getInt(8) as CborValue.Map).entries
+        val payload = CborValue.Map(
+            locPayload.filter { it.first != CborValue.IntVal(3) } +
+                (CborValue.IntVal(3) to CborValue.IntVal(123)),
+        )
+        val entries = locBase.entries.filter { it.first != CborValue.IntVal(8) } +
+            (CborValue.IntVal(8) to payload)
+        assertThrows(IllegalArgumentException::class.java) {
+            RmpPacket.fromBytes(Cbor.encode(CborValue.Map(entries)))
+        }
+    }
 }

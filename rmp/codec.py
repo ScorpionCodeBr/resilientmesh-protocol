@@ -117,10 +117,38 @@ def _id_to_cbor(value: str) -> bytes | str:
 
 
 def _id_from_cbor(value: bytes | str) -> str:
-    """Inverse of `_id_to_cbor`."""
+    """Inverse of `_id_to_cbor`.
+
+    Exact types only, never coerced (SPEC section 2.2): an integer
+    packet_id/destination once stringified here to a second spelling
+    of the signed id, while the Android decoder rejected the same
+    bytes — one node relayed what the other dropped.
+    """
     if isinstance(value, bytes):
         return value.hex()
-    return str(value)
+    if isinstance(value, str):
+        return value
+    raise ValueError("id must be bytes or text")
+
+
+def _exact_int(value: Any, name: str) -> int:
+    """A CBOR integer field, exactly as the encoder writes it.
+
+    ``int()`` coercion was a second spelling of the signed/unsigned
+    content: version ``2.0``, ttl ``"5"``/``5.9``/``true`` and a
+    float or string timestamp all decoded here to the values the
+    signature covers (or the hop count) and verified, while the
+    Android decoder requires a CBOR integer and dropped the packet.
+    """
+    if type(value) is not int:  # bool is an int subclass; exclude it
+        raise ValueError(f"{name} is not an integer")
+    return value
+
+
+def _exact_str(value: Any, name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} is not a string")
+    return value
 
 
 def _timestamp_to_micros(iso_timestamp: str) -> int:
@@ -188,35 +216,55 @@ def _encode_payload(pkt_type: PacketType, payload: dict[str, Any]) -> Any:
 
 
 def _decode_payload(pkt_type: PacketType, raw: Any) -> dict[str, Any]:
-    """Rebuild the exact payload dict from its CBOR shape."""
+    """Rebuild the exact payload dict from its CBOR shape.
+
+    Field types are exact, never coerced (SPEC section 2.2): a TEXT
+    payload of integer ``123`` once stringified to the signed text
+    ``"123"`` and a BROADCAST ``official`` of ``1``/``"yes"`` bool()ed
+    to the signed ``True`` — accepted and verified here, rejected by
+    the Android decoder. A short encrypted envelope also raised a
+    bare IndexError out of the decoder instead of the ValueError a
+    malformed frame owes the transport callback.
+    """
     if pkt_type is PacketType.TEXT:
         if isinstance(raw, list):
+            if len(raw) != 3 or not all(isinstance(item, bytes) for item in raw):
+                raise ValueError(
+                    "encrypted text envelope must be [ephemeral_pubkey, nonce, ciphertext] bytes"
+                )
             return {
                 "encrypted": True,
                 "ephemeral_pubkey": _b64encode(raw[0]),
                 "nonce": _b64encode(raw[1]),
                 "ciphertext": _b64encode(raw[2]),
             }
-        return {"encrypted": False, "text": str(raw)}
+        return {"encrypted": False, "text": _exact_str(raw, "text")}
     if pkt_type is PacketType.LOCATION:
+        if not isinstance(raw, dict):
+            raise ValueError("LOCATION payload is not a map")
         return {
             "latitude": raw[_LOC_LATITUDE],
             "longitude": raw[_LOC_LONGITUDE],
-            "note": raw.get(_LOC_NOTE, ""),
+            "note": _exact_str(raw.get(_LOC_NOTE, ""), "note"),
         }
     if pkt_type is PacketType.SOS:
         if isinstance(raw, dict):
             return {
-                "text": raw[_SOS_TEXT],
+                "text": _exact_str(raw[_SOS_TEXT], "text"),
                 "latitude": raw[_SOS_LATITUDE],
                 "longitude": raw[_SOS_LONGITUDE],
             }
-        return {"text": str(raw)}
+        return {"text": _exact_str(raw, "text")}
     if pkt_type is PacketType.BROADCAST:
+        if not isinstance(raw, dict):
+            raise ValueError("BROADCAST payload is not a map")
+        official = raw[_BC_OFFICIAL]
+        if type(official) is not bool:
+            raise ValueError("official is not a boolean")
         return {
-            "text": raw[_BC_TEXT],
-            "category": raw[_BC_CATEGORY],
-            "official": bool(raw[_BC_OFFICIAL]),
+            "text": _exact_str(raw[_BC_TEXT], "text"),
+            "category": _exact_str(raw[_BC_CATEGORY], "category"),
+            "official": official,
         }
     if isinstance(raw, dict):
         return dict(raw)
@@ -262,24 +310,33 @@ def decode_packet(raw: bytes) -> Packet:
     if not isinstance(data, dict):
         raise ValueError("CBOR packet is not a map")
     try:
-        version = data[_KEY_VERSION]
+        version = _exact_int(data[_KEY_VERSION], "version")
         if version != CBOR_VERSION:
             raise ValueError(f"unsupported CBOR packet version: {version}")
-        pkt_type = _TYPES_BY_CODE[data[_KEY_TYPE]]
+        pkt_type = _TYPES_BY_CODE[_exact_int(data[_KEY_TYPE], "type")]
         packet_id = _id_from_cbor(data[_KEY_PACKET_ID])
         origin_pubkey = data[_KEY_ORIGIN_PUBKEY]
         if not isinstance(origin_pubkey, bytes) or len(origin_pubkey) != 32:
             raise ValueError("origin_pubkey must be 32 raw bytes")
         destination = _id_from_cbor(data[_KEY_DESTINATION])
-        ttl = int(data[_KEY_TTL])
-        timestamp = _micros_to_timestamp(int(data[_KEY_TIMESTAMP]))
+        ttl = _exact_int(data[_KEY_TTL], "ttl")
+        if not -(2**31) <= ttl < 2**31:
+            # The Android decoder's ttl is an Int; a wider value is
+            # malformed there, not a hop count to relay here.
+            raise ValueError("ttl is not an integer in range")
+        timestamp = _micros_to_timestamp(
+            _exact_int(data[_KEY_TIMESTAMP], "timestamp")
+        )
         payload = _decode_payload(pkt_type, data[_KEY_PAYLOAD])
         signature = data[_KEY_SIGNATURE]
         if signature is not None and (
             not isinstance(signature, bytes) or len(signature) != 64
         ):
             raise ValueError("signature must be 64 raw bytes or null")
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        # OverflowError: a timestamp integer outside the representable
+        # date range is malformed input, not a crash for the
+        # transport callback that delivered the frame.
         raise ValueError(f"invalid CBOR packet: {exc}") from exc
     # The origin is the hash of the public key — recomputed, not trusted
     # from the wire (see the module docstring).

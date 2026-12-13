@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 15:52 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 16:44 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -289,11 +289,26 @@
 > (`"ttl": 5.0`) and a non-string or empty `signature` were second
 > spellings the same way. Field types are now exact in both
 > implementations, never coerced. Inference from the decoder
-> contracts, not a phone measurement) —
-> 3,290,224 bytes,
-> md5 `427cd24f59e939a6ece0bed4aefca90f`,
-> sha256 `2926b09a2286c952a2f3f2a18bf59b1e6ab16d796be9393a0973701d7e006ac0`.
-> Verified before the rebuild: 277 Python tests and 239 Kotlin
+> contracts, not a phone measurement), and the CBOR
+> coerced-field-types fix (the JSON decoder was made exact first;
+> the CBOR decoder still int()ed/str()ed/bool()ed its fields in the
+> Python reference, so version `2.0`, ttl `"5"`, `5.9` or `true`, a
+> float or string timestamp, integer packet_id/destination, a TEXT
+> payload of integer `123` stringified to the signed `"123"` and a
+> BROADCAST `official` of `1` or `"yes"` bool()ed to the signed
+> true were accepted and signature-verified there while this app
+> dropped the same bytes; a short encrypted envelope also escaped
+> as a bare IndexError instead of a malformed-frame rejection.
+> This app had the mirror leniencies: a missing signature key read
+> as unsigned, a non-text LOCATION note coerced to `""`, and an
+> envelope with extra items ignored the extras. Field types are
+> now exact in both encodings and both implementations, never
+> coerced. Inference from the decoder contracts, not a phone
+> measurement) —
+> 3,404,183 bytes,
+> md5 `33f2df12a67070067168adb1bd23b866`,
+> sha256 `0c0805e1bb98252682ee84c2a277edf2e89c3444a082e3eb45c2c0517a4966d2`.
+> Verified before the rebuild: 279 Python tests and 241 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK. The non-JSON-constants fix (2026-12-13:
 > `NaN`/`Infinity`/`-Infinity` literals are not JSON, but the
@@ -303,13 +318,12 @@
 > while this app rejected the same bytes; both decoders reject
 > the literals now, and a non-finite float can still arrive over
 > CBOR. Inference from the decoder contracts, not a phone
-> measurement) changed no Android main code — the Android side
-> gained only a test pinning the rejection — so this APK is
-> byte-identical to the current source's build: verified
-> 2026-12-13 16:14 -03, 278 Python tests and 240 Kotlin `:core`
-> tests pass, `:core:test :app:assembleDebug` BUILD SUCCESSFUL
-> (APK up-to-date, same sha256 above).
-> Do not use an older APK copy (the 2026-12-13 15:30 build predates
+> measurement) changed no Android main code at the time; that
+> build is superseded by the CBOR coerced-field-types rebuild
+> above (2026-12-13 16:44 -03, `:core:test :app:assembleDebug`
+> BUILD SUCCESSFUL, apksigner verify OK, sha256 above).
+> Do not use an older APK copy (the 2026-12-13 16:14 build predates
+> the CBOR coerced-field-types fix; the 2026-12-13 15:30 build also predates
 > the coerced-field-types fix; the 2026-12-13 14:52 build also predates
 > the canonical-base64 fix; the 2026-12-13 14:25 build predates
 > the duplicate JSON key fix; the 2026-12-13 13:48 build also predates

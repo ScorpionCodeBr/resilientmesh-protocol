@@ -276,3 +276,77 @@ def test_cbor_chave_duplicada_e_rejeitada():
     dup = bytes([0xAA]) + raw[1:] + bytes([0x06, 0x00])  # second TTL = 0
     with pytest.raises(ValueError):
         Packet.from_cbor(dup)
+
+
+def test_cbor_rejects_coerced_field_types():
+    """CBOR field types are exact, never coerced (SPEC section 2.2).
+
+    The JSON decoder was made exact first; the CBOR decoder still
+    int()ed/str()ed/bool()ed its fields, so version 2.0, ttl
+    "5"/5.9/true, a float/string timestamp, integer ids, a TEXT
+    payload of integer 123 (stringified to the signed "123") and a
+    BROADCAST official of 1/"yes" (bool()ed to the signed True) were
+    accepted and signature-verified here while the Android decoder
+    dropped the same bytes — one node relayed what the other drops.
+    A short encrypted envelope also escaped as a bare IndexError
+    instead of the ValueError a malformed frame owes the caller.
+    """
+    _, pkt = _signed_packet(payload={"encrypted": False, "text": "123"})
+    base = cbor2.loads(pkt.to_cbor())
+    mutations = [
+        (1, 2.0),            # version as float
+        (2, True),           # type code as bool (True == LOCATION)
+        (2, 0.0),            # type code as float
+        (3, 123),            # packet_id as int
+        (5, 123),            # destination as int
+        (6, "5"),            # ttl as string
+        (6, 5.9),            # ttl as float
+        (6, 5.0),            # ttl as integral float
+        (6, True),           # ttl as bool
+        (6, 2**31),          # ttl past the Android Int range
+        (7, float(base[7])),  # timestamp as float
+        (7, str(base[7])),   # timestamp as string
+        (7, 10**30),         # timestamp outside any date range
+        (8, 123),            # TEXT payload as int, signed text is "123"
+        (8, [b"x"]),         # short encrypted envelope (was IndexError)
+        (8, [b"a", b"b", b"c", b"d"]),  # envelope with an extra item
+        (8, ["a", "b", "c"]),           # envelope items not bytes
+    ]
+    for key, value in mutations:
+        data = dict(base)
+        data[key] = value
+        with pytest.raises(ValueError):
+            decode_packet(cbor2.dumps(data))
+    # A missing signature key is malformed, not unsigned: the
+    # encoder always writes key 9 (null when unsigned).
+    data = dict(base)
+    del data[9]
+    with pytest.raises(ValueError):
+        decode_packet(cbor2.dumps(data))
+
+    _, bc = _signed_packet(
+        PacketType.BROADCAST,
+        BROADCAST_DESTINATION,
+        {"text": "hi", "category": "alert", "official": True},
+    )
+    bc_base = cbor2.loads(bc.to_cbor())
+    for payload_key, value in [(1, 123), (2, 123), (3, 1), (3, "yes")]:
+        data = dict(bc_base)
+        payload = dict(bc_base[8])
+        payload[payload_key] = value
+        data[8] = payload
+        with pytest.raises(ValueError):
+            decode_packet(cbor2.dumps(data))
+
+    _, loc = _signed_packet(
+        PacketType.LOCATION,
+        _real_destination(),
+        {"latitude": 0.0, "longitude": 0.0, "note": ""},
+    )
+    loc_base = cbor2.loads(loc.to_cbor())
+    data = dict(loc_base)
+    payload = dict(loc_base[8])
+    payload[3] = 123  # note as int: coerced to "" on Android before
+    data[8] = payload
+    with pytest.raises(ValueError):
+        decode_packet(cbor2.dumps(data))

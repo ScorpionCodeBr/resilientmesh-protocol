@@ -359,9 +359,13 @@ object PacketCodec {
                     ?: throw IllegalArgumentException("missing timestamp"),
             )
             val payload = decodePayload(pktType, data.getInt(KEY_PAYLOAD) ?: throw IllegalArgumentException("missing payload"))
+            // The encoder always writes key 9 (null when unsigned);
+            // a missing key is malformed, not a second spelling of
+            // unsigned — the Python reference rejects it (SPEC 2.2).
             val signatureRaw = data.getInt(KEY_SIGNATURE)
+                ?: throw IllegalArgumentException("missing signature")
             val signature = when (signatureRaw) {
-                null, CborValue.Null -> null
+                CborValue.Null -> null
                 is CborValue.Bytes -> {
                     if (signatureRaw.value.size != 64) throw IllegalArgumentException("signature must be 64 raw bytes or null")
                     signatureRaw.value
@@ -434,6 +438,12 @@ object PacketCodec {
         return when (type) {
             PacketType.TEXT -> {
                 if (raw is CborValue.Array) {
+                    // Exactly the three envelope items the encoder
+                    // writes; extra items are ignored data, a second
+                    // spelling both decoders reject (SPEC 2.2).
+                    if (raw.items.size != 3) {
+                        throw IllegalArgumentException("encrypted text envelope must have exactly 3 items")
+                    }
                     linkedMapOf<String, JsonValue>(
                         "encrypted" to true,
                         "ephemeral_pubkey" to (raw.items[0] as CborValue.Bytes).value.toBase64(),
@@ -449,7 +459,14 @@ object PacketCodec {
                 linkedMapOf<String, JsonValue>(
                     "latitude" to cborToJson(map.getInt(LOC_LATITUDE)!!),
                     "longitude" to cborToJson(map.getInt(LOC_LONGITUDE)!!),
-                    "note" to ((map.getInt(LOC_NOTE) as? CborValue.Text)?.value ?: ""),
+                    // A missing note defaults to ""; a present
+                    // non-text note is malformed, never coerced to
+                    // "" (SPEC section 2.2).
+                    "note" to when (val note = map.getInt(LOC_NOTE)) {
+                        null -> ""
+                        is CborValue.Text -> note.value
+                        else -> throw IllegalArgumentException("note is not a string")
+                    },
                 )
             }
             PacketType.SOS -> {
