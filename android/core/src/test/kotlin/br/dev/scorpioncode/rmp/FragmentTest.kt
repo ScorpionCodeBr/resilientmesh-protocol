@@ -376,4 +376,18 @@ class FragmentTest {
         assertEquals(6 to setOf(0, 1), reassembler.snapshot(id))
         assertEquals(6 to setOf(0, 1), reassembler.snapshot(id, ttl = 4))
     }
+
+    @Test
+    fun `conflicting total gets its own partial`() {
+        val (id, cbor5, _, _) = twoVersions()
+        val genuine = fragmentBytes(cbor5, id, ttl = 5)
+        val forged = encodeFragment(
+            Fragment(id, 0, 128, ByteArray(10) { 'X'.code.toByte() }, null, 5),
+        )
+        val reassembler = FragmentReassembler()
+        assertNull(reassembler.add(forged))
+        for (raw in genuine.dropLast(1)) assertNull(reassembler.add(raw))
+        assertEquals(6 to setOf(0, 1, 2, 3, 4), reassembler.snapshot(id, ttl = 5, total = 6))
+        assertArrayEquals(cbor5, reassembler.add(genuine.last()))
+    }
 }

@@ -1,47 +1,177 @@
 # RMP v0.6 — Field test script (2–3 phones)
 
-> **Status: not run yet.** This script is written before the first
-> build, so it can be followed exactly once the app compiles. Every
-> step has a pass/fail bar written in advance — if a step fails, the
-> failure is data, not a reason to edit the script on the spot.
-> Record results in the table at the end (or in a GitHub issue).
+> **Status: not run yet.** No real phone has run this app. Everything
+> so far is simulation in Python/Kotlin. This script is the first real
+> test: two phones, one message each way. If a step fails, the failure
+> is data, not a reason to edit the script on the spot. Record results
+> in the table at the end (or in a GitHub issue).
+>
+> **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
+> (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-12 21:12 -03 from the
+> current source, including the v0.8 fixes (flood fallback restarts
+> TTL to 5; PacketStore keeps the best-TTL copy), the
+> forged-fragment false-delivery fix (a complete ACK is sent only
+> after signature verification), and the destination-spinner fix
+> (the selection follows the chosen neighbor's identity across the
+> 2 s refresh instead of its list position, so an expiring neighbor
+> cannot silently retarget the next message to someone else; a
+> vanished selected neighbor falls back to broadcast) —
+> 3,270,769 bytes,
+> md5 `dacb5ae5de53c511d74766becf5b6499`,
+> sha256 `9f0c809817c15e02686b86d56ca02079a6939bb20c00d4256868ef556da1fbdb`.
+> Verified before the rebuild: 268 Python tests and 222 Kotlin
+> `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
+> Do not use an older APK copy (the 2026-12-12 09:09 build predates
+> the destination-spinner fix; the 2026-12-10 build also predates
+> the forged-fragment fix). Ask Muse in chat for the APK
+> file if you do not have it on the phone yet — see step 0 below.
 
-## Before you start
+## 0. Install the APK on both phones
 
-- [ ] App built from `android/` (`./gradlew :app:assembleDebug`) and
-      installed on 2–3 phones (API 26+, BLE + Wi-Fi Direct).
-- [ ] All 6 `VERIFY IN ANDROID STUDIO` items resolved (see
-      `android/BUILD.md`).
-- [ ] Each phone: Bluetooth on, Wi-Fi on, location on (Wi-Fi Direct
-      discovery needs it below API 33), all runtime permissions
-      granted (the app asks on first start).
+Phone A and phone B are any two Android phones (Android 8.0 /
+API 26 or newer, Bluetooth + Wi-Fi) — borrowed phones work fine;
+nothing in this test needs a specific model. Install the **same
+APK file** on both phones.
+
+### Get the APK onto the phones (pick one way)
+
+1. **Ask Muse in chat** for the APK file (simplest). Muse sends a
+   download link; open it on each phone and tap the downloaded file.
+2. **USB + adb** (from a computer with the file):
+   `adb install android/app/build/outputs/apk/debug/app-debug.apk`
+   on each phone, with USB debugging on.
+3. **Copy the file** to each phone (USB cable, cloud drive,
+   a messaging app, or any file transfer), then open it with the phone's
+   file manager and tap to install.
+
+### Allow the install
+
+- Android will ask to allow installs from that source ("Install
+  unknown apps"): allow it for the browser / file manager you used.
+  This is a debug build, not from the Play Store — that warning is
+  expected.
+- After installing, you can turn the permission off again.
+
+### First start (on each phone)
+
+1. Open the app (name: "ResilientMesh"; note: the launcher
+   icon is still the Android default — that is cosmetic).
+2. Tap **START MESH** first — the permission prompts only appear
+   after that tap, not on first open.
+3. Grant every permission it then asks for (if any is denied, the
+   mesh does not start and a toast says so):
+   - **Nearby devices** (Bluetooth scan/connect/advertise, and on
+     Android 13+ also Wi-Fi) — needed for BLE discovery.
+   - **Location** (Android 12 and older only) — Android requires
+     it for Wi-Fi Direct discovery on those versions; grant
+     "While using the app".
+   - This build does **not** ask for **Notifications**, so the
+     foreground-service notice may stay hidden on Android 13+.
+     That does not stop the mesh; if you want the notice visible,
+     allow notifications manually in Settings > Apps >
+     ResilientMesh > Notifications.
+4. After granting, the status line should change from
+   "Mesh stopped. Tap START to run the mesh." to
+   `Node <shortId> — …` and the neighbors list should start
+   empty (no neighbors yet — that is normal before discovery).
+
+### Before you start
+
+- [ ] Same APK installed on A and B (check: Settings > Apps >
+      ResilientMesh > version 0.6.0 on both).
+- [ ] Each phone: Bluetooth on, Wi-Fi on, location on, all runtime
+      permissions granted (the app asks after you tap START MESH).
+- [ ] Wrote down each phone's short id from its status line
+      (`Node <shortId> — …`), so you can tell A from B in the
+      neighbor list — both phones show as `node` (see "Phones and
+      names").
 - [ ] Each phone: battery > 50%, screen timeout set long (or keep
       the app in the foreground for the short tests).
-- [ ] A notebook (paper or phone) for the log: time, phones, distance,
-      what was sent, what arrived, and what did not.
+- [ ] A notebook (paper or phone) for the log: time, phones,
+      distance, what was sent, what arrived, and what did not.
+
+## The 2-phone minimum path (do this first)
+
+With only A and B you can run tests 1, 2, 3, 5 and 6 below. That is
+the whole point of this field test: **a message goes A → B and a
+reply comes back B → A.** If that works, the mesh is real. Tests 4
+(multi-hop) and 7 (Wi-Fi Direct at 80 m) need a third phone or a
+long open space — run them later if you can.
+
+**Pass bar for the minimum path:** test 2 passes both ways
+(A → B *and* B → A) within 10 s each. Everything else is bonus
+evidence.
+
+**Which radio proves what (read this before interpreting results):**
+in this build an encrypted unicast text is ~650 bytes as JSON
+(measured in the Python reference, same JSON format: "hello B"
+unicast = 648 bytes), which is larger than the BLE transport's
+512-byte cap — and Android does not fragment (fragmentation only
+runs on LoRa-like transports of 200 bytes or less). So **unicast
+texts (tests 2, 4, 5) travel over Wi-Fi Direct only in this
+build**, even at 2 m. BLE is proven by test 1 (discovery) and
+test 3 (SOS broadcast, ~452 bytes, fits BLE). If test 2 fails but
+tests 1 and 3 pass both ways, record exactly that — BLE works,
+Wi-Fi Direct unicast does not — instead of "the mesh failed".
+
+**About ACKs:** there is no ACK for messages sent from this
+screen. The send button uses the best-effort path (no ACK, no
+retransmission); ACKs exist only for fragmented unicast over
+LoRa-like transports, which Android does not use here. So in this
+test, delivery is proven the observable way: the text appears in
+the other phone's inbox. The return message proves the reverse
+path.
 
 ## Phones and names
 
-Name the phones A, B, C. Give each a distinct name in the app if it
-asks for one (the beacon name is display-only). Keep the same letters
-through the whole test.
+Name the phones A, B, C and keep the same letters through the whole
+test. **The app does not ask for a name, and it does not show one:**
+the identity name is empty in this build, so every phone appears as
+`node` in the neighbor list and in the inbox. Tell the phones apart
+by their short id instead: each phone's status line reads
+`Node <shortId> — <first 8 characters of its node id>…`. Before
+starting, write down phone A's short id and phone B's short id
+(they are the first 8 characters of each phone's node id). In the
+neighbor list an entry reads `node — <first 12 characters>…
+(beacon #N)`; in the inbox a message reads `TEXT from <first 8
+characters>: <text>`. Match those characters against the id you
+wrote down for the other phone.
 
 ## Test 1 — Discovery (BLE, same room)
 
 1. Start the mesh on A and B, 2 m apart, both screens on.
 2. Wait 60 s (beacons go out every ~30 s).
-3. **Pass:** A lists B as a neighbor and B lists A (name + short id).
+3. **Pass:** A lists B as a neighbor and B lists A — each entry
+   reads `node — <first 12 characters of the other phone's id>…
+   (beacon #N)`. Match the id against the short id you wrote down
+   for the other phone (see "Phones and names" — with no names set,
+   both phones show as `node`, so the id is the only way to tell
+   them apart).
 4. **Fail if:** either list is empty after 90 s, or a neighbor
    appears and disappears without moving.
 
-## Test 2 — Text, one hop (BLE)
+## Test 2 — Text, one hop (unicast; Wi-Fi Direct in this build)
 
-1. A sends "hello B" to B (unicast, from the destination spinner).
-2. **Pass:** B shows the text in its inbox within 10 s, marked as
-   received from A. Check it arrived **encrypted**: the sender's
-   screen cannot tell you that — the proof is in the protocol
-   (beacon key exchange), so also confirm in the log that B had
-   discovered A *before* the message was sent.
+1. On A, set the destination spinner to B's entry —
+   `node (<first 8 characters of B's id>)` — and re-check that
+   label immediately before tapping SEND (the screen refreshes
+   every 2 s; the selection follows B's identity, but if B stops
+   being discovered the spinner falls back to broadcast). **The spinner starts on "Everyone (broadcast)":**
+   sending with that selected is a plaintext broadcast, not a
+   unicast, and proves neither unicast delivery nor encryption,
+   even though B's inbox shows the same `TEXT from …` line. If
+   that happens, record it as a broadcast and redo the test with
+   B selected. Then A sends "hello B".
+2. **Pass:** B shows the text in its inbox within 10 s, as
+   `TEXT from <first 8 characters of A's id>: hello B` — check
+   those characters match A's short id from its status line. Check
+   it arrived **encrypted**: the sender's screen cannot tell you
+   that — the proof is in the protocol
+   (beacon key exchange), so also confirm in the neighbor list that
+   B had discovered A *before* the message was sent (a neighbor
+   entry proves the beacon key exchange happened — there is no log
+   screen in the app).
 3. Repeat B → A.
 
 ## Test 3 — SOS broadcast
@@ -49,19 +179,32 @@ through the whole test.
 1. A taps SOS.
 2. **Pass:** B (and C, if present) show the SOS within 10 s.
 
-## Test 4 — Multi-hop (A — B — C)
+## Test 4 — Multi-hop (A — B — C) — needs a 3rd phone
+
+Note: unicast texts ride Wi-Fi Direct in this build (see "Which
+radio proves what"), whose range is longer than BLE's, so the
+distances below may not isolate A from C. The neighbor-list check
+in step 3 is what decides whether the test proved relaying.
 
 1. Place the phones in a line, A–B 20 m, B–C 20 m, A–C 40 m
    (out of BLE range: BLE is ~30 m, so A cannot reach C directly).
-2. A sends a text to C.
+2. A sends a text to C (spinner set to C's `node (…)` entry, as
+   in test 2).
 3. **Pass:** C receives it (via B relaying). Confirm A did *not*
    list C as a neighbor — if A lists C, the phones were too close
    and the test proves nothing; move them apart and repeat.
 4. Note the time from send to delivery.
 
-## Test 5 — Long text over BLE (fragmentation + ACK)
+## Test 5 — Long text (Wi-Fi Direct in this build)
 
-1. A sends a 500-character text to B (type it, or paste it).
+This does **not** test fragmentation or ACKs: Android does not
+fragment (see "Which radio proves what"), so a 500-character
+unicast (~1,304 bytes as JSON) goes whole over Wi-Fi Direct or
+not at all. It tests that a long text survives the Wi-Fi Direct
+path intact.
+
+1. A sends a 500-character text to B (spinner set to B's
+   `node (…)` entry, as in test 2; type it, or paste it).
 2. **Pass:** B receives the full text, complete (compare the first
    and last 20 characters with what A sent). Note how many seconds
    it took.
@@ -83,8 +226,11 @@ through the whole test.
    out of BLE range.
 2. Wait 60 s for Wi-Fi Direct discovery and group formation.
 3. A sends a text to B.
-4. **Pass:** B receives it. Note whether the app reports the
-   Wi-Fi Direct transport (status line) and who became group owner.
+4. **Pass:** B receives it. The app does not show which transport
+   delivered a message or who became group owner (the status line
+   shows only node id, inbox count, and neighbor count), so
+   delivery at a distance where BLE cannot reach is the evidence
+   for Wi-Fi Direct — record the distance.
 5. Repeat with the phones swapped (B starts the group this time)
    if the first attempt fails.
 
@@ -97,18 +243,53 @@ through the whole test.
 3. Record `adb shell dumpsys batterystats` if you have adb access.
    See `android/app/Battery.md` for the 8-scenario table.
 
-## What to record for every failure
+## Known limits of this build (read before testing)
 
-- Which test, which phones, distance, screen on/off, time.
-- What the status line said (node id, neighbor count).
+- **6 `VERIFY IN ANDROID STUDIO` items are still unverified at
+  runtime** (`android/BUILD.md`): BLE `sendResponse` /
+  `notifyCharacteristicChanged` / `writeCharacteristic` signatures,
+  Wi-Fi Direct `EXTRA_WIFI_P2P_INFO` and `WifiP2pConfig` on API 34,
+  and whether the foreground service also needs `dataSync`. The app
+  compiles, but these API calls may behave differently on a real
+  phone. If discovery or sending fails, one of these is a prime
+  suspect — note which step failed, do not assume the radio is broken.
+- **No ACK indicator in the UI** (see "About ACKs" above).
+- **Unicast texts do not use BLE in this build**: an encrypted
+  unicast is ~650 bytes as JSON, over the BLE transport's
+  512-byte cap, and Android does not fragment (fragmentation is
+  LoRa-only here). Unicast and long texts depend entirely on
+  Wi-Fi Direct; BLE carries discovery beacons and broadcasts
+  (SOS ~452 bytes). Whether BLE should carry CBOR/fragmented
+  unicast is a post-field-test decision, not something to change
+  before the first real-phone run.
+- **No phone names in the UI**: the identity name is empty in this
+  build, so every phone shows as `node` in the neighbor list and
+  the inbox. Identify phones by their short id (see "Phones and
+  names") — do not expect a name field anywhere in the app.
+- **No launcher icon** yet (cosmetic).
+- **Debug build**: slower than release, logging on, no Play Store
+  signature. Fine for a field test.
+- **`PacketStore` is in-memory only** on Android: restarting the app
+  forgets seen packets (the Python reference persists them).
+
+## What to record for every test
+
+- Date, start time, which phones (A/B/C), distance, screen on/off.
+- What the status line said (node id, neighbor count) before sending.
+- What was sent (exact text or first/last 20 characters), time sent.
+- What arrived, on which phone, time arrived — or that nothing
+  arrived after 90 s.
 - Whether the *other* transport worked (e.g. BLE failed but
   Wi-Fi Direct delivered) — that narrows the bug to one radio.
 - Whether restarting the app fixed it (state bug) or not (radio bug).
+- Phone model + Android version of each phone (A: ___,
+  Android __; B: ___, Android ___).
 
 ## Results log
 
 | Date | Test | Phones | Distance | Result | Notes |
 |---|---|---|---|---|---|
+| | 0 install | | | | |
 | | 1 discovery | | | | |
 | | 2 text 1-hop | | | | |
 | | 3 SOS | | | | |

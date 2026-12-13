@@ -295,6 +295,22 @@ def test_ack_tracker():
     assert tracker.record(signed("aa" * 16, 4, {0, 2}))
     assert tracker.missing("aa" * 16) == [1, 3]
     assert tracker.record(signed("aa" * 16, 4, {1, 3}))
+    # Union of partials covering every index is NOT delivery: the
+    # destination only sends a single complete ACK after the
+    # reassembled packet verifies (fragments are unauthenticated).
+    assert not tracker.is_complete("aa" * 16)
+    assert tracker.missing("aa" * 16) == []
+    # An empty-bitmap reset from the destination (poisoned
+    # reassembly discarded) clears every confirmation.
+    assert tracker.record(signed("aa" * 16, 4, set()))
+    assert tracker.missing("aa" * 16) == [0, 1, 2, 3]
+    assert not tracker.is_complete("aa" * 16)
+    # A reset signed by anyone else is ignored like any forgery.
+    assert tracker.record(signed("aa" * 16, 4, {0, 1}))
+    assert not tracker.record(signed("aa" * 16, 4, set(), signer=attacker))
+    assert tracker.missing("aa" * 16) == [2, 3]
+    # Only a single complete ACK completes the tracker.
+    assert tracker.record(signed("aa" * 16, 4, {0, 1, 2, 3}))
     assert tracker.is_complete("aa" * 16)
     assert tracker.missing("aa" * 16) == []
     # An ACK for a packet nobody is tracking is ignored.
@@ -719,3 +735,89 @@ def test_origin_stops_ack_of_best_effort_packet():
     # in particular, A broadcast none of them onward.
     assert counts["unicast"] == 12, f"ACK methods: {counts}"
     assert counts["broadcast"] == 0, f"ACK methods: {counts}"
+
+
+# ---------------------------------------------------------------------------
+# Adversarial: forged fragments (unauthenticated, CRC32 only)
+# ---------------------------------------------------------------------------
+
+class ForgingMedium(SimulatedMedium):
+    """Injects one forged fragment into the destination just before
+    the genuine fragment 0 is transmitted. `mode="slot"`: same
+    index/total/TTL/destination, wrong bytes (valid CRC) -- wins the
+    reassembly slot. `mode="total"`: claims 128 fragments, trying to
+    make the genuine version uncompletable."""
+
+    def __init__(self, *args, dest_node=None, mode="slot", **kwargs):
+        super().__init__(*args, **kwargs)
+        self.dest_node = dest_node
+        self.mode = mode
+        self.injected = False
+
+    def _maybe_inject(self, data):
+        from rmp.fragment import Fragment, decode_fragment, encode_fragment
+
+        if self.injected or not is_fragment(data):
+            return
+        frag = decode_fragment(data)
+        if frag.index != 0:
+            return
+        if self.mode == "slot":
+            forged = Fragment(frag.packet_id, 0, frag.total,
+                              b"X" * len(frag.data),
+                              frag.destination, frag.ttl)
+        else:
+            forged = Fragment(frag.packet_id, 0, 128, b"X" * 10,
+                              frag.destination, frag.ttl)
+        self.injected = True
+        self.dest_node.receive(encode_fragment(forged), from_node="attacker")
+
+    def transmit(self, sender_id, profile, data, packet_id):
+        self._maybe_inject(data)
+        return super().transmit(sender_id, profile, data, packet_id)
+
+    def transmit_to(self, sender_id, profile, data, packet_id, target_id):
+        self._maybe_inject(data)
+        return super().transmit_to(sender_id, profile, data, packet_id, target_id)
+
+
+def _forging_nodes(mode):
+    medium = ForgingMedium(seed=3, mode=mode)
+    a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+    b = make_node("B", medium=medium, profiles=[LORA_LOSSLESS])
+    medium.dest_node = b
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 50, 0)
+    return medium, a, b
+
+
+def test_forged_fragment_cannot_fake_delivery():
+    """One forged fragment must not produce a false "delivered".
+
+    Before the fix the destination ACKed the poisoned reassembly
+    complete before verifying its signature, then dropped it: the
+    sender reported success, the inbox stayed empty. Now the
+    destination verifies first, answers with a signed empty-bitmap
+    reset, and the sender retransmits everything -- delivery is
+    real, in 2 attempts."""
+    _medium, a, b = _forging_nodes("slot")
+    pkt, result = a.send_text_reliable(b.node_id, TEXT_500, ack_wait_s=0.01)
+    received = [p for p in b.inbox if p.packet_id == pkt.packet_id]
+    assert result.delivered
+    assert len(received) == 1  # delivered means delivered
+    assert received[0].payload["text"] == TEXT_500
+    assert result.attempts == 2
+    assert result.fragments_sent == 12  # 6 poisoned + 6 retransmitted
+
+
+def test_forged_total_cannot_block_genuine_version():
+    """A forged first fragment claiming total=128 lands in its own
+    partial (keyed by total) and cannot make the genuine 6-fragment
+    version uncompletable."""
+    _medium, a, b = _forging_nodes("total")
+    pkt, result = a.send_text_reliable(b.node_id, TEXT_500, ack_wait_s=0.01)
+    received = [p for p in b.inbox if p.packet_id == pkt.packet_id]
+    assert result.delivered
+    assert len(received) == 1
+    assert received[0].payload["text"] == TEXT_500
+    assert result.attempts == 1

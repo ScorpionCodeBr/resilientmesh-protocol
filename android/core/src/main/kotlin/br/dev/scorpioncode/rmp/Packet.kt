@@ -128,6 +128,12 @@ class RmpPacket(
     /** Copy with TTL decreased by 1, ready to relay (signature kept: TTL is not signed). */
     fun forwarded(): RmpPacket = copy(ttl = ttl - 1)
 
+    /** Copy with `ttl` hops left, signature kept (TTL is not signed).
+     * Used by the flood fallback (SPEC section 4.7): when a directed
+     * send fails, the fallback flood restarts the hop budget instead
+     * of spending what the routed leg already used up. */
+    fun withTtl(ttl: Int): RmpPacket = copy(ttl = ttl)
+
     // -- JSON (v1) ---------------------------------------------------------
 
     /** Dictionary ready for JSON (bytes become base64). */

@@ -24,9 +24,11 @@ Design decisions (read before changing this file):
   the sender stop retransmitting early: the sender only trusts ACKs
   that verify against the destination, and a forged ACK is dropped
   before it is even remembered, so it cannot poison the flood
-  deduplication and block the genuine ACK. A replayed ACK is
-  harmless by design: the tracker only ever *adds* confirmed
-  fragments, so an old ACK can never un-confirm one. The *message
+  deduplication and block the genuine ACK. A replayed partial ACK
+  is harmless: it only re-adds fragments already confirmed. The one
+  exception is the empty-bitmap *reset* ACK (see below): replaying
+  an old reset un-confirms fragments and costs a retransmission --
+  airtime, never a false delivery. The *message
   itself* stays signed end to end, as before: a forged ACK can never
   forge, alter, or deliver a message, and a forged fragment can never
   pass the CRC plus the packet signature. (v0.7: authenticated ACKs;
@@ -61,6 +63,19 @@ Design decisions (read before changing this file):
   traffic from 213–525 transmissions per routed long message to one
   per ACK per hop (see SPEC section 6.6 and
   ``docs/ROUTING_AT_SCALE.md``).
+* **A full bitmap means "verified", partials mean "held bytes".**
+  Fragments are unauthenticated (CRC32 only), so a forged fragment
+  can win a slot in the destination's reassembly and poison it. The
+  destination therefore sends a *complete* ACK only after the
+  reassembled packet's signature verifies, and the sender counts
+  delivery only on a single complete ACK — never on the union of
+  partial bitmaps, which can cover every index while no version
+  ever verified. When verification fails, the destination discards
+  the poisoned reassembly and answers with an empty-bitmap reset
+  ACK (signed like any ACK): the tracker clears its confirmed set,
+  so the sender retransmits every fragment instead of believing a
+  delivery that never happened. A reset is only ever trusted from
+  the destination's key, exactly like any other ACK.
 * **The sender gives up cleanly.** After ``DEFAULT_MAX_ATTEMPTS``
   rounds (3), the sender stops, reports which fragments are still
   missing, and stores the packet in store-and-forward so a later
@@ -397,7 +412,7 @@ class AckTracker:
     def __init__(self, max_tracked: int = MAX_TRACKED_PACKETS):
         self.max_tracked = max_tracked
         self._lock = threading.Lock()
-        # packet_id -> {"total", "received", "destination"}
+        # packet_id -> {"total", "received", "destination", "complete"}
         self._states: dict[str, dict] = {}
         self._order: list[str] = []  # insertion order, for eviction
 
@@ -419,6 +434,7 @@ class AckTracker:
                 "total": total,
                 "received": set(),
                 "destination": destination,
+                "complete": False,
             }
 
     def destination(self, packet_id: str) -> str | None:
@@ -435,7 +451,17 @@ class AckTracker:
         by anyone else, tampered with after signing, or unsigned — is
         rejected and changes nothing, so it can never fake delivery.
         An ACK for a packet nobody tracks, or with a wrong fragment
-        count, is ignored as before."""
+        count, is ignored as before.
+
+        Completion needs a single complete ACK: partial bitmaps only
+        say which (unauthenticated) fragment bytes the destination
+        holds, and their union can cover every index while the
+        reassembled packet never verified -- counting that as
+        delivery would report success for a message the destination
+        dropped. An empty bitmap is the destination's reset: its
+        reassembly failed verification (a forged fragment poisoned
+        it) and was discarded, so every confirmation is cleared and
+        the sender retransmits all fragments."""
         with self._lock:
             state = self._states.get(ack.packet_id)
             if state is None or ack.total != state["total"]:
@@ -443,14 +469,24 @@ class AckTracker:
             destination = state["destination"]
             if destination is None or not ack.verify(destination):
                 return False
-            state["received"] |= set(ack.received)
+            if not ack.received:
+                state["received"] = set()
+                state["complete"] = False
+            elif ack.is_complete():
+                state["received"] = set(range(state["total"]))
+                state["complete"] = True
+            else:
+                state["received"] |= set(ack.received)
             return True
 
     def is_complete(self, packet_id: str) -> bool:
-        """True when every fragment of the packet has been confirmed."""
+        """True only when a single complete ACK arrived -- the
+        destination sends one only after the reassembled packet's
+        signature verifies, so this is the delivery signal. A union
+        of partial bitmaps covering every index is NOT completion."""
         with self._lock:
             state = self._states.get(packet_id)
-            return bool(state) and len(state["received"]) >= state["total"]
+            return bool(state) and state["complete"]
 
     def missing(self, packet_id: str) -> list[int]:
         """Indices not yet confirmed for the packet (all of them when

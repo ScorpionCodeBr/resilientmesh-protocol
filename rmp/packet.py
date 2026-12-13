@@ -245,3 +245,24 @@ class Packet:
             timestamp=self.timestamp,
             signature=self.signature,
         )
+
+    def with_ttl(self, ttl: int) -> "Packet":
+        """Copy of the packet with `ttl` hops left, signature kept.
+
+        The TTL is not part of the signature, so changing it never
+        invalidates the packet. Used by the flood fallback (see
+        SPEC section 4.7): when a directed send fails, the fallback
+        flood restarts the hop budget instead of spending what the
+        routed leg already used up.
+        """
+        return Packet(
+            type=self.type,
+            origin=self.origin,
+            origin_pubkey=self.origin_pubkey,
+            destination=self.destination,
+            payload=self.payload,
+            ttl=ttl,
+            packet_id=self.packet_id,
+            timestamp=self.timestamp,
+            signature=self.signature,
+        )

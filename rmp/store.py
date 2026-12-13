@@ -74,12 +74,31 @@ class PacketStore:
     def add(self, packet: Packet) -> bool:
         """Store a packet to try delivering later.
 
-        Returns False if the packet was already stored (nothing to do)
-        or if it expired (not worth storing the past).
+        Returns True when the store changed: a new packet, or a stored
+        packet replaced by a better copy. Returns False when nothing
+        changed (already stored with as much or more TTL left) or the
+        packet expired (not worth storing the past).
+
+        A copy of an already-stored packet with more hops left replaces
+        the stored one. The first copy a relay hears can arrive via a
+        long detour (little TTL left); a later copy via the short path
+        has more hops left, and retrying the stale copy would send a
+        packet that dies on the first hop. The original storage time
+        and the attempt count are kept: the expiry still runs from
+        when the packet was first stored, and retries already made
+        still count. Copies of one packet differ only in TTL (the
+        packet_id, payload and signature are the same), so replacing
+        the payload is safe.
         """
         self._prune()
-        if packet.packet_id in self._entries:
-            return False
+        existing = self._entries.get(packet.packet_id)
+        if existing is not None:
+            stored_ttl = Packet.from_dict(existing["packet"]).ttl
+            if packet.ttl <= stored_ttl:
+                return False
+            existing["packet"] = packet.to_dict()
+            self._save()
+            return True
         if len(self._entries) >= self.max_packets:
             self._evict_oldest()
         self._entries[packet.packet_id] = {

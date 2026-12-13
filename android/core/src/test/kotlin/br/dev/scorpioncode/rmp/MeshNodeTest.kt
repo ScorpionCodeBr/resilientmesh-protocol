@@ -379,6 +379,35 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `store keeps the best ttl copy`() {
+        // A relay that first stores a stale copy ends up storing the
+        // live one, so the retry sends a packet that can still travel
+        // instead of one that dies on the first hop.
+        val medium = FakeMedium()
+        // Chain: alice <-> bob <-> carol <-> dave.
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice", "carol")
+        val carol = wifiNode("carol", medium, "bob", "dave")
+        val dave = wifiNode("dave", medium, "carol")
+        val packet = RmpPacket(
+            PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes, dave.nodeId,
+            linkedMapOf("encrypted" to false, "text" to "Hello!"),
+        ).sign { alice.identity.sign(it) }
+        // Bob stores the stale copy (TTL 1 left).
+        assertEquals("stored", bob.receive(packet.copy(ttl = 1).toJsonBytes()))
+        assertEquals(1, bob.store.pendingFor(dave.nodeId).single().ttl)
+        // Bob stores the live copy (TTL 5 left): the stored copy is
+        // replaced, not duplicated, and Dave receives the packet once.
+        assertEquals("stored", bob.receive(packet.toJsonBytes()))
+        assertEquals(1, bob.store.pendingFor(dave.nodeId).size)
+        assertEquals(5, bob.store.pendingFor(dave.nodeId).single().ttl)
+        assertEquals(1, dave.inbox.size)
+        // A worse copy afterwards is a duplicate and changes nothing.
+        assertEquals("duplicate", bob.receive(packet.copy(ttl = 2).toJsonBytes()))
+        assertEquals(5, bob.store.pendingFor(dave.nodeId).single().ttl)
+    }
+
+    @Test
     fun `tampered packet is rejected`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "bob")
@@ -873,6 +902,64 @@ class MeshNodeTest {
         val delivered = bob.retryPending()
         assertTrue(packet.packetId in (delivered[carol.nodeId] ?: emptyList()))
         assertTrue(carol.inbox.any { it.packetId == packet.packetId })
+    }
+
+    @Test
+    fun `flood fallback restarts ttl and closes the churn gap`() {
+        // The v0.7 churn gap, in miniature: Alice -> R1 -> R2 -> Bob
+        // -> Vic -> Carol is the 5-hop route; Vic dies the moment the
+        // message is sent. The routed leg spends 3 hops walking to
+        // Bob, and the live detour from Bob is 3 hops (Dave, Eve,
+        // Carol) — 3 + 3 > TTL 5, so the old fallback (flood with
+        // what TTL was left, 2) lost the packet at Carol's doorstep
+        // with TTL 0. The fallback now restarts the TTL to 5, so the
+        // detour arrives with TTL 3. Bob's route to Carol goes via
+        // Vic (2 hops) rather than via Dave (3), so the fallback is
+        // forced — no tie to resolve.
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedNode("alice", medium, clock, "r1")
+        val r1 = routedNode("r1", medium, clock, "alice", "r2")
+        val r2 = routedNode("r2", medium, clock, "r1", "bob")
+        val bob = routedNode("bob", medium, clock, "r2", "vic", "dave")
+        val vic = routedNode("vic", medium, clock, "bob", "carol")
+        val dave = routedNode("dave", medium, clock, "bob", "eve")
+        val eve = routedNode("eve", medium, clock, "dave", "carol")
+        val carol = routedNode("carol", medium, clock, "vic", "eve")
+        val nodes = mapOf(
+            "alice" to alice, "r1" to r1, "r2" to r2, "bob" to bob,
+            "vic" to vic, "dave" to dave, "eve" to eve, "carol" to carol,
+        )
+        // Converge until the routes this test depends on have
+        // settled: reachability alone is not enough. After round 1
+        // every node knows *a* route to Carol (reachability settles
+        // in one round), but Dave's route still goes via Bob: Dave
+        // learned Carol from Bob's triggered update before Eve's
+        // strictly-better direct route reached it, and a better path
+        // rides the next periodic advertisement instead of
+        // triggering one onward (damped, SPEC section 4.7). So wait
+        // for the settled routes — Bob via Vic (2 hops) and Dave via
+        // Eve (2 hops) — up to 8 rounds.
+        for (round in 1..8) {
+            advertiseRound(nodes, nodes.keys, clock)
+            if (bob.routes.lookup(carol.nodeId)?.nextHop == vic.nodeId &&
+                dave.routes.lookup(carol.nodeId)?.nextHop == eve.nodeId
+            ) break
+        }
+        assertEquals(vic.nodeId, bob.routes.lookup(carol.nodeId)?.nextHop)
+        medium.setOnline("vic", false)
+        (bob.transports[0] as FakeTransport).resetCounters()
+        val packet = alice.sendText(carol.nodeId, "via the detour")
+        assertTrue(carol.inbox.any { it.packetId == packet.packetId })
+        // Restarted flood: Bob flooded with TTL 5, so the 3-hop
+        // detour arrives with TTL 3 — without the restart it would
+        // arrive with TTL 0 and be dropped.
+        assertEquals(3, carol.inbox.single { it.packetId == packet.packetId }.ttl)
+        // Bob flooded exactly once: R2's stale route points back
+        // through Bob, so R2 unicasts Bob's own flood back to it
+        // with TTL 4 — a duplicate (the relayed TTL 5 was recorded
+        // before transmitting), not a second flood.
+        assertEquals(1, (bob.transports[0] as FakeTransport).broadcastCalls)
     }
 
     // -- convergence under churn (v0.7) ----------------------------------

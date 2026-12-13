@@ -62,8 +62,13 @@ java -jar junit-platform-console-standalone-1.10.2.jar \
 
 In Android Studio the same tests run as the `:core` unit tests
 (`./gradlew :core:test`). They also run here via the Gradle build
-(see the one-command rebuild above): verified 2026-12-09, 197 tests,
-0 failures — the count grew from 194 with the v0.7 routed-ACKs
+(see the one-command rebuild above): verified 2026-12-09, 221 tests,
+0 failures — 220 with the v0.8 store-staleness
+fix (PacketStore keeps the best-TTL copy) and 221 with the v0.8
+gap fix (flood fallback restarts the TTL; the new test waits
+for Bob's route via Vic and Dave's via Eve to settle — reachability
+alone is not enough, a better path rides the next periodic
+advertisement), and from 197 with the v0.7 routed-ACKs
 tests (ACK unicast along the return path, no-breadcrumb flood
 fallback, origin stops best-effort ACKs) and from 190 with the
 v0.7 routed-fragments tests (fragment unicast per hop, flood

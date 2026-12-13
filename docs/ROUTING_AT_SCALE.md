@@ -400,18 +400,25 @@ table or routes via it; "reconv" is rounds until every live
 route's metric is optimal again; "join" is rounds until the
 newcomer routes both ways and every live route is optimal.
 Delivery counts are summed over the 3 seeds; rounds are averaged.
+The within-TTL delivery counts are the robust claim: a re-run of
+the same script prints the same 24/24 and 19/19, while the
+tx/reconv/join columns vary a little run to run (about ±1
+transmission per delivered message, ±1 round) because flood
+tie-breaking follows set iteration order, which Python randomizes
+per process — so a re-measurement that differs there has not found
+a regression, only a different tie-break.
 
 | nodes | diam | conv | opt | gap deliv | gap tx | detect | reconv | after | join |
 |------:|-----:|-----:|----:|----------:|-------:|-------:|-------:|------:|-----:|
-| 25 | 5.0 | 1.0 | 4.3 | 24/24 | 4.0 | 4.0 | 9.3 | 24/24 | 3.7 |
-| 50 | 7.3 | 1.0 | 6.3 | 18/19 | 4.5 | 4.0 | 12.3 | 19/19 | 5.7 |
+| 25 | 5.0 | 1.0 | 4.0 | 24/24 | 4.3 | 4.0 | 9.3 | 24/24 | 3.0 |
+| 50 | 7.3 | 1.0 | 6.3 | 19/19 | 8.2 | 4.0 | 13.0 | 19/19 | 6.0 |
 
 Reading:
 
 1. **Reachability converges in one round; metrics take about a
    round per hop of diameter.** From scratch, every node can reach
    every other after 1 advertisement round at both sizes, and
-   metrics are optimal after 4.3 rounds at 25 nodes (diameter 5)
+   metrics are optimal after 4.0 rounds at 25 nodes (diameter 5)
    and 6.3 at 50 (diameter 7.3) — the same one-hop-per-round
    settling the routed table showed, now measured as a function of
    diameter instead of a fixed 3 rounds.
@@ -423,28 +430,58 @@ Reading:
    120 s is the best case, not the typical one.
 3. **Reconvergence costs more rounds than convergence.** After
    the kill, metrics are optimal again after 9.3 rounds at 25
-   nodes and 12.3 at 50 — roughly twice the from-scratch time.
+   nodes and 13.0 at 50 — roughly twice the from-scratch time.
    The detection round only removes the dead relay; the better
    paths around the hole still propagate one hop per round, and
    the hole sits in the middle of the mesh, so the longest
    re-routed path is longer than the diameter from scratch. Each
    reconvergence round costs the same order of route-update frames
    as a convergence round (measured: 5,600 frames for 3 rounds at
-   50 nodes), so a 12-round reconvergence is several times the
+   50 nodes), so a 13-round reconvergence is several times the
    control traffic of the initial convergence.
-4. **Messages sent the moment the relay dies mostly arrive —
-   but not all.** The gap probe delivers 24/24 within TTL at 25
-   nodes and 18/19 at 50, at flood cost (4.0–4.5 transmissions
-   per delivered message, against the ~2.5 oracle). The one loss
-   (seed 23: live distance 5, pre-kill route 5 hops via the
+4. **Messages sent the moment the relay dies all arrive — the
+   gap is closed.**
+   The gap probe delivers 24/24 within TTL at 25
+   nodes and 19/19 at 50, at flood cost (4.3 transmissions per
+   delivered message at 25 nodes, 8.2 at 50, against the ~2.7–3.2
+   oracle). The one loss that used to be there (seed 23: live
+   distance 5, pre-kill route 5 hops via the
    victim; the flood fallback ran — 11 transmissions — and the
-   packet never arrived) is a real gap in the flood-during-churn
-   behaviour, not a measurement artifact: a message whose route
-   dies with its relay can be lost even though a live path within
-   TTL exists. The mechanism is not fully diagnosed (see the open
-   item below). After reconvergence, delivery within TTL is
-   complete again (24/24, 19/19).
-5. **A newcomer joins in 3.7–5.7 rounds (~2–3 minutes).** The
+   packet never arrived) was TTL exhaustion at the flood fallback,
+   diagnosed Dec/2026 with a hop-by-hop trace
+   (`scripts/diagnose_gap.py`, `tests/test_gap_diagnosis.py`):
+   the routed leg spent 3 of the 5 TTL hops walking to the dead
+   relay's neighbor, the flood restarted there with TTL 2, and
+   the shortest live detour from there is 3 hops — so the copy
+   reached the destination with TTL 0 and the router dropped it
+   at the doorstep (a TTL-0 copy is dropped without delivery, by
+   design). Nothing else dropped the packet: no rate limiting
+   fired, and the only non-TTL drops on the flood frontier were
+   duplicates of copies already relayed at a higher TTL. A
+   secondary observation: two flood recipients unicast their
+   copy back to the fallback node (their stale route points back
+   through it toward the dead relay) instead of flooding onward
+   — wasted spread, but not the cause: the TTL arithmetic already
+   fails (3 spent + 3 needed > 5). The loss was intermittent:
+   the same seed lost the pair in about half the runs, because
+   at the node where the detour diverges the via-victim route
+   and the detour tie exactly (both 5 hops from the origin), and
+   the route table keeps the first-arrived — so the pair
+   delivered when the route avoided the victim and was lost when
+   it went via it. Fixed in v0.8 (Dec/2026, SPEC section 4.7):
+   the flood fallback **restarts the TTL to 5**, so the
+   diagnosed pair delivers deterministically (the gap probe is
+   5/5 within TTL at N=50 seed 23 — `tests/test_gap_diagnosis.py`).
+   The price is flood cost at 50 nodes: 8.2 transmissions per
+   delivered message, up from 4.5 — with TTL 2 the flood died
+   early (fewer transmissions, one loss), with TTL 5 it spreads
+   the full 5 hops from the fallback node. The restart also
+   extends reach past the origin's TTL: 22 of 24 gap pairs
+   delivered at 50 nodes, including 3 whose live distance is
+   more than 5 hops from the origin (the routed leg plus a fresh
+   5-hop flood covers them). After reconvergence, delivery within
+   TTL is complete again (24/24, 19/19).
+5. **A newcomer joins in 3.0–6.0 rounds (~2–3 minutes).** The
    join time is set by the same one-hop-per-round metric settling:
    the newcomer's routes must propagate inward and the mesh's
    routes to it outward. That assumes the newcomer is beaconing
@@ -553,22 +590,34 @@ Reading:
   Routed fragments avoid it (one path, one version). The fix is
   fragment versioning — carry the TTL in the fragment — see the
   finding above.
-* **Convergence under churn: measured (v0.7).** Kill the busiest
-  relay, add a node — see the churn section above
+* **Convergence under churn: measured (v0.7), gap diagnosed
+  and fixed in v0.8 (Dec/2026).** Kill the busiest relay, add a
+  node — see the churn section above
   (`scripts/measure_churn.py`): detected in 4 rounds (120 s),
   reconverged in 9.3 rounds at 25 nodes and 12.3 at 50, newcomer
   joins in 3.7–5.7 rounds, delivery after reconvergence complete.
-  Still open: the gap probe lost 1 of 19 within-TTL pairs at 50
-  nodes (seed 23: live distance 5, pre-kill route via the victim;
-  the flood fallback ran, 11 transmissions, and the packet never
-  arrived). The mechanism is not fully diagnosed — a message whose
-  route dies with its relay can be lost even though a live path
-  within TTL exists. Mobility (nodes moving, not just dying and
-  joining) is still not modeled.
-* **Store staleness (corner case, known):** when a packet is stored
-  for later delivery, the store keeps the first copy; a better-TTL
-  copy arriving later does not replace it, so a retry may send the
-  stale copy. Rare (needs store + better copy + destination
-  reappearing) and harmless for delivery — the flood already
-  delivered — but the stored copy should eventually be replaced by
-  the best one.
+  The gap probe's one loss (1 of 19 within-TTL pairs at 50 nodes,
+  seed 23) was diagnosed, not just measured
+  (`scripts/diagnose_gap.py`, `tests/test_gap_diagnosis.py`): TTL
+  exhaustion at the flood fallback — 3 hops spent walking to the
+  dead relay's neighbor, flood restarted with TTL 2, live detour
+  3 hops, copy arrived at the destination with TTL 0 and was
+  dropped. The loss was intermittent (~half the runs with the same
+  seed) because the via-victim route and the detour tie exactly
+  at the divergence node and the route table keeps the
+  first-arrived. Fixed: the flood fallback restarts the TTL to 5
+  (SPEC section 4.7) — the gap probe is now 19/19 within TTL at
+  50 nodes (24/24 at 25), at 8.2 transmissions per delivered
+  message at 50 (up from 4.5 — the full 5-hop flood costs more
+  than the dying one). Mobility (nodes moving, not just dying
+  and joining)
+  is still not modeled.
+* **Store staleness (corner case, fixed Dec/2026):** when a packet is stored
+  for later delivery, the store used to keep the first copy; a better-TTL
+  copy arriving later did not replace it, so a retry could send the stale
+  copy. Now `PacketStore.add` replaces the stored copy when a later copy
+  has more TTL left (same in the Kotlin port), keeping the original
+  storage time and retry count — the retry sends the copy that can still
+  travel. Rare (needs store + better copy + destination reappearing) and
+  harmless for delivery — the flood already delivered — but the stored
+  copy is now the best one (`tests/test_store.py`, 4 tests).

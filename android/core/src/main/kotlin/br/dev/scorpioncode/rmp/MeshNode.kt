@@ -1023,6 +1023,13 @@ class MeshNode(
         }
     }
 
+    /** Empty-bitmap ACK: reassembly failed verification and was
+     * discarded -- retransmit everything (see AckTracker). */
+    private fun sendResetAck(fragment: Fragment, fromNode: String?) {
+        synchronized(lock) { lastAckSent.remove(fragment.packetId) }
+        sendAck(Ack(fragment.packetId, fragment.total, emptySet()), nextHop = fromNode)
+    }
+
     private fun handleFragment(raw: ByteArray, fromNode: String? = null): String {
         val fragment = try {
             decodeFragment(raw)
@@ -1058,7 +1065,7 @@ class MeshNode(
             // straight back to the neighbor that delivered this
             // fragment (the first step of the return path).
             if (fragment.destination == nodeId) {
-                val snapshot = reassembler.snapshot(fragment.packetId, ttl = fragment.ttl)
+                val snapshot = reassembler.snapshot(fragment.packetId, ttl = fragment.ttl, total = fragment.total)
                 if (snapshot != null) {
                     val (total, received) = snapshot
                     val alreadySent = synchronized(lock) { lastAckSent[fragment.packetId] }
@@ -1073,7 +1080,23 @@ class MeshNode(
         val packet = try {
             RmpPacket.fromBytes(completed)
         } catch (e: IllegalArgumentException) {
+            // Unparseable reassembly addressed to us (forged fragment):
+            // ask for a full retransmission instead of leaving the
+            // sender believing its partial bitmaps.
+            if (fragment.destination == nodeId) sendResetAck(fragment, fromNode)
             return "invalid"
+        }
+        if (packet.destination == nodeId &&
+            !(packet.ttl in 1..DEFAULT_TTL &&
+                Crypto.nodeIdFromPublicKey(packet.originPubkey) == packet.origin &&
+                packet.verify())
+        ) {
+            // Poisoned reassembly: never ACK or remember a completion
+            // before verification -- that reported "delivered" for a
+            // message dropped here. Signed empty-bitmap reset instead
+            // (a TTL-0 dead copy gets no reset).
+            if (packet.ttl > 0) sendResetAck(fragment, fromNode)
+            return handlePacket(packet)
         }
         if (packet.destination == nodeId) {
             // Remember the completion, then confirm it: the sender
@@ -1142,7 +1165,17 @@ class MeshNode(
      * reassembles, then re-fragments and routes onward. When the
      * directed transmission fails — the next hop is unreachable —
      * the packet (or that fragment) falls back to flooding on that
-     * transport. Broadcasts, SOS and packets with no known route
+     * transport. The fallback flood RESTARTS the TTL to
+     * DEFAULT_TTL (v0.8, SPEC section 4.7): hops spent walking
+     * toward a dead next hop must not count against the flood that
+     * routes around it — otherwise a packet sent the moment a
+     * relay dies is lost at the destination's doorstep with TTL 0
+     * even though a live detour exists (the v0.7 churn gap,
+     * docs/ROUTING_AT_SCALE.md). The restart is narrow: only a
+     * failed directed send restarts the TTL. A packet that floods
+     * because no route is known keeps what TTL it has left, so
+     * TTL 5 still caps how far a flood can reach from the origin.
+     * Broadcasts, SOS and packets with no known route
      * flood exactly as before. A transport without directed
      * transmission (see `RmpTransport.supportsUnicast`) broadcasts,
      * and `reached` is the neighbors as before.
@@ -1162,7 +1195,7 @@ class MeshNode(
         val route = routeFor(packet)
         for (transport in transports) {
             val isLoraLike = transport.maxPayloadBytes <= MAX_FRAGMENT_BYTES
-            val raw = if (isLoraLike) packet.toCbor() else packet.toJsonBytes()
+            var raw = if (isLoraLike) packet.toCbor() else packet.toJsonBytes()
             val fragmented = isLoraLike && raw.size > transport.maxPayloadBytes
             var fallbackNextHop: String? = null
             if (route != null && !fragmented && transport.supportsUnicast) {
@@ -1170,9 +1203,17 @@ class MeshNode(
                     reached.add(route.nextHop)
                     continue // delivered to the next hop: next transport
                 }
-                // Next hop unreachable: fall back to flooding below —
+                // Next hop unreachable: fall back to flooding below
+                // with a restarted TTL (v0.8, SPEC section 4.7) —
                 // but do not count the next hop as reached (see the
-                // docstring above).
+                // docstring above). Record the relayed TTL BEFORE
+                // broadcasting: the medium delivers synchronously,
+                // so a neighbor's copy of this flood can come back
+                // while this send is still in progress — and it must
+                // look like a duplicate, not a second flood.
+                val restarted = packet.withTtl(DEFAULT_TTL)
+                raw = if (isLoraLike) restarted.toCbor() else restarted.toJsonBytes()
+                router.noteRelayedTtl(packet.packetId, DEFAULT_TTL)
                 fallbackNextHop = route.nextHop
             }
             if (raw.size <= transport.maxPayloadBytes) {
@@ -1199,8 +1240,14 @@ class MeshNode(
                             anyUnicastOk = true
                             continue
                         }
-                        // Next hop unreachable: fall back to
-                        // broadcasting this fragment.
+                        // Next hop unreachable: broadcast this
+                        // fragment with a restarted TTL (v0.8, SPEC
+                        // section 4.7 — a new fragment version; the
+                        // reassembler keys on (packet_id, TTL)).
+                        // Record the relayed TTL before broadcasting.
+                        router.noteRelayedTtl(packet.packetId, DEFAULT_TTL)
+                        if (transport.broadcast(encodeFragment(decodeFragment(frag).copy(ttl = DEFAULT_TTL)))) anyBroadcastOk = true
+                        continue
                     }
                     if (transport.broadcast(frag)) anyBroadcastOk = true
                 }
@@ -1346,6 +1393,23 @@ class Router(
     @Synchronized
     fun markSeen(packetId: String) = remember(packetId)
 
+    /**
+     * Record that this node relayed `packetId` with `ttl` hops left.
+     * A flood fallback restarts the TTL (SPEC section 4.7), so the
+     * relayed copy can carry MORE hops than the copy this node
+     * received — the recorded best TTL must follow the relayed copy,
+     * or a copy of the node's own flood coming back would look
+     * better than what it received and be relayed a second time.
+     * Only raises the recorded best TTL, never lowers it, and only
+     * for packets already processed (originated packets have no best
+     * TTL and need nothing — their flood already starts at TTL 5).
+     */
+    @Synchronized
+    fun noteRelayedTtl(packetId: String, ttl: Int) {
+        val best = bestTtl[packetId] ?: return
+        if (ttl > best) bestTtl[packetId] = ttl
+    }
+
     private fun remember(packetId: String) {
         if (packetId in seenSet) return // already recorded (better-TTL re-processing)
         if (seen.size == MAX_SEEN_IDS) {
@@ -1386,11 +1450,32 @@ class PacketStore(
 
     private val entries = LinkedHashMap<String, Entry>()
 
-    /** Store a packet to try delivering later. Returns false if it was already stored. */
+    /**
+     * Store a packet to try delivering later. Returns true when the
+     * store changed: a new packet, or a stored packet replaced by a
+     * better copy. Returns false when nothing changed (already stored
+     * with as much or more TTL left).
+     *
+     * A copy of an already-stored packet with more hops left replaces
+     * the stored one. The first copy a relay hears can arrive via a
+     * long detour (little TTL left); a later copy via the short path
+     * has more hops left, and retrying the stale copy would send a
+     * packet that dies on the first hop. The original storage time
+     * and the attempt count are kept: the expiry still runs from
+     * when the packet was first stored, and retries already made
+     * still count. Copies of one packet differ only in TTL (the
+     * packetId, payload and signature are the same), so replacing
+     * the payload is safe.
+     */
     @Synchronized
     fun add(packet: RmpPacket): Boolean {
         prune()
-        if (packet.packetId in entries) return false
+        val existing = entries[packet.packetId]
+        if (existing != null) {
+            if (packet.ttl <= existing.packet.ttl) return false
+            entries[packet.packetId] = existing.copy(packet = packet)
+            return true
+        }
         if (entries.size >= maxPackets) {
             val oldest = entries.minByOrNull { it.value.storedAtMs }?.key ?: return false
             entries.remove(oldest)

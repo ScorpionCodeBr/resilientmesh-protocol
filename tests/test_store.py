@@ -110,3 +110,110 @@ def test_retry_automatico_quando_vizinho_reaparece():
     c.send_text(b.node_id, "I'm back!")
     assert any(p.packet_id == pkt.packet_id for p in c.inbox)
     assert pkt.packet_id not in b.store
+
+
+def _packet_with_ttl(ident, dest, ttl, packet_id=None, timestamp=None):
+    """Same logical packet at a given TTL (copies of one packet differ
+    only in TTL: the packet_id, payload and signature stay the same)."""
+    kwargs: dict = {}
+    if packet_id is not None:
+        kwargs["packet_id"] = packet_id
+    if timestamp is not None:
+        kwargs["timestamp"] = timestamp
+    pkt = Packet(
+        type=PacketType.TEXT,
+        origin=ident.node_id,
+        origin_pubkey=ident.public_key_bytes,
+        destination=dest,
+        payload={"text": "stored"},
+        ttl=ttl,
+        **kwargs,
+    )
+    pkt.sign(ident.sign)
+    return pkt
+
+
+def test_store_replaces_with_better_ttl_copy():
+    """A later copy with more hops left replaces the stored stale one."""
+    store = PacketStore()
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    stale = _packet_with_ttl(a, b.node_id, ttl=1)
+    assert store.add(stale) is True
+    live = _packet_with_ttl(
+        a, b.node_id, ttl=5,
+        packet_id=stale.packet_id, timestamp=stale.timestamp,
+    )
+    assert store.add(live) is True  # the store changed: better copy in
+    assert len(store) == 1  # still one packet, not two
+    assert store.pending_for(b.node_id)[0].ttl == 5
+
+
+def test_store_ignores_worse_ttl_copy():
+    """A later copy with fewer hops left does not replace the good one."""
+    store = PacketStore()
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    live = _packet_with_ttl(a, b.node_id, ttl=5)
+    assert store.add(live) is True
+    stale = _packet_with_ttl(
+        a, b.node_id, ttl=1,
+        packet_id=live.packet_id, timestamp=live.timestamp,
+    )
+    assert store.add(stale) is False  # nothing changed
+    assert store.pending_for(b.node_id)[0].ttl == 5
+    # An equal-TTL copy changes nothing either.
+    same = _packet_with_ttl(
+        a, b.node_id, ttl=5,
+        packet_id=live.packet_id, timestamp=live.timestamp,
+    )
+    assert store.add(same) is False
+    assert len(store) == 1
+
+
+def test_store_replacement_keeps_storage_time_and_attempts():
+    """Replacing the copy keeps the original expiry and retry count."""
+    store = PacketStore()
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    stale = _packet_with_ttl(a, b.node_id, ttl=1)
+    store.add(stale)
+    store.mark_attempt(stale.packet_id)
+    stored_at = store._entries[stale.packet_id]["stored_at"]
+    live = _packet_with_ttl(
+        a, b.node_id, ttl=5,
+        packet_id=stale.packet_id, timestamp=stale.timestamp,
+    )
+    assert store.add(live) is True
+    entry = store._entries[stale.packet_id]
+    assert entry["stored_at"] == stored_at  # expiry still from first store
+    assert entry["attempts"] == 1  # the retry already made still counts
+    assert Packet.from_dict(entry["packet"]).ttl == 5
+
+
+def test_router_stores_best_ttl_copy():
+    """End to end: a relay that first stores a stale copy ends up
+    storing the live one, so the retry sends a packet that can still
+    travel instead of one that dies on the first hop."""
+    from rmp.transports import SimulatedMedium
+
+    medium = SimulatedMedium(seed=1)
+    a = make_node("A", medium=medium)
+    b = make_node("B", medium=medium)
+    c = make_node("C", medium=medium)
+    d = make_node("D", medium=medium)
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 120, 0)
+    medium.set_position(d.node_id, 180, 0)
+
+    stale = _packet_with_ttl(a.identity, d.node_id, ttl=1)
+    assert b.receive(stale.to_bytes()) == "stored"
+    assert b.store.pending_for(d.node_id)[0].ttl == 1
+    live = _packet_with_ttl(
+        a.identity, d.node_id, ttl=5,
+        packet_id=stale.packet_id, timestamp=stale.timestamp,
+    )
+    assert b.receive(live.to_bytes()) == "stored"
+    assert len(b.store.pending_for(d.node_id)) == 1
+    assert b.store.pending_for(d.node_id)[0].ttl == 5

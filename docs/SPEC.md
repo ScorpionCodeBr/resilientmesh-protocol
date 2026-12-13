@@ -233,11 +233,12 @@ neighbor sent something (discovery) or via an explicit attempt
   fragmented unicast packets, `send_text_reliable` adds ACKs and
   retransmission on top (section 6.6) and stores the packet when it
   gives up, so a later retry can still deliver it.
-* Known corner (v0.7): the store keeps the first copy of a packet; a
-  better-TTL copy arriving later does not replace it, so a retry may
-  send the stale copy. Rare and harmless for delivery (the flood
-  already delivered), but the stored copy should eventually be the
-  best one — see `docs/ROUTING_AT_SCALE.md`.
+* Fixed (Dec/2026): the store keeps the best copy of a packet — a
+  copy arriving later with more TTL left replaces the stored one
+  (`rmp/store.py`, `PacketStore.add`; mirrored in the Kotlin
+  `PacketStore`). The original storage time and retry count are kept,
+  so the expiry still runs from the first store. See
+  `docs/ROUTING_AT_SCALE.md`.
 
 Implementation: `rmp/router.py`, `rmp/store.py`.
 
@@ -565,10 +566,47 @@ matters if a within-TTL pair uses it. Under churn, a dead relay is
 detected in 4 rounds (120 s: 90 s expiry plus one advertisement
 round), metrics re-settle in ~9–12 rounds at 25–50 nodes, a
 newcomer joins in ~4–6 rounds, and delivery after reconvergence is
-complete. One gap remains: messages sent the moment the relay dies
-delivered 18/19 within TTL at 50 nodes — a message whose route
-dies with its relay can be lost even though a live path within TTL
-exists, and the mechanism is not fully diagnosed. Convergence
+complete. One gap was diagnosed (Dec/2026,
+`scripts/diagnose_gap.py`, `docs/ROUTING_AT_SCALE.md`): messages
+sent the moment the relay dies delivered 18/19 within TTL at 50
+nodes — a message whose route dies with its relay can be lost even
+though a live path within TTL exists. The mechanism is TTL
+exhaustion at the flood fallback: the routed leg spends hops
+walking toward the dead relay (3 of 5 in the diagnosed case), the
+flood restarts at its neighbor with what TTL is left (2), and the
+shortest live detour from there is longer (3 hops) — so the copy
+reaches the destination with TTL 0 and is dropped at the doorstep
+(a TTL-0 copy is dropped without delivery, by design). The loss is
+intermittent (about half the runs with the same seed): at the node
+where the detour diverges, the via-victim route and the detour tie
+exactly, and the route table keeps the first-arrived — so the pair
+delivers when the route avoids the victim and is lost when it goes
+via it. Fixed in v0.8: the flood fallback **restarts the TTL to
+`DEFAULT_TTL`** (5). Hops spent walking toward a dead next hop no
+longer count against the flood that routes around it, so the
+diagnosed pair delivers deterministically (the gap probe is 5/5
+within TTL at N=50 seed 23 — `tests/test_gap_diagnosis.py` — and
+19/19 within TTL at 50 nodes across the 3-seed churn table in
+`docs/ROUTING_AT_SCALE.md`, at 8.2 transmissions per delivered
+message, up from 4.5). The restart is
+narrow on purpose: only a **failed directed send** restarts the
+TTL. A packet that floods because no route is known keeps what TTL
+it has left, so TTL 5 still caps how far a flood can reach from the
+origin, and the flood itself is still capped at 5 hops from the
+fallback node. The two other candidates were set aside, not
+rejected: TTL applying only to floods would lift routed reach to
+the whole mesh but removes TTL as the safety net against transient
+routing loops during convergence — the diagnosis itself shows stale
+routes pointing back through the dead relay, so that option needs a
+loop-safety proof first — and keeping alternate routes reduces how
+often the fallback triggers but does not fix the case where no
+valid alternate exists (a distance-vector node cannot see whether
+its alternate traverses the dead relay). One subtlety the fix
+needs: the fallback node records the relayed TTL 5 **before**
+transmitting (`Router.note_relayed_ttl` / `noteRelayedTtl`). The
+medium delivers synchronously, so a neighbor's copy of the flood
+coming back — a stale route points back through the fallback node —
+must look like a duplicate, not a second flood. Convergence
 rounds should scale with the network diameter, or metric
 improvements should trigger updates too — the next routing step,
 now with the churn numbers to weigh it against.
@@ -790,7 +828,7 @@ Rules:
   reassembled a TTL-0 or TTL-1 mix died early (at 50 nodes the
   flood lost 2–3 of 18 within-TTL pairs this way). Each fragment
   now carries its version's TTL (key 8), and the reassembler keeps
-  one partial reassembly per (packet_id, TTL): fragments of
+  one partial reassembly per (packet_id, TTL, total): fragments of
   different versions never mix, and the reassembled packet's TTL
   is the true hop count. A relay that reassembles a version then
   re-fragments the forwarded packet with the decremented TTL, so
@@ -799,9 +837,15 @@ Rules:
   under their own version, and never mix with versioned fragments
   of the same packet. The TTL is not covered by the packet
   signature (it never was) or by the fragment CRC: a tampered TTL
-  only moves a fragment to another version's partial, where it can
-  never complete a packet whose signature verifies — the worst
-  case is a wasted partial, bounded by the DoS limits below. A
+  only moves a fragment to another version's partial. That bounds
+  tampered TTLs only: a forged fragment with the *same* TTL and
+  total as the genuine version wins a slot in the real partial
+  (fragments are unauthenticated -- CRC32 is not a MAC), and the
+  reassembled packet then fails verification. Section 6.6 covers
+  that case: no completion is confirmed before verification, and
+  a signed empty-bitmap reset asks for a full retransmission. A
+  forged fragment claiming a different total lands in its own
+  partial and cannot make the genuine version uncompletable. A
   second half of the fix, found while testing versioning: with
   versions, the *lowest* version usually completes first (it has
   the most copies in flight), so the destination often reassembles
@@ -916,25 +960,43 @@ fits a LoRa frame:
   changes nothing, so it can no longer make the sender stop
   retransmitting early and report a delivery that never happened.
   Verification happens *before* the ACK is remembered for flood
-  deduplication, so a forgery cannot block the genuine ACK with the
-  same bitmap from being accepted later. A replayed ACK is harmless
-  by design: the tracker only ever *adds* confirmed fragments, so an
-  old ACK can never un-confirm one. Relays cannot verify ACKs (they
+  deduplication at the originator, so a forgery cannot block the
+  genuine ACK there. (Relays still remember and forward ACKs they
+  cannot verify -- a known open gap: a forged ACK injected mid-path
+  can poison relay deduplication and eat the genuine ACK, causing
+  a false *failure* report; it cannot fake a delivery.) A replayed
+  partial ACK is harmless; replaying an old empty-bitmap reset
+  (below) un-confirms fragments and costs a retransmission, never
+  a false delivery. Relays cannot verify ACKs (they
   do not know the destination), so they forward them as before — the
   originator is the trust boundary. The *message itself* stays signed
   end to end: a forged ACK can never forge, alter, or deliver a
   message, and a forged fragment can never pass the CRC plus the
-  packet signature. (Before v0.7, ACKs were unsigned and a forged
+  packet signature -- but it can poison one reassembly, which is
+  why a complete ACK is only sent after verification (below). (Before v0.7, ACKs were unsigned and a forged
   "complete" ACK could suppress retransmission — the one gap this
   change closes.)
 
 ### How it flows
 
-1. **The destination ACKs what it holds.** After each fragment of a
-   unicast packet it holds a partial reassembly for, the destination
-   sends an ACK with the current bitmap — but only when the bitmap
-   changed, so a duplicate fragment does not trigger a repeat ACK.
-   When the reassembly completes, it sends a full ACK (all bits set).
+1. **The destination ACKs what it holds; completion means
+   verified.** After each fragment of a unicast packet it holds a
+   partial reassembly for, the destination sends an ACK with the
+   current bitmap — but only when the bitmap changed, so a
+   duplicate fragment does not trigger a repeat ACK. A partial
+   bitmap only claims *held bytes* (fragments are unauthenticated),
+   so the sender counts delivery only on a single full ACK, never
+   on the union of partials. The destination sends that full ACK
+   (all bits set) only after the reassembled packet's signature
+   verifies and its origin matches its key; it remembers the
+   completion only then, too. If verification fails — a forged
+   fragment poisoned the reassembly — the partial is discarded and
+   the destination answers with a signed **empty-bitmap reset
+   ACK**: the sender's tracker clears every confirmation and
+   retransmits all fragments. Before this rule, one forged
+   fragment made the destination ACK a poisoned reassembly
+   complete and then drop it: the sender reported success for a
+   message that never arrived.
 2. **A lost ACK is harmless.** The sender resends the fragments its
    last ACK did not confirm (or all of them, when no ACK arrived at
    all). A duplicate fragment at the destination is answered with a

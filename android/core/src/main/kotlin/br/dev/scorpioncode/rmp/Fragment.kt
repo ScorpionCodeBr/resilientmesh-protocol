@@ -254,9 +254,11 @@ private class Partial(
 /**
  * Collects fragments and rebuilds the original encoded packet.
  *
- * Versioning (v0.8): partials are keyed by (packetId, TTL), so
+ * Versioning (v0.8): partials are keyed by (packetId, TTL, total), so
  * fragments of different TTL versions of the same packet never
- * mix — the reassembled packet's TTL is the true hop count. A
+ * mix -- the reassembled packet's TTL is the true hop count --
+ * and a forged fragment claiming a different total lands in its
+ * own partial instead of blocking the genuine version. A
  * packet exists in at most `DEFAULT_TTL + 1` versions on the wire
  * (TTL 5 down to 0), so versioning adds at most 6 partials per
  * packet, all still bounded by the limits below.
@@ -279,7 +281,7 @@ class FragmentReassembler(
     val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
-    private val partials = LinkedHashMap<Pair<String, Int?>, Partial>()
+    private val partials = LinkedHashMap<Triple<String, Int?, Int>, Partial>()
 
     @Synchronized
     fun add(raw: ByteArray): ByteArray? {
@@ -290,16 +292,15 @@ class FragmentReassembler(
         }
         expireLocked()
         // Versioned reassembly (v0.8): one partial per
-        // (packetId, TTL) — fragments of different versions of the
-        // same packet never mix.
-        val key = fragment.packetId to fragment.ttl
+        // (packetId, TTL, total) -- versions never mix, and a
+        // conflicting total cannot block the genuine version.
+        val key = Triple(fragment.packetId, fragment.ttl, fragment.total)
         var partial = partials[key]
         if (partial == null) {
             if (partials.size >= maxConcurrent) return null
             partial = Partial(fragment.total, fragment.ttl, clock())
             partials[key] = partial
         }
-        if (fragment.total != partial.total) return null // conflicting fragment count: ignore
         if (fragment.index in partial.chunks) return null // duplicate fragment: harmless, ignore
         if (bytesHeldLocked() + fragment.data.size > maxTotalBytes) return null
         partial.chunks[fragment.index] = fragment.data
@@ -326,7 +327,7 @@ class FragmentReassembler(
         return expired.size
     }
 
-    /** How many incomplete reassemblies are held right now (one per (packetId, TTL) version). */
+    /** How many incomplete reassemblies are held right now (one per (packetId, TTL, total)). */
     @Synchronized
     fun pendingCount(): Int = partials.size
 
@@ -342,9 +343,9 @@ class FragmentReassembler(
      * broken toward the highest TTL.
      */
     @Synchronized
-    fun snapshot(packetId: String, ttl: Int? = null): Pair<Int, Set<Int>>? {
-        if (ttl != null) {
-            val partial = partials[packetId to ttl] ?: return null
+    fun snapshot(packetId: String, ttl: Int? = null, total: Int? = null): Pair<Int, Set<Int>>? {
+        if (ttl != null && total != null) {
+            val partial = partials[Triple(packetId, ttl, total)] ?: return null
             return partial.total to partial.chunks.keys.toSet()
         }
         // Best version: most fragments received, ties broken toward
@@ -352,7 +353,7 @@ class FragmentReassembler(
         // hops). A legacy partial (TTL null) ranks below any
         // versioned one.
         val best = partials.entries
-            .filter { it.key.first == packetId }
+            .filter { it.key.first == packetId && (ttl == null || it.key.second == ttl) }
             .maxWithOrNull(
                 compareBy({ it.value.chunks.size }, { it.value.ttl ?: -1 }),
             )

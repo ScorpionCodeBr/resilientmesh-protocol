@@ -19,6 +19,7 @@ import base64
 import json
 import threading
 import time
+from dataclasses import replace
 from typing import Callable
 
 from rmp import crypto
@@ -37,13 +38,14 @@ from rmp.broadcast import OfficialChannel  # noqa: F401  (re-exported for conven
 from rmp.fragment import (
     FragmentReassembler,
     decode_fragment,
+    encode_fragment,
     fragment_bytes,
     is_fragment,
     needs_fragmentation,
 )
 from rmp.identity import Identity
 from rmp.limits import RateLimiter
-from rmp.packet import BROADCAST_DESTINATION, Packet, PacketType
+from rmp.packet import BROADCAST_DESTINATION, DEFAULT_TTL, Packet, PacketType
 from rmp.presence import (
     DEFAULT_BEACON_INTERVAL_S,
     Beacon,
@@ -1191,6 +1193,17 @@ class Node:
         while len(self._completed_fragments) > MAX_COMPLETED_FRAGMENTS:
             self._completed_fragments.pop(next(iter(self._completed_fragments)))
 
+    def _send_reset_ack(self, fragment, from_node: str | None) -> None:
+        """Empty-bitmap ACK: "my reassembly of this packet failed
+        verification and was discarded -- retransmit everything"
+        (see rmp/ack.py). Signed like any ACK, so only the real
+        destination can reset a sender's tracker."""
+        self._last_ack_sent.pop(fragment.packet_id, None)
+        self._send_ack(
+            Ack(fragment.packet_id, fragment.total, frozenset()),
+            next_hop=from_node,
+        )
+
     def _handle_fragment(self, raw: bytes, from_node: str | None) -> str:
         """A fragment arrived. Returns "fragment" while the packet is
         incomplete, or the router's decision once it completes."""
@@ -1236,7 +1249,8 @@ class Node:
             # answers the version that just arrived, not a mix.
             if fragment.destination == self.node_id:
                 snapshot = self._reassembler.snapshot(
-                    fragment.packet_id, ttl=fragment.ttl
+                    fragment.packet_id, ttl=fragment.ttl,
+                    total=fragment.total,
                 )
                 if snapshot is not None:
                     total, received = snapshot
@@ -1250,7 +1264,33 @@ class Node:
         try:
             packet = Packet.from_bytes(completed)
         except ValueError:
+            # Unparseable reassembly addressed to us: a forged
+            # fragment (valid CRC, wrong bytes) can do this. The
+            # partial is already discarded by the reassembler; tell
+            # the sender to retransmit everything (empty-bitmap
+            # reset ACK, see rmp/ack.py) instead of leaving it to
+            # believe the partial bitmaps it already received.
+            if fragment.destination == self.node_id:
+                self._send_reset_ack(fragment, from_node)
             return "invalid"
+        if packet.destination == self.node_id and not (
+            0 < packet.ttl <= DEFAULT_TTL
+            and crypto.node_id_from_public_key(packet.origin_pubkey)
+            == packet.origin
+            and packet.verify(crypto.verify_signature)
+        ):
+            # Poisoned reassembly: fragments are unauthenticated, so
+            # one forged fragment with the genuine TTL/total wins a
+            # slot and the whole packet fails verification. NEVER
+            # ACK or remember this completion -- that told the sender
+            # "delivered" for a message dropped here. The partial is
+            # already discarded; a signed empty-bitmap reset makes
+            # the sender retransmit every fragment. A TTL-0 copy is
+            # a dead version, not a poisoning: no reset, so a live
+            # version in flight is not disturbed.
+            if packet.ttl > 0:
+                self._send_reset_ack(fragment, from_node)
+            return self._handle_packet(packet, from_node)
         if packet.destination == self.node_id:
             # Remember the completion, then confirm it: the sender
             # stops retransmitting as soon as this ACK arrives — but
@@ -1328,8 +1368,18 @@ class Node:
         transmission reaches nobody — the next hop is out of range,
         offline, or the frame was lost — the packet (or that
         fragment) falls back to flooding on that transport, so it
-        still gets a chance through another path. Broadcasts, SOS and
-        packets with no known route flood exactly as before.
+        still gets a chance through another path. The fallback flood
+        RESTARTS the TTL to DEFAULT_TTL (v0.8, SPEC section 4.7):
+        hops spent walking toward a dead next hop must not count
+        against the flood that routes around it — otherwise a packet
+        sent the moment a relay dies is lost at the destination's
+        doorstep with TTL 0 even though a live detour exists (the
+        v0.7 churn gap, docs/ROUTING_AT_SCALE.md). The restart is
+        narrow: only a failed directed send restarts the TTL. A
+        packet that floods because no route is known keeps what TTL
+        it has left, so TTL 5 still caps how far a flood can reach
+        from the origin. Broadcasts, SOS and packets with no known
+        route flood exactly as before.
         """
         raw = packet.to_bytes()
         reached: set[str] = set()
@@ -1354,7 +1404,22 @@ class Node:
                     if got:
                         reached |= got
                         continue  # delivered to the next hop: next transport
-                    # Next hop unreachable: fall back to flooding below.
+                    # Next hop unreachable: fall back to flooding below
+                    # with a restarted TTL (see the docstring). Record
+                    # the relayed TTL BEFORE transmitting: the medium
+                    # delivers synchronously, so a neighbor's copy of
+                    # this flood can come back while this send is
+                    # still in progress — and it must look like a
+                    # duplicate, not a second flood.
+                    restarted_packet = packet.with_ttl(DEFAULT_TTL)
+                    profile_raw = (
+                        restarted_packet.to_cbor()
+                        if profile.name == LORA.name
+                        else restarted_packet.to_bytes()
+                    )
+                    self.router.note_relayed_ttl(
+                        packet.packet_id, DEFAULT_TTL
+                    )
                 if fragmented:
                     for frag in fragment_bytes(
                         profile_raw,
@@ -1381,6 +1446,20 @@ class Node:
                             if got:
                                 reached |= got
                                 continue
+                            # Next hop unreachable: flood this fragment
+                            # with a restarted TTL (a new fragment
+                            # version — the reassembler keys on
+                            # (packet_id, TTL), so it never mixes with
+                            # the directed version). Record the relayed
+                            # TTL before transmitting (see above).
+                            frag = encode_fragment(
+                                replace(
+                                    decode_fragment(frag), ttl=DEFAULT_TTL
+                                )
+                            )
+                            self.router.note_relayed_ttl(
+                                packet.packet_id, DEFAULT_TTL
+                            )
                         reached |= self.medium.transmit(
                             self.node_id, profile, frag, packet.packet_id
                         )

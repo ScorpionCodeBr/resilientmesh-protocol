@@ -155,6 +155,15 @@ class AckTest {
         assertTrue(tracker.record(signed(packetId, 4, setOf(0, 2))))
         assertEquals(listOf(1, 3), tracker.missing(packetId))
         assertTrue(tracker.record(signed(packetId, 4, setOf(1, 3))))
+        // Union of partials is NOT delivery (unverified fragments).
+        assertFalse(tracker.isComplete(packetId))
+        assertEquals(emptyList<Int>(), tracker.missing(packetId))
+        // Empty-bitmap reset from the destination clears confirmations.
+        assertTrue(tracker.record(signed(packetId, 4, emptySet())))
+        assertEquals(listOf(0, 1, 2, 3), tracker.missing(packetId))
+        assertFalse(tracker.record(signed(packetId, 4, emptySet(), keys = attackerKeys)))
+        // Only a single complete ACK completes the tracker.
+        assertTrue(tracker.record(signed(packetId, 4, setOf(0, 1, 2, 3))))
         assertTrue(tracker.isComplete(packetId))
         assertEquals(emptyList<Int>(), tracker.missing(packetId))
         // ACKs for other packets, or with a wrong total, are ignored.

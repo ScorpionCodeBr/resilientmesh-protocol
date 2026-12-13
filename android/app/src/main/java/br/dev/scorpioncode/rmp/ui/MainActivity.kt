@@ -61,6 +61,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var destinations: List<String> = listOf(BROADCAST_DESTINATION)
+    private var destinationLabels: List<String> = emptyList()
 
     private val permissionRequest =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
@@ -193,6 +194,8 @@ class MainActivity : AppCompatActivity() {
             startStopButton.text = "START MESH"
             neighborsView.text = "—"
             inboxView.text = "—"
+            destinations = listOf(BROADCAST_DESTINATION)
+            destinationLabels = emptyList()
             sendButton.isEnabled = false
             sosButton.isEnabled = false
             return
@@ -204,14 +207,29 @@ class MainActivity : AppCompatActivity() {
             "Inbox: ${node.inbox.size} messages — neighbors: ${node.presence.all().size}"
 
         val neighbors = node.presence.all()
-        destinations = listOf(BROADCAST_DESTINATION) + neighbors.map { it.nodeId }
+        val newDestinations = listOf(BROADCAST_DESTINATION) + neighbors.map { it.nodeId }
         val labels = listOf("Everyone (broadcast)") +
             neighbors.map { "${it.name.ifEmpty { "node" }} (${it.nodeId.take(8)})" }
-        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels)
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        val selected = destinationSpinner.selectedItemPosition.coerceIn(0, labels.size - 1)
-        destinationSpinner.adapter = adapter
-        destinationSpinner.setSelection(selected)
+        // Rebuild the spinner only when the destination list actually
+        // changed, and restore the selection by destination identity,
+        // not by position: when a neighbor expires, positions shift,
+        // so keeping the old position would silently retarget the
+        // next message to a different neighbor (or keep a unicast
+        // selected after its neighbor vanished). A vanished selected
+        // neighbor falls back to broadcast, visibly. Rebuilding the
+        // adapter on every 2 s refresh could also disturb an open
+        // dropdown while the tester is choosing.
+        if (labels != destinationLabels || newDestinations != destinations) {
+            val previousDestination =
+                destinations.getOrNull(destinationSpinner.selectedItemPosition)
+            destinations = newDestinations
+            destinationLabels = labels
+            val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels)
+            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            destinationSpinner.adapter = adapter
+            val restored = previousDestination?.let { destinations.indexOf(it) } ?: 0
+            destinationSpinner.setSelection(if (restored >= 0) restored else 0)
+        }
 
         neighborsView.text = if (neighbors.isEmpty()) {
             "No neighbors discovered yet.\nBeacons arrive every ~30 s."

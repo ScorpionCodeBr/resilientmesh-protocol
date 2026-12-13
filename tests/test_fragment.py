@@ -541,3 +541,19 @@ def test_dead_version_does_not_poison_live_version():
     assert b.receive(live[-1], via="lora", from_node=a.node_id) == "delivered"
     assert len(b.inbox) == 1
     assert b.inbox[0].payload["text"] == text
+
+
+def test_conflicting_total_gets_its_own_partial():
+    """A fragment claiming a different total does not poison the
+    genuine partial: partials are keyed by (packet_id, TTL, total),
+    so the genuine version still completes."""
+    packet_id, cbor5, _cbor4, _ttl_byte = _two_versions()
+    genuine = fragment_bytes(cbor5, packet_id, ttl=5)
+    forged = encode_fragment(Fragment(packet_id, 0, 128, b"X" * 10, None, 5))
+    reassembler = FragmentReassembler()
+    assert reassembler.add(forged) is None
+    for frag in genuine[:-1]:
+        assert reassembler.add(frag) is None
+    assert reassembler.snapshot(packet_id, ttl=5, total=6) == (
+        6, frozenset(range(5)))
+    assert reassembler.add(genuine[-1]) == cbor5

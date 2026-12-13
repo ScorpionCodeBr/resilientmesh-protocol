@@ -78,11 +78,13 @@ limiting against DoS; no PKI/automatic key exchange.
 
 * **Kotlin port of the core** (pure JVM, `:core`): byte-identical wire
   formats, verified both ways with cross-language vectors —
-  126 Kotlin tests pass; Python suite untouched (130 tests).
+  221 Kotlin tests pass; Python suite at 265 tests.
 * **Real BLE and Wi-Fi Direct transports + one-screen UI + foreground
-  MeshService**: written, **never compiled here and never run on a
-  phone** (no Android SDK on the build machine). 6 API signatures
-  marked `VERIFY IN ANDROID STUDIO`. Field test script:
+  MeshService**: written and **compiled here** (Android SDK installed
+  on the build machine; debug APK builds — see `android/BUILD.md`),
+  but **never run on a phone**. 6 API signatures marked
+  `VERIFY IN ANDROID STUDIO`. Field test script (now with an APK
+  install guide, a 2-phone minimum path, and a recording checklist):
   `docs/FIELD_TEST.md`; build guide: `android/BUILD.md`.
 * Python reference implementation unchanged (still 0.5.0); 0.6.0 is
   the Android app version only.
@@ -118,8 +120,8 @@ limiting against DoS; no PKI/automatic key exchange.
   10–100 nodes and 6/7 at 200 nodes (a 6-hop route for a 4-hop pair
   was killed by TTL 5 — metrics settle about one hop per periodic
   round, so 3 rounds do not cover a ~20-hop diameter). Measured
-  since (`scripts/measure_churn.py`, Dec/2026, 253 Python tests,
-  219 Kotlin `:core` tests): TTL-relevant routes settle in ~5
+  since (`scripts/measure_churn.py`, Dec/2026, 264 Python tests,
+  220 Kotlin `:core` tests): TTL-relevant routes settle in ~5
   rounds at 25–200 nodes, and with them settled delivery within
   TTL 5 is 100% at every size — the 6/7 at 200 nodes was unsettled
   metrics, not TTL; overall delivery there is 7/24 only because
@@ -146,7 +148,7 @@ limiting against DoS; no PKI/automatic key exchange.
   propagates slowly downstream (a neighbor keeps the old lower metric until
   the route expires). See SPEC section 4.7 and `docs/ROUTING_AT_SCALE.md`.
 * **Convergence under churn and TTL-5 reach:** ✅ measured in the Python
-  reference and the Kotlin port (Dec/2026, 253 Python tests, 219 Kotlin
+  reference and the Kotlin port (Dec/2026, 265 Python tests, 221 Kotlin
   `:core` tests) — `scripts/measure_churn.py` + `docs/ROUTING_AT_SCALE.md`,
   3 seeds × 8 pairs per size: converge a mesh from scratch, kill the
   busiest relay, send messages the moment it dies, then add a newcomer.
@@ -157,9 +159,24 @@ limiting against DoS; no PKI/automatic key exchange.
   12.3 at 50; a newcomer joins in 3.7–5.7 rounds; delivery after
   reconvergence is complete (24/24, 19/19 within TTL). Messages sent
   the moment the relay dies deliver 24/24 within TTL at 25 nodes and
-  18/19 at 50 (flood fallback, 4.0–4.5 transmissions per delivered
-  message) — the one loss is a real gap, mechanism not fully diagnosed
-  (see `docs/ROUTING_AT_SCALE.md`). TTL-5 reach with settled routes:
+  19/19 at 50 (flood fallback, 4.3–8.2 transmissions per delivered
+  message) — the one loss that used to be there is diagnosed and fixed
+  in v0.8 (Dec/2026, `scripts/diagnose_gap.py` +
+  `tests/test_gap_diagnosis.py`): TTL exhaustion at the flood
+  fallback — 3 hops spent walking to the dead relay's neighbor, flood
+  restarted with TTL 2, live detour 3 hops, copy arrived at the
+  destination with TTL 0 and was dropped; the loss was intermittent
+  (~half the runs with the same seed) because the via-victim route and
+  the detour tie exactly and the route table keeps the first-arrived.
+  The fix: the flood fallback restarts the TTL to 5 (SPEC section 4.7)
+  — only a failed directed send restarts it, so TTL 5 still caps flood
+  reach from the origin; the price is flood cost at 50 nodes (8.2 vs
+  4.5 transmissions per delivered message), and the restart also
+  extends reach past the origin's TTL (22 of 24 gap pairs delivered
+  at 50 nodes, including 3 more than 5 hops away). The other two
+  candidates (TTL only for floods, keeping alternate routes) were set
+  aside with reasons, not rejected — see SPEC section 4.7. TTL-5 reach
+  with settled routes:
   delivery within TTL is 100% at 25, 50, 100 and 200 nodes at exactly
   the oracle cost (2.2, 2.7, 4.1, 3.4 transmissions per delivered
   message). No hardware testing is available for this project, so
@@ -167,7 +184,9 @@ limiting against DoS; no PKI/automatic key exchange.
   phones: `docs/HARDWARE_EXPECTATIONS.md` (LoRa time-on-air, duty
   cycle, battery, Android background limits) is the validation path
   until hardware exists — the field-test script
-  (`docs/FIELD_TEST.md`) stays written but unassigned. See SPEC
+  (`docs/FIELD_TEST.md`) is fully prepped (install guide, 2-phone
+  minimum path, recording checklist, Dec/2026) and waits on the project owner
+  with two real phones. See SPEC
   section 4.7 and `docs/ROUTING_AT_SCALE.md`.
 * **Routed fragments over LoRa:** ✅ implemented in the Python
   reference and the Kotlin port (Dec/2026, 218 Python tests, 194
@@ -289,6 +308,32 @@ limiting against DoS; no PKI/automatic key exchange.
   multi-hop retransmission of a single fragment (a relay that already
   completed the packet cannot forward a lone retransmitted
   fragment). See SPEC sections 6.5/6.6 and `docs/ROUTING_AT_SCALE.md`.
+
+* **Forged-fragment false delivery (adversarial review C1):** fixed
+  locally in the Python reference, mirrored in the Kotlin port
+  (Dec/2026, 268 Python tests; 222 Kotlin `:core` tests -- the
+  Kotlin mirror was compiled and tested on 2026-12-12 and the
+  debug APK was rebuilt from it for the field test, see
+  `docs/FIELD_TEST.md`). Fragments are unauthenticated (CRC32 only), so
+  one forged fragment with the genuine TTL/total won a reassembly
+  slot; the destination ACKed the poisoned packet complete before
+  verifying its signature, then dropped it -- the sender reported
+  success for a message that never arrived (reproduced end-to-end:
+  delivered=True, empty inbox). Now a complete ACK is sent and the
+  completion remembered only after verification; on failure the
+  destination discards the partial and answers with a signed
+  empty-bitmap reset ACK, the sender's tracker clears its
+  confirmations and retransmits everything, and delivery counts
+  only on a single complete ACK (never the union of partial
+  bitmaps). Partials are also keyed by fragment count, so a forged
+  total cannot block the genuine version. Measured by the new
+  adversarial tests: the forged-slot attack now delivers for real
+  in 2 attempts (12 fragments); the forged-total attack delivers
+  in 1. Residual, stated plainly: a forged fragment can still deny
+  or delay a long message (re-poisoning every retransmission, or
+  filling the 16 reassembly slots) -- it can no longer fake its
+  delivery. Per-fragment authentication (signed fragment hashes)
+  remains the longer-term fix. See SPEC sections 6.5/6.6.
 
 ## v1.0 — Usable standard
 

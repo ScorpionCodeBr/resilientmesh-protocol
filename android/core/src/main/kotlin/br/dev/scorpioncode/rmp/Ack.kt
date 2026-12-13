@@ -283,6 +283,7 @@ class AckTracker(private val maxTracked: Int = MAX_TRACKED_PACKETS) {
         val total: Int,
         val received: MutableSet<Int> = HashSet(),
         val destination: String? = null,
+        var complete: Boolean = false,
     )
 
     private val states = LinkedHashMap<String, State>()
@@ -310,6 +311,13 @@ class AckTracker(private val maxTracked: Int = MAX_TRACKED_PACKETS) {
      * a packet nobody tracks, or with a wrong total, is ignored as
      * before. A tracker entry without a destination accepts nothing
      * (fail-closed).
+     *
+     * Completion needs a single complete ACK: partial bitmaps only
+     * say which (unauthenticated) fragment bytes the destination
+     * holds, and their union can cover every index while the
+     * reassembled packet never verified. An empty bitmap is the
+     * destination's reset (poisoned reassembly discarded): every
+     * confirmation is cleared and the sender retransmits all.
      */
     @Synchronized
     fun record(ack: Ack): Boolean {
@@ -317,16 +325,26 @@ class AckTracker(private val maxTracked: Int = MAX_TRACKED_PACKETS) {
         if (ack.total != state.total) return false
         val destination = state.destination ?: return false
         if (!ack.verify(destination)) return false
-        state.received.addAll(ack.received)
+        when {
+            ack.received.isEmpty() -> {
+                state.received.clear()
+                state.complete = false
+            }
+            ack.isComplete() -> {
+                state.received.addAll(0 until state.total)
+                state.complete = true
+            }
+            else -> state.received.addAll(ack.received)
+        }
         return true
     }
 
-    /** True when every fragment of the packet has been confirmed. */
+    /** True only when a single complete ACK arrived -- the
+     * destination sends one only after the reassembled packet's
+     * signature verifies. A union of partials is NOT completion. */
     @Synchronized
-    fun isComplete(packetId: String): Boolean {
-        val state = states[packetId] ?: return false
-        return state.received.size >= state.total
-    }
+    fun isComplete(packetId: String): Boolean =
+        states[packetId]?.complete ?: false
 
     /** Indices not yet confirmed for the packet (all of them when no ACK has arrived at all). */
     @Synchronized

@@ -50,9 +50,15 @@ Design decisions (read before changing this file):
   the same packet. The TTL is not covered by the packet signature
   (it never was), and it is not covered by the fragment CRC either:
   a tampered TTL only moves a fragment to another version's
-  partial, where it can never complete a packet whose signature
-  verifies — the worst case is a wasted partial, bounded by the
-  DoS limits below.
+  partial. That bounds the damage only for tampered TTLs: a forged
+  fragment carrying the *same* TTL and total as the genuine version
+  wins a slot in the real partial (first writer wins per index),
+  and the reassembled packet then fails signature verification.
+  The node handles that case explicitly -- it never ACKs a
+  completion before verification and asks for a full retransmission
+  on failure (see ``Node._handle_fragment`` and ``rmp/ack.py``).
+  What remains true: a forged fragment can deny or delay a long
+  message, never forge one, and never fake its delivery.
 
 * **The signature is checked on the whole packet, not on fragments.**
   The original packet is signed once, as a whole, before it is split.
@@ -61,7 +67,10 @@ Design decisions (read before changing this file):
   radio frame). After reassembly, the router verifies the Ed25519
   signature of the reassembled packet exactly as if it had arrived in
   one piece, so a fragment that was tampered with in a way the CRC
-  missed still cannot forge a message. Splitting never re-signs
+  missed still cannot forge a message. It *can* poison one
+  reassembly (the CRC is not a MAC -- anyone who saw a fragment can
+  craft another with a valid CRC), which is why completion is only
+  ever confirmed to the sender after verification. Splitting never re-signs
   anything, so a relay can fragment and forward without the sender's
   private key.
 * **TTL is a property of the whole packet, not of fragments.** A relay
@@ -335,10 +344,12 @@ def fragment_bytes(
 class _Partial:
     """Fragments received so far for one packet version.
 
-    Keyed by (packet_id, TTL) in ``FragmentReassembler`` (v0.8):
+    Keyed by (packet_id, TTL, total) in ``FragmentReassembler``:
     each TTL version of a packet has its own partial, so fragments
-    of different versions never mix. ``ttl`` is None for legacy
-    fragments created without key 8.
+    of different versions never mix, and a forged first fragment
+    claiming a different fragment count cannot make the genuine
+    version uncompletable -- it lands in its own partial. ``ttl``
+    is None for legacy fragments created without key 8.
     """
 
     total: int
@@ -364,9 +375,11 @@ def _snapshot_rank(partial: _Partial) -> tuple[int, int]:
 class FragmentReassembler:
     """Collects fragments and rebuilds the original encoded packet.
 
-    Versioning (v0.8): partials are keyed by (packet_id, TTL), so
-    fragments of different TTL versions of the same packet never
-    mix — the reassembled packet's TTL is the true hop count. A
+    Versioning (v0.8): partials are keyed by (packet_id, TTL,
+    total), so fragments of different TTL versions of the same
+    packet never mix -- the reassembled packet's TTL is the true
+    hop count -- and a conflicting fragment count starts its own
+    partial instead of poisoning the genuine one. A
     packet exists in at most ``DEFAULT_TTL + 1`` versions on the
     wire (TTL 5 down to 0), so versioning adds at most 6 partials
     per packet, all still bounded by the limits below.
@@ -400,7 +413,7 @@ class FragmentReassembler:
         self.max_total_bytes = max_total_bytes
         self.timeout_seconds = timeout_seconds
         self._clock = clock
-        self._partials: dict[tuple[str, int | None], _Partial] = {}
+        self._partials: dict[tuple[str, int | None, int], _Partial] = {}
         self._lock = threading.Lock()
 
     # -- main entry point ------------------------------------------------
@@ -422,9 +435,10 @@ class FragmentReassembler:
         with self._lock:
             self.expire_locked()
             # Versioned reassembly (v0.8): one partial per
-            # (packet_id, TTL) — fragments of different versions of
-            # the same packet never mix.
-            key = (fragment.packet_id, fragment.ttl)
+            # (packet_id, TTL, total) -- fragments of different
+            # versions never mix, and a forged fragment claiming a
+            # different total cannot block the genuine version.
+            key = (fragment.packet_id, fragment.ttl, fragment.total)
             partial = self._partials.get(key)
             if partial is None:
                 # A new packet version: check the room first (DoS protection).
@@ -436,8 +450,6 @@ class FragmentReassembler:
                     received_at=self._clock(),
                 )
                 self._partials[key] = partial
-            if fragment.total != partial.total:
-                return None  # conflicting fragment count: ignore
             if fragment.index in partial.chunks:
                 return None  # duplicate fragment: harmless, ignore
             if (
@@ -474,12 +486,13 @@ class FragmentReassembler:
 
     def pending_count(self) -> int:
         """How many incomplete reassemblies are held right now
-        (one per (packet_id, TTL) version — see the class docstring)."""
+        (one per (packet_id, TTL, total) -- see the class docstring)."""
         with self._lock:
             return len(self._partials)
 
     def snapshot(
-        self, packet_id: str, ttl: int | None = None
+        self, packet_id: str, ttl: int | None = None,
+        total: int | None = None,
     ) -> tuple[int, frozenset[int]] | None:
         """What has arrived for one packet: ``(total, {indices})``.
 
@@ -489,19 +502,23 @@ class FragmentReassembler:
         nothing has arrived for this packet (or it already completed).
 
         With a `ttl`, the snapshot is that version's (v0.8): the
-        caller ACKs the version whose fragment just arrived. Without
-        one, the best version's — the most fragments received,
-        ties broken toward the highest TTL (the version that
-        traveled the fewest hops).
+        caller ACKs the version whose fragment just arrived; pass
+        `total` too when several fragment counts compete for the
+        same version, so the ACK describes the partial the fragment
+        actually joined. Without a `ttl`, the best version's -- the
+        most fragments received, ties broken toward the highest TTL
+        (the version that traveled the fewest hops).
         """
         with self._lock:
-            if ttl is not None:
-                partial = self._partials.get((packet_id, ttl))
+            if ttl is not None and total is not None:
+                partial = self._partials.get((packet_id, ttl, total))
                 if partial is None:
                     return None
                 return (partial.total, frozenset(partial.chunks))
             best: _Partial | None = None
-            for (pid, _version_ttl), partial in self._partials.items():
+            for (pid, _version_ttl, _total), partial in self._partials.items():
+                if ttl is not None and _version_ttl != ttl:
+                    continue
                 if pid != packet_id:
                     continue
                 if best is None or _snapshot_rank(

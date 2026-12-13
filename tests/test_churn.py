@@ -7,6 +7,8 @@ hole — and a newcomer must join the routing — with delivery intact
 throughout (the flood fallback covers the gap).
 """
 
+from collections import deque
+
 from scripts.measure_churn import (
     FakeClock,
     build_churn_network,
@@ -14,7 +16,6 @@ from scripts.measure_churn import (
     do_round,
     live_adj,
     pick_victim,
-    route_path,
     run_churn,
     run_reach,
     send_pairs,
@@ -62,10 +63,19 @@ def test_gap_delivery_survives_the_kill():
     """Messages sent the moment the relay dies still arrive: the
     directed send to the dead next hop fails and the packet falls
     back to flooding. Delivery within TTL is complete in the gap;
-    only the cost rises (a flood instead of a route)."""
+    the cost never drops below the route's (a flood instead of a
+    route) — it can tie the oracle when the routed leg already
+    covered the mesh and the flood adds no extra transmissions
+    (duplicate suppression), so the bound is ``>=``, not ``>``:
+    with the strict form the test failed intermittently
+    (``2.625 > 2.625``) whenever the flood wasted nothing."""
     result = run_churn(25, seed=11)
     assert result["gap_delivered_within_ttl"] == result["gap_within_ttl"]
-    assert result["gap_tx_per_delivered"] > result["gap_oracle_hops"]
+    # A flood can never beat the shortest path: every delivered
+    # packet traverses at least its BFS distance in transmissions
+    # (see send_pairs). It can tie the oracle — see the docstring —
+    # so this is >=, not >.
+    assert result["gap_tx_per_delivered"] >= result["gap_oracle_hops"]
 
 
 def test_newcomer_joins_the_routing():
@@ -115,23 +125,52 @@ def test_reach_measurement_is_deterministic():
         assert 2 <= result["rounds_to_ttl_settled"] <= 6
 
 
+def _shortest_path(adj, order, src, dst):
+    """One shortest path (BFS, canonical neighbor order — the same
+    walk ``pick_victim`` uses, so the result is deterministic)."""
+    prev = {src: None}
+    queue = deque([src])
+    while queue and dst not in prev:
+        cur = queue.popleft()
+        for nb in sorted(adj[cur], key=lambda nid: order[nid]):
+            if nb not in prev:
+                prev[nb] = cur
+                queue.append(nb)
+    if dst not in prev:
+        return None
+    path = [dst]
+    while path[-1] != src:
+        path.append(prev[path[-1]])
+    return list(reversed(path))
+
+
 def test_victim_is_a_real_relay():
     """The victim picked is on shortest paths: killing it must
     hurt at least one probe pair's route (otherwise the test would
-    prove nothing about routing around a hole)."""
+    prove nothing about routing around a hole).
+
+    Measured against the BFS oracle, not the live route tables:
+    among equal-cost paths the tables may pick any next hop, and
+    which one they pick depends on update arrival order (hash
+    randomization), so counting live-table paths through the victim
+    was nondeterministic — it passed under PYTHONHASHSEED 0 and 1
+    and failed under 2 (2026-12-10). The live tables' behavior is
+    covered by test_kill_relay_is_detected_and_routed_around.
+    """
     clock = FakeClock()
     medium, nodes = build_churn_network(25, 11, clock)
     adj = neighbor_map(medium, nodes)
     live = {node.node_id for node in nodes}
     converge(medium, nodes, adj, live, clock)
     victim = pick_victim(nodes, adj)
+    order = {node.node_id: i for i, node in enumerate(nodes)}
     rng = random.Random(11 * 1000 + 7)
     ids = [node.node_id for node in nodes]
     pairs = [tuple(rng.sample(ids, 2)) for _ in range(8)]
     via = sum(
         1
         for src, dst in pairs
-        if (path := route_path(nodes, src, dst)) is not None
+        if (path := _shortest_path(adj, order, src, dst)) is not None
         and victim in path[1:]
     )
     assert via >= 1

@@ -217,6 +217,19 @@ class Router:
         back through the mesh)."""
         self._remember(packet_id)
 
+    def note_relayed_ttl(self, packet_id: str, ttl: int) -> None:
+        """Record that this node relayed `packet_id` with `ttl` hops
+        left. A flood fallback restarts the TTL (SPEC section 4.7),
+        so the relayed copy can carry MORE hops than the copy this
+        node received — the recorded best TTL must follow the relayed
+        copy, or a copy of the node's own flood coming back would look
+        better than what it received and be relayed a second time.
+        Only raises the recorded best TTL, never lowers it, and only
+        for packets already processed (originated packets have no best
+        TTL and need nothing — their flood already starts at TTL 5)."""
+        if packet_id in self._best_ttl:
+            self._best_ttl[packet_id] = max(self._best_ttl[packet_id], ttl)
+
     def _remember(self, packet_id: str) -> None:
         """Mark a packet_id as seen, forgetting the oldest one if full.
 
