@@ -126,6 +126,12 @@ class WifiDirectTransport(
     // attempt cannot race the first.
     private val formingGroup = AtomicBoolean(false)
 
+    // Lone-group-owner watchdog (see scheduleAloneGroupWatchdog):
+    // consecutive checks with zero clients, and a guard so repeated
+    // connection broadcasts cannot stack watchdog chains.
+    private val aloneChecks = AtomicInteger(0)
+    private val aloneWatchdogScheduled = AtomicBoolean(false)
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
@@ -284,6 +290,8 @@ class WifiDirectTransport(
         isGroupOwner = false
         groupOwnerAddress = null
         formingGroup.set(false)
+        aloneChecks.set(0)
+        aloneWatchdogScheduled.set(false)
         worker?.removeCallbacksAndMessages(null)
         workerThread?.quitSafely()
         workerThread = null
@@ -462,11 +470,13 @@ class WifiDirectTransport(
         }
         formingGroup.set(false)
         reconnectAttempts.set(0)
+        aloneChecks.set(0)
         grouped = true
         isGroupOwner = info.isGroupOwner
         groupOwnerAddress = if (info.isGroupOwner) null else info.groupOwnerAddress
         if (info.isGroupOwner) {
             startRelayServer()
+            scheduleAloneGroupWatchdog()
         } else {
             val address = info.groupOwnerAddress
             if (address != null) {
@@ -475,6 +485,86 @@ class WifiDirectTransport(
                 onError("Joined a Wi-Fi Direct group but the group owner address is null.")
             }
         }
+    }
+
+    // ---- Lone group owner ------------------------------------------------
+    //
+    // Two phones started at the same moment can each create their own
+    // group before either discovers the other as group owner: two
+    // rival groups of one, grouped=true on both, no clients on
+    // either, and onPeersAvailable returns early because grouped —
+    // so neither ever joins the other and every unicast (which rides
+    // Wi-Fi Direct in this build) silently goes nowhere. A group
+    // owner with zero clients for a sustained period therefore
+    // dissolves its group and re-discovers: if the other phone is
+    // still a group owner it joins that group instead. The dissolve
+    // is delayed by a random jitter so two lone owners do not
+    // dissolve in lockstep and recreate rival groups forever.
+    // Inference, not a phone measurement: this has not run on a
+    // real phone yet (see docs/FIELD_TEST.md).
+
+    private fun scheduleAloneGroupWatchdog() {
+        if (!aloneWatchdogScheduled.compareAndSet(false, true)) return
+        worker?.postDelayed(
+            {
+                aloneWatchdogScheduled.set(false)
+                if (!running || !grouped || !isGroupOwner) return@postDelayed
+                if (clientSockets.isNotEmpty()) {
+                    aloneChecks.set(0)
+                    scheduleAloneGroupWatchdog()
+                    return@postDelayed
+                }
+                if (aloneChecks.incrementAndGet() < ALONE_CHECKS_BEFORE_DISSOLVE) {
+                    scheduleAloneGroupWatchdog()
+                    return@postDelayed
+                }
+                val jitterMs =
+                    kotlin.random.Random.nextLong(0, ALONE_DISSOLVE_JITTER_MS)
+                worker?.postDelayed({ dissolveAloneGroup() }, jitterMs)
+            },
+            ALONE_CHECK_MS,
+        ) ?: aloneWatchdogScheduled.set(false)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun dissolveAloneGroup() {
+        // A client may have joined during the jitter delay; only
+        // dissolve a group that is still alone.
+        if (!running || !grouped || !isGroupOwner) return
+        if (clientSockets.isNotEmpty()) {
+            aloneChecks.set(0)
+            scheduleAloneGroupWatchdog()
+            return
+        }
+        onError(
+            "Wi-Fi Direct group owner with no clients; dissolving " +
+                "the lone group to look for a peer group to join."
+        )
+        aloneChecks.set(0)
+        grouped = false
+        isGroupOwner = false
+        groupOwnerAddress = null
+        closeAllSockets()
+        // removeGroup fires the connection broadcast with
+        // groupFormed=false; grouped is already false, so that
+        // handler does not schedule a second reconnect on top of
+        // the discovery below.
+        try {
+            channel?.let { manager?.removeGroup(it, null) }
+        } catch (_: Exception) {
+        }
+        reconnectAttempts.set(0)
+        discoverPeers()
+        worker?.postDelayed(
+            {
+                if (running && !grouped &&
+                    formingGroup.compareAndSet(false, true)
+                ) {
+                    createGroup()
+                }
+            },
+            DISCOVERY_WINDOW_MS,
+        )
     }
 
     // ---- Reconnection ----------------------------------------------------
@@ -658,17 +748,26 @@ class WifiDirectTransport(
     }
 
     private fun writeFrame(socket: Socket, data: ByteArray): Boolean {
-        return try {
-            val out = DataOutputStream(socket.getOutputStream())
-            // One DataOutputStream per write is deliberate: the
-            // streams are not cached on the socket because a cached
-            // stream from a half-dead socket would hide failures.
-            out.writeInt(data.size)
-            out.write(data)
-            out.flush()
-            true
-        } catch (_: IOException) {
-            false
+        // Synchronized per socket: broadcasts (beacon thread, UI
+        // send) and the relay thread write to the same socket from
+        // different threads, and an unsynchronized length prefix +
+        // payload from two frames can interleave on the wire. The
+        // peer then reads a garbage length, drops the connection,
+        // and the mesh looks dead for no radio reason.
+        return synchronized(socket) {
+            try {
+                val out = DataOutputStream(socket.getOutputStream())
+                // One DataOutputStream per write is deliberate: the
+                // streams are not cached on the socket because a
+                // cached stream from a half-dead socket would hide
+                // failures.
+                out.writeInt(data.size)
+                out.write(data)
+                out.flush()
+                true
+            } catch (_: IOException) {
+                false
+            }
         }
     }
 
@@ -692,5 +791,17 @@ class WifiDirectTransport(
 
         /** Give up reconnecting after this many attempts (loudly). */
         const val MAX_RECONNECT_ATTEMPTS: Int = 5
+
+        /** Interval between lone-group-owner checks. */
+        const val ALONE_CHECK_MS: Long = 15_000L
+
+        /**
+         * Consecutive zero-client checks before a lone group owner
+         * dissolves its group (3 x 15 s = ~45 s alone, plus jitter).
+         */
+        const val ALONE_CHECKS_BEFORE_DISSOLVE: Int = 3
+
+        /** Random extra delay before dissolving, to break symmetry. */
+        const val ALONE_DISSOLVE_JITTER_MS: Long = 20_000L
     }
 }

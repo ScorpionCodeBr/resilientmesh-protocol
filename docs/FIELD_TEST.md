@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 02:41 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 03:12 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -16,17 +16,26 @@
 > (the selection follows the chosen neighbor's identity across the
 > 2 s refresh instead of its list position, so an expiring neighbor
 > cannot silently retarget the next message to someone else; a
-> vanished selected neighbor falls back to broadcast), and the
+> vanished selected neighbor falls back to broadcast), the
 > failed-start retry fix (a start that fails, e.g. Bluetooth off,
 > now shows `Mesh failed: …` with the reason and retries when
 > START MESH is tapped again, instead of wedging until a
-> force-stop) —
-> 3,270,877 bytes,
-> md5 `677311c424f62c11fa9c1686b69abff3`,
-> sha256 `e4e42ef1b65e07af160b4257ad6746ddd97506dbd2c468756f21d442a2c34bc5`.
+> force-stop), and the Wi-Fi Direct rival-groups fix (two phones
+> started together could each form a group of one and never join
+> each other, so unicast went nowhere; a group owner with no
+> clients for ~45 s now dissolves its lone group after a random
+> delay and re-discovers to join the peer's group — see the
+> wait-and-retry note under the 2-phone minimum path; frame
+> writes to the same socket are also serialized so concurrent
+> broadcasts/relays cannot interleave bytes and corrupt the
+> stream) —
+> 3,305,729 bytes,
+> md5 `09841431dad489704a23f8e72a97ee54`,
+> sha256 `6f1e25224206aed3242afd088f14a16239e1da3d819f25d9457ef5a984e32bd4`.
 > Verified before the rebuild: 268 Python tests and 222 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-12 21:12 build predates
+> Do not use an older APK copy (the 2026-12-13 02:41 build predates
+> the rival-groups fix; the 2026-12-12 21:12 build also predates
 > the failed-start retry fix; the 2026-12-12 09:09 build also
 > predates the destination-spinner fix; the 2026-12-10 build also
 > predates the forged-fragment fix). Ask Muse in chat for the APK
@@ -115,6 +124,17 @@ long open space — run them later if you can.
 **Pass bar for the minimum path:** test 2 passes both ways
 (A → B *and* B → A) within 10 s each. Everything else is bonus
 evidence.
+
+**If test 2 fails on the first try, wait 2 minutes and retry
+before recording a failure.** Two phones started at the same
+moment can each form their own Wi-Fi Direct group of one (rival
+groups); this build detects a group owner with no clients for
+~45 s, dissolves that lone group after a random delay, and
+re-discovers to join the other phone's group. That convergence
+can take a minute or two after both phones start. Record how
+long after starting the mesh the first unicast got through —
+that timing is itself field data. (Inference from the code, not
+a phone measurement: no phone has run this yet.)
 
 **Which radio proves what (read this before interpreting results):**
 in this build an encrypted unicast text is ~650 bytes as JSON
