@@ -215,13 +215,42 @@ class BleTransport(
         }
     }
 
+    /**
+     * Hand one received frame to the protocol layer. A throw from
+     * that layer must drop this frame, never take the radio callback
+     * down with it: unguarded, the throw escaped the scan callback
+     * before connectAsClient ran (the peer was seen and never
+     * connected to), escaped the GATT write request before
+     * sendResponse ran (the peer's write waited for a response that
+     * never came, stalling its queue), and escaped the notification
+     * callbacks on binder threads, where an unhandled exception can
+     * kill the process mid-test. The frame is dropped and reported;
+     * the next frame, the connection attempt and the write response
+     * all still happen. Inference from the callback contracts, not a
+     * phone measurement.
+     */
+    private fun deliverFrame(frame: ByteArray) {
+        try {
+            onReceive?.invoke(frame)
+        } catch (e: Exception) {
+            Log.w(TAG, "BLE frame dropped: protocol layer threw.", e)
+            runCatching {
+                onError(
+                    "A BLE frame was dropped because handling it " +
+                        "failed (${e.message ?: e.toString()}); " +
+                        "the radio stays up."
+                )
+            }
+        }
+    }
+
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device ?: return
             // Tiny frames arrive in the scan response service data.
             val beacon = result.scanRecord?.getServiceData(SERVICE_PARCEL_UUID)
             if (beacon != null && beacon.isNotEmpty()) {
-                onReceive?.invoke(beacon.copyOf())
+                deliverFrame(beacon.copyOf())
             }
             // A peer advertising our service is a mesh peer: connect
             // as a GATT client so full frames can flow both ways.
@@ -306,7 +335,7 @@ class BleTransport(
             // frame is delivered exactly as received; the protocol
             // layer above decides what it means.
             if (characteristic.uuid == FRAME_CHARACTERISTIC_UUID) {
-                onReceive?.invoke(value.copyOf())
+                deliverFrame(value.copyOf())
             }
             if (responseNeeded) {
                 // VERIFY IN ANDROID STUDIO: sendResponse signature on
@@ -602,7 +631,7 @@ class BleTransport(
             // (On older APIs the deprecated one-argument overload
             // below is called instead.)
             if (characteristic.uuid == FRAME_CHARACTERISTIC_UUID) {
-                onReceive?.invoke(value.copyOf())
+                deliverFrame(value.copyOf())
             }
         }
 
@@ -616,7 +645,7 @@ class BleTransport(
             // shared mutable state is not memory-safe; kept because
             // minSdk is 26.
             if (characteristic.uuid == FRAME_CHARACTERISTIC_UUID) {
-                characteristic.value?.let { onReceive?.invoke(it.copyOf()) }
+                characteristic.value?.let { deliverFrame(it.copyOf()) }
             }
         }
     }

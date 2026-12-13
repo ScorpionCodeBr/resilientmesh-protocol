@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 18:20 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 20:19 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -378,10 +378,24 @@
 > that fails is likewise logged instead of escaping into the radio
 > callbacks and delivery path that report through it. Inference
 > from the Android 14 foreground-service contract, not a phone
-> measurement) —
-> 3,404,839 bytes,
-> md5 `9665222af03e840da332f109aa743313`,
-> sha256 `6586a6883d181f95ba28bea6a917efeee29d97e91e287fccfef437314ed92a36`.
+> measurement), and the frame-delivery guard fix (both radios
+> handed received frames to the protocol layer unguarded, so one
+> throw while handling a frame took the radio callback down with
+> it: on BLE it escaped the scan callback before the peer was
+> connected to, escaped the GATT write request before the write
+> response was sent — stalling the peer's queue — and escaped the
+> notification callbacks on binder threads; on Wi-Fi Direct the
+> relay server's per-client loop catches only IOException, so the
+> throw killed that client's thread, closed its socket and
+> skipped relaying the frame to every other client, and on the
+> uplink reader it closed a healthy uplink. A handling failure
+> now drops and reports that one frame; the connection attempt,
+> the write response, the socket and the relay loop all carry
+> on. Inference from the callback and socket contracts, not a
+> phone measurement) —
+> 3,292,084 bytes,
+> md5 `480a0094d689c1baaa3d3f3c8f850352`,
+> sha256 `5fee0da0326c626159d9bafff5b77c3b4ef297925c6433ee0fd619af8ccadcbb`.
 > Verified before the rebuild: 283 Python tests and 243 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK. The non-JSON-constants fix (2026-12-13:
@@ -393,11 +407,12 @@
 > the literals now, and a non-finite float can still arrive over
 > CBOR. Inference from the decoder contracts, not a phone
 > measurement) changed no Android main code at the time; that
-> build is superseded by the foreground-service-refusal
-> rebuild above (2026-12-13 19:46 -03, `:core:test
+> build is superseded by the frame-delivery-guard
+> rebuild above (2026-12-13 20:19 -03, `:core:test
 > :app:assembleDebug` BUILD SUCCESSFUL, apksigner verify OK,
 > sha256 above).
-> Do not use an older APK copy (the 2026-12-13 19:21 build predates
+> Do not use an older APK copy (the 2026-12-13 19:46 build predates
+> the frame-delivery guard fix; the 2026-12-13 19:21 build also predates
 > the foreground-service refusal fix; the 2026-12-13 18:52 build also predates
 > the stale-GATT-callback fix; the 2026-12-13 18:20 build also predates
 > the Wi-Fi Direct synchronous-refusal fix; the 2026-12-13 17:54 build also predates

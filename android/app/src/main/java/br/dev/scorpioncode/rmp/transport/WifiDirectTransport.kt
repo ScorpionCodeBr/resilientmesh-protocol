@@ -187,6 +187,36 @@ class WifiDirectTransport(
     private val aloneChecks = AtomicInteger(0)
     private val aloneWatchdogScheduled = AtomicBoolean(false)
 
+    /**
+     * Hand one received frame to the protocol layer. A throw from
+     * that layer must drop this frame, never take the socket down
+     * with it: the relay server's per-client loop catches only
+     * IOException, so unguarded the throw killed that client's
+     * thread, closed its socket in the finally block, and skipped
+     * relaying the frame to every other client — one bad frame
+     * disconnecting a healthy phone from the only radio unicast
+     * rides in this build. On the uplink reader the same throw
+     * closed a healthy uplink and burned a reconnect cycle. The
+     * frame is dropped and reported; the socket and the relay loop
+     * carry on with the next frame. Inference from the socket
+     * contract, not a phone measurement.
+     */
+    private fun deliverFrame(frame: ByteArray) {
+        try {
+            onReceive?.invoke(frame)
+        } catch (e: Exception) {
+            Log.w(TAG, "Wi-Fi Direct frame dropped: protocol layer threw.", e)
+            runCatching {
+                onError(
+                    "A Wi-Fi Direct frame was dropped because " +
+                        "handling it failed " +
+                        "(${e.message ?: e.toString()}); the " +
+                        "connection stays up."
+                )
+            }
+        }
+    }
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
@@ -957,7 +987,7 @@ class WifiDirectTransport(
                 // client. The sender already has the frame, so it is
                 // excluded — otherwise it would receive its own frame
                 // back and the protocol layer would see a duplicate.
-                onReceive?.invoke(frame)
+                deliverFrame(frame)
                 for ((otherKey, otherSocket) in clientSockets) {
                     if (otherKey == key) continue
                     if (!writeFrame(otherSocket, frame)) {
@@ -1013,7 +1043,7 @@ class WifiDirectTransport(
                 val input = DataInputStream(connected.getInputStream())
                 while (running && !connected.isClosed) {
                     val frame = readFrame(input) ?: break
-                    onReceive?.invoke(frame)
+                    deliverFrame(frame)
                 }
             } catch (e: IOException) {
                 if (running) {
