@@ -557,3 +557,32 @@ def test_conflicting_total_gets_its_own_partial():
     assert reassembler.snapshot(packet_id, ttl=5, total=6) == (
         6, frozenset(range(5)))
     assert reassembler.add(genuine[-1]) == cbor5
+
+
+def test_fragment_coerced_field_types_rejected():
+    """Index/total/CRC are CBOR integers, never coerced (SPEC 2.2).
+
+    They once went through int(), so "0", 0.9 and true decoded here
+    to the fragment the sender meant while the Android decoder
+    requires a CBOR integer and dropped the same bytes. The
+    optional keys are exact too: a null destination/TTL is not a
+    second spelling of absent.
+    """
+    import zlib
+
+    from rmp.fragment import FRAGMENT_MARKER
+
+    chunk = b"hello"
+    crc = zlib.crc32(chunk) & 0xFFFFFFFF
+    base = {1: FRAGMENT_MARKER, 2: bytes(16), 3: 0, 4: 1, 5: chunk, 6: crc}
+    assert decode_fragment(cbor2.dumps(base)).index == 0
+    for key, bad in [
+        (3, "0"), (3, 0.9), (3, False),
+        (4, "1"), (4, 1.9), (4, True),
+        (6, str(crc)), (6, float(crc)),
+        (7, "x"), (7, None), (8, None), (8, "5"),
+    ]:
+        forged = dict(base)
+        forged[key] = bad
+        with pytest.raises(ValueError):
+            decode_fragment(cbor2.dumps(forged))

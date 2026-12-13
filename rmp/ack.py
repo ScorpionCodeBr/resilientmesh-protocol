@@ -325,11 +325,21 @@ def decode_ack(raw: bytes) -> Ack:
         raise ValueError(f"ACK is not valid CBOR: {exc}") from exc
     if not isinstance(data, dict) or data.get(_ACK_MARKER) != ACK_MARKER:
         raise ValueError("not an ACK")
+    # Field types are exact, never coerced (SPEC section 2.2):
+    # total/ttl once went through int(), so a signed ACK carrying
+    # total "2" or 2.9 (or ttl "5", 5.9, true) decoded here to the
+    # signed values and verified, while the Android decoder
+    # requires a CBOR integer and dropped the same bytes.
+    def _exact_int(value, name):
+        if type(value) is not int:  # bool is an int subclass
+            raise ValueError(f"ACK {name} must be an integer")
+        return value
+
     try:
         packet_id_raw = data[_ACK_PACKET_ID]
-        total = int(data[_ACK_TOTAL])
+        total = _exact_int(data[_ACK_TOTAL], "total")
         bitmap = data[_ACK_BITMAP]
-        ttl = int(data[_ACK_TTL])
+        ttl = _exact_int(data[_ACK_TTL], "TTL")
         signer_pubkey = data[_ACK_SIGNER]
         signature = data[_ACK_SIGNATURE]
     except (KeyError, TypeError, ValueError) as exc:

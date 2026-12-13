@@ -217,26 +217,41 @@ def decode_fragment(raw: bytes) -> Fragment:
         raise ValueError(f"fragment is not valid CBOR: {exc}") from exc
     if not isinstance(data, dict) or data.get(_FRAG_MARKER) != FRAGMENT_MARKER:
         raise ValueError("not a fragment")
+    # Field types are exact, never coerced (SPEC section 2.2):
+    # index/total/crc once went through int(), so "0", 0.9 and true
+    # decoded here to the fragment the sender meant while the
+    # Android decoder requires a CBOR integer and dropped the same
+    # bytes. The optional keys are exact too: present means the
+    # right type — a null destination/TTL is not a second spelling
+    # of absent (the Android decoder already rejected a null TTL,
+    # and read a non-bytes destination as absent).
+    def _exact_int(value, name):
+        if type(value) is not int:  # bool is an int subclass
+            raise ValueError(f"fragment {name} must be an integer")
+        return value
+
     try:
         packet_id_raw = data[_FRAG_PACKET_ID]
-        index = int(data[_FRAG_INDEX])
-        total = int(data[_FRAG_TOTAL])
+        index = _exact_int(data[_FRAG_INDEX], "index")
+        total = _exact_int(data[_FRAG_TOTAL], "total")
         chunk = data[_FRAG_DATA]
-        crc = int(data[_FRAG_CRC])
-        destination_raw = data.get(_FRAG_DESTINATION)
-        ttl_raw = data.get(_FRAG_TTL)
+        crc = _exact_int(data[_FRAG_CRC], "CRC")
+        destination_raw = data[_FRAG_DESTINATION] if _FRAG_DESTINATION in data else None
+        ttl_raw = data[_FRAG_TTL] if _FRAG_TTL in data else None
+        has_destination = _FRAG_DESTINATION in data
+        has_ttl = _FRAG_TTL in data
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"invalid fragment: {exc}") from exc
     if not isinstance(packet_id_raw, bytes) or len(packet_id_raw) != 16:
         raise ValueError("fragment packet_id must be 16 raw bytes")
     if not isinstance(chunk, bytes):
         raise ValueError("fragment data must be bytes")
-    if destination_raw is not None and (
+    if has_destination and (
         not isinstance(destination_raw, bytes) or len(destination_raw) != 32
     ):
         raise ValueError("fragment destination must be 32 raw bytes")
-    if ttl_raw is not None:
-        if not isinstance(ttl_raw, int) or isinstance(ttl_raw, bool):
+    if has_ttl:
+        if type(ttl_raw) is not int:
             raise ValueError("fragment TTL must be an integer")
         if ttl_raw < 0 or ttl_raw > DEFAULT_TTL:
             raise ValueError(f"fragment TTL out of range: {ttl_raw}")

@@ -134,7 +134,19 @@ fun decodeFragment(raw: ByteArray): Fragment {
             ?: throw IllegalArgumentException("fragment data must be bytes")
         val crc = (data.getInt(6) as? CborValue.IntVal)?.value
             ?: throw IllegalArgumentException("missing CRC")
-        val destinationRaw = data.getInt(7) as? CborValue.Bytes
+        // Optional keys are exact too (SPEC section 2.2): present
+        // means the right type. A non-bytes destination (text, an
+        // integer, null) once read here as absent — the fragment
+        // lost its ACK address and was never ACKed — while the
+        // Python reference rejected the same bytes.
+        val destinationValue = data.getInt(7)
+        val destinationRaw = when {
+            destinationValue == null -> null
+            destinationValue is CborValue.Bytes -> destinationValue
+            else -> throw IllegalArgumentException(
+                "fragment destination must be 32 raw bytes",
+            )
+        }
         val ttlValue = data.getInt(8)
         val ttlRaw = when {
             ttlValue == null -> null

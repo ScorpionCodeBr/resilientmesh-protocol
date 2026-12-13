@@ -133,7 +133,14 @@ LOCATION note are text, BROADCAST `official` is a boolean (not `1` or
 and key 9 is always present (null when unsigned — a missing key is
 not a second spelling of unsigned). The CBOR decoder once coerced
 all of these to the signed content and verified packets the other
-implementation dropped, exactly as the JSON decoder had.
+implementation dropped, exactly as the JSON decoder had. The same
+exactness holds in every other CBOR frame: a fragment's
+index/total/CRC and an ACK's total/TTL are CBOR integers (a signed
+ACK carrying total `"2"` or `2.9` once verified in one
+implementation and was dropped by the other), and a fragment's
+optional destination/TTL keys, when present, carry their exact
+type — a null is not a second spelling of absent, and a non-bytes
+destination is malformed, not a fragment with no ACK address.
 In the JSON encoding:
 `origin`, `destination`, `packet_id` and `timestamp` are strings,
 `payload` is an object, `version` and `ttl` are integers (a float

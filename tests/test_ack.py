@@ -821,3 +821,28 @@ def test_forged_total_cannot_block_genuine_version():
     assert len(received) == 1
     assert received[0].payload["text"] == TEXT_500
     assert result.attempts == 1
+
+
+def test_ack_coerced_field_types_rejected():
+    """Total/TTL are CBOR integers, never coerced (SPEC 2.2).
+
+    They once went through int(), so a signed ACK carrying total
+    "2" or 2.9 (or ttl "5", 5.9, true) decoded here to the signed
+    values and verified, while the Android decoder requires a CBOR
+    integer and dropped the same bytes.
+    """
+    import cbor2
+
+    from rmp.identity import Identity
+
+    signer = Identity.generate("B")
+    ack = Ack("ab" * 16, 2, frozenset({0, 1}), ttl=5).sign(
+        signer.sign, signer.public_key_bytes
+    )
+    raw_map = cbor2.loads(encode_ack(ack))
+    assert decode_ack(encode_ack(ack)).verify(signer.node_id)
+    for key, bad in [(3, "2"), (3, 2.9), (5, "5"), (5, 5.9), (5, True)]:
+        forged = dict(raw_map)
+        forged[key] = bad
+        with pytest.raises(ValueError):
+            decode_ack(cbor2.dumps(forged))

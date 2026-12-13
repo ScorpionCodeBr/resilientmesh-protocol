@@ -424,4 +424,33 @@ class FragmentTest {
         assertEquals(6 to setOf(0, 1, 2, 3, 4), reassembler.snapshot(id, ttl = 5, total = 6))
         assertArrayEquals(cbor5, reassembler.add(genuine.last()))
     }
+
+    @Test
+    fun `non-bytes fragment destination is rejected, not read as absent`() {
+        // Optional keys are exact (SPEC section 2.2): a destination
+        // written as text, an integer or null once read here as
+        // absent — the fragment lost its ACK address — while the
+        // Python reference rejected the same bytes.
+        val chunk = "x".toByteArray(Charsets.UTF_8)
+        fun frame(destination: CborValue) = Cbor.encode(
+            cborMapOf(
+                CborValue.IntVal(1) to CborValue.Text(FRAGMENT_MARKER),
+                CborValue.IntVal(2) to CborValue.Bytes(packetId.hexToBytes()),
+                CborValue.IntVal(3) to CborValue.IntVal(0),
+                CborValue.IntVal(4) to CborValue.IntVal(1),
+                CborValue.IntVal(5) to CborValue.Bytes(chunk),
+                CborValue.IntVal(6) to CborValue.IntVal(crc32(chunk)),
+                CborValue.IntVal(7) to destination,
+            ),
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeFragment(frame(CborValue.Text("x")))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeFragment(frame(CborValue.IntVal(7)))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeFragment(frame(CborValue.Null))
+        }
+    }
 }
