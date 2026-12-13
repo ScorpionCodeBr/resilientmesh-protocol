@@ -63,6 +63,11 @@ class MeshService : Service() {
     var lastError: String = ""
         private set
 
+    // True when this instance could not go foreground (see onCreate):
+    // it must not start the radios and must not be restarted sticky.
+    @Volatile
+    private var foregroundFailed = false
+
     override fun onCreate() {
         super.onCreate()
         // Publish the instance before starting the mesh, and keep it
@@ -70,8 +75,35 @@ class MeshService : Service() {
         // the instance, so a failed start that never set it showed
         // "Mesh stopped" with no reason.
         instance = this
-        createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("starting…"))
+        try {
+            createNotificationChannel()
+            startForeground(NOTIFICATION_ID, buildNotification("starting…"))
+            lastFailure = ""
+        } catch (e: Exception) {
+            // Going foreground can be refused: on Android 14 the
+            // connectedDevice type requires a granted Bluetooth /
+            // nearby-Wi-Fi permission at this moment, so a sticky
+            // restart after the tester revoked one in Settings (or
+            // any start the system will not foreground) throws here.
+            // Unguarded, that crashed the app before lastError could
+            // say why — and a sticky restart would crash-loop. Stop
+            // promptly instead: stopSelf() inside the
+            // startForegroundService window is the documented escape
+            // from ForegroundServiceDidNotStartInTimeException. The
+            // reason survives in lastFailure, because onDestroy is
+            // about to unpublish this instance and the UI would
+            // otherwise fall back to "Mesh stopped" with no cause.
+            // Inference from the Android 14 foreground-service
+            // contract, not a phone measurement.
+            Log.e(TAG, "could not start foreground service", e)
+            foregroundFailed = true
+            lastError = "Could not start the foreground service " +
+                "(${e.message ?: e.toString()}). Check the Bluetooth " +
+                "and nearby-devices permissions, then tap START MESH again."
+            lastFailure = lastError
+            stopSelf()
+            return
+        }
         // The mesh itself starts in onStartCommand, not here: that
         // way every start command (first tap, retry after a failed
         // start, system restart) goes through the same path.
@@ -83,6 +115,15 @@ class MeshService : Service() {
         // Bluetooth off) left this service running with no node, and
         // tapping START MESH again only delivered another start
         // command that did nothing — the only way out was force-stop.
+        if (foregroundFailed) {
+            // No foreground state, no radios: without it the system
+            // kills the service minutes after the screen locks and
+            // throttles BLE scans, so a mesh started here would die
+            // silently instead of failing loudly in the UI. And not
+            // sticky: restarting an instance that cannot go
+            // foreground only repeats the refusal.
+            return START_NOT_STICKY
+        }
         if (node == null) {
             startMesh()
         }
@@ -230,7 +271,8 @@ class MeshService : Service() {
         ).apply {
             description = "Keeps the mesh radios running while the screen is off."
         }
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        getSystemService(NotificationManager::class.java)
+            ?.createNotificationChannel(channel)
     }
 
     private fun buildNotification(text: String): Notification =
@@ -242,8 +284,24 @@ class MeshService : Service() {
             .build()
 
     private fun updateNotification(text: String) {
-        getSystemService(NotificationManager::class.java)
-            .notify(NOTIFICATION_ID, buildNotification(text))
+        // Best-effort, never a crash: this runs inside radio
+        // callbacks (onError/onStatus on binder and receiver
+        // threads) and the delivery path (onDelivered, called from
+        // MeshNode.deliver on a radio thread). A notification
+        // failure escaping from here would abort whatever the
+        // callback was about to do next — e.g. the BLE receiver
+        // reports "Bluetooth was turned off" via onError BEFORE
+        // stopping the transport cleanly, so a throw here left the
+        // radio spinning on dead APIs (and crashed the main thread
+        // the receiver runs on). The notice is a status mirror; the
+        // UI reads the same state from lastError, so losing one
+        // update loses nothing the field test records.
+        try {
+            getSystemService(NotificationManager::class.java)
+                ?.notify(NOTIFICATION_ID, buildNotification(text))
+        } catch (e: Exception) {
+            Log.w(TAG, "notification update failed", e)
+        }
     }
 
     companion object {
@@ -260,6 +318,17 @@ class MeshService : Service() {
          */
         @Volatile
         var instance: MeshService? = null
+            private set
+
+        /**
+         * Why the last service instance could not go foreground
+         * (empty when the last start reached foreground state).
+         * Kept outside the instance because that failure stops the
+         * service: by the time the UI polls, the instance is gone
+         * and this is the only record of the cause.
+         */
+        @Volatile
+        var lastFailure: String = ""
             private set
 
         /** The live node, or null when the mesh is not running. */

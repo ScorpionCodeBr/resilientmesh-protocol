@@ -294,8 +294,13 @@ class MainActivity : AppCompatActivity() {
         val service = MeshService.instance
         val node = MeshService.currentNode
         if (service == null || node == null) {
-            statusView.text = if (service?.lastError?.isNotEmpty() == true) {
-                "Mesh failed: ${service.lastError}"
+            // A service that could not go foreground stopped itself,
+            // so there is no instance left to read lastError from;
+            // lastFailure carries that cause across the destroy.
+            val failure = service?.lastError?.ifEmpty { null }
+                ?: MeshService.lastFailure.ifEmpty { null }
+            statusView.text = if (failure != null) {
+                "Mesh failed: $failure"
             } else {
                 "Mesh stopped. Tap START to run the mesh."
             }

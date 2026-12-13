@@ -365,10 +365,23 @@
 > started, BLE working one way. Both callbacks now check the
 > connection's identity, like the service-discovery, write and
 > descriptor callbacks already did. Inference from the GATT
-> callback contract, not a phone measurement) —
+> callback contract, not a phone measurement), and the
+> foreground-service refusal fix (`startForeground` ran unguarded
+> in the service's `onCreate`: on Android 14 the connectedDevice
+> type requires a granted Bluetooth / nearby-Wi-Fi permission at
+> that moment, so a sticky restart after a permission was revoked
+> in Settings — or any start the system will not foreground —
+> crashed the app before the status screen could say why, and the
+> sticky restart would crash-loop. The service now stops itself
+> promptly, keeps the reason for the status screen, and does not
+> start the radios without foreground state; a notification update
+> that fails is likewise logged instead of escaping into the radio
+> callbacks and delivery path that report through it. Inference
+> from the Android 14 foreground-service contract, not a phone
+> measurement) —
 > 3,404,839 bytes,
-> md5 `10722052c1474a61d010cc5afe8593b6`,
-> sha256 `1431b661f7b89c6afce8caf4e624c2afd7d71f3a5337db7120db1aa99c3febaf`.
+> md5 `9665222af03e840da332f109aa743313`,
+> sha256 `6586a6883d181f95ba28bea6a917efeee29d97e91e287fccfef437314ed92a36`.
 > Verified before the rebuild: 283 Python tests and 243 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK. The non-JSON-constants fix (2026-12-13:
@@ -380,11 +393,12 @@
 > the literals now, and a non-finite float can still arrive over
 > CBOR. Inference from the decoder contracts, not a phone
 > measurement) changed no Android main code at the time; that
-> build is superseded by the stale-GATT-callback
-> rebuild above (2026-12-13 19:21 -03, `:core:test
+> build is superseded by the foreground-service-refusal
+> rebuild above (2026-12-13 19:46 -03, `:core:test
 > :app:assembleDebug` BUILD SUCCESSFUL, apksigner verify OK,
 > sha256 above).
-> Do not use an older APK copy (the 2026-12-13 18:52 build predates
+> Do not use an older APK copy (the 2026-12-13 19:21 build predates
+> the foreground-service refusal fix; the 2026-12-13 18:52 build also predates
 > the stale-GATT-callback fix; the 2026-12-13 18:20 build also predates
 > the Wi-Fi Direct synchronous-refusal fix; the 2026-12-13 17:54 build also predates
 > the BLE scan-retry fix; the 2026-12-13 17:20 build also predates
