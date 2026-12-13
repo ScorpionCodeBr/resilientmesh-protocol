@@ -13,10 +13,16 @@
 //   would start each radio twice (harmless — both transports guard
 //   double-start — but confusing). The manager is used here as the
 //   owner of the radios and for permissions/status only.
-// - If a radio fails to start inside MeshNode's init, the constructor
-//   throws after the other radio already started: the service catches
-//   it, stops everything, and reports the failure instead of running
-//   degraded in silence. The service stays alive in that failed state
+// - If one radio fails to start inside MeshNode's init, the node
+//   still runs degraded on the other radio and records the failure
+//   in transportStartFailures; the service surfaces it in lastError
+//   and the notification (degraded, honestly, never silently — a
+//   phone that cannot advertise BLE can still carry unicast over
+//   Wi-Fi Direct, and killing the whole mesh for it would fail the
+//   field test on hardware that could have passed). The constructor
+//   throws only when no radio could start: the service catches it,
+//   stops everything, and reports the failure. The service stays
+//   alive in that failed state
 //   (instance set, node null, lastError shown by the UI) and the next
 //   start command retries: a first tap with Bluetooth off must not
 //   wedge the app until a force-stop — turning Bluetooth on and
@@ -118,9 +124,13 @@ class MeshService : Service() {
             onStatus = { msg ->
                 // A radio that was toggled off came back and its
                 // transport restarted itself: clear the stale error
-                // so the notification stops claiming failure.
+                // so the notification stops claiming failure — but
+                // keep a degraded-start warning: the radio that
+                // failed at start is still down, and clearing its
+                // warning because the other radio recovered would
+                // hide exactly what the field test must record.
                 Log.i(TAG, msg)
-                lastError = ""
+                lastError = degradedWarning()
                 node?.let {
                     updateNotification(
                         "running as ${it.shortId} — " +
@@ -141,11 +151,22 @@ class MeshService : Service() {
             )
             node = meshNode
             meshNode.startBeaconing()
-            updateNotification("running as ${meshNode.shortId} — 0 neighbors")
+            // One radio down at start: the mesh runs degraded on the
+            // other, and lastError carries the warning the UI shows
+            // next to the running status (see MainActivity.refresh).
+            // The failed radio does not retry by itself — fixing the
+            // cause takes a STOP/START, which the warning says.
+            lastError = degradedWarning()
+            if (lastError.isNotEmpty()) {
+                Log.e(TAG, lastError)
+                updateNotification("DEGRADED: $lastError")
+            } else {
+                updateNotification("running as ${meshNode.shortId} — 0 neighbors")
+            }
             Log.i(TAG, "mesh started as ${meshNode.nodeId}")
         } catch (e: Exception) {
-            // A radio failed to start (Bluetooth off, permissions
-            // missing, Wi-Fi Direct unavailable). Stop everything so
+            // No radio could start (Bluetooth off and Wi-Fi Direct
+            // unavailable, permissions missing). Stop everything so
             // no radio is left running half-started, and report it:
             // the UI shows lastError instead of a fake "running". The
             // service stays alive with node == null, so fixing the
@@ -158,6 +179,19 @@ class MeshService : Service() {
             transports = null
             updateNotification("FAILED: $lastError")
         }
+    }
+
+    /**
+     * The degraded-start warning for the live node, or "" when every
+     * radio started (or no node is live yet).
+     */
+    private fun degradedWarning(): String {
+        val failures = node?.transportStartFailures.orEmpty()
+        if (failures.isEmpty()) return ""
+        return "Running degraded — a radio failed to start " +
+            "(${failures.joinToString("; ")}). The other radio still " +
+            "carries the mesh. Fix the cause, then STOP and START " +
+            "the mesh to retry the failed radio."
     }
 
     private fun loadOrCreateIdentity(): Identity {

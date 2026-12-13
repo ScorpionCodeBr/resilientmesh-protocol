@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 04:13 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 04:44 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -39,13 +39,19 @@
 > nothing restarted it when the radio came back, while the status
 > still claimed the mesh was running; each transport now pauses
 > while its radio is off and restarts itself when it returns, and
-> the error notice clears) —
-> 3,308,760 bytes,
-> md5 `42da4ee12d0b3983a57f4dbf7cbe4da1`,
-> sha256 `9dbc24e4c492ceb5a1bef7d79a143699b187ba3040191fdd81c4f7f3461bd0ef`.
-> Verified before the rebuild: 268 Python tests and 222 Kotlin
+> the error notice clears), and the degraded-start fix (one radio
+> failing to start — Bluetooth off, or a phone that cannot
+> advertise BLE — used to kill the whole mesh and the other radio
+> was never even attempted; the mesh now runs degraded on the
+> surviving radio with a `Warning: Running degraded …` line on
+> the status screen, and fails only when no radio can start) —
+> 3,383,485 bytes,
+> md5 `2610da667a4c879e9bc08bb446224cf2`,
+> sha256 `c51a62c503e19f6e1ee6d32bf746c9a34876f3b72a1752412b1d750ff862771a`.
+> Verified before the rebuild: 268 Python tests and 224 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 03:41 build predates
+> Do not use an older APK copy (the 2026-12-13 04:13 build predates
+> the degraded-start fix; the 2026-12-13 03:41 build also predates
 > the radio-toggle recovery fix; the 2026-12-13 03:12 build also
 > predates the duplicate-uplink fix; the 2026-12-13 02:41 build also predates
 > the rival-groups fix; the 2026-12-12 21:12 build also predates
@@ -102,14 +108,25 @@ APK file** on both phones.
    "Mesh stopped. Tap START to run the mesh." to
    `Node <shortId> — …` and the neighbors list should start
    empty (no neighbors yet — that is normal before discovery).
-5. If the status line instead reads `Mesh failed: …` (for
-   example Bluetooth was off), fix the cause it names, then tap
-   **START MESH** again — the start retries in place; you do not
-   need to force-stop or reinstall the app. Record the failure
-   message and whether the retry worked. (Older APKs wedged here:
-   the status stayed "Mesh stopped" with no reason and START did
+5. If the status line instead reads `Mesh failed: …`, no radio
+   could start: fix the cause it names, then tap **START MESH**
+   again — the start retries in place; you do not need to
+   force-stop or reinstall the app. Record the failure message
+   and whether the retry worked. (Older APKs wedged here: the
+   status stayed "Mesh stopped" with no reason and START did
    nothing until a force-stop — one more reason to use the build
    named at the top of this script.)
+6. If the mesh starts but the status line carries a
+   `Warning: Running degraded — a radio failed to start (…)`, one
+   radio is down (for example Bluetooth off, or a phone that
+   cannot advertise BLE — permanent on some cheap phones) and the
+   mesh is running on the other radio only. That is not a failed
+   test: record the warning verbatim, run the tests the surviving
+   radio can prove (Wi-Fi Direct alone still proves test 2;
+   BLE alone proves tests 1 and 3), and note which radio was
+   down. To retry the failed radio, fix the cause, then tap
+   **STOP MESH** and **START MESH** — it does not retry by itself.
+   (Inference from the code, not a phone measurement.)
 
 ### Before you start
 

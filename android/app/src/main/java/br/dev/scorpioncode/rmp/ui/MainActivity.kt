@@ -209,7 +209,16 @@ class MainActivity : AppCompatActivity() {
         sendButton.isEnabled = true
         sosButton.isEnabled = true
         statusView.text = "Node ${node.shortId} — ${node.nodeId.take(8)}…\n" +
-            "Inbox: ${node.inbox.size} messages — neighbors: ${node.presence.all().size}"
+            "Inbox: ${node.inbox.size} messages — neighbors: ${node.presence.all().size}" +
+            // A radio that failed at start (or died later) leaves the
+            // mesh degraded on the other radio: say so on the running
+            // screen, or a field test reads a one-radio failure as a
+            // whole-mesh failure.
+            if (service.lastError.isNotEmpty()) {
+                "\nWarning: ${service.lastError}"
+            } else {
+                ""
+            }
 
         val neighbors = node.presence.all()
         val newDestinations = listOf(BROADCAST_DESTINATION) + neighbors.map { it.nodeId }

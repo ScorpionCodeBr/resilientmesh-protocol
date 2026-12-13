@@ -188,6 +188,26 @@ class FakeTransport(
     }
 }
 
+/** A transport whose radio cannot start (Bluetooth off, no BLE advertising, …). */
+class FailingTransport(
+    override val name: String,
+    private val reason: String,
+) : RmpTransport {
+    override val maxPayloadBytes: Int = 512
+    var stopped = false
+        private set
+
+    override fun start(onReceive: (ByteArray) -> Unit) {
+        throw IllegalStateException(reason)
+    }
+
+    override fun stop() {
+        stopped = true
+    }
+
+    override fun broadcast(data: ByteArray): Boolean = false
+}
+
 class MeshNodeTest {
 
     private fun wifiNode(name: String, medium: FakeMedium, vararg links: String): MeshNode {
@@ -217,8 +237,51 @@ class MeshNodeTest {
         )
         val transport = node.transports[0] as FakeTransport
         assertTrue(transport.started)
+        assertTrue(node.transportStartFailures.isEmpty())
         node.stop()
         assertTrue(transport.stopped)
+    }
+
+    @Test
+    fun `one transport failing to start leaves the node degraded on the other`() {
+        // A phone whose BLE cannot start (Bluetooth off, or no BLE
+        // advertising — permanent on some cheap phones) must still
+        // run on Wi-Fi Direct: the all-or-nothing start never even
+        // attempted the second transport, so unicast was dead on a
+        // phone that could have carried it.
+        val medium = FakeMedium()
+        val ble = FailingTransport("ble", "Bluetooth is off")
+        val alice = MeshNode(
+            identity = Identity.generate("alice"),
+            transports = listOf(
+                ble,
+                FakeTransport("wifi-direct", 1_000_000, medium, "alice"),
+            ),
+        )
+        val bob = wifiNode("bob", medium, "alice")
+        medium.link("alice", "bob")
+        assertEquals(listOf("ble: Bluetooth is off"), alice.transportStartFailures)
+        assertTrue(ble.stopped)
+        alice.sendText(bob.nodeId, "still reachable")
+        assertEquals(1, bob.inbox.size)
+        alice.stop()
+        bob.stop()
+    }
+
+    @Test
+    fun `construction throws when every transport fails to start`() {
+        val ble = FailingTransport("ble", "Bluetooth is off")
+        val wifi = FailingTransport("wifi-direct", "Wi-Fi Direct unavailable")
+        val error = assertThrows<IllegalStateException> {
+            MeshNode(
+                identity = Identity.generate("alice"),
+                transports = listOf(ble, wifi),
+            )
+        }
+        assertTrue(error.message!!.contains("ble: Bluetooth is off"))
+        assertTrue(error.message!!.contains("wifi-direct: Wi-Fi Direct unavailable"))
+        assertTrue(ble.stopped)
+        assertTrue(wifi.stopped)
     }
 
     @Test

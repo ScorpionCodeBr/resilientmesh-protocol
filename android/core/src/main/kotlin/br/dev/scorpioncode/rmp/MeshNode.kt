@@ -168,14 +168,53 @@ class MeshNode(
     // without a route it floods as before.
     val routes = routeTable ?: RouteTable(nodeId)
 
+    /**
+     * Transports that failed to start, as "name: reason" — empty when
+     * every transport started. A node with one failed transport and
+     * one working transport still runs, degraded on the working one
+     * (see init); the caller must surface this, never hide it.
+     */
+    val transportStartFailures: List<String>
+
     init {
         // Wire every transport's onReceive to receive(): a frame that
         // arrives on any radio is handed to this node. The
         // sender-aware start reports who sent each frame when the
         // transport knows it (v0.7, routed ACKs); a transport that
         // cannot report senders passes null, and ACKs flood there.
+        //
+        // One transport failing to start must not kill the others:
+        // on a phone whose BLE cannot advertise (a permanent hardware
+        // limit on some cheap phones) or with Bluetooth off, the
+        // all-or-nothing start left Wi-Fi Direct — the only unicast
+        // radio in the Android build — never even attempted, and the
+        // whole mesh failed on a phone that could still have carried
+        // messages. So a failed transport is recorded in
+        // [transportStartFailures] and the node runs degraded on the
+        // survivors; construction throws only when every transport
+        // failed (a node with no radio at all is not a mesh node).
+        val failures = mutableListOf<String>()
+        var started = 0
+        var firstFailure: Exception? = null
         for (transport in transports) {
-            transport.startWithSender { raw, from -> receive(raw, from) }
+            try {
+                transport.startWithSender { raw, from -> receive(raw, from) }
+                started += 1
+            } catch (e: Exception) {
+                if (firstFailure == null) firstFailure = e
+                failures += "${transport.name}: ${e.message ?: e.toString()}"
+                // A transport that threw may be half-started; make
+                // sure it is fully stopped so it cannot deliver
+                // frames into a node that believes it is down.
+                runCatching { transport.stop() }
+            }
+        }
+        transportStartFailures = failures
+        if (transports.isNotEmpty() && started == 0) {
+            throw IllegalStateException(
+                "No transport could start: ${failures.joinToString("; ")}",
+                firstFailure,
+            )
         }
     }
 
