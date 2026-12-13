@@ -275,9 +275,23 @@ class Packet:
                 obj[key] = value
             return obj
 
+        def _no_non_json_constants(name):
+            # NaN / Infinity / -Infinity are not JSON. Python's
+            # parser accepts them by default and the canonical
+            # signing form spells a non-finite float that way, so a
+            # signed LOCATION packet with a NaN latitude verified
+            # here while the Android parser rejected the same bytes
+            # — one node relays what the other drops (SPEC section
+            # 2.2). A non-finite float can still arrive over CBOR,
+            # where it is a real float value; it has no JSON
+            # spelling.
+            raise ValueError(f"non-JSON constant: {name}")
+
         try:
             data = json.loads(
-                raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys
+                raw.decode("utf-8"),
+                object_pairs_hook=_no_duplicate_keys,
+                parse_constant=_no_non_json_constants,
             )
         except (
             UnicodeDecodeError,

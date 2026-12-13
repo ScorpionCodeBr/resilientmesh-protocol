@@ -295,7 +295,20 @@
 > sha256 `2926b09a2286c952a2f3f2a18bf59b1e6ab16d796be9393a0973701d7e006ac0`.
 > Verified before the rebuild: 277 Python tests and 239 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
-> apksigner verify OK.
+> apksigner verify OK. The non-JSON-constants fix (2026-12-13:
+> `NaN`/`Infinity`/`-Infinity` literals are not JSON, but the
+> Python reference accepted them — its parser does by default and
+> the canonical signing form spells a non-finite float that way,
+> so a signed LOCATION packet with a NaN latitude verified there
+> while this app rejected the same bytes; both decoders reject
+> the literals now, and a non-finite float can still arrive over
+> CBOR. Inference from the decoder contracts, not a phone
+> measurement) changed no Android main code — the Android side
+> gained only a test pinning the rejection — so this APK is
+> byte-identical to the current source's build: verified
+> 2026-12-13 16:14 -03, 278 Python tests and 240 Kotlin `:core`
+> tests pass, `:core:test :app:assembleDebug` BUILD SUCCESSFUL
+> (APK up-to-date, same sha256 above).
 > Do not use an older APK copy (the 2026-12-13 15:30 build predates
 > the coerced-field-types fix; the 2026-12-13 14:52 build also predates
 > the canonical-base64 fix; the 2026-12-13 14:25 build predates

@@ -100,6 +100,24 @@ def test_from_bytes_rejects_duplicate_json_keys():
             Packet.from_bytes(dup.encode())
 
 
+def test_from_bytes_rejects_non_json_constants():
+    # NaN / Infinity / -Infinity are not JSON, but Python's parser
+    # accepts them by default and the canonical signing form spells
+    # a non-finite float that way — so a signed LOCATION packet
+    # with a NaN latitude was accepted and verified here while the
+    # Android parser rejected the same bytes. One node relayed
+    # what the other dropped (SPEC section 2.2).
+    import math
+
+    for value in (math.nan, math.inf, -math.inf):
+        ident, pkt = _signed_packet(
+            type=PacketType.LOCATION,
+            payload={"latitude": value, "longitude": 0.0, "note": ""},
+        )
+        with pytest.raises(ValueError):
+            Packet.from_bytes(pkt.to_bytes())
+
+
 def test_from_bytes_rejects_noncanonical_base64():
     # Python's default base64 decoder discards characters outside
     # the alphabet, so junk inserted into origin_pubkey/signature

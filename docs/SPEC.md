@@ -132,6 +132,13 @@ second spelling of null). Coercion once made the same signed content
 reachable through numbers stringified to the signed strings and a
 payload written as a list of pairs — accepted and verified by one
 implementation, rejected by the other.
+The literals `NaN`, `Infinity` and `-Infinity` are not JSON and are
+malformed in the JSON encoding, wherever they appear: one parser
+accepted them by default (and the canonical signing form spells a
+non-finite float that way, so a signed packet with a NaN latitude
+verified there), while the other rejected the same bytes. A
+non-finite float can still arrive over CBOR, where it is a real
+float value; it simply has no JSON spelling.
 
 ### 2.1 Message types and `payload`
 

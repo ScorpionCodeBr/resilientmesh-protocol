@@ -212,6 +212,27 @@ class PacketTest {
     }
 
     @Test
+    fun `fromBytes rejects non-json constants`() {
+        // NaN / Infinity / -Infinity are not JSON. The Python
+        // reference once accepted them (its parser does by default,
+        // and the canonical signing form spells a non-finite float
+        // that way), so a signed LOCATION packet with a NaN
+        // latitude verified there while this decoder dropped it.
+        // Both decoders reject the literals now (SPEC section 2.2);
+        // a non-finite float can still arrive over CBOR.
+        val alice = alice()
+        for (value in listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+            val packet = RmpPacket(
+                PacketType.LOCATION, alice.nodeId, alice.publicKeyBytes, bob().nodeId,
+                linkedMapOf("latitude" to value, "longitude" to 0.0, "note" to ""),
+            ).sign { alice.sign(it) }
+            assertThrows(IllegalArgumentException::class.java) {
+                RmpPacket.fromBytes(packet.toJsonBytes())
+            }
+        }
+    }
+
+    @Test
     fun `fromBytes rejects invalid json`() {
         assertThrows(IllegalArgumentException::class.java) { RmpPacket.fromBytes("{not json".toByteArray(Charsets.UTF_8)) }
         assertThrows(IllegalArgumentException::class.java) { RmpPacket.fromBytes("[1,2]".toByteArray(Charsets.UTF_8)) }
