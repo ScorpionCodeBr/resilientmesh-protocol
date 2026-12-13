@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 08:16 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 08:46 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -122,14 +122,22 @@
 > after 45 s, cancels the pending invitation, reports the
 > reason, and retries discovery, and a group that then forms
 > clears the stale warning. Inference from the WifiP2pManager
-> contract, not a phone measurement) —
-> 3,331,869 bytes,
-> md5 `d614e7e51a776c1c2298bcd0d563c8a1`,
-> sha256 `a8bd6a4e3abed77003df6c3716b6d3dd275b2a94150a8d9a0e1036b7edc9edf9`.
+> contract, not a phone measurement), and the notification-
+> permission fix (POST_NOTIFICATIONS was declared in the manifest
+> but never requested at runtime, so on Android 13+ the
+> foreground-service notice carrying the running / DEGRADED /
+> FAILED state stayed hidden unless the tester allowed
+> notifications by hand in Settings; the app now asks for it
+> together with the radio permissions, and denying it does not
+> block the start — a toast says the notice will stay hidden) —
+> 3,332,091 bytes,
+> md5 `af8d8e9dc03e5f1bd0733b668a67464b`,
+> sha256 `cfde949e60c10e42f9187efe20c0cc98da5db9a550db11daab5a396f1f928de4`.
 > Verified before the rebuild: 268 Python tests and 224 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 07:46 build predates
-> the Wi-Fi Direct formation-timeout fix; the 2026-12-13 07:17
+> Do not use an older APK copy (the 2026-12-13 08:16 build predates
+> the notification-permission fix; the 2026-12-13 07:46 build also
+> predates the Wi-Fi Direct formation-timeout fix; the 2026-12-13 07:17
 > build also predates the BLE service-discovery wedge fix; the 2026-12-13 06:46 build
 > also predates the relay-server retry fix; the 2026-12-13 06:13
 > build also predates
@@ -178,18 +186,22 @@ APK file** on both phones.
    icon is still the Android default — that is cosmetic).
 2. Tap **START MESH** first — the permission prompts only appear
    after that tap, not on first open.
-3. Grant every permission it then asks for (if any is denied, the
-   mesh does not start and a toast says so):
+3. Grant every permission it then asks for (if a radio permission
+   is denied, the mesh does not start and a toast says so;
+   Notifications is the one exception — see below):
    - **Nearby devices** (Bluetooth scan/connect/advertise, and on
      Android 13+ also Wi-Fi) — needed for BLE discovery.
    - **Location** (Android 12 and older only) — Android requires
      it for Wi-Fi Direct discovery on those versions; grant
      "While using the app".
-   - This build does **not** ask for **Notifications**, so the
-     foreground-service notice may stay hidden on Android 13+.
-     That does not stop the mesh; if you want the notice visible,
-     allow notifications manually in Settings > Apps >
-     ResilientMesh > Notifications.
+   - **Notifications** (Android 13+ only) — asked together with the
+     radio permissions so the foreground-service notice (running /
+     DEGRADED / FAILED) is visible. Denying it does **not** stop
+     the mesh from starting; a toast says the notice will stay
+     hidden. Grant it if you can — the notice is how you see a
+     degraded radio with the screen off. (Older APKs never asked,
+     so the notice stayed hidden unless notifications were allowed
+     by hand in Settings.)
 4. After granting, the status line should change from
    "Mesh stopped. Tap START to run the mesh." to
    `Node <shortId> — …` and the neighbors list should start

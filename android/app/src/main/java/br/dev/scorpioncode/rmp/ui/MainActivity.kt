@@ -27,7 +27,9 @@
 // See android/BUILD.md and docs/FIELD_TEST.md.
 package br.dev.scorpioncode.rmp.ui
 
+import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -78,8 +80,24 @@ class MainActivity : AppCompatActivity() {
 
     private val permissionRequest =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
-            if (granted.values.all { it }) {
+            // A denied radio permission blocks the start; a denied
+            // notification permission does not — it only hides the
+            // foreground-service notice (including its DEGRADED /
+            // FAILED text), so the mesh still starts and the tester
+            // is told the notice will stay hidden.
+            val radioDenied = granted.any { (permission, ok) ->
+                permission != Manifest.permission.POST_NOTIFICATIONS && !ok
+            }
+            if (!radioDenied) {
                 startMesh()
+                if (granted[Manifest.permission.POST_NOTIFICATIONS] == false) {
+                    Toast.makeText(
+                        this,
+                        "Notifications denied: the mesh runs, but its " +
+                            "foreground-service notice stays hidden.",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
             } else {
                 Toast.makeText(
                     this,
@@ -147,10 +165,23 @@ class MainActivity : AppCompatActivity() {
         // owns them, so ask for the list through a fresh
         // TransportManager built only for this query. Building it
         // does not start any radio.
-        val needed = try {
+        val radioPermissions = try {
             br.dev.scorpioncode.rmp.transport.TransportManager(this).requiredPermissions()
         } catch (e: Exception) {
             emptyList()
+        }
+        // Android 13+ hides the foreground-service notification
+        // unless POST_NOTIFICATIONS is granted at runtime; the
+        // manifest declaration alone never prompts. Without asking,
+        // the notice that carries the running / DEGRADED / FAILED
+        // state stayed invisible and the field-test script had to
+        // send the tester to Settings to allow it by hand. It is
+        // requested together with the radio permissions, but denying
+        // it does not block the start (see permissionRequest).
+        val needed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            radioPermissions + Manifest.permission.POST_NOTIFICATIONS
+        } else {
+            radioPermissions
         }
         val missing = needed.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
