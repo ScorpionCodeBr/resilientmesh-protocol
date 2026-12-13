@@ -210,11 +210,11 @@ fun decodeAck(raw: ByteArray): Ack {
         val packetIdRaw = (data.getInt(2) as? CborValue.Bytes)?.value
             ?: throw IllegalArgumentException("ACK packet_id must be bytes")
         val total = ((data.getInt(3) as? CborValue.IntVal)?.value
-            ?: throw IllegalArgumentException("missing total")).toInt()
+            ?: throw IllegalArgumentException("missing total")).toIntExact("ACK total")
         val bitmap = (data.getInt(4) as? CborValue.Bytes)?.value
             ?: throw IllegalArgumentException("ACK bitmap must be bytes")
         val ttl = ((data.getInt(5) as? CborValue.IntVal)?.value
-            ?: throw IllegalArgumentException("missing ttl")).toInt()
+            ?: throw IllegalArgumentException("missing ttl")).toIntExact("ACK TTL")
         val signerPubkey = (data.getInt(6) as? CborValue.Bytes)?.value
             ?: throw IllegalArgumentException("ACK signer key must be bytes")
         val signature = (data.getInt(7) as? CborValue.Bytes)?.value

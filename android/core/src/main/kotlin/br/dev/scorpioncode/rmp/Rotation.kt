@@ -208,7 +208,7 @@ data class RotationAnnouncement(
                 val timestampUs = ((data.getInt(5) as? CborValue.IntVal)?.value
                     ?: throw IllegalArgumentException("missing timestamp"))
                 val ttl = ((data.getInt(6) as? CborValue.IntVal)?.value
-                    ?: throw IllegalArgumentException("missing ttl")).toInt()
+                    ?: throw IllegalArgumentException("missing ttl")).toIntExact("key-frame TTL")
                 val signature = (data.getInt(7) as? CborValue.Bytes)?.value
                     ?: throw IllegalArgumentException("rotation signature must be bytes")
                 if (oldPubkey.size != 32) throw IllegalArgumentException("rotation old key must be 32 raw bytes")
@@ -370,7 +370,7 @@ data class Revocation(
                 val timestampUs = ((data.getInt(5) as? CborValue.IntVal)?.value
                     ?: throw IllegalArgumentException("missing timestamp"))
                 val ttl = ((data.getInt(6) as? CborValue.IntVal)?.value
-                    ?: throw IllegalArgumentException("missing ttl")).toInt()
+                    ?: throw IllegalArgumentException("missing ttl")).toIntExact("key-frame TTL")
                 val signature = (data.getInt(7) as? CborValue.Bytes)?.value
                     ?: throw IllegalArgumentException("revocation signature must be bytes")
                 if (pubkey.size != 32) throw IllegalArgumentException("revocation key must be 32 raw bytes")

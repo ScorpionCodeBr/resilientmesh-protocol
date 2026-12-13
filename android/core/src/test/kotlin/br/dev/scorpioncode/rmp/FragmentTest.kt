@@ -141,6 +141,40 @@ class FragmentTest {
     }
 
     @Test
+    fun `fragment fields past 2^32 do not alias small valid values`() {
+        // Wire integers are Longs; truncating them through toInt()
+        // before the range checks let 2^32 + 1 pass as total 1 (and
+        // 2^32 + 5 as TTL 5), which the Python reference rejects:
+        // it range-checks the unbounded integer. Every integer field
+        // of every frame decoder must reject, never alias.
+        val chunk = "x".toByteArray(Charsets.UTF_8)
+        fun frame(index: Long, total: Long, ttl: Long) = Cbor.encode(
+            cborMapOf(
+                CborValue.IntVal(1) to CborValue.Text(FRAGMENT_MARKER),
+                CborValue.IntVal(2) to CborValue.Bytes(packetId.hexToBytes()),
+                CborValue.IntVal(3) to CborValue.IntVal(index),
+                CborValue.IntVal(4) to CborValue.IntVal(total),
+                CborValue.IntVal(5) to CborValue.Bytes(chunk),
+                CborValue.IntVal(6) to CborValue.IntVal(crc32(chunk)),
+                CborValue.IntVal(8) to CborValue.IntVal(ttl),
+            ),
+        )
+        val two32 = 1L shl 32
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeFragment(frame(0, two32 + 1, 5))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeFragment(frame(two32, two32 + 1, 5))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeFragment(frame(0, 1, two32 + 5))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeFragment(frame(0, 1, -two32 + 5))
+        }
+    }
+
+    @Test
     fun `isFragment distinguishes frames`() {
         val data = longCbor()
         val frag = fragmentBytes(data, packetId)[0]

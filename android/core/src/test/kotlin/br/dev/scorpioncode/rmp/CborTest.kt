@@ -144,6 +144,98 @@ class CborTest {
     }
 
     @Test
+    fun `frame integer fields past 2^32 do not alias small valid values`() {
+        // Same aliasing as the fragment fields, in every other frame
+        // decoder: the wire integer is a Long, and truncating it
+        // through toInt() before the range check let 2^32 + 5 pass
+        // as TTL 5, 2^32 as packet type TEXT, 2^32 + 1 as beacon
+        // counter 1 (whose signature then verified, since the
+        // signing bytes carry the truncated counter). The Python
+        // reference range-checks the unbounded integer and rejects
+        // all of these; so must every decoder here.
+        val two32 = 1L shl 32
+        fun withInt(raw: ByteArray, key: Long, value: Long): ByteArray {
+            val map = Cbor.decode(raw) as CborValue.Map
+            return Cbor.encode(
+                CborValue.Map(
+                    map.entries.map { (k, v) ->
+                        if (k == CborValue.IntVal(key)) k to CborValue.IntVal(value) else k to v
+                    },
+                ),
+            )
+        }
+        val alice = Identity.generate("Alice")
+        val bob = Identity.generate("Bob")
+        val packet = RmpPacket(
+            PacketType.TEXT, alice.nodeId, alice.publicKeyBytes, bob.nodeId,
+            linkedMapOf("encrypted" to false, "text" to "hi"),
+        ).sign { alice.sign(it) }
+        assertThrows(IllegalArgumentException::class.java) {
+            RmpPacket.fromBytes(withInt(packet.toCbor(), 6, two32 + 5)) // ttl
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            RmpPacket.fromBytes(withInt(packet.toCbor(), 2, two32)) // type TEXT
+        }
+        // JSON packet: ttl as a Long past 2^32, and a fractional version.
+        val jsonTtl = LinkedHashMap(packet.toDict()).apply { this["ttl"] = two32 + 5 }
+        assertThrows(IllegalArgumentException::class.java) { RmpPacket.fromDict(jsonTtl) }
+        val jsonVersion = LinkedHashMap(packet.toDict()).apply { this["version"] = 1.9 }
+        assertThrows(IllegalArgumentException::class.java) { RmpPacket.fromDict(jsonVersion) }
+
+        val ack = Ack("aa".repeat(16), 6, setOf(0))
+            .sign(alice.signingKeyPair.private, alice.publicKeyBytes)
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeAck(withInt(encodeAck(ack), 3, two32 + 6)) // total
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeAck(withInt(encodeAck(ack), 5, two32 + 5)) // ttl
+        }
+
+        val beacon = Beacon.create(alice, counter = 1)
+        assertThrows(IllegalArgumentException::class.java) {
+            Beacon.fromBytes(withInt(beacon.toBytes(), 4, two32 + 1)) // counter
+        }
+
+        val rotation = RotationAnnouncement.create(alice, bob)
+        assertThrows(IllegalArgumentException::class.java) {
+            RotationAnnouncement.fromBytes(withInt(rotation.toBytes(), 6, two32 + 5))
+        }
+        val revocation = Revocation.create(alice, bob.publicKeyBytes, "compromised")
+        assertThrows(IllegalArgumentException::class.java) {
+            Revocation.fromBytes(withInt(revocation.toBytes(), 6, two32 + 5))
+        }
+
+        // Route entries nest inside an array: [destination, metric, seqno].
+        val update = RouteUpdate(
+            signerPubkey = alice.publicKeyBytes,
+            entries = listOf(RouteEntry(bob.nodeId, 256, 1)),
+        ).sign(alice.signingKeyPair.private, alice.publicKeyBytes)
+        fun withEntry(metric: Long, seqno: Long): ByteArray {
+            val map = Cbor.decode(encodeRouteUpdate(update)) as CborValue.Map
+            val entry = CborValue.Array(
+                listOf(
+                    CborValue.Bytes(bob.nodeId.hexToBytes()),
+                    CborValue.IntVal(metric),
+                    CborValue.IntVal(seqno),
+                ),
+            )
+            return Cbor.encode(
+                CborValue.Map(
+                    map.entries.map { (k, v) ->
+                        if (k == CborValue.IntVal(3)) k to CborValue.Array(listOf(entry)) else k to v
+                    },
+                ),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeRouteUpdate(withEntry(two32 + 256, 1))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeRouteUpdate(withEntry(256, two32 + 1))
+        }
+    }
+
+    @Test
     fun `half float conversion round trips`() {
         // Every exactly-representable half value converts back exactly.
         for (bits in listOf(0x0000, 0x3C00, 0x3E00, 0xBC00, 0x7C00, 0xFC00, 0x0400, 0x0001)) {

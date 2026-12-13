@@ -213,7 +213,7 @@ class RmpPacket(
         /** Rebuild a packet from a dictionary (raises on a missing field or unknown type). */
         fun fromDict(data: Map<String, JsonValue>): RmpPacket {
             try {
-                val version = (data["version"] as? Number)?.toLong()
+                val version = (data["version"] as? Number)?.toLongExact("version")
                     ?: throw IllegalArgumentException("missing version")
                 if (version != PROTOCOL_VERSION.toLong()) {
                     throw IllegalArgumentException("unsupported protocol version: $version")
@@ -230,7 +230,7 @@ class RmpPacket(
                         @Suppress("UNCHECKED_CAST")
                         LinkedHashMap(raw as Map<String, JsonValue>)
                     } ?: throw IllegalArgumentException("missing payload"),
-                    ttl = (data["ttl"] as? Number)?.toInt() ?: throw IllegalArgumentException("missing ttl"),
+                    ttl = (data["ttl"] as? Number)?.toIntExact("ttl") ?: throw IllegalArgumentException("missing ttl"),
                     packetId = data["packet_id"] as? String ?: throw IllegalArgumentException("missing packet_id"),
                     timestamp = data["timestamp"] as? String ?: throw IllegalArgumentException("missing timestamp"),
                     signature = signature,
@@ -322,7 +322,7 @@ object PacketCodec {
             }
             val pktType = PacketType.fromCode(
                 ((data.getInt(KEY_TYPE) as? CborValue.IntVal)?.value
-                    ?: throw IllegalArgumentException("missing type")).toInt(),
+                    ?: throw IllegalArgumentException("missing type")).toIntExact("type"),
             )
             val packetId = idFromCbor(data.getInt(KEY_PACKET_ID) ?: throw IllegalArgumentException("missing packet_id"))
             val originPubkey = (data.getInt(KEY_ORIGIN_PUBKEY) as? CborValue.Bytes)?.value
@@ -330,7 +330,7 @@ object PacketCodec {
             if (originPubkey.size != 32) throw IllegalArgumentException("origin_pubkey must be 32 raw bytes")
             val destination = idFromCbor(data.getInt(KEY_DESTINATION) ?: throw IllegalArgumentException("missing destination"))
             val ttl = ((data.getInt(KEY_TTL) as? CborValue.IntVal)?.value
-                ?: throw IllegalArgumentException("missing ttl")).toInt()
+                ?: throw IllegalArgumentException("missing ttl")).toIntExact("ttl")
             val timestamp = microsToTimestamp(
                 (data.getInt(KEY_TIMESTAMP) as? CborValue.IntVal)?.value
                     ?: throw IllegalArgumentException("missing timestamp"),

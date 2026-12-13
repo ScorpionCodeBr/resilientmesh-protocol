@@ -73,6 +73,53 @@ sealed interface CborValue {
 fun cborMapOf(vararg entries: Pair<CborValue, CborValue>): CborValue.Map =
     CborValue.Map(entries.toList())
 
+/**
+ * This wire integer as an [Int], or malformed input when it does not
+ * fit. Frame fields arrive as [Long]s (CBOR) or [Number]s (JSON)
+ * and were truncated through `toInt()` before their range checks,
+ * so a value past 2^32 aliased a small valid one — a fragment
+ * total of 2^32 + 1 passed as 1, a TTL of 2^32 + 5 as 5 — while
+ * the Python reference range-checks the unbounded integer and
+ * rejects the same frame. Every integer field of every frame
+ * decoder goes through here, so out-of-range means rejected,
+ * never aliased. Inference from the decoder contracts, not a
+ * phone measurement.
+ */
+internal fun Long.toIntExact(field: String): Int {
+    if (this < Int.MIN_VALUE.toLong() || this > Int.MAX_VALUE.toLong()) {
+        throw IllegalArgumentException("$field out of range: $this")
+    }
+    return toInt()
+}
+
+/** [toIntExact] for a JSON number: only an integral value in range. */
+internal fun Number.toIntExact(field: String): Int = when (this) {
+    is Double, is Float -> {
+        val value = toDouble()
+        if (!value.isFinite() || value % 1.0 != 0.0 ||
+            value < Int.MIN_VALUE.toDouble() || value > Int.MAX_VALUE.toDouble()
+        ) {
+            throw IllegalArgumentException("$field out of range: $this")
+        }
+        value.toInt()
+    }
+    else -> toLong().toIntExact(field)
+}
+
+/** This JSON number as a [Long], or malformed input when not integral. */
+internal fun Number.toLongExact(field: String): Long = when (this) {
+    is Double, is Float -> {
+        val value = toDouble()
+        if (!value.isFinite() || value % 1.0 != 0.0 ||
+            value < -9223372036854775808.0 || value >= 9223372036854775808.0
+        ) {
+            throw IllegalArgumentException("$field out of range: $this")
+        }
+        value.toLong()
+    }
+    else -> toLong()
+}
+
 // ---------------------------------------------------------------------------
 // Encoder
 // ---------------------------------------------------------------------------

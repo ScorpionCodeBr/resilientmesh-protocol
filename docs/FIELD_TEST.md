@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 13:14 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 13:48 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -235,14 +235,28 @@
 > lists grow as elements decode, never by declaration. The
 > Python reference was already safe here — its CBOR library
 > rejects such headers without allocating. Inference from the
-> decoder contract, not a phone measurement) —
-> 3,400,099 bytes,
-> md5 `9019fd515e1adc8fe14d2bbef0f26f59`,
-> sha256 `cf6b07275408621b0da856de51dc3c0a9d75e149d0c17cbfdbdadd5324bda2b8`.
-> Verified before the rebuild: 273 Python tests and 233 Kotlin
+> decoder contract, not a phone measurement), and the
+> aliased-integer-field fix (every frame decoder truncated its
+> integer fields through `toInt()` before the range checks, so a
+> value past 2^32 aliased a small valid one — a fragment total of
+> 2^32 + 1 passed as 1, a TTL of 2^32 + 5 as 5, a packet type of
+> 2^32 as TEXT, a beacon counter of 2^32 + 1 as 1 with its
+> signature still verifying, since the signing bytes carry the
+> truncated counter; route metric/seqno, ACK total/TTL, rotation
+> and revocation TTL, and the JSON packet TTL/version aliased the
+> same way. The Python reference range-checks the unbounded
+> integer and rejects those frames, so the two implementations
+> disagreed on the same bytes. Every integer field now rejects
+> out-of-range values instead of aliasing them. Inference from
+> the decoder contracts, not a phone measurement) —
+> 3,400,660 bytes,
+> md5 `23ed994c05f3d77736bfcd2ae6a98b23`,
+> sha256 `b3ac4a44ca8f8ba7d9ac84ebc79aa53e5d5cc86730e4e80d3024e968fa2021c6`.
+> Verified before the rebuild: 273 Python tests and 235 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-13 12:44 build predates
+> Do not use an older APK copy (the 2026-12-13 13:14 build predates
+> the aliased-integer-field fix; the 2026-12-13 12:44 build also predates
 > the oversized CBOR length fix; the 2026-12-13 12:13 build also predates
 > the deeply nested frame fix; the 2026-12-13 11:46 build also predates
 > the BLE GATT-queue wedge fix; the 2026-12-13 11:14 build also predates

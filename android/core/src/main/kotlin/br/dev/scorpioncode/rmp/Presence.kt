@@ -210,7 +210,7 @@ data class Beacon(
                     nodeId = Crypto.nodeIdFromPublicKey(signingPubkey),
                     signingPubkey = signingPubkey,
                     encryptionPubkey = encryptionPubkey,
-                    counter = counter.toInt(),
+                    counter = counter.toIntExact("beacon counter"),
                     timestampUs = timestampUs,
                     name = name,
                     signature = signature,

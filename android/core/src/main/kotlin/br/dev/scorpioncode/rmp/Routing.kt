@@ -530,9 +530,9 @@ fun decodeRouteUpdate(raw: ByteArray): RouteUpdate {
             val destRaw = (parts[0] as? CborValue.Bytes)?.value
                 ?: throw IllegalArgumentException("route entry destination must be bytes")
             val metric = ((parts[1] as? CborValue.IntVal)?.value
-                ?: throw IllegalArgumentException("route entry metric must be an int")).toInt()
+                ?: throw IllegalArgumentException("route entry metric must be an int")).toIntExact("route entry metric")
             val seqno = ((parts[2] as? CborValue.IntVal)?.value
-                ?: throw IllegalArgumentException("route entry seqno must be an int")).toInt()
+                ?: throw IllegalArgumentException("route entry seqno must be an int")).toIntExact("route entry seqno")
             if (destRaw.size != 32) throw IllegalArgumentException("route entry destination must be 32 raw bytes")
             if (metric < 0 || metric > INFINITY_METRIC) throw IllegalArgumentException("route entry metric out of range: $metric")
             if (seqno < 1) throw IllegalArgumentException("route entry seqno out of range: $seqno")

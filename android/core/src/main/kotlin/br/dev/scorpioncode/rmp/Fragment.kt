@@ -127,9 +127,9 @@ fun decodeFragment(raw: ByteArray): Fragment {
         val packetIdRaw = (data.getInt(2) as? CborValue.Bytes)?.value
             ?: throw IllegalArgumentException("fragment packet_id must be bytes")
         val index = ((data.getInt(3) as? CborValue.IntVal)?.value
-            ?: throw IllegalArgumentException("missing index")).toInt()
+            ?: throw IllegalArgumentException("missing index")).toIntExact("fragment index")
         val total = ((data.getInt(4) as? CborValue.IntVal)?.value
-            ?: throw IllegalArgumentException("missing total")).toInt()
+            ?: throw IllegalArgumentException("missing total")).toIntExact("fragment total")
         val chunk = (data.getInt(5) as? CborValue.Bytes)?.value
             ?: throw IllegalArgumentException("fragment data must be bytes")
         val crc = (data.getInt(6) as? CborValue.IntVal)?.value
@@ -138,7 +138,7 @@ fun decodeFragment(raw: ByteArray): Fragment {
         val ttlValue = data.getInt(8)
         val ttlRaw = when {
             ttlValue == null -> null
-            ttlValue is CborValue.IntVal -> ttlValue.value.toInt()
+            ttlValue is CborValue.IntVal -> ttlValue.value.toIntExact("fragment TTL")
             else -> throw IllegalArgumentException("fragment TTL must be an integer")
         }
         if (packetIdRaw.size != 16) throw IllegalArgumentException("fragment packet_id must be 16 raw bytes")
