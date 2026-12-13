@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 07:17 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 07:46 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -95,14 +95,30 @@
 > bind/accept with backoff while this phone is still group
 > owner, giving up loudly after 12 tries; a stale server thread
 > from a previous group no longer reports or retries. Inference
-> from the socket contract, not a phone measurement) —
-> 3,284,657 bytes,
-> md5 `5a341ddc8452b629ebff52bd09d46699`,
-> sha256 `128c070846caa234bff8dc866a28af8814a6f0a50bef75e0bb768b95b2a72f2f`.
+> from the socket contract, not a phone measurement), and the BLE
+> service-discovery wedge fix (a GATT service-discovery failure —
+> a transient status such as 129/133 is common on real stacks —
+> used to return and keep the link: the connection was still up,
+> so no disconnect callback cleaned it up, the subscription never
+> happened, queued frames were held forever yet reported handed
+> off, and the scan never reconnected because the address was
+> already known, so BLE stayed dead for that peer until STOP/START
+> with nothing on the status screen saying why; a refused
+> `discoverServices()` wedged the same way, since no callback
+> follows it. Such links are now dropped explicitly — queue
+> cleared, disconnected, reason reported — so the next scan
+> window reconnects from scratch, and a later successful
+> subscription clears the stale warning. Inference from the
+> Android GATT contract, not a phone measurement) —
+> 3,331,309 bytes,
+> md5 `0a3d647b397ac340aba7d51bcc7e8f9d`,
+> sha256 `5e740ad31092a33d26674315b6e9e4b24ed28565c872be1ef41bd5b5e673d841`.
 > Verified before the rebuild: 268 Python tests and 224 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 06:46 build predates
-> the relay-server retry fix; the 2026-12-13 06:13 build also predates
+> Do not use an older APK copy (the 2026-12-13 07:17 build predates
+> the BLE service-discovery wedge fix; the 2026-12-13 06:46 build
+> also predates the relay-server retry fix; the 2026-12-13 06:13
+> build also predates
 > the BLE operation-queue fix; the 2026-12-13 05:42 build also predates
 > the BLE subscription fix; the 2026-12-13 05:14 build also predates
 > the uplink-retry fix; the 2026-12-13 04:44 build also predates

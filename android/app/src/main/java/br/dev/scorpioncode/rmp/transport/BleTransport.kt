@@ -338,8 +338,26 @@ class BleTransport(
             val address = gatt.device.address
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 // Discover services first; nothing can be written
-                // until the peer's service table is known.
-                gatt.discoverServices()
+                // until the peer's service table is known. A refused
+                // discoverServices() (returns false) means no
+                // onServicesDiscovered callback will ever come for
+                // this connection, so the link must be dropped here:
+                // kept, it would sit in clientLinks forever with
+                // subscriptionDone false, every queued frame held
+                // behind a subscription that never happens,
+                // broadcast() still reporting the frame handed off,
+                // and the scan never reconnecting because the
+                // address is already in clientLinks — BLE dead for
+                // that peer until STOP/START, with nothing on the
+                // status screen saying why.
+                if (!gatt.discoverServices()) {
+                    dropClientLink(
+                        gatt,
+                        "BLE service discovery could not start for " +
+                            "$address; dropping the link so the next " +
+                            "scan window reconnects.",
+                    )
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 val link = clientLinks.remove(address)
                 if (link != null && link.gatt === gatt) {
@@ -354,15 +372,50 @@ class BleTransport(
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) return
+            // A stale callback for a link already dropped and
+            // replaced must not act on the new connection.
+            val link = clientLinks[gatt.device.address]
+            if (link == null || link.gatt !== gatt) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                // Service discovery failed (a transient GATT error,
+                // e.g. status 129/133, is common on real stacks).
+                // The connection itself is still up, so no
+                // disconnect callback is coming to clean this link
+                // up: returning here used to wedge it in
+                // clientLinks forever — subscription never done,
+                // queued frames never written yet reported handed
+                // off, and the scan never reconnecting because the
+                // address was already known. Drop the link so the
+                // next scan window reconnects from scratch.
+                dropClientLink(
+                    gatt,
+                    "BLE service discovery failed for " +
+                        "${gatt.device.address} with status $status; " +
+                        "dropping the link so the next scan window " +
+                        "reconnects.",
+                )
+                return
+            }
             val service = gatt.getService(SERVICE_UUID) ?: run {
-                // Not an RMP peer (or its service vanished). Drop the
-                // link instead of holding a useless connection.
-                gatt.disconnect()
+                // Not an RMP peer (or its service vanished — the
+                // peer may have connected before its GATT server
+                // finished adding the service). Drop the link
+                // explicitly instead of holding a useless
+                // connection and hoping a disconnect callback
+                // cleans it up; the next scan window retries.
+                dropClientLink(
+                    gatt,
+                    "BLE peer ${gatt.device.address} has no RMP " +
+                        "service; dropping the link.",
+                )
                 return
             }
             if (service.getCharacteristic(FRAME_CHARACTERISTIC_UUID) == null) {
-                gatt.disconnect()
+                dropClientLink(
+                    gatt,
+                    "BLE peer ${gatt.device.address} has no RMP frame " +
+                        "characteristic; dropping the link.",
+                )
                 return
             }
             // Ask for the largest MTU the link supports before any
@@ -447,6 +500,20 @@ class BleTransport(
                     "BLE subscription to ${gatt.device.address} failed " +
                         "with status $status; frames from that peer " +
                         "may not arrive over BLE."
+                )
+            } else {
+                // A working subscription proves this BLE link is
+                // healthy end to end, so clear any stale error an
+                // earlier dropped link for this peer reported —
+                // otherwise the status screen keeps warning about a
+                // failure that already recovered, and the field
+                // test records a healthy radio as broken. (The
+                // service keeps a degraded-start warning across
+                // onStatus, so this cannot hide a radio that never
+                // started.)
+                onStatus(
+                    "BLE link to ${gatt.device.address} subscribed; " +
+                        "frames can flow both ways."
                 )
             }
             drainClientQueue(gatt.device.address, link)
@@ -876,6 +943,44 @@ class BleTransport(
             clientLinks[device.address] = ClientLink(gatt)
             peerMtu[device.address] = DEFAULT_MTU
         }
+    }
+
+    /**
+     * Drops one GATT client link completely: removed from
+     * [clientLinks] (so the next scan window may reconnect to that
+     * peer), its queue cleared and marked closed (so no queued frame
+     * is issued on a dead connection), and the GATT connection
+     * disconnected and closed. Used when a link can never become
+     * usable — service discovery refused or failed, or the peer has
+     * no RMP service/characteristic — where waiting for a disconnect
+     * callback would wedge the peer in [clientLinks] forever (the
+     * connection is still up, so that callback may never come).
+     * Idempotent against the disconnect callback, which only cleans
+     * up a link that is still the registered one. The reason is
+     * reported through [onError]; a later successful subscription
+     * clears it through [onStatus] (see onDescriptorWrite).
+     */
+    @SuppressLint("MissingPermission")
+    private fun dropClientLink(gatt: BluetoothGatt, reason: String) {
+        val address = gatt.device.address
+        val link = clientLinks[address]
+        if (link != null && link.gatt === gatt) {
+            clientLinks.remove(address)
+            synchronized(link) {
+                link.closed = true
+                link.queue.clear()
+            }
+            peerMtu.remove(address)
+        }
+        try {
+            gatt.disconnect()
+        } catch (_: Exception) {
+        }
+        try {
+            gatt.close()
+        } catch (_: Exception) {
+        }
+        onError(reason)
     }
 
     // ---- GATT operation queues -------------------------------------------
