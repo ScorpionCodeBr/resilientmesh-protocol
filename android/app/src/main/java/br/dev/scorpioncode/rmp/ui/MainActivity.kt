@@ -311,8 +311,14 @@ class MainActivity : AppCompatActivity() {
         startStopButton.text = "STOP MESH"
         sendButton.isEnabled = true
         sosButton.isEnabled = true
+        // One snapshot of each list per refresh: deliveries land on
+        // radio threads while this runs on the main thread, so the
+        // count and the listing below must come from the same copy
+        // (node.inbox is a snapshot; presence.all() already was).
+        val inbox = node.inbox
+        val neighbors = node.presence.all()
         statusView.text = "Node ${node.shortId} — ${node.nodeId.take(8)}…\n" +
-            "Inbox: ${node.inbox.size} messages — neighbors: ${node.presence.all().size}" +
+            "Inbox: ${inbox.size} messages — neighbors: ${neighbors.size}" +
             // A radio that failed at start (or died later) leaves the
             // mesh degraded on the other radio: say so on the running
             // screen, or a field test reads a one-radio failure as a
@@ -323,7 +329,6 @@ class MainActivity : AppCompatActivity() {
                 ""
             }
 
-        val neighbors = node.presence.all()
         val newDestinations = listOf(BROADCAST_DESTINATION) + neighbors.map { it.nodeId }
         val labels = listOf("Everyone (broadcast)") +
             neighbors.map { "${it.name.ifEmpty { "node" }} (${it.nodeId.take(8)})" }
@@ -356,10 +361,10 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        inboxView.text = if (node.inbox.isEmpty()) {
+        inboxView.text = if (inbox.isEmpty()) {
             "Inbox empty."
         } else {
-            node.inbox.takeLast(20).reversed().joinToString("\n\n") { packet ->
+            inbox.takeLast(20).reversed().joinToString("\n\n") { packet ->
                 formatPacket(node, packet)
             }
         }

@@ -301,6 +301,28 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `inbox is a snapshot a later delivery cannot modify`() {
+        // Deliveries land on radio threads while the field-test UI
+        // polls and iterates the inbox on the main thread: exposing
+        // the live mutable list let a message arriving mid-refresh
+        // throw ConcurrentModificationException and crash the app
+        // at the moment the test was succeeding.
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        alice.sendText(bob.nodeId, "first")
+        val snapshot = bob.inbox
+        alice.sendText(bob.nodeId, "second")
+        // The snapshot still holds only the first message, and
+        // iterating it after the second delivery cannot fail.
+        assertEquals(1, snapshot.size)
+        assertEquals(listOf("first"), snapshot.map { it.payload["text"] })
+        assertEquals(2, bob.inbox.size)
+        alice.stop()
+        bob.stop()
+    }
+
+    @Test
     fun `location travels`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "bob")

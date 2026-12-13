@@ -67,8 +67,26 @@ class MeshNode(
     val nodeId: String get() = identity.nodeId
     val shortId: String get() = identity.shortId
 
-    /** Messages delivered to this node. */
-    val inbox = mutableListOf<RmpPacket>()
+    // Messages delivered to this node, oldest first. Written by
+    // `deliver` on radio threads under the node lock; read through
+    // the `inbox` snapshot below, never directly.
+    private val inboxBacking = mutableListOf<RmpPacket>()
+
+    /**
+     * Messages delivered to this node, oldest first — a snapshot
+     * copy taken under the node lock.
+     *
+     * This used to expose the live mutable list: `deliver` appends
+     * on BLE/Wi-Fi Direct callback threads while the field-test UI
+     * polls and iterates the inbox on the main thread every 2 s,
+     * so a message arriving mid-refresh could throw
+     * ConcurrentModificationException and crash the app at the exact
+     * moment the field test was succeeding. A snapshot cannot be
+     * modified by a later delivery; callers that need a consistent
+     * count and listing take one snapshot and use it for both.
+     */
+    val inbox: List<RmpPacket>
+        get() = synchronized(lock) { inboxBacking.toList() }
 
     /** Nodes we have heard something from (kept in sync with [presence]). */
     val neighbors = mutableSetOf<String>()
@@ -1158,7 +1176,7 @@ class MeshNode(
     }
 
     private fun deliver(packet: RmpPacket) {
-        synchronized(lock) { inbox.add(packet) }
+        synchronized(lock) { inboxBacking.add(packet) }
         onMessage?.invoke(packet)
     }
 

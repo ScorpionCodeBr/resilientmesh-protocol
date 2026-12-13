@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 09:23 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 09:49 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -144,13 +144,23 @@
 > governed by that file, not by `allowBackup`); a reinstall
 > generates a fresh identity. Verified in the built APK:
 > `allowBackup=0` in the packaged manifest. Inference from the
-> Android backup contract, not a phone measurement) —
-> 3,286,852 bytes,
-> md5 `d2dc4f1c4234b37cdfb9f53e2a8a942f`,
-> sha256 `7612a8846a1615100fa2cfbded17754dbac6d700d0e938d800378866cff5b21e`.
-> Verified before the rebuild: 268 Python tests and 224 Kotlin
+> Android backup contract, not a phone measurement), and the
+> inbox-snapshot fix (`MeshNode.inbox` exposed the live mutable
+> list: deliveries append on BLE/Wi-Fi Direct callback threads
+> while this screen polls and iterates the inbox on the main
+> thread every 2 s, so a message arriving mid-refresh could throw
+> ConcurrentModificationException and crash the app at the exact
+> moment the test was succeeding; `inbox` now returns a snapshot
+> copy taken under the node lock — like `presence.all()` already
+> did — and the refresh takes one snapshot for both the count and
+> the listing) —
+> 3,398,062 bytes,
+> md5 `2a4ad8b82ae6469e577b3403719bc14c`,
+> sha256 `af092d36eef253ba30d244f90d3592b376095e38e124352dba61920408588fd3`.
+> Verified before the rebuild: 268 Python tests and 225 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 08:46 build predates
+> Do not use an older APK copy (the 2026-12-13 09:23 build predates
+> the inbox-snapshot fix; the 2026-12-13 08:46 build also predates
 > the identity-backup fix; the 2026-12-13 08:16 build also predates
 > the notification-permission fix; the 2026-12-13 07:46 build also
 > predates the Wi-Fi Direct formation-timeout fix; the 2026-12-13 07:17
