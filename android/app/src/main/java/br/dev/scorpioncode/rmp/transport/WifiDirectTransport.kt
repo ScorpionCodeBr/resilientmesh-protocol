@@ -65,6 +65,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class WifiDirectTransport(
     context: Context,
     private val onError: (String) -> Unit = { Log.e(TAG, it) },
+    private val onStatus: (String) -> Unit = { Log.i(TAG, it) },
 ) : RmpTransport {
 
     override val name: String = "wifi-direct"
@@ -91,6 +92,19 @@ class WifiDirectTransport(
 
     @Volatile
     private var running = false
+
+    // True from a successful start() until stop(): the transport is
+    // wanted. Wi-Fi being switched off stops the group/socket work
+    // but keeps this set (and the receiver registered), so turning
+    // Wi-Fi back on restarts discovery/group formation by itself.
+    // Without it, toggling Wi-Fi during a field test killed Wi-Fi
+    // Direct — the only radio unicast rides in this build — while
+    // the node and UI still claimed the mesh was running.
+    @Volatile
+    private var desiredRunning = false
+
+    @Volatile
+    private var receiverRegistered = false
 
     /** True once a Wi-Fi Direct group exists and we are part of it. */
     @Volatile
@@ -156,10 +170,30 @@ class WifiDirectTransport(
                         WifiP2pManager.WIFI_P2P_STATE_DISABLED,
                     )
                     if (state != WifiP2pManager.WIFI_P2P_STATE_ENABLED && running) {
-                        // Wi-Fi was turned off under us. Stop cleanly
-                        // instead of calling a dead manager.
-                        onError("Wi-Fi was turned off; Wi-Fi Direct transport stopped.")
-                        stop()
+                        // Wi-Fi was turned off under us. Stop the
+                        // group/socket work instead of calling a dead
+                        // manager, but stay desired (receiver kept
+                        // registered): the ENABLED broadcast below
+                        // restarts Wi-Fi Direct by itself.
+                        onError(
+                            "Wi-Fi was turned off; Wi-Fi Direct transport " +
+                                "paused until Wi-Fi is turned back on."
+                        )
+                        stopInternal()
+                    } else if (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED &&
+                        desiredRunning && !running
+                    ) {
+                        try {
+                            startInternal()
+                            onStatus(
+                                "Wi-Fi is back on; Wi-Fi Direct transport restarted."
+                            )
+                        } catch (e: Exception) {
+                            stopInternal()
+                            onError(
+                                "Wi-Fi Direct transport could not restart: ${e.message}"
+                            )
+                        }
                     }
                 }
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
@@ -248,6 +282,48 @@ class WifiDirectTransport(
     override fun start(onReceive: (ByteArray) -> Unit) {
         if (running) return
         this.onReceive = onReceive
+        desiredRunning = true
+        registerReceiver()
+        try {
+            startInternal()
+        } catch (e: Exception) {
+            // A failed FIRST start must not auto-restart later: the
+            // caller (MeshService) reports the failure and owns the
+            // retry, and the node this callback feeds may not exist.
+            // Auto-restart is only for Wi-Fi toggled off after a
+            // successful start.
+            desiredRunning = false
+            stopInternal()
+            unregisterReceiver()
+            this.onReceive = null
+            throw e
+        }
+    }
+
+    private fun registerReceiver() {
+        if (receiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
+        }
+        appContext.registerReceiver(receiver, filter)
+        receiverRegistered = true
+    }
+
+    private fun unregisterReceiver() {
+        if (!receiverRegistered) return
+        receiverRegistered = false
+        try {
+            appContext.unregisterReceiver(receiver)
+        } catch (_: IllegalArgumentException) {
+            // Receiver was never registered; ignore.
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startInternal() {
         val manager = this.manager
             ?: throw IllegalStateException(
                 "Wi-Fi Direct is not available on this device; " +
@@ -273,13 +349,6 @@ class WifiDirectTransport(
                         "Wi-Fi Direct cannot start on this device."
                 )
             }
-        val filter = IntentFilter().apply {
-            addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
-            addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
-            addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
-            addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
-        }
-        appContext.registerReceiver(receiver, filter)
         discoverPeers()
         // If no group-owning peer shows up inside the discovery
         // window, create our own group and become the hub.
@@ -299,7 +368,13 @@ class WifiDirectTransport(
      * when never started.
      */
     override fun stop() {
-        if (!running) return
+        desiredRunning = false
+        stopInternal()
+        unregisterReceiver()
+        onReceive = null
+    }
+
+    private fun stopInternal() {
         running = false
         grouped = false
         isGroupOwner = false
@@ -313,16 +388,13 @@ class WifiDirectTransport(
         worker = null
         closeAllSockets()
         try {
-            appContext.unregisterReceiver(receiver)
-        } catch (_: IllegalArgumentException) {
-            // Receiver was never registered; ignore.
-        }
-        try {
             channel?.let { manager?.removeGroup(it, null) }
         } catch (_: Exception) {
         }
         channel = null
-        onReceive = null
+        // onReceive and the receiver survive stopInternal(): they
+        // are what lets a Wi-Fi toggle restart the transport.
+        // stop() clears both.
     }
 
     /**

@@ -73,6 +73,7 @@ import java.util.concurrent.ConcurrentHashMap
 class BleTransport(
     context: Context,
     private val onError: (String) -> Unit = { Log.e(TAG, it) },
+    private val onStatus: (String) -> Unit = { Log.i(TAG, it) },
 ) : RmpTransport {
 
     override val name: String = "ble"
@@ -96,6 +97,19 @@ class BleTransport(
 
     @Volatile
     private var running = false
+
+    // True from a successful start() until stop(): the transport is
+    // wanted. Bluetooth being switched off stops the radio work but
+    // keeps this set (and the state receiver registered), so turning
+    // Bluetooth back on restarts BLE by itself. Without it, toggling
+    // Bluetooth during a field test killed BLE for good while the
+    // node and UI still claimed the mesh was running — the only
+    // recovery was STOP/START, and nothing said so.
+    @Volatile
+    private var desiredRunning = false
+
+    @Volatile
+    private var receiverRegistered = false
 
     // Duty-cycle clock. BLE scanning is the hungriest radio job here,
     // so scanning runs in bursts instead of continuously.
@@ -124,11 +138,25 @@ class BleTransport(
                 BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR
             )
             if (state == BluetoothAdapter.STATE_OFF && running) {
-                // The radio vanished under us. Stop cleanly instead of
-                // spinning on dead APIs; the app restarts us when the
-                // user turns Bluetooth back on.
-                onError("Bluetooth was turned off; BLE transport stopped.")
-                stop()
+                // The radio vanished under us. Stop the radio work
+                // cleanly instead of spinning on dead APIs, but stay
+                // desired (receiver kept registered): STATE_ON below
+                // restarts BLE without the user touching the app.
+                onError(
+                    "Bluetooth was turned off; BLE transport paused " +
+                        "until Bluetooth is turned back on."
+                )
+                stopInternal()
+            } else if (state == BluetoothAdapter.STATE_ON &&
+                desiredRunning && !running
+            ) {
+                try {
+                    startInternal()
+                    onStatus("Bluetooth is back on; BLE transport restarted.")
+                } catch (e: Exception) {
+                    stopInternal()
+                    onError("BLE transport could not restart: ${e.message}")
+                }
             }
         }
     }
@@ -374,6 +402,45 @@ class BleTransport(
     override fun start(onReceive: (ByteArray) -> Unit) {
         if (running) return
         this.onReceive = onReceive
+        desiredRunning = true
+        registerStateReceiver()
+        try {
+            startInternal()
+        } catch (e: Exception) {
+            // A failed FIRST start must not auto-restart later: the
+            // caller (MeshService) reports the failure and owns the
+            // retry, and the node this callback feeds may not exist.
+            // Auto-restart is only for a radio toggled off after a
+            // successful start.
+            desiredRunning = false
+            stopInternal()
+            unregisterStateReceiver()
+            this.onReceive = null
+            throw e
+        }
+    }
+
+    private fun registerStateReceiver() {
+        if (receiverRegistered) return
+        appContext.registerReceiver(
+            bluetoothOffReceiver,
+            IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+        )
+        receiverRegistered = true
+    }
+
+    private fun unregisterStateReceiver() {
+        if (!receiverRegistered) return
+        receiverRegistered = false
+        try {
+            appContext.unregisterReceiver(bluetoothOffReceiver)
+        } catch (_: IllegalArgumentException) {
+            // Receiver was never registered; ignore.
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startInternal() {
         val adapter = this.adapter
             ?: throw IllegalStateException(
                 "Bluetooth is not available on this device; " +
@@ -413,10 +480,6 @@ class BleTransport(
             )
 
         running = true
-        appContext.registerReceiver(
-            bluetoothOffReceiver,
-            IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
-        )
         startGattServer()
         startAdvertising(advertiser, beacon = null)
         val thread = HandlerThread("rmp-ble").apply { start() }
@@ -434,7 +497,14 @@ class BleTransport(
      */
     @SuppressLint("MissingPermission")
     override fun stop() {
-        if (!running) return
+        desiredRunning = false
+        stopInternal()
+        unregisterStateReceiver()
+        onReceive = null
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopInternal() {
         running = false
         worker?.removeCallbacksAndMessages(null)
         workerThread?.quitSafely()
@@ -448,11 +518,6 @@ class BleTransport(
         try {
             adapter?.bluetoothLeScanner?.stopScan(scanCallback)
         } catch (_: Exception) {
-        }
-        try {
-            appContext.unregisterReceiver(bluetoothOffReceiver)
-        } catch (_: IllegalArgumentException) {
-            // Receiver was never registered; ignore.
         }
         clientGatts.values.forEach { gatt ->
             try {
@@ -471,7 +536,9 @@ class BleTransport(
         gattServer = null
         serverCharacteristic = null
         lastBeacon = null
-        onReceive = null
+        // onReceive and the state receiver survive stopInternal():
+        // they are what lets a Bluetooth toggle restart BLE.
+        // stop() clears both.
     }
 
     /**

@@ -28,14 +28,15 @@ import android.util.Log
 class TransportManager(
     context: Context,
     private val onError: (String) -> Unit = { Log.e(TAG, it) },
+    onStatus: (String) -> Unit = { Log.i(TAG, it) },
 ) {
     private val appContext: Context = context.applicationContext
 
     /** BLE transport: short range, low power, frames up to 512 bytes. */
-    val ble: BleTransport = BleTransport(appContext, onError)
+    val ble: BleTransport = BleTransport(appContext, onError, onStatus)
 
     /** Wi-Fi Direct transport: longer range, faster, frames up to 1 MB. */
-    val wifiDirect: WifiDirectTransport = WifiDirectTransport(appContext, onError)
+    val wifiDirect: WifiDirectTransport = WifiDirectTransport(appContext, onError, onStatus)
 
     @Volatile
     private var running = false

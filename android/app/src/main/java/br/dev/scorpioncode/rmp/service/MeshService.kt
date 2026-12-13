@@ -108,11 +108,27 @@ class MeshService : Service() {
         // A retry replaces the previous attempt's radios (already
         // stopped on failure; stopping again is harmless).
         runCatching { transports?.stop() }
-        val manager = TransportManager(applicationContext) { msg ->
-            Log.e(TAG, msg)
-            lastError = msg
-            updateNotification("error: $msg")
-        }
+        val manager = TransportManager(
+            applicationContext,
+            onError = { msg ->
+                Log.e(TAG, msg)
+                lastError = msg
+                updateNotification("error: $msg")
+            },
+            onStatus = { msg ->
+                // A radio that was toggled off came back and its
+                // transport restarted itself: clear the stale error
+                // so the notification stops claiming failure.
+                Log.i(TAG, msg)
+                lastError = ""
+                node?.let {
+                    updateNotification(
+                        "running as ${it.shortId} — " +
+                            "${it.presence.all().size} neighbors"
+                    )
+                }
+            },
+        )
         transports = manager
         try {
             val identity = loadOrCreateIdentity()

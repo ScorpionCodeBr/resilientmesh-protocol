@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 03:41 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 04:13 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -34,14 +34,20 @@
 > and the older socket's cleanup then closed the newer healthy
 > one, silently killing unicast — the uplink is now idempotent
 > per group owner and a reader thread closes only its own
-> socket) —
-> 3,272,353 bytes,
-> md5 `303e2b438c50aa3c672aa5374bb37c44`,
-> sha256 `59b1b5a1b2a89fc94e8230304969ea0d3dfd953ac4444651024c29974c4546b9`.
+> socket), and the radio-toggle recovery fix (switching Bluetooth
+> or Wi-Fi off mid-test used to stop that transport for good —
+> nothing restarted it when the radio came back, while the status
+> still claimed the mesh was running; each transport now pauses
+> while its radio is off and restarts itself when it returns, and
+> the error notice clears) —
+> 3,308,760 bytes,
+> md5 `42da4ee12d0b3983a57f4dbf7cbe4da1`,
+> sha256 `9dbc24e4c492ceb5a1bef7d79a143699b187ba3040191fdd81c4f7f3461bd0ef`.
 > Verified before the rebuild: 268 Python tests and 222 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 03:12 build predates
-> the duplicate-uplink fix; the 2026-12-13 02:41 build also predates
+> Do not use an older APK copy (the 2026-12-13 03:41 build predates
+> the radio-toggle recovery fix; the 2026-12-13 03:12 build also
+> predates the duplicate-uplink fix; the 2026-12-13 02:41 build also predates
 > the rival-groups fix; the 2026-12-12 21:12 build also predates
 > the failed-start retry fix; the 2026-12-12 09:09 build also
 > predates the destination-spinner fix; the 2026-12-10 build also
@@ -154,6 +160,12 @@ build**, even at 2 m. BLE is proven by test 1 (discovery) and
 test 3 (SOS broadcast, ~452 bytes, fits BLE). If test 2 fails but
 tests 1 and 3 pass both ways, record exactly that — BLE works,
 Wi-Fi Direct unicast does not — instead of "the mesh failed".
+
+**If Bluetooth or Wi-Fi is switched off and back on mid-test,**
+give that radio a minute to restart itself and re-form its links
+before recording a failure, and note the toggle in the log —
+recovery timing after a radio toggle is field data too.
+(Inference from the code, not a phone measurement.)
 
 **About ACKs:** there is no ACK for messages sent from this
 screen. The send button uses the best-effort path (no ACK, no
