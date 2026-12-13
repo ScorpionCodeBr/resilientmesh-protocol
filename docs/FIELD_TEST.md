@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 11:46 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 12:13 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -196,14 +196,32 @@
 > that received the frame. A throwing transport now counts as a
 > refusing one, so the other radio still carries the frame and a
 > packet reached by nobody is stored. Inference from the Android
-> radio contract, not a phone measurement) —
+> radio contract, not a phone measurement), and the BLE
+> GATT-queue wedge fix (the per-connection operation queue and
+> the notification queue handled a synchronous refusal from the
+> Android GATT APIs, but not a synchronous throw — a
+> SecurityException when the Bluetooth permission is revoked
+> mid-test, or a dying stack: the throw escaped with the
+> in-flight flag still set, no callback would ever clear it, and
+> that link's queue wedged forever, every later frame queued and
+> reported handed off but never written, even after the
+> permission was granted back; `discoverServices` and
+> `requestMtu` throwing wedged a fresh link the same way, and a
+> late `onNotificationSent` for a peer that had disconnected
+> could release the next peer's notification early, putting two
+> in flight at once. A throw now counts as a refusal everywhere
+> in the BLE transport, so the bounded retry recovers or drops
+> the operation and opens the write gate, and only the in-flight
+> peer's callback releases the notification queue. Inference
+> from the Android GATT contract, not a phone measurement) —
 > 3,399,504 bytes,
-> md5 `d82486cda183a5ff25aa93f0d9d03583`,
-> sha256 `86692c0e5732afe196025b1273073a6d4fea1a0dad1ce5722d3f98e136a56c42`.
+> md5 `e333848f9c139648a1377dea062b6e63`,
+> sha256 `857d1694f9ebb34acedd0db4bc28cb227ebbf6f01aa4e670b7961e7008c5f89d`.
 > Verified before the rebuild: 272 Python tests and 230 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-13 11:14 build predates
+> Do not use an older APK copy (the 2026-12-13 11:46 build predates
+> the BLE GATT-queue wedge fix; the 2026-12-13 11:14 build also predates
 > the throwing-transport fix; the 2026-12-13 10:43 build also predates
 > the origin store-and-forward fix; the 2026-12-13 10:24 build also
 > predates the atomic identity-save fix; the 2026-12-13 09:49 build also predates

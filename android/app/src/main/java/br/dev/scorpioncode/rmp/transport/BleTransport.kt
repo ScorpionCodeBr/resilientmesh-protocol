@@ -264,12 +264,26 @@ class BleTransport(
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
             // The stack finished with the in-flight notification:
-            // send the next queued one, if any.
-            synchronized(notifyQueue) {
-                notifyInFlight = false
-                notifyInFlightAddress = null
+            // send the next queued one, if any. Only the callback
+            // for the peer actually in flight may release the
+            // queue: when a peer disconnects mid-notification, the
+            // disconnect handler releases the queue and the next
+            // notification (to another peer) goes out, and a late
+            // onNotificationSent for the gone peer arriving after
+            // that would otherwise clear the NEW in-flight flag
+            // and put two notifications in flight at once — before
+            // API 33 both read the same shared characteristic
+            // value, so one peer could receive the other's frame.
+            val released = synchronized(notifyQueue) {
+                if (notifyInFlightAddress != device.address) {
+                    false
+                } else {
+                    notifyInFlight = false
+                    notifyInFlightAddress = null
+                    true
+                }
             }
-            drainNotifyQueue()
+            if (released) drainNotifyQueue()
         }
 
         override fun onCharacteristicWriteRequest(
@@ -350,7 +364,19 @@ class BleTransport(
                 // address is already in clientLinks — BLE dead for
                 // that peer until STOP/START, with nothing on the
                 // status screen saying why.
-                if (!gatt.discoverServices()) {
+                // discoverServices can also throw instead of
+                // returning false (SecurityException when the
+                // Bluetooth permission was revoked between the scan
+                // and the connect): uncaught, it escapes this
+                // callback and wedges the link exactly like the
+                // refused case below, so a throw is a refusal.
+                val discoveryStarted = try {
+                    gatt.discoverServices()
+                } catch (e: Exception) {
+                    Log.w(TAG, "BLE discoverServices threw for $address.", e)
+                    false
+                }
+                if (!discoveryStarted) {
                     dropClientLink(
                         gatt,
                         "BLE service discovery could not start for " +
@@ -439,7 +465,23 @@ class BleTransport(
             // exchange will happen). Frame writes queued before the
             // subscription completes wait behind it in the same
             // queue, so no write can collide with it either.
-            if (!gatt.requestMtu(REQUESTED_MTU)) {
+            // requestMtu can throw instead of returning false
+            // (SecurityException on a revoked permission): uncaught,
+            // the subscription is never enqueued, frame writes wait
+            // behind subscriptionDone forever, and broadcast()
+            // keeps reporting frames handed off to a link that
+            // writes nothing. A throw is a refusal, like false.
+            val mtuRequested = try {
+                gatt.requestMtu(REQUESTED_MTU)
+            } catch (e: Exception) {
+                Log.w(
+                    TAG,
+                    "BLE requestMtu threw for ${gatt.device.address}.",
+                    e,
+                )
+                false
+            }
+            if (!mtuRequested) {
                 peerMtu[gatt.device.address] = DEFAULT_MTU
                 enqueueSubscription(gatt.device.address)
             }
@@ -1049,9 +1091,25 @@ class BleTransport(
                 link.inFlight = true
                 head
             }
-            val started = when (op) {
-                is ClientOp.Subscribe -> startSubscription(link)
-                is ClientOp.Write -> startClientWrite(address, link, op.data)
+            // Issuing the operation can throw instead of refusing
+            // synchronously (SecurityException when the Bluetooth
+            // permission is revoked mid-test, IllegalStateException
+            // from a dying stack). Uncaught, the throw escapes with
+            // inFlight still set: no callback will ever clear it,
+            // so this link's queue wedges forever — every later
+            // frame is queued, reported handed off, and never
+            // written, even after the permission is granted back.
+            // A throw is a refusal: the bounded retry below either
+            // recovers or drops the operation and opens the write
+            // gate, exactly like a synchronous refusal.
+            val started = try {
+                when (op) {
+                    is ClientOp.Subscribe -> startSubscription(link)
+                    is ClientOp.Write -> startClientWrite(address, link, op.data)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "BLE operation to $address threw.", e)
+                OpStart.REFUSED
             }
             when (started) {
                 OpStart.STARTED -> return // callback drains the next op
@@ -1201,10 +1259,25 @@ class BleTransport(
             val server = gattServer
             val characteristic = serverCharacteristic
             val mtu = serverMtu[op.device.address] ?: DEFAULT_MTU
-            val sent = server != null && characteristic != null &&
-                subscribers.containsKey(op.device.address) &&
-                op.data.size <= mtu - ATT_HEADER_BYTES &&
-                notifyPeer(server, characteristic, op.device, op.data)
+            // notifyPeer can throw instead of returning false
+            // (SecurityException on a revoked permission):
+            // uncaught, it escapes with notifyInFlight still set
+            // and wedges every later notification to every
+            // subscriber, even after the permission returns. A
+            // throw is a refusal, handled like one below.
+            val sent = try {
+                server != null && characteristic != null &&
+                    subscribers.containsKey(op.device.address) &&
+                    op.data.size <= mtu - ATT_HEADER_BYTES &&
+                    notifyPeer(server, characteristic, op.device, op.data)
+            } catch (e: Exception) {
+                Log.w(
+                    TAG,
+                    "BLE notification to ${op.device.address} threw.",
+                    e,
+                )
+                false
+            }
             if (sent) return // onNotificationSent drains the next one
             // Refused or no longer sendable (peer gone, MTU shrank,
             // server closed): drop this notification and move on —
