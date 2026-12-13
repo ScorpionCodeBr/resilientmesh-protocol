@@ -43,6 +43,7 @@ from typing import Any
 
 import cbor2
 
+from rmp.cborframe import loads_frame
 from rmp.packet import BROADCAST_DESTINATION, Packet, PacketType, _b64decode
 
 # The CBOR wire format is protocol version 2. JSON stays version 1.
@@ -304,7 +305,7 @@ def encode_packet(packet: Packet) -> bytes:
 def decode_packet(raw: bytes) -> Packet:
     """Decode a CBOR packet (raises ValueError if it is not a valid one)."""
     try:
-        data = cbor2.loads(raw, allow_duplicate_keys=False)
+        data = loads_frame(raw)
     except Exception as exc:
         raise ValueError(f"packet is not valid CBOR: {exc}") from exc
     if not isinstance(data, dict):

@@ -1,6 +1,9 @@
 package br.dev.scorpioncode.rmp
 
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import kotlin.math.pow
 
 // ---------------------------------------------------------------------------
@@ -299,6 +302,27 @@ object Cbor {
             return bytes[pos++].toInt() and 0xFF
         }
 
+        /**
+         * A CBOR text string, decoded as strict UTF-8. The lenient
+         * `String(bytes, UTF_8)` replaces malformed sequences with
+         * U+FFFD, so a text field carrying invalid UTF-8 read as a
+         * replacement-character string here — and verified, when
+         * the signer had signed that string — while the Python
+         * reference rejected the same bytes as malformed. Invalid
+         * UTF-8 in a text string is malformed input, never a
+         * repaired string.
+         */
+        private fun decodeTextStrict(bytes: ByteArray): String =
+            try {
+                Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString()
+            } catch (e: CharacterCodingException) {
+                throw IllegalArgumentException("CBOR text is not valid UTF-8", e)
+            }
+
         private fun readBytes(n: Int): ByteArray {
             if (n < 0 || n > bytes.size - pos) {
                 throw IllegalArgumentException("unexpected end of CBOR data")
@@ -370,7 +394,7 @@ object Cbor {
                     CborValue.IntVal(-1 - n)
                 }
                 2 -> CborValue.Bytes(readBytes(readCount(additional, 1)))
-                3 -> CborValue.Text(readBytes(readCount(additional, 1)).toString(Charsets.UTF_8))
+                3 -> CborValue.Text(decodeTextStrict(readBytes(readCount(additional, 1))))
                 4 -> {
                     val n = readCount(additional, 1)
                     // Grow as elements actually decode, never
@@ -404,12 +428,22 @@ object Cbor {
                     }
                     CborValue.Map(entries)
                 }
-                6 -> readValue(depth + 1) // tag: ignore the tag, decode the item
+                // A tag is a second spelling of the item it wraps:
+                // ignoring it here meant a tagged TTL, text or
+                // signature decoded and verified on this side while
+                // the Python reference read a tagged value of a
+                // different type and dropped the frame. No RMP frame
+                // carries a tag, so a tagged item is malformed.
+                6 -> throw IllegalArgumentException("CBOR tags are not supported")
                 7 -> when (additional) {
                     20 -> CborValue.Bool(false)
                     21 -> CborValue.Bool(true)
                     22 -> CborValue.Null
-                    23 -> CborValue.Null // undefined: treated as null
+                    // 23 is "undefined": it used to read as null, so
+                    // an undefined signature key was a second
+                    // spelling of unsigned here and a value of a
+                    // different type in the Python reference. Only
+                    // false/true/null are well-formed simple values.
                     25 -> {
                         val b = readBytes(2)
                         val bits = (b[0].toInt() and 0xFF shl 8) or (b[1].toInt() and 0xFF)

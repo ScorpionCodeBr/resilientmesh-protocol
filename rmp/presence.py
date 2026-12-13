@@ -64,6 +64,7 @@ from dataclasses import dataclass, field
 import cbor2
 
 from rmp import crypto
+from rmp.cborframe import loads_frame
 
 # CBOR map keys of a beacon frame (see the module docstring).
 _BEACON_MARKER = 1
@@ -238,7 +239,7 @@ class Beacon:
         "forged".
         """
         try:
-            data = cbor2.loads(raw, allow_duplicate_keys=False)
+            data = loads_frame(raw)
         except Exception as exc:
             raise ValueError(f"beacon is not valid CBOR: {exc}") from exc
         if not isinstance(data, dict) or data.get(_BEACON_MARKER) != BEACON_MARKER:
@@ -290,7 +291,7 @@ def is_beacon(raw: bytes) -> bool:
     if not raw or raw[:1] == b"{":
         return False
     try:
-        data = cbor2.loads(raw, allow_duplicate_keys=False)
+        data = loads_frame(raw)
     except Exception:
         return False
     return isinstance(data, dict) and data.get(_BEACON_MARKER) == BEACON_MARKER

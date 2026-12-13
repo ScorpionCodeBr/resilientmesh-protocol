@@ -150,6 +150,17 @@ second spelling of null). Coercion once made the same signed content
 reachable through numbers stringified to the signed strings and a
 payload written as a list of pairs — accepted and verified by one
 implementation, rejected by the other.
+A CBOR frame is exactly one definite-length value: trailing bytes
+after the value, an indefinite-length map/array/string
+(`0xbf`/`0x9f`/`0x7f`/`0x5f` … `0xff`), a CBOR tag wrapping a field,
+the simple value `undefined` (not a second spelling of null), text
+that is not valid UTF-8 (never repaired to U+FFFD), and nesting
+deeper than 64 levels are all malformed, in packets and in every
+other CBOR frame. Each of these once decoded and verified in one
+implementation while the other dropped the same bytes: trailing
+bytes and indefinite lengths in the Python reference (its CBOR
+library ignored/accepted them by default), tags, `undefined` and
+invalid UTF-8 in the Android decoder.
 The literals `NaN`, `Infinity` and `-Infinity` are not JSON and are
 malformed in the JSON encoding, wherever they appear: one parser
 accepted them by default (and the canonical signing form spells a

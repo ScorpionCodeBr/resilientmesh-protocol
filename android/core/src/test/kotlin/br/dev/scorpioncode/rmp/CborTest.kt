@@ -273,6 +273,53 @@ class CborTest {
     }
 
     @Test
+    fun `decode rejects tags undefined and invalid utf8 text`() {
+        // A tag wraps an item without changing it, so ignoring the
+        // tag meant a tagged TTL/text/signature decoded and
+        // verified here while the Python reference read a tagged
+        // value of a different type and dropped the frame.
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("c101".hexToBytes()) // tag 1 wrapping integer 1
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("a101c105".hexToBytes()) // {1: tag(5)}
+        }
+        // "undefined" (0xf7) read as null: an undefined signature
+        // key was a second spelling of unsigned here.
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("f7".hexToBytes())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("a101f7".hexToBytes()) // {1: undefined}
+        }
+        // Invalid UTF-8 in a text string was repaired to U+FFFD
+        // here and rejected as malformed in the Python reference.
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("62fffe".hexToBytes())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode("a10162fffe".hexToBytes()) // {1: <invalid text>}
+        }
+        // End to end: a real packet whose signature entry is
+        // "undefined" instead of the signature bytes is malformed,
+        // not an unsigned packet.
+        val alice = Identity.generate("Alice")
+        val bob = Identity.generate("Bob")
+        val packet = RmpPacket(
+            PacketType.TEXT, alice.nodeId, alice.publicKeyBytes, bob.nodeId,
+            linkedMapOf("encrypted" to false, "text" to "hi"),
+        ).sign { alice.sign(it) }
+        val raw = packet.toCbor()
+        // The signature is the last entry: key 9, then a 64-byte
+        // string (0x58 0x40 + 64 bytes). Replace it with 0xf7.
+        val undefinedSig = raw.copyOfRange(0, raw.size - 66) +
+            byteArrayOf(0xF7.toByte())
+        assertThrows(IllegalArgumentException::class.java) {
+            RmpPacket.fromBytes(undefinedSig)
+        }
+    }
+
+    @Test
     fun `half float conversion round trips`() {
         // Every exactly-representable half value converts back exactly.
         for (bits in listOf(0x0000, 0x3C00, 0x3E00, 0xBC00, 0x7C00, 0xFC00, 0x0400, 0x0001)) {

@@ -107,6 +107,7 @@ from dataclasses import dataclass, field
 
 import cbor2
 
+from rmp.cborframe import loads_frame
 from rmp.packet import DEFAULT_TTL
 
 # CBOR map keys of a fragment (see the module docstring).
@@ -212,7 +213,7 @@ def decode_fragment(raw: bytes) -> Fragment:
     a fragment without it is a legacy fragment (``ttl`` is None).
     """
     try:
-        data = cbor2.loads(raw, allow_duplicate_keys=False)
+        data = loads_frame(raw)
     except Exception as exc:
         raise ValueError(f"fragment is not valid CBOR: {exc}") from exc
     if not isinstance(data, dict) or data.get(_FRAG_MARKER) != FRAGMENT_MARKER:
@@ -283,7 +284,7 @@ def is_fragment(raw: bytes) -> bool:
     if not raw or raw[:1] == b"{":
         return False
     try:
-        data = cbor2.loads(raw, allow_duplicate_keys=False)
+        data = loads_frame(raw)
     except Exception:
         return False
     return isinstance(data, dict) and data.get(_FRAG_MARKER) == FRAGMENT_MARKER

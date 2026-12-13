@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 17:20 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 17:54 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -318,11 +318,26 @@
 > there. Field types are now exact in fragment and ACK frames
 > too, and an optional key present with the wrong type is
 > malformed, never absent. Inference from the decoder
-> contracts, not a phone measurement) —
-> 3,290,456 bytes,
-> md5 `556d300e31d4b60df99efffeace8ce37`,
-> sha256 `c1f21e57ab873a19e0f3436d3e1ff8b2f33fa7f645bdc2ad01f8e78c7a6fc707`.
-> Verified before the rebuild: 281 Python tests and 242 Kotlin
+> contracts, not a phone measurement), and the
+> non-canonical CBOR frame fix (a CBOR frame is exactly one
+> definite-length value: the Python reference's CBOR library
+> ignored trailing bytes after the value and accepted
+> indefinite-length maps/strings, so a signed packet or beacon
+> with junk appended — or rewritten indefinite-length — decoded
+> and verified there while this app dropped the same bytes; this
+> app had the mirror leniencies: a CBOR tag wrapping a field was
+> ignored, the simple value `undefined` read as null (an
+> undefined signature key was a second spelling of unsigned),
+> and invalid UTF-8 in a text string was repaired to U+FFFD
+> instead of rejected. Trailing bytes, indefinite lengths, tags,
+> `undefined`, invalid UTF-8 and nesting past 64 levels are now
+> malformed in both implementations, in every CBOR frame.
+> Inference from the decoder contracts, not a phone
+> measurement) —
+> 3,404,839 bytes,
+> md5 `99363e996dce76b1a45be317a4b8a18e`,
+> sha256 `79a63043d1296cb027f0f846b92e2fc827dd1381fdfc3af1214684cd79f1cd31`.
+> Verified before the rebuild: 283 Python tests and 243 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK. The non-JSON-constants fix (2026-12-13:
 > `NaN`/`Infinity`/`-Infinity` literals are not JSON, but the
@@ -333,11 +348,12 @@
 > the literals now, and a non-finite float can still arrive over
 > CBOR. Inference from the decoder contracts, not a phone
 > measurement) changed no Android main code at the time; that
-> build is superseded by the fragment/ACK coerced-field-types
-> rebuild above (2026-12-13 17:20 -03, `:core:test
+> build is superseded by the non-canonical CBOR frame
+> rebuild above (2026-12-13 17:54 -03, `:core:test
 > :app:assembleDebug` BUILD SUCCESSFUL, apksigner verify OK,
 > sha256 above).
-> Do not use an older APK copy (the 2026-12-13 16:44 build predates
+> Do not use an older APK copy (the 2026-12-13 17:20 build predates
+> the non-canonical CBOR frame fix; the 2026-12-13 16:44 build also predates
 > the fragment/ACK coerced-field-types fix; the 2026-12-13 16:14 build also predates
 > the CBOR coerced-field-types fix; the 2026-12-13 15:30 build also predates
 > the coerced-field-types fix; the 2026-12-13 14:52 build also predates

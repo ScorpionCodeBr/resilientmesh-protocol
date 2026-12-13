@@ -96,6 +96,7 @@ from dataclasses import dataclass, field
 import cbor2
 
 from rmp import crypto
+from rmp.cborframe import loads_frame
 
 # CBOR map keys of an ACK frame (see the module docstring).
 _ACK_MARKER = 1
@@ -320,7 +321,7 @@ def decode_ack(raw: bytes) -> Ack:
     the expected destination node_id.
     """
     try:
-        data = cbor2.loads(raw, allow_duplicate_keys=False)
+        data = loads_frame(raw)
     except Exception as exc:
         raise ValueError(f"ACK is not valid CBOR: {exc}") from exc
     if not isinstance(data, dict) or data.get(_ACK_MARKER) != ACK_MARKER:
@@ -378,7 +379,7 @@ def is_ack(raw: bytes) -> bool:
     if not raw or raw[:1] == b"{":
         return False
     try:
-        data = cbor2.loads(raw, allow_duplicate_keys=False)
+        data = loads_frame(raw)
     except Exception:
         return False
     return isinstance(data, dict) and data.get(_ACK_MARKER) == ACK_MARKER

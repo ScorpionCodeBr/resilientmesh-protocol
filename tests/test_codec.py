@@ -350,3 +350,34 @@ def test_cbor_rejects_coerced_field_types():
     data[8] = payload
     with pytest.raises(ValueError):
         decode_packet(cbor2.dumps(data))
+
+
+def test_cbor_rejects_trailing_bytes_and_indefinite_lengths():
+    """A frame is exactly one definite-length CBOR value (SPEC 2.2).
+
+    Plain cbor2.loads ignored trailing bytes and accepted
+    indefinite-length maps/strings, so a signed packet with junk
+    appended — or rewritten as an indefinite-length map — decoded
+    and verified here while the Android decoder rejected the same
+    bytes. Both spellings are malformed now, in every CBOR frame
+    (they share rmp/cborframe.loads_frame).
+    """
+    _, pkt = _signed_packet(payload={"encrypted": False, "text": "hi"})
+    raw = pkt.to_cbor()
+    for frame in (raw + b"\x00", raw + b"junk"):
+        with pytest.raises(ValueError):
+            Packet.from_cbor(frame)
+    data = cbor2.loads(raw)
+    entries = b"".join(cbor2.dumps(k) + cbor2.dumps(v) for k, v in data.items())
+    with pytest.raises(ValueError):
+        Packet.from_cbor(b"\xbf" + entries + b"\xff")  # indefinite map
+    parts = [
+        cbor2.dumps(k) + (b"\x7f\x62hi\xff" if k == 8 else cbor2.dumps(v))
+        for k, v in data.items()
+    ]
+    with pytest.raises(ValueError):
+        Packet.from_cbor(bytes([0xA0 | len(data)]) + b"".join(parts))
+    # Nesting past the Android decoder's 64-level bound is malformed
+    # here too, not a value only one side can read.
+    with pytest.raises(ValueError):
+        Packet.from_cbor(b"\x81" * 65 + b"\x01")

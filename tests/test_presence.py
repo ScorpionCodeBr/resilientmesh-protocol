@@ -456,3 +456,20 @@ def test_node_without_medium_beacon_is_harmless():
     assert beacon.counter == 1
     assert beacon.verify()
     assert node.send_beacon().counter == 2
+
+
+def test_beacon_rejects_trailing_bytes_and_indefinite_lengths():
+    # Same frame rule as packets (SPEC section 2.2): a signed beacon
+    # with junk appended, or rewritten as an indefinite-length map,
+    # used to decode and verify here while Android rejected it.
+    import cbor2
+
+    beacon = Beacon.create(Identity.generate("A"), counter=1)
+    raw = beacon.to_bytes()
+    with pytest.raises(ValueError):
+        Beacon.from_bytes(raw + b"\x00")
+    assert not is_beacon(raw + b"\x00")
+    data = cbor2.loads(raw)
+    entries = b"".join(cbor2.dumps(k) + cbor2.dumps(v) for k, v in data.items())
+    with pytest.raises(ValueError):
+        Beacon.from_bytes(b"\xbf" + entries + b"\xff")
