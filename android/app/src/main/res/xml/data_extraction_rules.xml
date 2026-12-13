@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ResilientMesh Protocol (RMP) — no backup, no device transfer.
+
+  The only state this app keeps is identity.pem in the private files
+  dir: the node's Ed25519 + X25519 private keys. Whoever holds that
+  file can impersonate the node, and a copy restored onto a second
+  phone makes two phones share one node_id (their beacons then fight
+  the replay protection and neither is reliably reachable). So no
+  app data leaves the phone through Android backup or device-to-
+  device transfer: every domain is excluded from both. A reinstall
+  generates a fresh identity — that is the honest behaviour for a
+  key with no recovery story yet.
+
+  android:allowBackup="false" in the manifest covers cloud backup;
+  on Android 12+ device-to-device transfer is governed by this file
+  instead, so both switches are set. See AndroidManifest.xml.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>

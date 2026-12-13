@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 08:46 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 09:23 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -129,13 +129,29 @@
 > FAILED state stayed hidden unless the tester allowed
 > notifications by hand in Settings; the app now asks for it
 > together with the radio permissions, and denying it does not
-> block the start — a toast says the notice will stay hidden) —
-> 3,332,091 bytes,
-> md5 `af8d8e9dc03e5f1bd0733b668a67464b`,
-> sha256 `cfde949e60c10e42f9187efe20c0cc98da5db9a550db11daab5a396f1f928de4`.
+> block the start — a toast says the notice will stay hidden),
+> and the identity-backup fix (the manifest had
+> `allowBackup="true"`, so Android Auto Backup copied
+> `identity.pem` — the node's private keys, the only state the app
+> keeps — into the cloud backup, and a restore or a
+> device-to-device transfer would clone the identity onto a second
+> phone: two phones sharing one `node_id`, their beacons fighting
+> the replay protection, and the private key held by whoever holds
+> the backup. Backup and device transfer are now both off
+> (`allowBackup="false"`, `fullBackupContent="false"`, and
+> `data_extraction_rules.xml` excluding every domain from cloud
+> backup and device transfer — on Android 12+ the transfer is
+> governed by that file, not by `allowBackup`); a reinstall
+> generates a fresh identity. Verified in the built APK:
+> `allowBackup=0` in the packaged manifest. Inference from the
+> Android backup contract, not a phone measurement) —
+> 3,286,852 bytes,
+> md5 `d2dc4f1c4234b37cdfb9f53e2a8a942f`,
+> sha256 `7612a8846a1615100fa2cfbded17754dbac6d700d0e938d800378866cff5b21e`.
 > Verified before the rebuild: 268 Python tests and 224 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 08:16 build predates
+> Do not use an older APK copy (the 2026-12-13 08:46 build predates
+> the identity-backup fix; the 2026-12-13 08:16 build also predates
 > the notification-permission fix; the 2026-12-13 07:46 build also
 > predates the Wi-Fi Direct formation-timeout fix; the 2026-12-13 07:17
 > build also predates the BLE service-discovery wedge fix; the 2026-12-13 06:46 build
