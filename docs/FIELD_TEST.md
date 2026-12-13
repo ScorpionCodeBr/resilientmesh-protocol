@@ -8,23 +8,28 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-12 21:12 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 02:41 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
-> after signature verification), and the destination-spinner fix
+> after signature verification), the destination-spinner fix
 > (the selection follows the chosen neighbor's identity across the
 > 2 s refresh instead of its list position, so an expiring neighbor
 > cannot silently retarget the next message to someone else; a
-> vanished selected neighbor falls back to broadcast) —
-> 3,270,769 bytes,
-> md5 `dacb5ae5de53c511d74766becf5b6499`,
-> sha256 `9f0c809817c15e02686b86d56ca02079a6939bb20c00d4256868ef556da1fbdb`.
+> vanished selected neighbor falls back to broadcast), and the
+> failed-start retry fix (a start that fails, e.g. Bluetooth off,
+> now shows `Mesh failed: …` with the reason and retries when
+> START MESH is tapped again, instead of wedging until a
+> force-stop) —
+> 3,270,877 bytes,
+> md5 `677311c424f62c11fa9c1686b69abff3`,
+> sha256 `e4e42ef1b65e07af160b4257ad6746ddd97506dbd2c468756f21d442a2c34bc5`.
 > Verified before the rebuild: 268 Python tests and 222 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-12 09:09 build predates
-> the destination-spinner fix; the 2026-12-10 build also predates
-> the forged-fragment fix). Ask Muse in chat for the APK
+> Do not use an older APK copy (the 2026-12-12 21:12 build predates
+> the failed-start retry fix; the 2026-12-12 09:09 build also
+> predates the destination-spinner fix; the 2026-12-10 build also
+> predates the forged-fragment fix). Ask Muse in chat for the APK
 > file if you do not have it on the phone yet — see step 0 below.
 
 ## 0. Install the APK on both phones
@@ -75,6 +80,14 @@ APK file** on both phones.
    "Mesh stopped. Tap START to run the mesh." to
    `Node <shortId> — …` and the neighbors list should start
    empty (no neighbors yet — that is normal before discovery).
+5. If the status line instead reads `Mesh failed: …` (for
+   example Bluetooth was off), fix the cause it names, then tap
+   **START MESH** again — the start retries in place; you do not
+   need to force-stop or reinstall the app. Record the failure
+   message and whether the retry worked. (Older APKs wedged here:
+   the status stayed "Mesh stopped" with no reason and START did
+   nothing until a force-stop — one more reason to use the build
+   named at the top of this script.)
 
 ### Before you start
 

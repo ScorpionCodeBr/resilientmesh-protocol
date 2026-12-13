@@ -106,7 +106,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleMesh() {
-        if (MeshService.instance != null) {
+        // Key the toggle on the live node, not on the service
+        // instance: after a failed start (e.g. Bluetooth off) the
+        // service stays alive with no node so the UI can show the
+        // error, and the button reads START MESH — tapping it must
+        // retry the start, not stop the service.
+        if (MeshService.currentNode != null) {
             MeshService.stop(this)
             Toast.makeText(this, "Mesh stopping…", Toast.LENGTH_SHORT).show()
         } else {

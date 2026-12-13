@@ -16,7 +16,11 @@
 // - If a radio fails to start inside MeshNode's init, the constructor
 //   throws after the other radio already started: the service catches
 //   it, stops everything, and reports the failure instead of running
-//   degraded in silence.
+//   degraded in silence. The service stays alive in that failed state
+//   (instance set, node null, lastError shown by the UI) and the next
+//   start command retries: a first tap with Bluetooth off must not
+//   wedge the app until a force-stop — turning Bluetooth on and
+//   tapping START MESH again has to work.
 // - Identity is loaded from the app's private files dir, or generated
 //   and saved there (same PEM format as the Python reference, so an
 //   identity file can move between the Python node and the phone).
@@ -55,12 +59,27 @@ class MeshService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // Publish the instance before starting the mesh, and keep it
+        // published when starting fails: the UI reads lastError from
+        // the instance, so a failed start that never set it showed
+        // "Mesh stopped" with no reason.
+        instance = this
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification("starting…"))
-        startMesh()
+        // The mesh itself starts in onStartCommand, not here: that
+        // way every start command (first tap, retry after a failed
+        // start, system restart) goes through the same path.
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Start (or retry after a failed start) whenever there is no
+        // live node. Without the retry, a failed first start (e.g.
+        // Bluetooth off) left this service running with no node, and
+        // tapping START MESH again only delivered another start
+        // command that did nothing — the only way out was force-stop.
+        if (node == null) {
+            startMesh()
+        }
         // START_STICKY: if the system kills the service, it restarts
         // it — a mesh that silently stays dead after a kill is worse
         // than one that restarts and re-announces itself.
@@ -76,13 +95,19 @@ class MeshService : Service() {
         transports?.stop()
         node = null
         transports = null
-        instance = null
+        if (instance === this) {
+            instance = null
+        }
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startMesh() {
+        lastError = ""
+        // A retry replaces the previous attempt's radios (already
+        // stopped on failure; stopping again is harmless).
+        runCatching { transports?.stop() }
         val manager = TransportManager(applicationContext) { msg ->
             Log.e(TAG, msg)
             lastError = msg
@@ -99,7 +124,6 @@ class MeshService : Service() {
                 onMessage = { packet -> onDelivered(packet) },
             )
             node = meshNode
-            instance = this
             meshNode.startBeaconing()
             updateNotification("running as ${meshNode.shortId} — 0 neighbors")
             Log.i(TAG, "mesh started as ${meshNode.nodeId}")
@@ -107,10 +131,15 @@ class MeshService : Service() {
             // A radio failed to start (Bluetooth off, permissions
             // missing, Wi-Fi Direct unavailable). Stop everything so
             // no radio is left running half-started, and report it:
-            // the UI shows lastError instead of a fake "running".
+            // the UI shows lastError instead of a fake "running". The
+            // service stays alive with node == null, so fixing the
+            // cause and tapping START MESH again retries through
+            // onStartCommand instead of needing a force-stop.
             Log.e(TAG, "mesh failed to start", e)
             lastError = e.message ?: e.toString()
+            node = null
             runCatching { manager.stop() }
+            transports = null
             updateNotification("FAILED: $lastError")
         }
     }
@@ -173,7 +202,12 @@ class MeshService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val IDENTITY_FILE = "identity.pem"
 
-        /** The running service, or null when the mesh is not running. */
+        /**
+         * The live service, or null when it is not created. After a
+         * failed start the service stays alive with [currentNode]
+         * null and [lastError] set, so the UI can show why and a
+         * retry can go through onStartCommand.
+         */
         @Volatile
         var instance: MeshService? = null
             private set
