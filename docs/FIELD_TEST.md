@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 04:44 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 05:14 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -44,13 +44,22 @@
 > advertise BLE — used to kill the whole mesh and the other radio
 > was never even attempted; the mesh now runs degraded on the
 > surviving radio with a `Warning: Running degraded …` line on
-> the status screen, and fails only when no radio can start) —
+> the status screen, and fails only when no radio can start), and the
+> main-thread send fix (SEND and SOS used to run in the click
+> handler, on the main thread, and a unicast writes the Wi-Fi
+> Direct socket synchronously — Android refuses networking on the
+> main thread with NetworkOnMainThreadException, which the socket
+> writer does not catch, so every unicast from this screen would
+> have failed with a "Send failed" toast before a byte left the
+> phone; sends now run on a single background thread in tap order
+> and report back on the screen) —
 > 3,383,485 bytes,
-> md5 `2610da667a4c879e9bc08bb446224cf2`,
-> sha256 `c51a62c503e19f6e1ee6d32bf746c9a34876f3b72a1752412b1d750ff862771a`.
+> md5 `ae1cb54f57fecd47976b60805c8ff591`,
+> sha256 `064a7587a622e6fb77bb055eae6517b7afcd35bd4b6751639bdc9daca93873ae`.
 > Verified before the rebuild: 268 Python tests and 224 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 04:13 build predates
+> Do not use an older APK copy (the 2026-12-13 04:44 build predates
+> the main-thread send fix; the 2026-12-13 04:13 build also predates
 > the degraded-start fix; the 2026-12-13 03:41 build also predates
 > the radio-toggle recovery fix; the 2026-12-13 03:12 build also
 > predates the duplicate-uplink fix; the 2026-12-13 02:41 build also predates

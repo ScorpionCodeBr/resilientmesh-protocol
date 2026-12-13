@@ -15,7 +15,12 @@
 // - Send: unicast TEXT to the selected neighbor (auto-encrypted when
 //   the neighbor's key was learned from its beacon), or SOS broadcast
 //   to everyone in range. SOS has no location in v0.6 (no GPS wired
-//   in yet — see FIELD_TEST.md).
+//   in yet — see FIELD_TEST.md). Sends run on a single background
+//   thread, never on the main thread: a unicast rides Wi-Fi Direct
+//   only in this build, and writing its socket from a click handler
+//   is a networking operation on the main thread, which Android
+//   refuses with NetworkOnMainThreadException (and a slow or dead
+//   peer could block the UI even where the write is allowed).
 //
 // Compiles (assembleDebug verified 2026-12-08 with Android SDK
 // platform 34, AGP 8.3.2) but has not run on a real phone yet.
@@ -40,6 +45,7 @@ import br.dev.scorpioncode.rmp.PacketType
 import br.dev.scorpioncode.rmp.R
 import br.dev.scorpioncode.rmp.RmpPacket
 import br.dev.scorpioncode.rmp.service.MeshService
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
@@ -58,6 +64,13 @@ class MainActivity : AppCompatActivity() {
             refresh()
             refreshHandler.postDelayed(this, REFRESH_MS)
         }
+    }
+
+    // One thread, so sends keep tap order. Daemon: a queued send must
+    // never keep the process alive on its own (the foreground service
+    // is what keeps the mesh alive).
+    private val sendExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "rmp-ui-send").apply { isDaemon = true }
     }
 
     private var destinations: List<String> = listOf(BROADCAST_DESTINATION)
@@ -103,6 +116,15 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         refreshHandler.removeCallbacks(refreshTask)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        // shutdown(), not shutdownNow(): a send already queued still
+        // runs to completion — rotating the phone must not eat a
+        // message the tester just sent. Its callback checks
+        // isDestroyed before touching this screen again.
+        sendExecutor.shutdown()
+        super.onDestroy()
     }
 
     private fun toggleMesh() {
@@ -160,17 +182,45 @@ class MainActivity : AppCompatActivity() {
         if (text.isEmpty()) return
         val destination = destinations.getOrNull(destinationSpinner.selectedItemPosition)
             ?: BROADCAST_DESTINATION
-        try {
-            if (destination == BROADCAST_DESTINATION) {
-                node.sendText(BROADCAST_DESTINATION, text)
-            } else {
+        // Off the main thread (see the header): sendText writes the
+        // Wi-Fi Direct socket synchronously, and Android throws
+        // NetworkOnMainThreadException for networking on the main
+        // thread — writeFrame catches only IOException, so the
+        // exception used to reach this click handler and every
+        // unicast from this screen failed with a toast before a
+        // byte left the phone. The result comes back on the main
+        // thread; the input is cleared only if it still holds the
+        // sent text, so a next message typed meanwhile survives.
+        sendExecutor.execute {
+            val failure = try {
+                // The mesh may have been stopped while this send sat
+                // in the queue: sending on a stopped node hands the
+                // frame to no radio and would still look like success.
+                check(MeshService.currentNode === node) {
+                    "mesh stopped before the send ran"
+                }
                 node.sendText(destination, text)
+                null
+            } catch (e: Exception) {
+                e
             }
-            messageInput.setText("")
-        } catch (e: Exception) {
-            Toast.makeText(this, "Send failed: ${e.message}", Toast.LENGTH_LONG).show()
+            runOnUiThread {
+                if (failure == null) {
+                    if (!isDestroyed &&
+                        messageInput.text.toString().trim() == text
+                    ) {
+                        messageInput.setText("")
+                    }
+                } else {
+                    Toast.makeText(
+                        applicationContext,
+                        "Send failed: ${failure.message}",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                if (!isDestroyed) refresh()
+            }
         }
-        refresh()
     }
 
     private fun sendSos() {
@@ -178,13 +228,35 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Mesh is not running.", Toast.LENGTH_SHORT).show()
             return
         }
-        try {
-            node.sendSos("SOS — help needed")
-            Toast.makeText(this, "SOS broadcast sent.", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            Toast.makeText(this, "SOS failed: ${e.message}", Toast.LENGTH_LONG).show()
+        // Same main-thread rule as sendMessage: the SOS broadcast
+        // also writes the Wi-Fi Direct socket synchronously.
+        sendExecutor.execute {
+            val failure = try {
+                check(MeshService.currentNode === node) {
+                    "mesh stopped before the send ran"
+                }
+                node.sendSos("SOS — help needed")
+                null
+            } catch (e: Exception) {
+                e
+            }
+            runOnUiThread {
+                if (failure == null) {
+                    Toast.makeText(
+                        applicationContext,
+                        "SOS broadcast sent.",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } else {
+                    Toast.makeText(
+                        applicationContext,
+                        "SOS failed: ${failure.message}",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                if (!isDestroyed) refresh()
+            }
         }
-        refresh()
     }
 
     private fun refresh() {
