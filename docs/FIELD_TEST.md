@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 06:13 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 06:46 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -68,13 +68,29 @@
 > phone would silently go nowhere: BLE appearing to work one
 > way only. The subscription now waits for the MTU exchange to
 > finish, and a refused subscription is reported instead of
-> swallowed) —
-> 3,316,703 bytes,
-> md5 `6f2129bd27fbbb2554132ea5934aa125`,
-> sha256 `9bd4af7af5269b46237aeb8d136ec4a1bf8f025b1331ae174232999108567a67`.
+> swallowed), and the BLE operation-queue fix (Android's GATT
+> client allows only one outstanding operation per connection, but
+> frames were written back-to-back with no queue — and the beacon
+> thread guarantees a burst every round, beacon then route updates
+> immediately after, so every BLE write after the first in a burst
+> could be refused and silently dropped; notifications had the
+> same problem and also ignored the negotiated MTU, so a frame
+> larger than MTU - 3, e.g. the ~452-byte SOS on a phone granting
+> a 247-byte MTU, would be truncated by the stack and dropped as
+> corrupt at the other end while the sender believed it was sent.
+> Client writes and the subscription now go through a bounded
+> per-connection queue, one operation in flight, advanced by the
+> write callbacks; notifications queue the same way behind
+> onNotificationSent and are refused for a peer whose negotiated
+> MTU cannot carry the frame whole. Inference from the Android
+> GATT contract, not a phone measurement) —
+> 3,322,823 bytes,
+> md5 `9d26a0c1f0bdffa78983fa2d45ad3ff7`,
+> sha256 `180792f53fc3553f23fbad77f648330522d960532ec698e1d7809da744ed76ee`.
 > Verified before the rebuild: 268 Python tests and 224 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL.
-> Do not use an older APK copy (the 2026-12-13 05:42 build predates
+> Do not use an older APK copy (the 2026-12-13 06:13 build predates
+> the BLE operation-queue fix; the 2026-12-13 05:42 build also predates
 > the BLE subscription fix; the 2026-12-13 05:14 build also predates
 > the uplink-retry fix; the 2026-12-13 04:44 build also predates
 > the main-thread send fix; the 2026-12-13 04:13 build also predates

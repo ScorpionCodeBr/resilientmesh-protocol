@@ -116,20 +116,38 @@ class BleTransport(
     private var workerThread: HandlerThread? = null
     private var worker: Handler? = null
 
-    // Peers we connected to as a GATT client (central), keyed by address.
-    private val clientGatts = ConcurrentHashMap<String, BluetoothGatt>()
+    // Peers we connected to as a GATT client (central), keyed by
+    // address. Each link owns the queue of GATT operations for that
+    // connection (see ClientLink): the Android GATT client allows
+    // only ONE outstanding operation per connection, so frames must
+    // be written one at a time, each waiting for the previous
+    // write's callback. Firing writes back-to-back — which is what
+    // broadcast() used to do, and the beacon thread guarantees it
+    // every round (beacon, then route updates immediately after) —
+    // makes Android refuse every write after the first, silently
+    // dropping those frames on the BLE path.
+    private val clientLinks = ConcurrentHashMap<String, ClientLink>()
     // Negotiated ATT MTU per connected peer; default 23 until
     // onMtuChanged reports the real value.
     private val peerMtu = ConcurrentHashMap<String, Int>()
     // Peers subscribed to our GATT server characteristic (peripheral).
     private val subscribers = ConcurrentHashMap<String, BluetoothDevice>()
-    // Peers whose CCCD subscription write is waiting for the MTU
-    // exchange to finish (see onServicesDiscovered): the Android
-    // GATT client allows only one outstanding operation per
-    // connection, so the subscription must not be written while
-    // requestMtu is still pending.
-    private val pendingSubscriptions =
-        java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    // Negotiated ATT MTU per subscriber, reported by the server
+    // callback's onMtuChanged when the peer (our own client code on
+    // the other phone) requests a larger MTU. Default 23 until then:
+    // a notification larger than MTU - 3 is truncated by the stack,
+    // so broadcast() refuses frames that do not fit instead of
+    // handing the peer a cut-off frame it must drop as corrupt.
+    private val serverMtu = ConcurrentHashMap<String, Int>()
+    // Outgoing notifications, one in flight at a time across ALL
+    // subscribers: onNotificationSent is the signal that the stack
+    // is ready for the next one, and before API 33 every
+    // notification reads the same shared characteristic value, so
+    // two notifications in flight could also overwrite each other.
+    // Guarded by synchronized(notifyQueue).
+    private val notifyQueue = ArrayDeque<NotifyOp>()
+    private var notifyInFlight = false
+    private var notifyInFlightAddress: String? = null
 
     private var gattServer: BluetoothGattServer? = null
     private var serverCharacteristic: BluetoothGattCharacteristic? = null
@@ -218,7 +236,40 @@ class BleTransport(
         ) {
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 subscribers.remove(device.address)
+                serverMtu.remove(device.address)
+                // Queued notifications for a gone peer are dropped;
+                // if the in-flight one was for this peer, its
+                // onNotificationSent may never come, so release the
+                // queue here instead of wedging every later
+                // notification behind a dead connection.
+                var released = false
+                synchronized(notifyQueue) {
+                    notifyQueue.removeAll { it.device.address == device.address }
+                    if (notifyInFlightAddress == device.address) {
+                        notifyInFlight = false
+                        notifyInFlightAddress = null
+                        released = true
+                    }
+                }
+                if (released) drainNotifyQueue()
             }
+        }
+
+        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+            // The peer requested a larger MTU and the stack settled
+            // on this value: notifications to this peer may now be
+            // up to mtu - 3 bytes (see serverMtu).
+            serverMtu[device.address] = mtu
+        }
+
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            // The stack finished with the in-flight notification:
+            // send the next queued one, if any.
+            synchronized(notifyQueue) {
+                notifyInFlight = false
+                notifyInFlightAddress = null
+            }
+            drainNotifyQueue()
         }
 
         override fun onCharacteristicWriteRequest(
@@ -290,9 +341,14 @@ class BleTransport(
                 // until the peer's service table is known.
                 gatt.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                clientGatts.remove(address)
+                val link = clientLinks.remove(address)
+                if (link != null && link.gatt === gatt) {
+                    synchronized(link) {
+                        link.closed = true
+                        link.queue.clear()
+                    }
+                }
                 peerMtu.remove(address)
-                pendingSubscriptions.remove(address)
                 gatt.close()
             }
         }
@@ -305,11 +361,10 @@ class BleTransport(
                 gatt.disconnect()
                 return
             }
-            val characteristic =
-                service.getCharacteristic(FRAME_CHARACTERISTIC_UUID) ?: run {
-                    gatt.disconnect()
-                    return
-                }
+            if (service.getCharacteristic(FRAME_CHARACTERISTIC_UUID) == null) {
+                gatt.disconnect()
+                return
+            }
             // Ask for the largest MTU the link supports before any
             // frame is written. The default ATT MTU is 23 bytes, so
             // without this a 512-byte frame can never be written in
@@ -323,15 +378,17 @@ class BleTransport(
             // (writeDescriptor returns false / the write is dropped)
             // and the peer never learns we subscribed — its
             // notifications to us silently go nowhere, the classic
-            // "BLE works one way" failure. Subscribe from
-            // onMtuChanged instead; only when requestMtu itself is
-            // refused outright (no exchange will happen) is it safe
-            // to subscribe immediately.
-            if (gatt.requestMtu(REQUESTED_MTU)) {
-                pendingSubscriptions.add(gatt.device.address)
-            } else {
+            // "BLE works one way" failure. The subscription therefore
+            // goes through the link's operation queue (see
+            // ClientLink), ahead of any frame writes: enqueued from
+            // onMtuChanged once the exchange finishes, or immediately
+            // when requestMtu itself is refused outright (no
+            // exchange will happen). Frame writes queued before the
+            // subscription completes wait behind it in the same
+            // queue, so no write can collide with it either.
+            if (!gatt.requestMtu(REQUESTED_MTU)) {
                 peerMtu[gatt.device.address] = DEFAULT_MTU
-                subscribeToPeer(gatt)
+                enqueueSubscription(gatt.device.address)
             }
         }
 
@@ -345,30 +402,54 @@ class BleTransport(
                 peerMtu[gatt.device.address] = DEFAULT_MTU
             }
             // The MTU exchange is done, so the GATT client is free
-            // for the next operation: now write the CCCD subscription
-            // that onServicesDiscovered deferred.
-            if (pendingSubscriptions.remove(gatt.device.address)) {
-                subscribeToPeer(gatt)
-            }
+            // for the next operation: now enqueue the CCCD
+            // subscription that onServicesDiscovered deferred.
+            enqueueSubscription(gatt.device.address)
         }
 
-        // Subscribe to the peer's notifications so frames flow
-        // peer -> us as well as us -> peer. Call only when no other
-        // GATT operation is outstanding on this connection.
-        @SuppressLint("MissingPermission")
-        private fun subscribeToPeer(gatt: BluetoothGatt) {
-            val characteristic = gatt.getService(SERVICE_UUID)
-                ?.getCharacteristic(FRAME_CHARACTERISTIC_UUID) ?: return
-            gatt.setCharacteristicNotification(characteristic, true)
-            val cccd = characteristic.getDescriptor(CCCD_UUID) ?: return
-            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            if (!gatt.writeDescriptor(cccd)) {
-                onError(
-                    "BLE subscription write to ${gatt.device.address} " +
-                        "was refused; frames from that peer may not " +
-                        "arrive over BLE."
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int,
+        ) {
+            // The outstanding write finished (or failed): the link
+            // is free for the next queued operation.
+            val link = clientLinks[gatt.device.address] ?: return
+            if (link.gatt !== gatt) return
+            synchronized(link) { link.inFlight = false }
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(
+                    TAG,
+                    "BLE write to ${gatt.device.address} failed " +
+                        "with status $status.",
                 )
             }
+            drainClientQueue(gatt.device.address, link)
+        }
+
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int,
+        ) {
+            // The subscription write finished: frame writes queued
+            // behind it may go out now, even when the subscription
+            // itself failed (the write path does not depend on it;
+            // only peer -> us notifications do).
+            val link = clientLinks[gatt.device.address] ?: return
+            if (link.gatt !== gatt) return
+            synchronized(link) {
+                link.inFlight = false
+                link.subscriptionDone = true
+            }
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                onError(
+                    "BLE subscription to ${gatt.device.address} failed " +
+                        "with status $status; frames from that peer " +
+                        "may not arrive over BLE."
+                )
+            }
+            drainClientQueue(gatt.device.address, link)
         }
 
         override fun onCharacteristicChanged(
@@ -559,17 +640,26 @@ class BleTransport(
             adapter?.bluetoothLeScanner?.stopScan(scanCallback)
         } catch (_: Exception) {
         }
-        clientGatts.values.forEach { gatt ->
+        clientLinks.values.forEach { link ->
+            synchronized(link) {
+                link.closed = true
+                link.queue.clear()
+            }
             try {
-                gatt.disconnect()
-                gatt.close()
+                link.gatt.disconnect()
+                link.gatt.close()
             } catch (_: Exception) {
             }
         }
-        clientGatts.clear()
+        clientLinks.clear()
         peerMtu.clear()
-        pendingSubscriptions.clear()
         subscribers.clear()
+        serverMtu.clear()
+        synchronized(notifyQueue) {
+            notifyQueue.clear()
+            notifyInFlight = false
+            notifyInFlightAddress = null
+        }
         try {
             gattServer?.close()
         } catch (_: Exception) {
@@ -596,7 +686,14 @@ class BleTransport(
      * 2. The full frame is notified to every peer subscribed to our
      *    GATT characteristic, and written to every peer we connected
      *    to as a GATT client (when it fits that peer's negotiated
-     *    MTU minus 3 bytes).
+     *    MTU minus 3 bytes, on either path — a notification larger
+     *    than that would be truncated by the stack). Both paths go
+     *    through a bounded operation queue (one GATT operation in
+     *    flight at a time — see [ClientLink]), so a burst of frames
+     *    is delivered in order instead of every frame after the
+     *    first being refused by Android. "Handed off" therefore
+     *    includes "queued"; a full queue refuses the frame for that
+     *    peer instead of growing without bound.
      * A frame larger than [maxPayloadBytes] is refused outright.
      */
     @SuppressLint("MissingPermission")
@@ -617,24 +714,27 @@ class BleTransport(
                 handedOff = true
             }
         }
-        // GATT server side: notify subscribed peers.
-        val characteristic = serverCharacteristic
-        val server = gattServer
-        if (characteristic != null && server != null) {
+        // GATT server side: notify subscribed peers (queued, one
+        // notification in flight — see notifyQueue). A frame that
+        // does not fit the subscriber's negotiated MTU is refused
+        // for that peer: the stack would truncate it, and a
+        // truncated frame is dropped as corrupt at the other end
+        // while this side believed it was sent.
+        if (serverCharacteristic != null && gattServer != null) {
             for (device in subscribers.values) {
-                if (notifyPeer(server, characteristic, device, data)) {
+                val mtu = serverMtu[device.address] ?: DEFAULT_MTU
+                if (data.size > mtu - ATT_HEADER_BYTES) continue
+                if (enqueueNotify(device, data)) {
                     handedOff = true
                 }
             }
         }
-        // GATT client side: write to each connected peer.
-        for ((address, gatt) in clientGatts) {
+        // GATT client side: write to each connected peer (queued
+        // per connection — see ClientLink).
+        for ((address, link) in clientLinks) {
             val mtu = peerMtu[address] ?: DEFAULT_MTU
             if (data.size > mtu - ATT_HEADER_BYTES) continue
-            val service = gatt.getService(SERVICE_UUID) ?: continue
-            val characteristic =
-                service.getCharacteristic(FRAME_CHARACTERISTIC_UUID) ?: continue
-            if (writeCharacteristic(gatt, characteristic, data)) {
+            if (enqueueClientWrite(address, link, data)) {
                 handedOff = true
             }
         }
@@ -759,17 +859,233 @@ class BleTransport(
     @SuppressLint("MissingPermission")
     private fun connectAsClient(device: BluetoothDevice) {
         if (!running) return
-        if (clientGatts.containsKey(device.address)) return
-        if (clientGatts.size >= MAX_GATT_CONNECTIONS) return
-        // autoConnect = false: we want a connection now, not a
-        // background auto-connect that lingers. TRANSPORT_LE forces
-        // the LE transport on dual-mode phones; without it Android may
-        // try Bluetooth Classic first.
-        val gatt = device.connectGatt(
-            appContext, false, gattClientCallback, BluetoothDevice.TRANSPORT_LE
-        ) ?: return
-        clientGatts[device.address] = gatt
-        peerMtu[device.address] = DEFAULT_MTU
+        // Scan callbacks can arrive on more than one binder thread:
+        // the check-and-insert is one critical section, so two
+        // callbacks for the same peer cannot open two connections.
+        synchronized(clientLinks) {
+            if (clientLinks.containsKey(device.address)) return
+            if (clientLinks.size >= MAX_GATT_CONNECTIONS) return
+            // autoConnect = false: we want a connection now, not a
+            // background auto-connect that lingers. TRANSPORT_LE
+            // forces the LE transport on dual-mode phones; without
+            // it Android may try Bluetooth Classic first.
+            val gatt = device.connectGatt(
+                appContext, false, gattClientCallback,
+                BluetoothDevice.TRANSPORT_LE,
+            ) ?: return
+            clientLinks[device.address] = ClientLink(gatt)
+            peerMtu[device.address] = DEFAULT_MTU
+        }
+    }
+
+    // ---- GATT operation queues -------------------------------------------
+    //
+    // Android's GATT client allows one outstanding operation per
+    // connection: a second writeCharacteristic (or descriptor write)
+    // issued before the first one's callback is refused and the
+    // frame is lost. The mesh produces bursts by design — the
+    // beacon thread sends a beacon and then the route updates, a
+    // relay forwards what it just received, a triggered route
+    // update answers a neighbor's — so every client operation goes
+    // through the link's FIFO queue and only the head runs. The
+    // CCCD subscription is an operation in the same queue, ahead of
+    // frame writes, which also keeps it from colliding with the
+    // MTU exchange (it is enqueued only after onMtuChanged) or with
+    // a frame write. Server notifications get the same treatment
+    // (one in flight, advanced by onNotificationSent).
+    // Inference from the Android GATT contract, not a phone
+    // measurement: this has not run on a real phone yet.
+
+    private fun enqueueClientWrite(
+        address: String,
+        link: ClientLink,
+        data: ByteArray,
+    ): Boolean {
+        synchronized(link) {
+            if (link.closed || link.queue.size >= MAX_GATT_QUEUE) {
+                return false
+            }
+            link.queue.addLast(ClientOp.Write(data.copyOf()))
+        }
+        drainClientQueue(address, link)
+        return true
+    }
+
+    private fun enqueueSubscription(address: String) {
+        val link = clientLinks[address] ?: return
+        synchronized(link) {
+            if (link.closed || link.subscriptionEnqueued) return
+            link.subscriptionEnqueued = true
+            // Ahead of frame writes queued while the MTU exchange
+            // was still running: subscribing first is what opens
+            // the peer -> us notification path.
+            link.queue.addFirst(ClientOp.Subscribe)
+        }
+        drainClientQueue(address, link)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun drainClientQueue(address: String, link: ClientLink) {
+        while (true) {
+            val op = synchronized(link) {
+                if (link.closed || link.inFlight) return
+                val head = link.queue.firstOrNull() ?: return
+                // Frame writes wait for the subscription: before it,
+                // the MTU exchange may still be running and a write
+                // would be refused as a second outstanding operation.
+                if (head is ClientOp.Write && !link.subscriptionDone) {
+                    return
+                }
+                link.queue.removeFirst()
+                link.inFlight = true
+                head
+            }
+            val started = when (op) {
+                is ClientOp.Subscribe -> startSubscription(link)
+                is ClientOp.Write -> startClientWrite(address, link, op.data)
+            }
+            when (started) {
+                OpStart.STARTED -> return // callback drains the next op
+                OpStart.DONE -> {
+                    // Nothing was issued (no characteristic, frame no
+                    // longer fits the MTU, subscription impossible):
+                    // the link is free, move to the next operation.
+                    synchronized(link) { link.inFlight = false }
+                }
+                OpStart.REFUSED -> {
+                    // The stack refused synchronously: something we
+                    // do not track is still outstanding on this
+                    // connection. Put the operation back at the head
+                    // and retry shortly, a bounded number of times,
+                    // instead of dropping the frame on the spot.
+                    val retry = synchronized(link) {
+                        link.inFlight = false
+                        if (link.closed) {
+                            false
+                        } else if (++op.attempts > MAX_GATT_OP_ATTEMPTS) {
+                            false
+                        } else {
+                            link.queue.addFirst(op)
+                            true
+                        }
+                    }
+                    if (!retry) {
+                        onError(
+                            "BLE operation to $address was refused " +
+                                "$MAX_GATT_OP_ATTEMPTS times; dropping " +
+                                "one queued frame for that peer."
+                        )
+                        continue
+                    }
+                    val posted = worker?.postDelayed(
+                        { drainClientQueue(address, link) },
+                        GATT_OP_RETRY_MS,
+                    )
+                    if (posted != true) {
+                        // No worker to retry on (transport stopping):
+                        // the queue is cleared by stopInternal.
+                        return
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    /** Issue the CCCD subscription write for [link]'s peer. */
+    @SuppressLint("MissingPermission")
+    private fun startSubscription(link: ClientLink): OpStart {
+        val gatt = link.gatt
+        val characteristic = gatt.getService(SERVICE_UUID)
+            ?.getCharacteristic(FRAME_CHARACTERISTIC_UUID)
+        val cccd = characteristic?.getDescriptor(CCCD_UUID)
+        if (characteristic == null || cccd == null) {
+            // No characteristic/descriptor to subscribe to: mark the
+            // subscription done so queued frame writes are not held
+            // forever behind an impossible operation.
+            synchronized(link) { link.subscriptionDone = true }
+            onError(
+                "BLE peer ${gatt.device.address} has no subscribable " +
+                    "characteristic; frames from that peer may not " +
+                    "arrive over BLE."
+            )
+            return OpStart.DONE
+        }
+        gatt.setCharacteristicNotification(characteristic, true)
+        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // API 33+ overload takes the value as a parameter and
+            // returns an Int status, like writeCharacteristic above.
+            gatt.writeDescriptor(
+                cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            ) == BluetoothGatt.GATT_SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            @Suppress("DEPRECATION")
+            gatt.writeDescriptor(cccd)
+        }
+        return if (started) OpStart.STARTED else OpStart.REFUSED
+    }
+
+    /** Issue one frame write to [link]'s peer. */
+    @SuppressLint("MissingPermission")
+    private fun startClientWrite(
+        address: String,
+        link: ClientLink,
+        data: ByteArray,
+    ): OpStart {
+        // Re-check the MTU at issue time: it was checked when the
+        // frame was queued, but the negotiated value is the one
+        // that decides whether the write can carry the frame whole.
+        val mtu = peerMtu[address] ?: DEFAULT_MTU
+        if (data.size > mtu - ATT_HEADER_BYTES) return OpStart.DONE
+        val characteristic = link.gatt.getService(SERVICE_UUID)
+            ?.getCharacteristic(FRAME_CHARACTERISTIC_UUID)
+            ?: return OpStart.DONE
+        return if (writeCharacteristic(link.gatt, characteristic, data)) {
+            OpStart.STARTED
+        } else {
+            OpStart.REFUSED
+        }
+    }
+
+    private fun enqueueNotify(device: BluetoothDevice, data: ByteArray): Boolean {
+        synchronized(notifyQueue) {
+            if (notifyQueue.size >= MAX_GATT_QUEUE) return false
+            notifyQueue.addLast(NotifyOp(device, data.copyOf()))
+        }
+        drainNotifyQueue()
+        return true
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun drainNotifyQueue() {
+        while (true) {
+            val op = synchronized(notifyQueue) {
+                if (notifyInFlight) return
+                val head = notifyQueue.firstOrNull() ?: return
+                notifyQueue.removeFirst()
+                notifyInFlight = true
+                notifyInFlightAddress = head.device.address
+                head
+            }
+            val server = gattServer
+            val characteristic = serverCharacteristic
+            val mtu = serverMtu[op.device.address] ?: DEFAULT_MTU
+            val sent = server != null && characteristic != null &&
+                subscribers.containsKey(op.device.address) &&
+                op.data.size <= mtu - ATT_HEADER_BYTES &&
+                notifyPeer(server, characteristic, op.device, op.data)
+            if (sent) return // onNotificationSent drains the next one
+            // Refused or no longer sendable (peer gone, MTU shrank,
+            // server closed): drop this notification and move on —
+            // holding the queue behind it would stall every later
+            // frame to every subscriber.
+            synchronized(notifyQueue) {
+                notifyInFlight = false
+                notifyInFlightAddress = null
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -828,6 +1144,33 @@ class BleTransport(
         }
     }
 
+    /**
+     * One GATT client connection and its operation queue. All fields
+     * are guarded by synchronized(link); the GATT calls themselves
+     * are issued outside that lock (see drainClientQueue).
+     */
+    private class ClientLink(val gatt: BluetoothGatt) {
+        val queue = ArrayDeque<ClientOp>()
+        var inFlight = false
+        var subscriptionEnqueued = false
+        var subscriptionDone = false
+        var closed = false
+    }
+
+    /** One queued GATT client operation; [attempts] counts refusals. */
+    private sealed class ClientOp {
+        var attempts = 0
+
+        class Write(val data: ByteArray) : ClientOp()
+        object Subscribe : ClientOp()
+    }
+
+    /** One queued server notification. */
+    private class NotifyOp(val device: BluetoothDevice, val data: ByteArray)
+
+    /** How issuing one queued operation went (see drainClientQueue). */
+    private enum class OpStart { STARTED, DONE, REFUSED }
+
     companion object {
         private const val TAG = "RmpBle"
 
@@ -869,5 +1212,20 @@ class BleTransport(
 
         /** Maximum simultaneous GATT client connections (battery/RAM). */
         const val MAX_GATT_CONNECTIONS: Int = 4
+
+        /**
+         * Maximum queued GATT operations per connection (and queued
+         * notifications overall). A burst is a beacon plus a few
+         * route updates; 32 is far above that, and a peer that
+         * cannot drain 32 frames is gone or wedged — refusing new
+         * frames for it beats queueing without bound.
+         */
+        const val MAX_GATT_QUEUE: Int = 32
+
+        /** Synchronous refusals tolerated before a queued op is dropped. */
+        const val MAX_GATT_OP_ATTEMPTS: Int = 5
+
+        /** Delay before retrying a synchronously refused GATT operation. */
+        const val GATT_OP_RETRY_MS: Long = 500L
     }
 }
