@@ -43,7 +43,7 @@ from typing import Any
 
 import cbor2
 
-from rmp.packet import BROADCAST_DESTINATION, Packet, PacketType
+from rmp.packet import BROADCAST_DESTINATION, Packet, PacketType, _b64decode
 
 # The CBOR wire format is protocol version 2. JSON stays version 1.
 CBOR_VERSION = 2
@@ -139,12 +139,6 @@ def _timestamp_to_micros(iso_timestamp: str) -> int:
 def _micros_to_timestamp(micros: int) -> str:
     """Integer microseconds since the Unix epoch -> ISO 8601 timestamp."""
     return (_EPOCH + timedelta(microseconds=micros)).isoformat()
-
-
-def _b64decode(value: str) -> bytes:
-    import base64
-
-    return base64.b64decode(value.encode("ascii"))
 
 
 def _b64encode(data: bytes) -> str:

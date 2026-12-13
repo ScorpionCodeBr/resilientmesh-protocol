@@ -267,14 +267,26 @@
 > way since TTL is not signed. A repeated JSON key is now
 > malformed input in both implementations, at any nesting level.
 > Inference from the decoder contracts, not a phone
+> measurement), and the canonical-base64 fix (base64 fields had a
+> second spelling: the Python reference's default decoder
+> silently discarded characters outside the alphabet, so junk
+> inserted into `origin_pubkey` or `signature` — or excess
+> padding, or non-zero trailing bits — decoded to the signed
+> bytes and the signature still verified there, while this app
+> rejected the same packet; one node would relay what the other
+> drops. Only the canonical encoding the encoder produces is
+> now well-formed, in both implementations, for the packet
+> fields, the encrypted-text envelope and a payment intent's
+> signature. Inference from the decoder contracts, not a phone
 > measurement) —
-> 3,404,104 bytes,
-> md5 `8d36507646d3d319ddd8dc78491b3e7b`,
-> sha256 `e94e277fc75ec8b2a6bff5725d9c61e2e2fe8887c995a7f7c326179c77e2b0f6`.
-> Verified before the rebuild: 275 Python tests and 237 Kotlin
+> 3,404,164 bytes,
+> md5 `e17404de51fe60a1a7d5b89315552caf`,
+> sha256 `a0a40af1c019e18f71461c446f197ba484e60c8c279a08ac56b7324f17f55d04`.
+> Verified before the rebuild: 276 Python tests and 238 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-13 14:25 build predates
+> Do not use an older APK copy (the 2026-12-13 14:52 build predates
+> the canonical-base64 fix; the 2026-12-13 14:25 build predates
 > the duplicate JSON key fix; the 2026-12-13 13:48 build also predates
 > the duplicate CBOR map-key fix; the 2026-12-13 13:14 build also predates
 > the aliased-integer-field fix; the 2026-12-13 12:44 build also predates

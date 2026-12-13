@@ -100,6 +100,34 @@ def test_from_bytes_rejects_duplicate_json_keys():
             Packet.from_bytes(dup.encode())
 
 
+def test_from_bytes_rejects_noncanonical_base64():
+    # Python's default base64 decoder discards characters outside
+    # the alphabet, so junk inserted into origin_pubkey/signature
+    # (or excess padding, or non-zero trailing bits) decoded to
+    # the signed bytes and verified here, while the Android
+    # decoder rejects the same packet. Only the canonical
+    # encoding the encoder produces is well-formed.
+    import json
+
+    ident, pkt = _signed_packet()
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    for field in ("origin_pubkey", "signature"):
+        value = pkt.to_dict()[field]
+        # Flip an unused trailing bit in the char before padding:
+        # same decoded bytes, non-canonical spelling.
+        i = len(value.rstrip("=")) - 1
+        flipped = value[:i] + alphabet[alphabet.index(value[i]) ^ 1] + value[i + 1:]
+        for mutated in (
+            value[:4] + "! \n" + value[4:],
+            value + "===",
+            flipped,
+        ):
+            data = pkt.to_dict()
+            data[field] = mutated
+            with pytest.raises(ValueError):
+                Packet.from_bytes(json.dumps(data).encode())
+
+
 def test_from_bytes_rejeita_versao_desconhecida():
     ident, pkt = _signed_packet()
     data = pkt.to_dict()

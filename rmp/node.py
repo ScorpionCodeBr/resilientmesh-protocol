@@ -45,7 +45,7 @@ from rmp.fragment import (
 )
 from rmp.identity import Identity
 from rmp.limits import RateLimiter
-from rmp.packet import BROADCAST_DESTINATION, DEFAULT_TTL, Packet, PacketType
+from rmp.packet import BROADCAST_DESTINATION, DEFAULT_TTL, Packet, PacketType, _b64decode
 from rmp.presence import (
     DEFAULT_BEACON_INTERVAL_S,
     Beacon,
@@ -671,9 +671,9 @@ class Node:
         if not payload.get("encrypted"):
             return payload.get("text", "")
         envelope = {
-            "ephemeral_pubkey": base64.b64decode(payload["ephemeral_pubkey"]),
-            "nonce": base64.b64decode(payload["nonce"]),
-            "ciphertext": base64.b64decode(payload["ciphertext"]),
+            "ephemeral_pubkey": _b64decode(payload["ephemeral_pubkey"]),
+            "nonce": _b64decode(payload["nonce"]),
+            "ciphertext": _b64decode(payload["ciphertext"]),
         }
         return crypto.decrypt_with(self.identity.encryption_key, envelope).decode("utf-8")
 

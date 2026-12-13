@@ -30,7 +30,7 @@ from pathlib import Path
 
 from rmp import crypto
 from rmp.identity import Identity
-from rmp.packet import Packet, PacketType
+from rmp.packet import Packet, PacketType, _b64decode
 
 
 @dataclass
@@ -133,7 +133,7 @@ class PaymentIntent:
             memo=str(data.get("memo", "")),
             created_at=float(data["created_at"]),
             expires_at=float(data["expires_at"]),
-            signature=base64.b64decode(data["signature"]) if data.get("signature") else None,
+            signature=_b64decode(data["signature"]) if data.get("signature") else None,
         )
 
     def to_packet(self, identity: Identity) -> Packet:

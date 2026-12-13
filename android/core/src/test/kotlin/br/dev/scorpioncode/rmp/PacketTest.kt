@@ -184,6 +184,34 @@ class PacketTest {
     }
 
     @Test
+    fun `fromBytes rejects non-canonical base64`() {
+        // Junk characters, excess padding and non-zero trailing
+        // bits are a second spelling of the signed bytes: the
+        // Python reference once accepted them (its default decoder
+        // discards junk) while this decoder rejected them. Only
+        // the canonical encoding is well-formed, in both.
+        val alice = alice()
+        val packet = textPacket(alice, bob().nodeId, "hi")
+        val json = String(packet.toJsonBytes(), Charsets.UTF_8)
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        for (field in listOf("origin_pubkey", "signature")) {
+            val value = Regex("\"$field\": \"([^\"]+)\"").find(json)!!.groupValues[1]
+            val i = value.trimEnd('=').length - 1
+            val flipped = value.substring(0, i) +
+                alphabet[alphabet.indexOf(value[i]) xor 1] + value.substring(i + 1)
+            for (mutated in listOf(
+                value.substring(0, 4) + "! \\n" + value.substring(4),
+                value + "===",
+                flipped,
+            )) {
+                assertThrows(IllegalArgumentException::class.java) {
+                    RmpPacket.fromBytes(json.replace(value, mutated).toByteArray(Charsets.UTF_8))
+                }
+            }
+        }
+    }
+
+    @Test
     fun `fromBytes rejects invalid json`() {
         assertThrows(IllegalArgumentException::class.java) { RmpPacket.fromBytes("{not json".toByteArray(Charsets.UTF_8)) }
         assertThrows(IllegalArgumentException::class.java) { RmpPacket.fromBytes("[1,2]".toByteArray(Charsets.UTF_8)) }

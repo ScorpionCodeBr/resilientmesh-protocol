@@ -62,7 +62,19 @@ def _b64encode(data: bytes) -> str:
 
 
 def _b64decode(data: str) -> bytes:
-    return base64.b64decode(data.encode("ascii"))
+    # Canonical base64 only. Python's default decoder silently
+    # discards characters outside the alphabet, so junk inserted
+    # into origin_pubkey/signature (or excess padding, or
+    # non-zero trailing bits) decoded to the signed bytes and the
+    # signature still verified here, while the Android decoder
+    # rejects the same packet — one node relays what the other
+    # drops. Require the exact encoding the encoder produces.
+    if not isinstance(data, str):
+        raise ValueError("base64 field is not a string")
+    decoded = base64.b64decode(data.encode("ascii"), validate=True)
+    if _b64encode(decoded) != data:
+        raise ValueError("base64 field is not in canonical form")
+    return decoded
 
 
 def canonical_bytes(fields: dict[str, Any]) -> bytes:

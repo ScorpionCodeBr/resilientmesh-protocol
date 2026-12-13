@@ -44,7 +44,18 @@ enum class PacketType(val code: Int, val wireName: String) {
 }
 
 fun ByteArray.toBase64(): String = Base64.getEncoder().encodeToString(this)
-fun String.base64ToBytes(): ByteArray = Base64.getDecoder().decode(this)
+fun String.base64ToBytes(): ByteArray {
+    // Canonical base64 only, matching the Python reference: junk
+    // characters, excess padding and non-zero trailing bits are
+    // malformed, never a second spelling of the signed bytes.
+    // (Java's decoder already rejects junk; the re-encode check
+    // also rejects spellings it would otherwise accept.)
+    val decoded = Base64.getDecoder().decode(this)
+    if (decoded.toBase64() != this) {
+        throw IllegalArgumentException("base64 field is not in canonical form")
+    }
+    return decoded
+}
 
 /** ISO 8601 timestamp in UTC, with microsecond precision, like Python's `datetime.now(timezone.utc).isoformat()`. */
 fun nowTimestamp(): String {

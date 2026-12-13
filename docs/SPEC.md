@@ -116,6 +116,13 @@ rule holds for the JSON encoding: a JSON object with a repeated key —
 at the top level or nested in the payload — is malformed and must be
 rejected, for the same reason (first-entry vs last-entry parsers read
 different TTLs and different payloads from the same signed bytes).
+Base64 fields (`origin_pubkey`, `signature`, the encrypted-text
+envelope, a payment intent's signature) must be in canonical form —
+the exact spelling the encoder produces. Junk characters, excess
+padding and non-zero trailing bits are a second spelling of the same
+signed bytes, and decoders disagree on them (one discards junk, the
+other rejects the packet), so a non-canonical spelling is malformed
+and must be rejected.
 
 ### 2.1 Message types and `payload`
 
