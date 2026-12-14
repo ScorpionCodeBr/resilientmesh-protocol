@@ -8,8 +8,25 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 01:21 -03 from the
-> current source, including the queued-packet retry fix (a queued
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 01:46 -03 from the
+> current source, including the Wi-Fi Direct socket give-up
+> recovery fix (the client uplink and the group owner's relay
+> server each retried 12 times and then gave up for the rest of
+> the group: a relay server that came back after the uplink chain
+> exhausted itself — the owner phone restarted the mesh, a held
+> port freed itself — was never reconnected to, because nothing
+> re-ran the connect while the group stayed formed and a broadcast
+> with no uplink simply returned false, so queued packets retried
+> into the same dead end every beacon round until STOP/START
+> erased them. Giving up is now a pause: the next broadcast (the
+> beacon round guarantees one every ~30 s) restarts the uplink
+> with a fresh attempt budget, or the relay server, and a
+> recovered socket clears the stale warning; broadcasts during
+> the normal backoff do not bypass it. If the status line says a
+> socket is "pausing until the next broadcast restarts it", wait
+> at least 60 s before recording a failure — recovery is supposed
+> to happen on its own now. Inference from the code, not a phone
+> measurement), the queued-packet retry fix (a queued
 > packet was only retried when a *new* neighbor appeared, so a send
 > queued while the destination was already discovered — beacons
 > arriving over BLE while the Wi-Fi Direct group had not converged
@@ -512,12 +529,13 @@
 > original, older timestamp and is still rejected. Inference from
 > the code, not a phone measurement) —
 > 3,409,002 bytes,
-> md5 `c5ce25dd3ad0d01c037e6a8c05756f75`,
-> sha256 `82fef06b63200bfcec31113e056d1ebc6b0eff13aa5bda74823f490e5d520c03`.
+> md5 `1f45fdfd738f3d954bdeb476c90e067a`,
+> sha256 `289acc24b2d3b1fcc4d9b517d9b63ee36295dbdf574e3191a44a95b9ac024ccd`.
 > Verified before the rebuild: 289 Python tests and 249 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 00:49 build predates
+> Do not use an older APK copy (the 2026-12-14 01:21 build predates
+> the Wi-Fi Direct socket give-up recovery fix; the 2026-12-14 00:49 build also predates
 > the queued-packet retry fix; the 2026-12-14 00:25 build also predates
 > the queued-send honesty fix; the 2026-12-13 23:58 build also predates
 > the immediate-first-beacon fix; the 2026-12-13 23:22 build also

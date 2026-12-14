@@ -124,6 +124,21 @@ limiting against DoS; no PKI/automatic key exchange.
   present, and packets routed via a current neighbor — filtered,
   so an absent destination is not re-flooded every round. Still
   never run on a phone — simulation/test evidence only.
+* **Wi-Fi Direct socket give-up recovery (Dec/2026):** the client
+  uplink and the group owner's relay server each retried 12 times
+  and then gave up for the rest of the group — a relay server that
+  came back after the uplink chain exhausted itself (the owner
+  phone restarted the mesh, a held port freed itself) was never
+  reconnected to, because nothing re-ran the connect while the
+  group stayed formed and a broadcast with no uplink simply
+  returned false, so queued packets retried into the same dead end
+  every beacon round until STOP/START erased them. Giving up is
+  now a pause: the next broadcast (the beacon round guarantees one
+  every ~30 s) restarts the uplink with a fresh attempt budget, or
+  the relay server, and a recovered socket clears the stale warning.
+  Broadcasts during the normal backoff do not bypass it. Android
+  transport only; still never run on a phone — inference from the
+  code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

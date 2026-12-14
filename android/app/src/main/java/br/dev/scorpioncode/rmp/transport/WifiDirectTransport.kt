@@ -143,6 +143,18 @@ class WifiDirectTransport(
     private var serverSocket: ServerSocket? = null
     private var serverThread: Thread? = null
 
+    // True when the relay server exhausted its bind/accept retries
+    // while this phone stayed group owner. The next broadcast (the
+    // beacon round guarantees one every ~30 s) restarts it: giving
+    // up used to be terminal for the group, so a port that freed
+    // itself a minute later — the previous server's TIME_WAIT
+    // expiring, the other app closing — still left Wi-Fi Direct
+    // dead until STOP/START, and STOP/START erases the queued
+    // messages the field test was waiting on. Inference from the
+    // socket contract, not a phone measurement.
+    @Volatile
+    private var serverGaveUp = false
+
     // Relay-server generation. closeAllSockets() bumps it, so a
     // server thread from a previous group (or a previous
     // STOP/START) can tell it is stale: its accept() failing
@@ -174,6 +186,21 @@ class WifiDirectTransport(
     // a failed broadcast and a failed connect cannot stack retries.
     private val uplinkRetryAttempts = AtomicInteger(0)
     private val uplinkRetryScheduled = AtomicBoolean(false)
+
+    // True when the uplink exhausted its retries while this phone
+    // stayed a client of the group. The next broadcast restarts it
+    // with a fresh attempt budget (see broadcast): the retry chain
+    // covers the group owner's relay server starting late, but a
+    // server that comes back after the chain gave up — the owner
+    // phone restarted the mesh, its own server recovered — was
+    // never reconnected to, because nothing re-ran connectUplink
+    // while the group stayed formed and broadcast() with no uplink
+    // simply returned false. The flag (not the attempt counter) is
+    // what broadcast checks, so broadcasts during the normal
+    // backoff cannot bypass it and hammer the group owner.
+    // Inference from the code, not a phone measurement.
+    @Volatile
+    private var uplinkGaveUp = false
 
     // Set while a group is being formed, so a second create/connect
     // attempt cannot race the first. Every formation attempt also
@@ -453,6 +480,8 @@ class WifiDirectTransport(
         reconnectScheduled.set(false)
         uplinkRetryAttempts.set(0)
         uplinkRetryScheduled.set(false)
+        uplinkGaveUp = false
+        serverGaveUp = false
         worker?.removeCallbacksAndMessages(null)
         workerThread?.quitSafely()
         workerThread = null
@@ -484,6 +513,23 @@ class WifiDirectTransport(
         if (!running || !grouped) return false
         if (data.size > maxPayloadBytes) return false
         return if (isGroupOwner) {
+            // A relay server that gave up (see serverGaveUp) gets a
+            // fresh start from this broadcast — the beacon round
+            // broadcasts every ~30 s, so recovery needs no timer of
+            // its own and no STOP/START. Only once its thread has
+            // actually exited: startRelayServer refuses while a
+            // thread is alive, and clearing the flag for a refused
+            // start would lose the restart. This frame still goes
+            // to whatever clients are connected (none, if the
+            // server was down); the next round carries the next one.
+            if (serverGaveUp && serverThread?.isAlive != true) {
+                // The flag stays set until the new server is
+                // actually listening (see startRelayServer): that
+                // is what lets it clear the stale "pausing" error
+                // the give-up put on the status screen. While the
+                // new thread is alive this branch cannot re-fire.
+                startRelayServer()
+            }
             var sent = false
             for ((key, socket) in clientSockets) {
                 if (writeFrame(socket, data)) {
@@ -503,7 +549,27 @@ class WifiDirectTransport(
         } else {
             val out = uplinkOut
             val socket = uplinkSocket
-            if (out == null || socket == null || socket.isClosed) return false
+            if (out == null || socket == null || socket.isClosed) {
+                // No uplink. While the retry chain is still working
+                // this is just its backoff — leave it alone. But a
+                // chain that gave up (see uplinkGaveUp) left this
+                // phone grouped with no socket and nothing that
+                // would ever reconnect, even after the group
+                // owner's relay server came back: every broadcast
+                // returned false and queued packets retried into
+                // the same dead end each beacon round. Restart the
+                // uplink from here, with a fresh attempt budget;
+                // this frame is still refused (the connect is
+                // asynchronous), and the queued-packet retry on the
+                // next beacon round resends what matters.
+                val address = groupOwnerAddress
+                if (uplinkGaveUp && address != null) {
+                    uplinkGaveUp = false
+                    uplinkRetryAttempts.set(0)
+                    connectUplink(address)
+                }
+                return false
+            }
             if (!writeFrame(socket, data)) {
                 // The group may still exist with a dead socket
                 // (the group owner restarted its relay, or the
@@ -743,6 +809,8 @@ class WifiDirectTransport(
                 isGroupOwner = false
                 groupOwnerAddress = null
                 uplinkRetryAttempts.set(0)
+                uplinkGaveUp = false
+                serverGaveUp = false
                 closeAllSockets()
                 scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
             }
@@ -783,6 +851,13 @@ class WifiDirectTransport(
             } else {
                 closeUplink()
             }
+            // The old role's give-up state must not leak into the
+            // new role: an ex-client whose uplink gave up, now
+            // group owner, would otherwise restart a relay server
+            // from broadcast on a stale flag (and vice versa).
+            uplinkGaveUp = false
+            serverGaveUp = false
+            uplinkRetryAttempts.set(0)
         }
         grouped = true
         isGroupOwner = info.isGroupOwner
@@ -866,6 +941,8 @@ class WifiDirectTransport(
         grouped = false
         isGroupOwner = false
         groupOwnerAddress = null
+        uplinkGaveUp = false
+        serverGaveUp = false
         closeAllSockets()
         // removeGroup fires the connection broadcast with
         // groupFormed=false; grouped is already false, so that
@@ -958,6 +1035,11 @@ class WifiDirectTransport(
 
     // ---- Sockets: relay server (group owner) ------------------------------
 
+    // Synchronized: broadcast() can now call this from the beacon
+    // thread and a send thread at once, and the isAlive check alone
+    // has a window between assigning serverThread and starting it
+    // where a second caller would spawn a rival server thread.
+    @Synchronized
     private fun startRelayServer() {
         if (serverThread?.isAlive == true) return
         val generation = serverGeneration.incrementAndGet()
@@ -975,8 +1057,9 @@ class WifiDirectTransport(
             // reuseAddress is set BEFORE bind (setting it after
             // ServerSocket(PORT) has already bound is a no-op),
             // and a failed bind/accept retries with backoff while
-            // this phone is still group owner, giving up loudly
-            // after MAX_SERVER_ATTEMPTS. Inference from the
+            // this phone is still group owner, pausing loudly
+            // after MAX_SERVER_ATTEMPTS until the next broadcast
+            // restarts it (see serverGaveUp). Inference from the
             // socket contract, not a phone measurement.
             var failures = 0
             while (isCurrentServer(generation)) {
@@ -988,12 +1071,14 @@ class WifiDirectTransport(
                     }
                     serverSocket = server
                     Log.i(TAG, "Wi-Fi Direct relay server listening on port $PORT.")
-                    if (failures > 0) {
-                        // Clear the stale error the retries reported:
-                        // the relay is listening again, and a warning
-                        // that outlives its cause reads as a failed
-                        // test on the status screen.
+                    if (failures > 0 || serverGaveUp) {
+                        // Clear the stale error the retries (or the
+                        // give-up a broadcast restarted from)
+                        // reported: the relay is listening again, and
+                        // a warning that outlives its cause reads as
+                        // a failed test on the status screen.
                         failures = 0
+                        serverGaveUp = false
                         onStatus(
                             "Wi-Fi Direct relay server is listening again."
                         )
@@ -1009,11 +1094,16 @@ class WifiDirectTransport(
                     if (!isCurrentServer(generation)) break
                     failures++
                     if (failures > MAX_SERVER_ATTEMPTS) {
+                        // Not terminal for the group: the next
+                        // broadcast restarts the server (see
+                        // serverGaveUp), so a port that frees
+                        // itself later heals without STOP/START.
+                        serverGaveUp = true
                         onError(
                             "Wi-Fi Direct relay server failed " +
                                 "$MAX_SERVER_ATTEMPTS times (${e.message}); " +
-                                "giving up. STOP and START the mesh to " +
-                                "try again."
+                                "pausing until the next broadcast " +
+                                "restarts it."
                         )
                         break
                     }
@@ -1117,6 +1207,7 @@ class WifiDirectTransport(
                 socket = connected
                 uplinkSocket = connected
                 uplinkRetryAttempts.set(0)
+                uplinkGaveUp = false
                 uplinkOut = DataOutputStream(connected.getOutputStream())
                 // Connect phase over: from here the existing-socket
                 // check above is the duplicate guard, and a group
@@ -1142,6 +1233,14 @@ class WifiDirectTransport(
                     groupOwnerAddress == address
                 ) {
                     Log.i(TAG, "Wi-Fi Direct uplink connected to GO $address:$PORT.")
+                    // A connected uplink proves this path recovered:
+                    // clear any stale error the retry chain (or its
+                    // give-up) put on the status screen, like the
+                    // relay server does when it listens again. Only
+                    // here, inside the still-current-group check: a
+                    // stale connect closed by the finally block must
+                    // not claim a recovery that never happened.
+                    onStatus("Wi-Fi Direct uplink connected to the group owner.")
                     val input = DataInputStream(connected.getInputStream())
                     while (running && !connected.isClosed) {
                         val frame = readFrame(input) ?: break
@@ -1200,10 +1299,11 @@ class WifiDirectTransport(
      * Retries the client uplink to [address] with backoff while this
      * phone is still a client of that group. One retry chain at a
      * time; the attempt counter resets on a successful connect, so
-     * a group that forms cleanly never carries old failures. Gives
-     * up loudly after [MAX_UPLINK_RETRY_ATTEMPTS] — a group owner
-     * that never accepts a socket is a real failure the field test
-     * must record, not a silent retry loop.
+     * a group that forms cleanly never carries old failures. Pauses
+     * loudly after [MAX_UPLINK_RETRY_ATTEMPTS] — a group owner that
+     * never accepts a socket is a real failure the field test must
+     * record, not a silent retry loop — until the next broadcast
+     * restarts it with a fresh budget (see uplinkGaveUp).
      */
     private fun scheduleUplinkRetry(address: InetAddress) {
         if (!running || !grouped || isGroupOwner) return
@@ -1212,10 +1312,16 @@ class WifiDirectTransport(
         val attempt = uplinkRetryAttempts.incrementAndGet()
         if (attempt > MAX_UPLINK_RETRY_ATTEMPTS) {
             uplinkRetryScheduled.set(false)
+            // Not terminal for the group: the next broadcast
+            // restarts the uplink with a fresh budget (see
+            // uplinkGaveUp), so a relay server that comes back
+            // after this chain gave up is reconnected to without
+            // STOP/START erasing the queued messages.
+            uplinkGaveUp = true
             onError(
                 "Wi-Fi Direct uplink to the group owner failed " +
-                    "$MAX_UPLINK_RETRY_ATTEMPTS times; giving up. " +
-                    "STOP and START the mesh to try again."
+                    "$MAX_UPLINK_RETRY_ATTEMPTS times; pausing " +
+                    "until the next broadcast restarts it."
             )
             return
         }
@@ -1368,7 +1474,7 @@ class WifiDirectTransport(
         /** Maximum delay between client-uplink retries. */
         const val UPLINK_RETRY_MAX_DELAY_MS: Long = 15_000L
 
-        /** Give up retrying the client uplink after this many tries. */
+        /** Pause uplink retries after this many tries (next broadcast restarts). */
         const val MAX_UPLINK_RETRY_ATTEMPTS: Int = 12
 
         /** First relay-server retry delay; doubled up to the cap. */
@@ -1377,7 +1483,7 @@ class WifiDirectTransport(
         /** Maximum delay between relay-server retries. */
         const val SERVER_RETRY_MAX_DELAY_MS: Long = 15_000L
 
-        /** Give up retrying the relay server after this many tries. */
+        /** Pause relay-server retries after this many tries (next broadcast restarts). */
         const val MAX_SERVER_ATTEMPTS: Int = 12
 
         /** Interval between lone-group-owner checks. */
