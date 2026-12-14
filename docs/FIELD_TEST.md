@@ -8,8 +8,24 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 04:26 -03 from the
-> current source, including the Wi-Fi Direct reconnect give-up fix
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 04:56 -03 from the
+> current source, including the Wi-Fi Direct group-owner address
+> re-query fix (a client could be told a group had formed while
+> the group owner's address in that same report was still null —
+> grouped with nobody to connect the uplink to, peer handling and
+> the reconnect chain returning early because a group existed,
+> and the broadcast restart needing the very address that was
+> missing, so if that report was the last one Wi-Fi Direct stayed
+> dead until STOP/START erased the queued messages, while the
+> status line had already announced a formed group. The address
+> is now re-asked with backoff, one chain at a time; exhausting
+> the attempts pauses loudly until the next broadcast re-asks
+> with a fresh budget, and a client report without an address no
+> longer reads as a healthy group. If the status line says the
+> group owner address is not known yet and is being re-asked,
+> wait at least 60 s before recording a failure — recovery is
+> supposed to happen on its own now. Inference from the code, not
+> a phone measurement), the Wi-Fi Direct reconnect give-up fix
 > (the group reconnect chain exhausted its 5 attempts and stopped
 > for good — broadcasts returned false at once while ungrouped and
 > nothing re-ran discovery, so a peer that appeared, or finally
@@ -597,14 +613,16 @@
 > a fresh link-quality window; a replayed frame carries its
 > original, older timestamp and is still rejected. Inference from
 > the code, not a phone measurement) —
-> 3,351,788 bytes,
-> md5 `7184e06cdb3e5d2de46084fc8e17f745`,
-> sha256 `115e09703ed421dbc149d707c209a888175874f313bba2636f05ab5a4a66b1e9`.
+> 3,352,852 bytes,
+> md5 `4ba3c12af5f3b9ee67976a2930d99279`,
+> sha256 `627643ac5df6f4e496966c1e6e618540c8d6103edfdbda038f86f9cb6a3c9c9e`.
 > Verified before the rebuild: 289 Python tests and 250 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 04:13 build predates
-> the Wi-Fi Direct reconnect give-up fix; the 2026-12-14 03:19 build also
+> Do not use an older APK copy (the 2026-12-14 04:26 build predates
+> the Wi-Fi Direct group-owner address re-query fix; the
+> 2026-12-14 04:13 build also predates the Wi-Fi Direct reconnect
+> give-up fix; the 2026-12-14 03:19 build also
 > predates the GATT server open-failure fix; the 2026-12-14 02:57 build also
 > predates the Android-version honesty fix; the 2026-12-14 02:20
 > build also predates the BLE MTU wedge fix; the 2026-12-14 01:46 build predates

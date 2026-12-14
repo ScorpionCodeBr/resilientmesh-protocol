@@ -192,6 +192,21 @@ limiting against DoS; no PKI/automatic key exchange.
   report while paused neither burns an attempt nor repeats the
   give-up message. Still never run on a phone — inference from
   the code, not a phone measurement.
+* **Wi-Fi Direct group-owner address re-query (Dec/2026):** a
+  client could be told a group had formed while the group owner's
+  address in that same report was still null — and that state was
+  a dead end: no uplink could connect without an address, peer
+  handling and the reconnect chain return early while grouped,
+  and the broadcast restart needed the very address that was
+  missing, so if that report was the last one Wi-Fi Direct stayed
+  dead until STOP/START erased the queued messages, while the
+  status line had already announced a formed group. The address
+  is now re-asked (`requestConnectionInfo`) with backoff, one
+  chain at a time; exhausting the attempts pauses loudly until
+  the next broadcast re-asks with a fresh budget, and a client
+  report without an address no longer clears the warning as a
+  healthy group. Still never run on a phone — inference from the
+  code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

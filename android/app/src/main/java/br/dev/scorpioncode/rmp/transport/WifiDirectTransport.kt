@@ -235,6 +235,22 @@ class WifiDirectTransport(
     private val formingGroup = AtomicBoolean(false)
     private val formingGeneration = AtomicInteger(0)
 
+    // Connection-info re-query state (see scheduleConnectionInfoRetry):
+    // a client can be told a group formed while the group owner's
+    // address in that same report is still null. Grouped with no
+    // address is a dead end — no uplink can connect, peer handling
+    // and the reconnect chain both return early because grouped is
+    // true, and the broadcast restart needs an address — so the
+    // address is re-asked with backoff instead of only reported.
+    // Exhausting the attempts is a pause, not a death: the next
+    // broadcast re-asks with a fresh budget, like every other
+    // give-up in this transport.
+    private val connectionInfoAttempts = AtomicInteger(0)
+    private val connectionInfoRetryScheduled = AtomicBoolean(false)
+
+    @Volatile
+    private var connectionInfoGaveUp = false
+
     // Lone-group-owner watchdog (see scheduleAloneGroupWatchdog):
     // consecutive checks with zero clients, and a guard so repeated
     // connection broadcasts cannot stack watchdog chains.
@@ -501,6 +517,9 @@ class WifiDirectTransport(
         uplinkRetryScheduled.set(false)
         uplinkGaveUp = false
         serverGaveUp = false
+        connectionInfoAttempts.set(0)
+        connectionInfoRetryScheduled.set(false)
+        connectionInfoGaveUp = false
         worker?.removeCallbacksAndMessages(null)
         workerThread?.quitSafely()
         workerThread = null
@@ -607,6 +626,17 @@ class WifiDirectTransport(
                     uplinkGaveUp = false
                     uplinkRetryAttempts.set(0)
                     connectUplink(address)
+                } else if (address == null && connectionInfoGaveUp) {
+                    // Grouped as a client, but the group owner's
+                    // address never arrived and the re-query chain
+                    // paused (see scheduleConnectionInfoRetry):
+                    // re-ask from here with a fresh budget. This
+                    // frame is still refused; once an address
+                    // arrives the uplink connects and a later beacon
+                    // round resends what matters.
+                    connectionInfoGaveUp = false
+                    connectionInfoAttempts.set(0)
+                    requestConnectionInfo()
                 }
                 return false
             }
@@ -851,6 +881,8 @@ class WifiDirectTransport(
                 uplinkRetryAttempts.set(0)
                 uplinkGaveUp = false
                 serverGaveUp = false
+                connectionInfoAttempts.set(0)
+                connectionInfoGaveUp = false
                 closeAllSockets()
                 scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
             }
@@ -861,7 +893,7 @@ class WifiDirectTransport(
         reconnectAttempts.set(0)
         reconnectGaveUp = false
         aloneChecks.set(0)
-        if (!grouped) {
+        if (!grouped && (info.isGroupOwner || info.groupOwnerAddress != null)) {
             // A formed group proves this radio recovered, so clear
             // any stale error an earlier timed-out or failed
             // formation reported — otherwise the status screen
@@ -869,7 +901,11 @@ class WifiDirectTransport(
             // and the field test records a working radio as
             // broken. (The service keeps a degraded-start warning
             // across onStatus, so this cannot hide a radio that
-            // never started.)
+            // never started.) A client report with no group-owner
+            // address proves no such thing: no uplink can connect
+            // yet, so it must not clear the warning the re-query
+            // below is about to raise (see
+            // scheduleConnectionInfoRetry).
             onStatus(
                 "Wi-Fi Direct group formed " +
                     "(${if (info.isGroupOwner) "group owner" else "client"})."
@@ -904,16 +940,113 @@ class WifiDirectTransport(
         isGroupOwner = info.isGroupOwner
         groupOwnerAddress = if (info.isGroupOwner) null else info.groupOwnerAddress
         if (info.isGroupOwner) {
+            connectionInfoAttempts.set(0)
+            connectionInfoGaveUp = false
             startRelayServer()
             scheduleAloneGroupWatchdog()
         } else {
             val address = info.groupOwnerAddress
             if (address != null) {
+                connectionInfoAttempts.set(0)
+                connectionInfoGaveUp = false
                 connectUplink(address)
             } else {
-                onError("Joined a Wi-Fi Direct group but the group owner address is null.")
+                // Grouped, but with nobody to connect the uplink
+                // to. Reporting this once and stopping left the
+                // phone in a group it could not use: peer handling
+                // and the reconnect chain return early while
+                // grouped, the broadcast restart needs an address,
+                // and nothing re-asked — so if this report was the
+                // last one, Wi-Fi Direct stayed dead until
+                // STOP/START erased the queued messages. Re-ask
+                // for the connection info with backoff instead.
+                // Inference from the code, not a phone measurement.
+                scheduleConnectionInfoRetry()
             }
         }
+    }
+
+    /**
+     * Re-ask the framework for the connection info. The answer
+     * arrives through [onConnectionInfo], exactly like the
+     * connection broadcast, so a late address connects the uplink
+     * through the ordinary path. A synchronous throw (permission
+     * revoked, channel dead) counts as another address-less
+     * report and re-enters the bounded retry instead of escaping
+     * into broadcast().
+     */
+    private fun requestConnectionInfo() {
+        val manager = this.manager
+        val channel = this.channel
+        if (manager == null || channel == null) {
+            scheduleConnectionInfoRetry()
+            return
+        }
+        try {
+            manager.requestConnectionInfo(channel) { info ->
+                if (info != null) onConnectionInfo(info)
+                else scheduleConnectionInfoRetry()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Wi-Fi Direct connection-info request threw.", e)
+            scheduleConnectionInfoRetry()
+        }
+    }
+
+    /**
+     * One bounded, spaced re-query of the group owner's address
+     * while this phone is a grouped client without one. One chain
+     * at a time: repeated address-less reports for the same group
+     * must not stack timers or burn the attempt budget. Pauses
+     * loudly after [MAX_CONNECTION_INFO_ATTEMPTS] — an address
+     * that never arrives is a real failure the field test must
+     * record — until the next broadcast re-asks with a fresh
+     * budget (see connectionInfoGaveUp).
+     */
+    private fun scheduleConnectionInfoRetry() {
+        if (!running || !grouped || isGroupOwner) return
+        if (groupOwnerAddress != null) return
+        // Paused: only the broadcast restart re-opens the chain, so
+        // a late address-less report neither burns an attempt nor
+        // repeats the give-up message.
+        if (connectionInfoGaveUp) return
+        if (!connectionInfoRetryScheduled.compareAndSet(false, true)) return
+        val attempt = connectionInfoAttempts.incrementAndGet()
+        if (attempt > MAX_CONNECTION_INFO_ATTEMPTS) {
+            connectionInfoRetryScheduled.set(false)
+            connectionInfoGaveUp = true
+            onError(
+                "Joined a Wi-Fi Direct group but the group owner " +
+                    "address is still unknown after " +
+                    "$MAX_CONNECTION_INFO_ATTEMPTS re-queries; " +
+                    "pausing until the next broadcast re-asks."
+            )
+            return
+        }
+        val delay = minOf(
+            CONNECTION_INFO_RETRY_INITIAL_DELAY_MS * (1L shl (attempt - 1)),
+            CONNECTION_INFO_RETRY_MAX_DELAY_MS,
+        )
+        onError(
+            "Joined a Wi-Fi Direct group but the group owner " +
+                "address is not known yet; re-asking in " +
+                "${delay / 1000} s (attempt $attempt)."
+        )
+        val posted = worker?.postDelayed(
+            {
+                connectionInfoRetryScheduled.set(false)
+                if (running && grouped && !isGroupOwner &&
+                    groupOwnerAddress == null
+                ) {
+                    requestConnectionInfo()
+                }
+            },
+            delay,
+        )
+        // A refused post (worker looper quitting) must not leave
+        // the guard claimed: every later report would skip its
+        // retry and the address would never be re-asked.
+        if (posted != true) connectionInfoRetryScheduled.set(false)
     }
 
     // ---- Lone group owner ------------------------------------------------
@@ -1535,6 +1668,15 @@ class WifiDirectTransport(
 
         /** Pause relay-server retries after this many tries (next broadcast restarts). */
         const val MAX_SERVER_ATTEMPTS: Int = 12
+
+        /** First group-owner-address re-query delay; doubled up to the cap. */
+        const val CONNECTION_INFO_RETRY_INITIAL_DELAY_MS: Long = 1_000L
+
+        /** Maximum delay between group-owner-address re-queries. */
+        const val CONNECTION_INFO_RETRY_MAX_DELAY_MS: Long = 15_000L
+
+        /** Pause address re-queries after this many tries (next broadcast restarts). */
+        const val MAX_CONNECTION_INFO_ATTEMPTS: Int = 12
 
         /** Interval between lone-group-owner checks. */
         const val ALONE_CHECK_MS: Long = 15_000L
