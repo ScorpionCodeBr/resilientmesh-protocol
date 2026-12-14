@@ -522,10 +522,6 @@ class WifiDirectTransport(
         }
     }
 
-    private val peerListListener = WifiP2pManager.PeerListListener { peers ->
-        onPeersAvailable(peers)
-    }
-
     private val channelListener = WifiP2pManager.ChannelListener {
         // The framework killed our channel (Wi-Fi restarted, system
         // reclaimed it). Re-initializing is the only recovery; the
@@ -984,7 +980,22 @@ class WifiDirectTransport(
         val channel = this.channel ?: return
         if (!running) return
         try {
-            manager.requestPeers(channel, peerListListener)
+            // The answer is asynchronous and must belong to the
+            // channel that asked (see requestConnectionInfo): a
+            // peer list from before a Wi-Fi toggle, a STOP/START
+            // or a channel re-initialization, delivered after the
+            // restart, describes peers the current channel never
+            // saw — acting on it claims the forming flag and
+            // invites a group owner that may no longer exist,
+            // wedging formation for the 45 s timeout while the
+            // real peers wait. A shared listener cannot tell
+            // which channel asked, so capture it per request.
+            // Inference from the WifiP2pManager contract, not a
+            // phone measurement.
+            manager.requestPeers(channel) answer@{ peers ->
+                if (!running || this.channel !== channel) return@answer
+                onPeersAvailable(peers)
+            }
         } catch (e: Exception) {
             // Peers-changed broadcasts keep arriving while grouped;
             // a request failure then is moot (see discoverPeers).
@@ -1364,6 +1375,16 @@ class WifiDirectTransport(
         val channel = this.channel ?: return
         try {
             manager.requestConnectionInfo(channel) { info ->
+                // Only the channel that asked may answer (see
+                // requestConnectionInfo): a formed-group answer
+                // from before a STOP/START or Wi-Fi toggle,
+                // delivered after the restart, would adopt a
+                // group the framework may already have removed —
+                // relay server or uplink raised for a group that
+                // does not exist, grouped=true blocking real
+                // formation until the lone-owner watchdog or a
+                // drop broadcast sorted it out.
+                if (this.channel !== channel) return@requestConnectionInfo
                 if (running && !grouped && info != null && info.groupFormed) {
                     onConnectionInfo(info)
                 }
@@ -1381,7 +1402,26 @@ class WifiDirectTransport(
             return
         }
         try {
-            manager.requestConnectionInfo(channel) { info ->
+            manager.requestConnectionInfo(channel) answer@{ info ->
+                // Only the channel that asked may answer. The
+                // query is asynchronous, and every restart —
+                // Wi-Fi toggled off and back on, STOP/START, the
+                // channel re-initialized after dying — replaces
+                // the channel, but nothing stopped an answer
+                // issued on the dead channel from arriving after
+                // the restart: onConnectionInfo's running check
+                // passes again by then, so a stale
+                // groupFormed=false tore down the healthy new
+                // group (sockets closed, reconnect chain), a
+                // stale formed answer flipped the role or
+                // connected the uplink to the old group owner,
+                // and a stale null burned the new group's
+                // address re-query budget. The discovery-failure
+                // callback already drops dead-channel reports
+                // the same way. Inference from the
+                // WifiP2pManager contract, not a phone
+                // measurement.
+                if (this.channel !== channel) return@answer
                 if (info != null) onConnectionInfo(info)
                 else scheduleConnectionInfoRetry()
             }

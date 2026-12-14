@@ -8,8 +8,22 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 15:12 -03 from the
-> current source, including the late-Wi-Fi-Direct-action-failure fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 15:39 -03 from the
+> current source, including the late-Wi-Fi-Direct-query-answer fix
+> (the connection-info and peer-list query callbacks accepted
+> answers from any channel, but every restart — Wi-Fi toggle,
+> STOP/START, channel re-initialization — replaces the channel,
+> so an answer issued on the dead channel could arrive after
+> the restart: a stale "no group" answer tore down the healthy
+> new group, a stale formed answer adopted a removed group or
+> connected the uplink to the old owner, and a stale peer list
+> claimed the forming flag for an invitation to a group owner
+> that may no longer exist. Query answers now act only for the
+> channel that asked. If you toggle Wi-Fi or STOP/START during
+> the test and a formed group drops for no visible reason right
+> after, record that. Inference from the WifiP2pManager
+> contract, not a phone measurement), the
+> late-Wi-Fi-Direct-action-failure fix
 > (the WifiP2pManager action callbacks — discoverPeers,
 > createGroup, connect — had no running or generation guard, so
 > a failure from before Wi-Fi was switched off arriving after it

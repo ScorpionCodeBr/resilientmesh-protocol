@@ -500,6 +500,24 @@ limiting against DoS; no PKI/automatic key exchange.
   and create/connect failures act only for the forming
   generation that issued them. Still never run on a phone —
   inference from the code, not a phone measurement.
+* **Late Wi-Fi Direct query answers (Dec/2026):** the query
+  callbacks had the same hole the action callbacks just closed —
+  `requestConnectionInfo` (both the address re-query and the
+  existing-group adoption) and `requestPeers` accepted answers
+  from any channel, but every restart (Wi-Fi toggle, STOP/START,
+  channel re-initialization) replaces the channel, so an answer
+  issued on the dead channel could arrive after the restart
+  when the running check passes again: a stale
+  `groupFormed=false` tore down the healthy new group, a stale
+  formed answer adopted a removed group or connected the uplink
+  to the old owner, a stale null burned the new group's address
+  re-query budget, and a stale peer list claimed the forming
+  flag for an invitation to a group owner that may no longer
+  exist. Query answers now act only for the channel that asked
+  (the peer listener captures it per request instead of being
+  shared), like the discovery-failure callback already did.
+  Still never run on a phone — inference from the
+  WifiP2pManager contract, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 
