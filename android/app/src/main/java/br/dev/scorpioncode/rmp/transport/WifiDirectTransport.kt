@@ -487,6 +487,19 @@ class WifiDirectTransport(
                         "Wi-Fi Direct cannot start on this device."
                 )
             }
+        // Adopt a group the framework already has us in (paired
+        // from Settings before the test, left over from an earlier
+        // run whose removeGroup never completed, or formed by a
+        // pending invitation after STOP): the connection broadcast
+        // is not sticky, so a fresh receiver never hears about it,
+        // grouped stayed false, createGroup kept failing BUSY —
+        // we are the busy ones, already in a group — and every
+        // broadcast returned false while the status line blamed
+        // group creation. Ask once at start; a formed group goes
+        // through the ordinary onConnectionInfo path, which raises
+        // the relay server or uplink. Inference from the
+        // WifiP2pManager contract, not a phone measurement.
+        adoptExistingGroup()
         discoverPeers()
         // If no group-owning peer shows up inside the discovery
         // window, create our own group and become the hub.
@@ -535,6 +548,19 @@ class WifiDirectTransport(
         workerThread = null
         worker = null
         closeAllSockets()
+        // Cancel a pending invitation and stop discovery before
+        // removing the group: either left running can form a
+        // group after STOP, which the next START then has to
+        // adopt (see adoptExistingGroup) instead of forming its
+        // own. Best-effort, like removeGroup: stop must not throw.
+        try {
+            channel?.let { manager?.cancelConnect(it, null) }
+        } catch (_: Exception) {
+        }
+        try {
+            channel?.let { manager?.stopPeerDiscovery(it, null) }
+        } catch (_: Exception) {
+        }
         try {
             channel?.let { manager?.removeGroup(it, null) }
         } catch (_: Exception) {
@@ -815,12 +841,24 @@ class WifiDirectTransport(
 
                 override fun onFailure(reason: Int) {
                     formingGroup.set(false)
-                    // Reason 2 (BUSY) usually means a group already
-                    // exists — for example another phone created one a
-                    // moment ago. Re-discover and try to join it instead
-                    // of creating a second group.
+                    // A group adopted while this attempt was in
+                    // flight (see adoptExistingGroup) makes the
+                    // failure moot: reporting it would leave a
+                    // stale error on a working radio.
+                    if (grouped) return
+                    // Reason 2 (BUSY) can mean this phone is
+                    // already in a group the framework never told
+                    // us about — adopt it instead of looping
+                    // discover/createGroup/BUSY. Another phone's
+                    // group does not make our createGroup BUSY.
+                    // Re-discover and reconnect either way; the
+                    // reconnect timer stands down if adoption
+                    // lands first.
                     onError("Wi-Fi Direct group creation failed (reason $reason).")
                     if (running) {
+                        if (reason == WifiP2pManager.BUSY) {
+                            adoptExistingGroup()
+                        }
                         discoverPeers()
                         scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
                     }
@@ -867,6 +905,10 @@ class WifiDirectTransport(
 
                 override fun onFailure(reason: Int) {
                     formingGroup.set(false)
+                    // Same moot-failure guard as createGroup: a
+                    // group adopted meanwhile is already carrying
+                    // the mesh.
+                    if (grouped) return
                     onError("Wi-Fi Direct connect failed (reason $reason).")
                     if (running) scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
                 }
@@ -985,6 +1027,29 @@ class WifiDirectTransport(
      * report and re-enters the bounded retry instead of escaping
      * into broadcast().
      */
+    /**
+     * Ask whether the framework already has this phone in a group
+     * and adopt it if so (see startInternal). Only a formed group
+     * is acted on: an unformed answer must not clear a formation
+     * attempt begun after this query was issued, which the plain
+     * [requestConnectionInfo] path would do through
+     * [onConnectionInfo]. A synchronous throw is logged and left
+     * to the ordinary discovery/reconnect chain.
+     */
+    private fun adoptExistingGroup() {
+        val manager = this.manager ?: return
+        val channel = this.channel ?: return
+        try {
+            manager.requestConnectionInfo(channel) { info ->
+                if (running && !grouped && info != null && info.groupFormed) {
+                    onConnectionInfo(info)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Wi-Fi Direct existing-group query threw.", e)
+        }
+    }
+
     private fun requestConnectionInfo() {
         val manager = this.manager
         val channel = this.channel

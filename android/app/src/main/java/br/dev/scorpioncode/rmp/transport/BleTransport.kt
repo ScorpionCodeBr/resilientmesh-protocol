@@ -1034,25 +1034,28 @@ class BleTransport(
                     ". Request them before starting the BLE transport."
             )
         }
-        // isMultipleAdvertisementSupported is false on phones whose
-        // controller cannot advertise at all. Checking it up front
-        // turns a silent no-peers-ever failure into a loud error.
-        if (!adapter.isMultipleAdvertisementSupported) {
+        // Deliberately no isMultipleAdvertisementSupported gate:
+        // false there means the controller has a single advertising
+        // instance, not that it cannot advertise — and one
+        // connectable advertisement is all this transport ever
+        // runs. Gating on it (the old code) killed the whole BLE
+        // transport on single-advertiser phones before scanning or
+        // the GATT server even started, so discovery failed in both
+        // directions on hardware that could have carried the test,
+        // with a status line blaming the phone. A phone that truly
+        // cannot advertise surfaces ADVERTISE_FAILED_FEATURE_
+        // UNSUPPORTED through the advertise callback instead, while
+        // scanning and GATT keep running. Inference from the
+        // BluetoothAdapter contract, not a phone measurement.
+        val advertiser = adapter.bluetoothLeAdvertiser
+        val scanner = adapter.bluetoothLeScanner
+        if (advertiser == null && scanner == null) {
             throw IllegalStateException(
-                "This phone does not support BLE advertising; " +
-                    "it can scan but no peer will ever discover it."
+                "BluetoothLeAdvertiser and BluetoothLeScanner are " +
+                    "both null even though Bluetooth is on; the BLE " +
+                    "stack is not usable."
             )
         }
-        val advertiser = adapter.bluetoothLeAdvertiser
-            ?: throw IllegalStateException(
-                "BluetoothLeAdvertiser is null even though Bluetooth " +
-                    "is on; the BLE stack is not usable."
-            )
-        val scanner = adapter.bluetoothLeScanner
-            ?: throw IllegalStateException(
-                "BluetoothLeScanner is null even though Bluetooth is " +
-                    "on; the BLE stack is not usable."
-            )
 
         running = true
         advertiseFailed = false
@@ -1066,10 +1069,39 @@ class BleTransport(
         workerThread = thread
         worker = Handler(thread.looper)
         startGattServer()
-        startAdvertising(advertiser, beacon = null)
-        // First scan window starts immediately; the duty-cycle loop
-        // below keeps it going.
-        startScanWindow(scanner)
+        // One half missing degrades, it does not kill the radio:
+        // with no advertiser this phone still scans, connects as a
+        // GATT client and carries frames both ways over the link
+        // it initiated (writes out, notifications back); with no
+        // scanner it still advertises and serves GATT to a peer
+        // that connects. Either way the status line names the
+        // missing half instead of the whole transport reading as
+        // down. A null advertiser/scanner with Bluetooth on means
+        // that half is unsupported on this phone, so it is reported
+        // once, not retried; a Bluetooth toggle re-runs this start
+        // and re-checks. Inference from the BluetoothAdapter
+        // contract, not a phone measurement.
+        if (advertiser != null) {
+            startAdvertising(advertiser, beacon = null)
+        } else {
+            advertisingFailed(
+                "BLE advertising is not supported on this phone; " +
+                    "scanning and GATT still run, so this phone " +
+                    "connects to peers it discovers.",
+                retryable = false,
+            )
+        }
+        if (scanner != null) {
+            // First scan window starts immediately; the duty-cycle
+            // loop below keeps it going.
+            startScanWindow(scanner)
+        } else {
+            onError(
+                "BLE scanning is not supported on this phone; " +
+                    "advertising and the GATT server still run, so " +
+                    "peers that discover this phone can connect."
+            )
+        }
     }
 
     /**

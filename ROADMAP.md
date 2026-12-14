@@ -306,6 +306,32 @@ limiting against DoS; no PKI/automatic key exchange.
   ignoring interrupts; the test fails on the old code). Still
   never run on a phone — inference from the code, not a phone
   measurement.
+* **Single-advertiser BLE phones (Dec/2026):** the BLE start
+  gated on `isMultipleAdvertisementSupported`, reading false as
+  "cannot advertise" — it actually means a single advertising
+  instance, which is all this transport ever runs, so the gate
+  killed the whole BLE transport (no scan, no GATT server) on
+  such phones and discovery failed in both directions with the
+  status line blaming the hardware. The gate is gone; a truly
+  unsupported advertiser surfaces through the advertise callback,
+  and a null advertiser or scanner now degrades to the surviving
+  half (scan + GATT client, or advertise + GATT server) with the
+  missing half named, instead of throwing. Still never run on a
+  phone — inference from the BluetoothAdapter contract, not a
+  phone measurement.
+* **Pre-existing Wi-Fi Direct group adoption (Dec/2026):** start
+  never asked the framework whether this phone was already in a
+  P2P group (paired from Settings, left over from an earlier run,
+  or formed by a pending invitation after STOP — stop also never
+  cancelled the invitation or discovery). The connection
+  broadcast is not sticky, so `grouped` stayed false,
+  `createGroup` kept failing BUSY (we are the busy ones), and
+  every broadcast returned false. Start and a BUSY group-creation
+  failure now query the connection info and adopt a formed group
+  through the ordinary path; stop cancels the pending invitation
+  and discovery before removing the group. Still never run on a
+  phone — inference from the WifiP2pManager contract, not a phone
+  measurement.
 
 ## v0.7 — LoRa and scale
 

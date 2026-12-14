@@ -8,8 +8,29 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 09:23 -03 from the
-> current source, including the beacon-thread resurrection fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 09:51 -03 from the
+> current source, including the single-advertiser BLE fix (the BLE
+> start gated on `isMultipleAdvertisementSupported`, reading false
+> as "cannot advertise" — it means a single advertising instance,
+> which is all this app ever runs, so the gate killed the whole
+> BLE transport on such phones: no scan, no GATT server, discovery
+> failing in both directions with the status line blaming the
+> hardware. The gate is gone, and a null advertiser or scanner now
+> degrades to the surviving half with the missing half named on
+> the status line. Inference from the BluetoothAdapter contract,
+> not a phone measurement), the pre-existing Wi-Fi Direct group
+> adoption fix (start never asked whether this phone was already
+> in a P2P group — paired from Settings, left over from an earlier
+> run, or formed by a pending invitation after STOP, which also
+> never cancelled the invitation or discovery. The connection
+> broadcast is not sticky, so the app believed itself ungrouped,
+> group creation kept failing BUSY, and every broadcast returned
+> false. Start and a BUSY failure now adopt a formed group, and
+> stop cancels the pending invitation and discovery. If the
+> status line says group creation failed (reason 2) repeatedly,
+> record it — that was this bug's signature. Inference from the
+> WifiP2pManager contract, not a phone measurement), the
+> beacon-thread resurrection fix
 > (stopping the mesh joins the beacon thread for only 2 s, so a
 > thread stuck longer than that inside a radio call that ignores
 > the interrupt outlived the stop — and the next START reset the
@@ -719,13 +740,15 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 7,749,172 bytes,
-> md5 `09589fe5c3f0984e608f5897a1959b1f`,
-> sha256 `ad906955bc7d07f104c7ace00ffe488ae0b8d9d6e11c6aa434eda3ca148280d8`.
+> 7,504,564 bytes,
+> md5 `42adc5aa990921648801ce1f8a0e0b86`,
+> sha256 `37ded511e320b81af895b94026aeb84092159a078012fe0b37dcbc385441e90d`.
 > Verified before the rebuild: 290 Python tests and 253 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 08:58 build predates
+> Do not use an older APK copy (the 2026-12-14 09:23 build predates
+> the single-advertiser BLE and pre-existing Wi-Fi Direct group
+> adoption fixes; the 2026-12-14 08:58 build predates
 > the beacon-thread resurrection fix; the 2026-12-14 07:51 build predates
 > the minSdk 33 raise and the relayed/forged-origin neighbor fix;
 > the 2026-12-14 07:18 build predates
