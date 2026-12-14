@@ -49,6 +49,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -181,6 +182,20 @@ class WifiDirectTransport(
     // this phone no longer owns.
     private val serverGeneration = AtomicInteger(0)
     private val clientSockets = ConcurrentHashMap<String, Socket>()
+
+    // One bounded writer queue + thread per socket (see writeFrame):
+    // a socket write has no timeout, so writing synchronously on the
+    // caller's thread let one peer that walked out of range — send
+    // buffer full of unacknowledged frames — stall the beacon
+    // thread, every broadcast to the other clients, and the relay
+    // reader behind it, until the 90 s read timeout closed the
+    // socket: three missed beacon rounds, exactly the neighbor
+    // expiry horizon, on BOTH radios because the same thread
+    // beacons on BLE first and then blocks here. Enqueueing is
+    // non-blocking; a peer whose queue fills is refused and closed
+    // by the caller, like a failed write already was. Inference
+    // from the socket contract, not a phone measurement.
+    private val socketWriters = ConcurrentHashMap<Socket, SocketWriter>()
     private var uplinkSocket: Socket? = null
     private var uplinkOut: DataOutputStream? = null
 
@@ -1603,6 +1618,12 @@ class WifiDirectTransport(
     }
 
     private fun closeQuietly(socket: Socket?) {
+        // Stop the writer first: closing the socket unblocks a
+        // writer wedged in write(), and interrupting releases one
+        // idle in queue.take(), so no writer thread outlives its
+        // socket. (A writer reporting its own write failure lands
+        // here too; interrupting itself is harmless.)
+        if (socket != null) socketWriters.remove(socket)?.stop()
         try {
             socket?.close()
         } catch (_: IOException) {
@@ -1666,27 +1687,75 @@ class WifiDirectTransport(
         return frame
     }
 
+    /**
+     * Hand [data] to [socket]'s writer queue. Returns true when the
+     * frame was queued ("handed to the socket" — not delivered, the
+     * same honesty broadcast() already claims); false when the
+     * socket is closed or its queue is full, which the caller treats
+     * like the failed synchronous write this replaced: remove and
+     * close that socket, keep serving the others.
+     *
+     * The queue is the fix for a stall with no timeout: a TCP write
+     * blocks until the send buffer drains, and a peer that walked
+     * out of range stops acknowledging, so the buffer fills and the
+     * write blocks — on the beacon thread (stalling BLE beacons
+     * too, same thread), on the group owner's broadcast loop
+     * (starving every later client), and on a relay reader
+     * (starving frames from the healthy client behind it). The
+     * only release was the 90 s read timeout closing the socket.
+     * One writer thread per socket also keeps frames whole and in
+     * order: broadcasts and the relay enqueue from different
+     * threads, and two unsynchronized length-prefix + payload
+     * writes could interleave on the wire, after which the peer
+     * reads a garbage length and drops the connection. Inference
+     * from the socket contract, not a phone measurement.
+     */
     private fun writeFrame(socket: Socket, data: ByteArray): Boolean {
-        // Synchronized per socket: broadcasts (beacon thread, UI
-        // send) and the relay thread write to the same socket from
-        // different threads, and an unsynchronized length prefix +
-        // payload from two frames can interleave on the wire. The
-        // peer then reads a garbage length, drops the connection,
-        // and the mesh looks dead for no radio reason.
-        return synchronized(socket) {
+        if (socket.isClosed) return false
+        val fresh = SocketWriter(socket)
+        val writer = socketWriters.putIfAbsent(socket, fresh) ?: fresh
+        if (writer === fresh) writer.start()
+        // Copy: the same array is offered to every client socket,
+        // and the caller owes no promise not to reuse it.
+        return writer.offer(data.copyOf())
+    }
+
+    /**
+     * The single writer for one socket: drains its bounded queue in
+     * order, framing each packet. A write failure closes the socket
+     * so its reader exits and the existing cleanup/retry chains run
+     * (uplink retry for a client, removal for a relay client) —
+     * the asynchronous equivalent of writeFrame returning false.
+     */
+    private inner class SocketWriter(private val socket: Socket) {
+        private val queue =
+            ArrayBlockingQueue<ByteArray>(MAX_SOCKET_WRITE_QUEUE)
+        @Volatile
+        private var stopped = false
+        private val thread = Thread({
             try {
                 val out = DataOutputStream(socket.getOutputStream())
-                // One DataOutputStream per write is deliberate: the
-                // streams are not cached on the socket because a
-                // cached stream from a half-dead socket would hide
-                // failures.
-                out.writeInt(data.size)
-                out.write(data)
-                out.flush()
-                true
+                while (!stopped) {
+                    val data = queue.take()
+                    out.writeInt(data.size)
+                    out.write(data)
+                    out.flush()
+                }
+            } catch (_: InterruptedException) {
+                // closeQuietly stopped this writer; the socket is
+                // being closed by the same path.
             } catch (_: IOException) {
-                false
+                if (!stopped) closeQuietly(socket)
             }
+        }, "rmp-wd-writer").apply { isDaemon = true }
+
+        fun start() = thread.start()
+
+        fun offer(data: ByteArray): Boolean = !stopped && queue.offer(data)
+
+        fun stop() {
+            stopped = true
+            thread.interrupt()
         }
     }
 
@@ -1704,6 +1773,16 @@ class WifiDirectTransport(
          * three missed 30 s beacon rounds (see armSocketTimeout).
          */
         const val SOCKET_READ_TIMEOUT_MS: Int = 90_000
+
+        /**
+         * Frames queued per socket before that peer counts as
+         * wedged and is refused/closed (see writeFrame). A beacon
+         * round is a beacon plus a few route updates; 32 is far
+         * above a burst, and a peer that cannot drain 32 frames is
+         * gone or stuck — refusing it beats queueing without bound
+         * or blocking the beacon thread on its send buffer.
+         */
+        const val MAX_SOCKET_WRITE_QUEUE: Int = 32
 
         /** How long to discover peers before creating our own group. */
         const val DISCOVERY_WINDOW_MS: Long = 8_000L

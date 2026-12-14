@@ -8,8 +8,25 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 10:18 -03 from the
-> current source, including the Wi-Fi Direct half-open socket fix
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 07:51 -03 from the
+> current source, including the Wi-Fi Direct socket write-queue
+> fix (socket writes were synchronous on the caller's thread and
+> a TCP write has no timeout, so a peer that walked out of range
+> — send buffer full of unacknowledged frames — blocked the
+> beacon thread, stalling BLE beacons too since it is the same
+> thread, the group owner's broadcast loop starving later
+> clients, and a relay reader starving the healthy client behind
+> it, until the 90 s read timeout closed the socket: three
+> missed beacon rounds, exactly when neighbor entries expire.
+> Each socket now has a bounded writer queue of 32 frames
+> drained by its own thread; enqueueing never blocks, a peer
+> whose queue fills is refused and closed like a failed write,
+> and a write failure closes the socket so the existing reader
+> cleanup and retry chains run. If a peer walks out of range
+> mid-test, the other phone should keep beaconing and stay
+> listed; record any case where discovery still lapses for
+> ~90 s. Inference from the socket contract, not a phone
+> measurement), the Wi-Fi Direct half-open socket fix
 > (a peer that walks out of range or loses power sends no FIN, so
 > the TCP uplink/relay sockets were half-open: reads blocked
 > forever, writes kept succeeding into the send buffer, broadcasts
@@ -684,13 +701,14 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 3,413,878 bytes,
-> md5 `504da780415a6fc02e725eabc2d62d14`,
-> sha256 `b458eb0e16b1efca4613cc9efa4196f55b8ce99b002c33416f24897f6ee765e2`.
+> 3,303,732 bytes,
+> md5 `da445c3042a2cc969807aa813702d7f0`,
+> sha256 `122032e809a66db96b93f1d4c05b53ce717bb9329a2ae3849c95849f27d9956e`.
 > Verified before the rebuild: 290 Python tests and 251 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 06:55 build predates
+> Do not use an older APK copy (the 2026-12-14 07:18 build predates
+> the Wi-Fi Direct socket write-queue fix; the 2026-12-14 06:55 build predates
 > the Wi-Fi Direct half-open socket fix; the 2026-12-14 06:13 build predates
 > the clock-skew beacon warning; the 2026-12-14 05:51 build also
 > predates the wake-lock fix; the 2026-12-14 05:23 build also predates

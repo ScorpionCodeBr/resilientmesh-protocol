@@ -256,6 +256,20 @@ limiting against DoS; no PKI/automatic key exchange.
   chains reconnect. Still never run on a phone — inference from
   the socket contract and the beacon cadence, not a phone
   measurement.
+* **Wi-Fi Direct socket write queue (Dec/2026):** socket writes
+  were synchronous on the caller's thread and a TCP write has no
+  timeout, so a peer that walked out of range — send buffer full
+  of unacknowledged frames — blocked the beacon thread (stalling
+  BLE beacons too, same thread), the group owner's broadcast loop
+  (starving later clients), and a relay reader (starving the
+  healthy client behind it) until the 90 s read timeout closed
+  the socket, exactly the neighbor-expiry horizon. Each socket
+  now has a bounded writer queue (32 frames) drained by its own
+  thread; enqueueing never blocks, a peer whose queue fills is
+  refused and closed like a failed write, and a write failure
+  closes the socket so the existing reader cleanup/retry chains
+  run. Still never run on a phone — inference from the socket
+  contract, not a phone measurement.
 * **Clock-skew beacon warning (Dec/2026):** a phone whose clock is
   more than the 300 s skew guard ahead of the other has every
   beacon rejected as future-dated — it never appears as a neighbor
