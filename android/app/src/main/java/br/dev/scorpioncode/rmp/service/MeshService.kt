@@ -152,6 +152,18 @@ class MeshService : Service() {
 
     private fun startMesh() {
         lastError = ""
+        // The last error a radio reported while the node was being
+        // constructed. Transports report partial failures through
+        // onError during MeshNode's init (a GATT server that would
+        // not open, an advertising or scan start that threw and is
+        // retrying) and then "start" successfully, so the
+        // degraded-start warning below is empty — and assigning it
+        // over lastError erased the only record of the failure,
+        // leaving a healthy status line on a half-dead radio. The
+        // construction-time error is kept and shown beside the
+        // warning; a later recovery (onStatus) clears both, like
+        // it already cleared lastError.
+        val startError = java.util.concurrent.atomic.AtomicReference("")
         // A retry replaces the previous attempt's radios (already
         // stopped on failure; stopping again is harmless).
         runCatching { transports?.stop() }
@@ -159,10 +171,12 @@ class MeshService : Service() {
             applicationContext,
             onError = { msg ->
                 Log.e(TAG, msg)
+                startError.set(msg)
                 lastError = msg
                 updateNotification("error: $msg")
             },
             onStatus = { msg ->
+                startError.set("")
                 // A radio that was toggled off came back and its
                 // transport restarted itself: clear the stale error
                 // so the notification stops claiming failure — but
@@ -217,8 +231,14 @@ class MeshService : Service() {
             // other, and lastError carries the warning the UI shows
             // next to the running status (see MainActivity.refresh).
             // The failed radio does not retry by itself — fixing the
-            // cause takes a STOP/START, which the warning says.
-            lastError = degradedWarning()
+            // cause takes a STOP/START, which the warning says. A
+            // partial failure reported during construction (see
+            // startError) rides beside it instead of being
+            // overwritten by it.
+            lastError = listOf(degradedWarning(), startError.get())
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .joinToString(" ")
             if (lastError.isNotEmpty()) {
                 Log.e(TAG, lastError)
                 updateNotification("DEGRADED: $lastError")

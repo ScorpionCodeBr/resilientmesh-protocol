@@ -163,6 +163,22 @@ limiting against DoS; no PKI/automatic key exchange.
   at 509, so 510–512-byte frames were refused on every BLE link.
   Still never run on a phone — inference from the GATT contract,
   not a phone measurement.
+* **GATT server open failure (Dec/2026):** opening the BLE GATT
+  server was the one start step with no retry and no lasting
+  report — `openGattServer` returning null was reported once
+  during node construction, where the service then overwrote the
+  status with its (empty) degraded-start warning, a null
+  BluetoothManager returned silently, `addService`'s result and
+  its asynchronous `onServiceAdded` failure were ignored, and
+  nothing ever tried again, so peers could never write or
+  subscribe to that phone while the status line stayed healthy.
+  Every failure path now records and reports the reason, the
+  beacon-round broadcast retries the open (spaced 30 s), a server
+  that comes back clears the stale error, and the service keeps
+  construction-time radio errors beside the degraded warning
+  instead of overwriting them. Still never run on a phone —
+  inference from the GATT server contract, not a phone
+  measurement.
 
 ## v0.7 — LoRa and scale
 

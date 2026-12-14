@@ -8,8 +8,26 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 03:19 -03 from the
-> current source, including the Android-version honesty fix (this
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 04:13 -03 from the
+> current source, including the GATT server open-failure fix
+> (opening the BLE GATT server was the one start step with no
+> retry and no lasting report: `openGattServer` returning null
+> was reported once while the node was being constructed, where
+> the service then overwrote the status with its empty
+> degraded-start warning, a null BluetoothManager returned
+> silently, and `addService`'s result plus its asynchronous
+> failure callback were ignored — so peers could never write or
+> subscribe to that phone, BLE half-dead, while the status line
+> stayed healthy and nothing ever tried again. Every failure
+> path now names itself on the status line, the beacon-round
+> broadcast retries the open every ~30 s, a server that comes
+> back clears the stale warning, and radio errors reported
+> during construction are kept beside the degraded warning
+> instead of overwritten by it. If the status line says the
+> GATT server could not open and is retrying, wait at least
+> 60 s before recording a discovery failure. Inference from the
+> GATT server contract, not a phone measurement), the
+> Android-version honesty fix (this
 > script used to say any Android 8.0 / API 26 phone works, but
 > Ed25519/X25519 only exist in `java.security` from Android 13 /
 > API 33 and ChaCha20-Poly1305 from API 28, so on an older phone the
@@ -567,13 +585,16 @@
 > a fresh link-quality window; a replayed frame carries its
 > original, older timestamp and is still rejected. Inference from
 > the code, not a phone measurement) —
-> 3,409,002 bytes,
-> md5 `f7209fdf0e6afef9a95b870cee3f0bc4`,
-> sha256 `bf6d2eea8da8d1ec2e4297835eca17ab8ea107b164aae2eb1cf7eafb7139116d`.
-> Verified before the rebuild: 289 Python tests and 249 Kotlin
+> 3,298,248 bytes,
+> md5 `d568e5bb21a3c675950c11b6ffef4e4d`,
+> sha256 `08e837030c701942d40a412bbe48f41494382b5e48f8e42a171d205f4a1cd456`.
+> Verified before the rebuild: 289 Python tests and 250 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 01:46 build predates
+> Do not use an older APK copy (the 2026-12-14 03:19 build predates
+> the GATT server open-failure fix; the 2026-12-14 02:57 build also
+> predates the Android-version honesty fix; the 2026-12-14 02:20
+> build also predates the BLE MTU wedge fix; the 2026-12-14 01:46 build predates
 > the degraded-start-on-denied-permission fix; the 2026-12-14 01:21 build also predates
 > the Wi-Fi Direct socket give-up recovery fix; the 2026-12-14 00:49 build also predates
 > the queued-packet retry fix; the 2026-12-14 00:25 build also predates

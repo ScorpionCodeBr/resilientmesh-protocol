@@ -54,6 +54,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelUuid
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import br.dev.scorpioncode.rmp.RmpTransport
@@ -182,6 +183,27 @@ class BleTransport(
 
     private var gattServer: BluetoothGattServer? = null
     private var serverCharacteristic: BluetoothGattCharacteristic? = null
+
+    // GATT server failure state (see startGattServer): opening the
+    // server used to be the one start step with no retry and no
+    // lasting report — openGattServer returning null was reported
+    // once through onError during MeshNode construction, where the
+    // service then overwrote lastError with its degraded-start
+    // warning (empty when every transport "started"), a null
+    // BluetoothManager returned silently, addService's result was
+    // ignored, and nothing ever tried again. The phone advertised
+    // and scanned and could write to peers as a client, but no peer
+    // could write or subscribe to it — BLE half-dead for the whole
+    // test with a healthy status line. A failed open now retries
+    // from broadcast() (the beacon round guarantees one every
+    // ~30 s), spaced like the advertising retry, and a server that
+    // comes back clears the stale error through onStatus.
+    // Guarded by synchronized(gattServerLock): broadcast() runs on
+    // the beacon, send and relay threads at once.
+    private val gattServerLock = Any()
+    @Volatile
+    private var gattServerFailed = false
+    private var lastGattServerAttemptMs = 0L
 
     // Last beacon bytes placed in the scan response, so advertising is
     // only restarted when the beacon actually changes.
@@ -362,6 +384,46 @@ class BleTransport(
     }
 
     private val gattServerCallback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService) {
+            // addService only starts the addition; this callback is
+            // the result. A failure here used to be invisible: the
+            // server object existed, so broadcast() believed the
+            // notification path was up, but peers discovering this
+            // phone found no RMP service to write or subscribe to.
+            // Close the half-open server so the broadcast retry in
+            // startGattServer reopens it from scratch, and report
+            // the reason. A success after a failure is the recovery
+            // that clears the stale error. Inference from the GATT
+            // server contract, not a phone measurement.
+            if (!running) return
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                val recovered = synchronized(gattServerLock) {
+                    val wasFailed = gattServerFailed
+                    gattServerFailed = false
+                    wasFailed
+                }
+                if (recovered) onStatus("BLE GATT server restarted.")
+                return
+            }
+            synchronized(gattServerLock) {
+                gattServerFailed = true
+                try {
+                    gattServer?.close()
+                } catch (_: Exception) {
+                }
+                gattServer = null
+                serverCharacteristic = null
+            }
+            subscribers.clear()
+            serverMtu.clear()
+            onError(
+                "BLE GATT service could not be added (status " +
+                    "$status); peers cannot write or subscribe to " +
+                    "this phone until it is retried on the next " +
+                    "beacon round."
+            )
+        }
+
         override fun onConnectionStateChange(
             device: BluetoothDevice, status: Int, newState: Int
         ) {
@@ -1031,6 +1093,10 @@ class BleTransport(
         }
         gattServer = null
         serverCharacteristic = null
+        synchronized(gattServerLock) {
+            gattServerFailed = false
+            lastGattServerAttemptMs = 0L
+        }
         lastBeacon = null
         desiredBeacon = null
         scanStartFailed = false
@@ -1093,6 +1159,14 @@ class BleTransport(
                 handedOff = true
             }
         }
+        // A GATT server that failed to open (or whose service
+        // addition failed) gets a fresh attempt from here: the
+        // beacon round broadcasts every ~30 s, so recovery needs
+        // no timer of its own and no STOP/START — the same rule
+        // the Wi-Fi Direct sockets follow. startGattServer spaces
+        // the attempts, so a burst of broadcasts does not hammer
+        // a stack that keeps refusing.
+        if (gattServer == null) startGattServer()
         // GATT server side: notify subscribed peers (queued, one
         // notification in flight — see notifyQueue). A frame that
         // does not fit the subscriber's negotiated MTU is refused
@@ -1120,35 +1194,110 @@ class BleTransport(
         return handedOff
     }
 
+    /**
+     * Open the GATT server and add the RMP service, or record why
+     * not. Every failure path — no BluetoothManager, openGattServer
+     * returning null or throwing, addService refusing — sets
+     * [gattServerFailed] and reports through onError, and
+     * broadcast() retries on the beacon round (spaced by
+     * [GATT_SERVER_RETRY_MS] so a burst does not hammer a refusing
+     * stack; the first attempt at start is never spaced out). The
+     * asynchronous half of addService is onServiceAdded: until it
+     * reports success after a failure, the failed flag stays set.
+     * Before this, a failed open was reported once during node
+     * construction — where the service overwrote it — or not at
+     * all, and never retried: peers could never write or
+     * subscribe to this phone while the status line stayed
+     * healthy. Inference from the GATT server contract, not a
+     * phone measurement.
+     */
     @SuppressLint("MissingPermission")
     private fun startGattServer() {
-        val manager = bluetoothManager ?: return
-        val server = manager.openGattServer(appContext, gattServerCallback)
-            ?: run {
-                onError("Could not open the GATT server.")
+        var failure: String? = null
+        synchronized(gattServerLock) {
+            if (gattServer != null || !running) return
+            val now = SystemClock.elapsedRealtime()
+            if (lastGattServerAttemptMs != 0L &&
+                now - lastGattServerAttemptMs < GATT_SERVER_RETRY_MS
+            ) {
                 return
             }
-        val characteristic = BluetoothGattCharacteristic(
-            FRAME_CHARACTERISTIC_UUID,
-            BluetoothGattCharacteristic.PROPERTY_WRITE or
-                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-            BluetoothGattCharacteristic.PERMISSION_WRITE,
-        )
-        // The CCCD (0x2902) is what lets peers subscribe to
-        // notifications. A characteristic without it can never notify.
-        characteristic.addDescriptor(
-            BluetoothGattDescriptor(
-                CCCD_UUID,
-                BluetoothGattDescriptor.PERMISSION_READ or
-                    BluetoothGattDescriptor.PERMISSION_WRITE,
-            )
-        )
-        val service = BluetoothGattService(
-            SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY
-        ).apply { addCharacteristic(characteristic) }
-        server.addService(service)
-        gattServer = server
-        serverCharacteristic = characteristic
+            lastGattServerAttemptMs = now
+            val manager = bluetoothManager
+            if (manager == null) {
+                gattServerFailed = true
+                failure = "BluetoothManager is unavailable; the BLE " +
+                    "GATT server cannot open, so peers cannot write " +
+                    "or subscribe to this phone. Retrying on the " +
+                    "next beacon round."
+            } else {
+                var server: BluetoothGattServer? = null
+                try {
+                    server = manager.openGattServer(
+                        appContext, gattServerCallback
+                    )
+                    if (server == null) {
+                        gattServerFailed = true
+                        failure = "Could not open the BLE GATT " +
+                            "server; peers cannot write or " +
+                            "subscribe to this phone. Retrying on " +
+                            "the next beacon round."
+                    } else {
+                        val characteristic = BluetoothGattCharacteristic(
+                            FRAME_CHARACTERISTIC_UUID,
+                            BluetoothGattCharacteristic.PROPERTY_WRITE or
+                                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                            BluetoothGattCharacteristic.PERMISSION_WRITE,
+                        )
+                        // The CCCD (0x2902) is what lets peers
+                        // subscribe to notifications. A
+                        // characteristic without it can never notify.
+                        characteristic.addDescriptor(
+                            BluetoothGattDescriptor(
+                                CCCD_UUID,
+                                BluetoothGattDescriptor.PERMISSION_READ or
+                                    BluetoothGattDescriptor.PERMISSION_WRITE,
+                            )
+                        )
+                        val service = BluetoothGattService(
+                            SERVICE_UUID,
+                            BluetoothGattService.SERVICE_TYPE_PRIMARY,
+                        ).apply { addCharacteristic(characteristic) }
+                        if (server.addService(service)) {
+                            gattServer = server
+                            serverCharacteristic = characteristic
+                            server = null // ownership moved; do not close
+                        } else {
+                            gattServerFailed = true
+                            failure = "BLE GATT service addition " +
+                                "was refused; peers cannot write " +
+                                "or subscribe to this phone. " +
+                                "Retrying on the next beacon round."
+                        }
+                    }
+                } catch (e: Exception) {
+                    // A throw (permission revoked, stack tearing
+                    // down) is a refusal like any other: recorded
+                    // and retried, never escaping into broadcast()
+                    // or startInternal() to kill the surviving
+                    // radio paths with it.
+                    gattServerFailed = true
+                    failure = "BLE GATT server could not open " +
+                        "(${e.message ?: e.toString()}); peers " +
+                        "cannot write or subscribe to this phone. " +
+                        "Retrying on the next beacon round."
+                } finally {
+                    try {
+                        server?.close()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        // Reported outside the lock: onError reaches the
+        // notification manager, which must not run while other
+        // broadcast threads contend for gattServerLock.
+        failure?.let { onError(it) }
     }
 
     /**
@@ -1805,5 +1954,8 @@ class BleTransport(
 
         /** Transient advertising failures retried before giving up. */
         const val MAX_ADVERTISE_ATTEMPTS: Int = 5
+
+        /** Spacing between GATT server reopen attempts (one beacon round). */
+        const val GATT_SERVER_RETRY_MS: Long = 30_000L
     }
 }
