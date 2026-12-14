@@ -21,7 +21,7 @@
 > ~/workspace/.toolchain/build-rmp.sh :app:assembleDebug
 > # APK: android/app/build/outputs/apk/debug/app-debug.apk
 > # Verified 2026-12-08: BUILD SUCCESSFUL, 3,241,309 bytes,
-> # package br.dev.scorpioncode.rmp 0.6.0, minSdk 26, targetSdk 34,
+> # package br.dev.scorpioncode.rmp 0.6.0, minSdk 33, targetSdk 34,
 > # apksigner v2 verified, launchable MainActivity.
 > ```
 
@@ -30,12 +30,12 @@
 - Android Studio (Hedgehog or newer) with Android SDK 34.
 - JDK 17 (the Gradle toolchain is 17; the project was developed
   against Temurin 17.0.21).
-- Two Android phones, API 33+ (Android 13) in practice — the APK
-  declares minSdk 26 and installs on older Android, but Ed25519 /
-  X25519 only exist in `java.security` from API 33, so the mesh
-  cannot start there (the app says so plainly instead of failing
-  like a radio problem; inference from the platform API levels, not
-  a phone measurement). One phone with BLE and one with Wi-Fi
+- Two Android phones, API 33+ (Android 13 or newer) — the APK
+  declares minSdk 33 and does not install on older Android,
+  because Ed25519 / X25519 only exist in `java.security` from
+  API 33 and no pure-Kotlin crypto fallback is carried
+  (inference from the platform API levels, not a phone
+  measurement). One phone with BLE and one with Wi-Fi
   Direct at minimum — ideally both with both radios.
 - The Gradle wrapper downloads Gradle 8.5 on first run (internet
   required). There is no `gradlew` binary in the repo, only

@@ -214,14 +214,13 @@ class MeshService : Service() {
         )
         transports = manager
         try {
-            // Older Android installs this app (minSdk 26) but does not
-            // provide Ed25519/X25519 through java.security (Android 13
-            // / API 33 and newer do; ChaCha20-Poly1305 needs API 28).
-            // Without this probe the start died inside identity
-            // generation with "Ed25519 KeyPairGenerator not
-            // available", which reads like a radio failure and sends
-            // the field test debugging discovery on a phone that can
-            // never run the mesh. Name the real cause instead.
+            // minSdk is 33 because Ed25519/X25519 only exist in
+            // java.security from Android 13, so a supported phone
+            // should always pass this probe. It stays as a guard
+            // against a broken provider: without it the start dies
+            // inside identity generation with "Ed25519
+            // KeyPairGenerator not available", which reads like a
+            // radio failure. Name the real cause instead.
             // (Inference from the platform API levels, not a phone
             // measurement.)
             val missingCrypto = br.dev.scorpioncode.rmp.Crypto
@@ -229,11 +228,10 @@ class MeshService : Service() {
             check(missingCrypto.isEmpty()) {
                 "This phone's Android does not provide the " +
                     "cryptography RMP needs (missing: " +
-                    "${missingCrypto.joinToString(", ")}). RMP needs " +
-                    "Android 13 (API 33) or newer in practice — older " +
-                    "versions install the app but cannot start the " +
-                    "mesh. Use an Android 13+ phone and record this " +
-                    "phone's Android version in the test record."
+                    "${missingCrypto.joinToString(", ")}), even though " +
+                    "RMP requires Android 13 (API 33) or newer. Record " +
+                    "this phone's Android version and model in the " +
+                    "test record instead of debugging discovery."
             }
             val identity = loadOrCreateIdentity()
             val meshNode = MeshNode(

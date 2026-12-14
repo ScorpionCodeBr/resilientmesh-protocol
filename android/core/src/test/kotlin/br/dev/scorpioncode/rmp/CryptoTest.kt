@@ -12,10 +12,10 @@ class CryptoTest {
 
     @Test
     fun `platform crypto probe reports nothing missing on this runtime`() {
-        // The probe exists for older Android versions whose
-        // java.security lacks Ed25519/X25519 (pre-API 33): there it
-        // must name the missing algorithms so the start failure says
-        // "Android too old" instead of reading like a radio problem.
+        // The probe guards against a runtime whose java.security
+        // lacks Ed25519/X25519: there it must name the missing
+        // algorithms so the start failure names the platform
+        // instead of reading like a radio problem.
         // On any runtime that can run the rest of this suite, it
         // reports nothing missing.
         assertEquals(emptyList<String>(), Crypto.missingPlatformAlgorithms())

@@ -75,14 +75,14 @@ object Crypto {
      * The platform cryptography this node needs but this runtime does
      * not provide, by name — empty when everything is available.
      *
-     * The app declares minSdk 26, but `java.security` only gained
-     * Ed25519 and X25519 on Android 13 (API 33), and ChaCha20-Poly1305
-     * on Android 9 (API 28): on an older phone the app installs, then
-     * identity generation throws NoSuchAlgorithmException and the
-     * mesh fails to start with a message that reads like a radio
-     * problem. Probing up front lets the caller say plainly that the
-     * phone's Android is too old for RMP's cryptography, so a field
-     * test records "wrong phone" instead of debugging discovery.
+     * The app declares minSdk 33 because `java.security` only
+     * gained Ed25519 and X25519 on Android 13 (API 33), so every
+     * supported phone should provide them. The probe stays as a
+     * guard against a broken provider: without it, identity
+     * generation throws NoSuchAlgorithmException and the mesh
+     * fails to start with a message that reads like a radio
+     * problem, sending a field test debugging discovery instead
+     * of recording a platform failure.
      * (Inference from the platform API levels, not a phone
      * measurement.) The probe generates real keys: a provider that
      * registers the algorithm name but cannot generate must count as

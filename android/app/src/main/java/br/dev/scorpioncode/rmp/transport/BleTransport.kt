@@ -931,8 +931,9 @@ class BleTransport(
         ) {
             // Pre-API 33 overload: the value must be read off the
             // characteristic. Deprecated in API 33 because reading
-            // shared mutable state is not memory-safe; kept because
-            // minSdk is 26.
+            // shared mutable state is not memory-safe; minSdk is 33,
+            // so the framework calls the overload above — this one
+            // stays only as a harmless fallback.
             if (characteristic.uuid == FRAME_CHARACTERISTIC_UUID) {
                 characteristic.value?.let { deliverFrame(it.copyOf()) }
             }
@@ -941,23 +942,17 @@ class BleTransport(
 
     /**
      * Runtime permissions this transport needs on this device.
-     * Android 12 (API 31) split Bluetooth into BLUETOOTH_SCAN,
-     * BLUETOOTH_CONNECT and BLUETOOTH_ADVERTISE; below API 31 the old
-     * BLUETOOTH / BLUETOOTH_ADMIN permissions apply and scanning needs
-     * ACCESS_FINE_LOCATION. The UI must request these and receive the
-     * grant BEFORE calling [start]; [start] throws SecurityException
-     * if they are missing instead of failing silently mid-scan.
+     * minSdk is 33, so the Android 12+ split permissions always
+     * apply and no location permission is involved. The UI must
+     * request these and receive the grant BEFORE calling [start];
+     * [start] throws SecurityException if they are missing instead
+     * of failing silently mid-scan.
      */
-    fun requiredPermissions(): List<String> =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            listOf(
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_ADVERTISE,
-            )
-        } else {
-            listOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
+    fun requiredPermissions(): List<String> = listOf(
+        Manifest.permission.BLUETOOTH_SCAN,
+        Manifest.permission.BLUETOOTH_CONNECT,
+        Manifest.permission.BLUETOOTH_ADVERTISE,
+    )
 
     /**
      * True when every permission in [requiredPermissions] is granted.

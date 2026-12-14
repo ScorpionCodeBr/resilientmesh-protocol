@@ -140,13 +140,11 @@ class Identity(
         /** Load an identity saved by [save]. */
         fun load(path: Path, name: String = ""): Identity {
             // readAllBytes + String, not Files.readString: readString
-            // is a Java 11 API that Android only provides from API 33,
-            // while this app declares minSdk 26 — on an older phone it
-            // threw NoSuchMethodError here, MeshService read that as
-            // "identity unreadable" and silently generated a fresh
-            // identity on every start, so the phone's node_id changed
-            // each time and the peer's queued messages addressed the
-            // old id forever. readAllBytes exists since API 26.
+            // is a Java 11 API that Android only provides from API 33
+            // (the app's minSdk), and readAllBytes works on every
+            // runtime this core runs on, Android and desktop JVM
+            // alike — one code path, no version branch to get wrong
+            // and silently regenerate the identity on every start.
             // (Inference from the platform API levels, not a phone
             // measurement.)
             val data = String(Files.readAllBytes(path), Charsets.US_ASCII)

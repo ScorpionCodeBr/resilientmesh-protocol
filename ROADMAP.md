@@ -281,6 +281,15 @@ limiting against DoS; no PKI/automatic key exchange.
   the field-test screen shows it on the status line, and it clears
   when that neighbor's beacon is accepted again. Still never run
   on a phone — inference from the code, not a phone measurement.
+* **minSdk raised to 33 (Dec/2026):** Ed25519/X25519 only exist in
+  `java.security` from Android 13 (API 33), so the old minSdk 26
+  let the app install on phones that could never start the mesh.
+  Android 13 is now the install floor and no pure-Kotlin crypto
+  fallback is carried for older phones; the legacy Bluetooth and
+  location permissions capped below API 33 were dropped, and the
+  platform-crypto probe stays as a broken-provider guard. Still
+  never run on a phone — inference from the platform API levels,
+  not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

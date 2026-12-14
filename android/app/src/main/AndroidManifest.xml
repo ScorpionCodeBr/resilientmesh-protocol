@@ -7,10 +7,10 @@
     scan results are used to find mesh peers, never to derive the
     phone's location. Declaring this is what lets the app scan on
     Android 12+ without holding location permission for BLE.
-  - ACCESS_FINE_LOCATION is capped at maxSdkVersion 32: below
-    Android 13 it is still required for Wi-Fi Direct discovery
-    (peer results can reveal location); on API 33+ the
-    NEARBY_WIFI_DEVICES permission replaces it.
+  - minSdk is 33 (Android 13): Ed25519/X25519 only exist in
+    java.security from API 33, so no location permission is
+    declared at all — NEARBY_WIFI_DEVICES covers Wi-Fi Direct
+    discovery on every supported phone.
   - bluetooth_le is required=false so the app installs on phones
     without BLE. On such a phone BleTransport.start() throws a loud
     IllegalStateException and the mesh runs on Wi-Fi Direct only —
@@ -41,25 +41,12 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Bluetooth: legacy permissions, Android 11 and below. -->
-    <uses-permission
-        android:name="android.permission.BLUETOOTH"
-        android:maxSdkVersion="30" />
-    <uses-permission
-        android:name="android.permission.BLUETOOTH_ADMIN"
-        android:maxSdkVersion="30" />
-
-    <!-- Bluetooth: Android 12+ runtime permissions. -->
+    <!-- Bluetooth: Android 12+ runtime permissions (minSdk 33). -->
     <!-- neverForLocation: scan results find peers, never location. -->
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
-
-    <!-- Location: needed for Wi-Fi Direct discovery below API 33. -->
-    <uses-permission
-        android:name="android.permission.ACCESS_FINE_LOCATION"
-        android:maxSdkVersion="32" />
 
     <!-- Wi-Fi Direct: Android 13+ runtime permission. -->
     <!-- neverForLocation: peer discovery, never location. -->

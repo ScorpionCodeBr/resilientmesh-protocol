@@ -8,8 +8,15 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 07:51 -03 from the
-> current source, including the Wi-Fi Direct socket write-queue
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 11:58 -03 from the
+> current source, including the minSdk 33 raise (Android 13 is now
+> the install floor: Ed25519/X25519 only exist in `java.security`
+> from API 33 and no pure-Kotlin crypto fallback is carried, so an
+> older phone now refuses the install instead of installing and
+> failing at START MESH; the legacy Bluetooth and location
+> permissions capped below API 33 were dropped with it. Inference
+> from the platform API levels, not a phone measurement), the
+> Wi-Fi Direct socket write-queue
 > fix (socket writes were synchronous on the caller's thread and
 > a TCP write has no timeout, so a peer that walked out of range
 > — send buffer full of unacknowledged frames — blocked the
@@ -701,13 +708,15 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 3,303,732 bytes,
-> md5 `da445c3042a2cc969807aa813702d7f0`,
-> sha256 `122032e809a66db96b93f1d4c05b53ce717bb9329a2ae3849c95849f27d9956e`.
-> Verified before the rebuild: 290 Python tests and 251 Kotlin
+> 7,503,052 bytes,
+> md5 `3b28e8d9f3e79a3ca4f4969d250e6c3d`,
+> sha256 `9e0d922bc6a791860a278b68e0130b975619982ff7692b6ae16478fbaebb2ce3`.
+> Verified before the rebuild: 290 Python tests and 252 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 07:18 build predates
+> Do not use an older APK copy (the 2026-12-14 07:51 build predates
+> the minSdk 33 raise and the relayed/forged-origin neighbor fix;
+> the 2026-12-14 07:18 build predates
 > the Wi-Fi Direct socket write-queue fix; the 2026-12-14 06:55 build predates
 > the Wi-Fi Direct half-open socket fix; the 2026-12-14 06:13 build predates
 > the clock-skew beacon warning; the 2026-12-14 05:51 build also
@@ -778,14 +787,14 @@ Phone A and phone B are any two Android phones (**Android 13 /
 API 33 or newer**, Bluetooth + Wi-Fi) — borrowed phones work fine;
 nothing in this test needs a specific model. Check the version
 first (Settings > About phone > Android version): the APK declares
-minSdk 26, so it *installs* on older Android, but RMP's cryptography
-(Ed25519/X25519) only exists in `java.security` from Android 13, so
-on an older phone START MESH fails with "This phone's Android does
-not provide the cryptography RMP needs" — that is a wrong-phone
-result, not a radio failure: record the Android version and swap
-the phone instead of debugging discovery. (Inference from the
-platform API levels, not a phone measurement.) Install the **same
-APK file** on both phones.
+minSdk 33, so it does not install on older Android at all — RMP's
+cryptography (Ed25519/X25519) only exists in `java.security` from
+Android 13 and no fallback is carried. If the install is refused
+as incompatible, that is a wrong-phone result, not a radio
+failure: record the Android version and swap the phone instead of
+debugging discovery. (Inference from the platform API levels, not
+a phone measurement.) Install the **same APK file** on both
+phones.
 
 ### Get the APK onto the phones (pick one way)
 
@@ -821,10 +830,7 @@ APK file** on both phones.
    start — see below):
    - **Nearby devices** (Bluetooth scan/connect/advertise, and on
      Android 13+ also Wi-Fi) — needed for BLE discovery.
-   - **Location** (Android 12 and older only) — Android requires
-     it for Wi-Fi Direct discovery on those versions; grant
-     "While using the app".
-   - **Notifications** (Android 13+ only) — asked together with the
+   - **Notifications** — asked together with the
      radio permissions so the foreground-service notice (running /
      DEGRADED / FAILED) is visible. Denying it does **not** stop
      the mesh from starting; a toast says the notice will stay
@@ -861,8 +867,8 @@ APK file** on both phones.
 - [ ] Same APK installed on A and B (check: Settings > Apps >
       ResilientMesh > version 0.6.0 on both).
 - [ ] Each phone runs Android 13 or newer (Settings > About phone >
-      Android version) — older Android installs the app but cannot
-      start the mesh (see step 0); record both versions in the log.
+      Android version) — the APK does not install on older Android
+      (see step 0); record both versions in the log.
 - [ ] Each phone: Bluetooth on, Wi-Fi on, location on, all runtime
       permissions granted (the app asks after you tap START MESH).
 - [ ] Each phone: automatic date and time on (Settings > Date &

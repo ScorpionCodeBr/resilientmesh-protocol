@@ -12,7 +12,10 @@ android {
 
     defaultConfig {
         applicationId = "br.dev.scorpioncode.rmp"
-        minSdk = 26
+        // Android 13 (API 33) is the floor: Ed25519/X25519 only
+        // exist in java.security from API 33, and no pure-Kotlin
+        // crypto fallback is carried for older phones.
+        minSdk = 33
         targetSdk = 34
         versionCode = 1
         versionName = "0.6.0"
