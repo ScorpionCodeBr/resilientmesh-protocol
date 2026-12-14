@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 20:43 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 21:18 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -402,10 +402,23 @@
 > now drops and reports that one frame; the connection attempt,
 > the write response, the socket and the relay loop all carry
 > on. Inference from the callback and socket contracts, not a
+> phone measurement), and the stale-uplink-connect fix (if the
+> Wi-Fi Direct group changed while the client uplink was still
+> connecting to the old group owner — up to the 5 s connect
+> timeout — the connection broadcast for the new group called
+> `connectUplink` for the new owner, but the in-flight connect
+> flag turned that call away and nothing ever retried it: a
+> successful stale connect kept a live uplink into the old
+> group, a failed one scheduled no retry to the new owner, and
+> unicast stayed dead until STOP/START while the status still
+> claimed the mesh was grouped. A connect that finishes for a
+> group this phone has left is now closed without entering the
+> reader loop, and the attempt's cleanup connects to the
+> current group owner instead. Inference from the code, not a
 > phone measurement) —
-> 3,341,476 bytes,
-> md5 `5a09a1d0b387f79f478e88085c582cfb`,
-> sha256 `33855378041b56f2e9c08fa78035b447b1a579df14b6e84b152766e5e3fc5699`.
+> 3,292,516 bytes,
+> md5 `2bc97d1d118962be7f8d499dad5dfc1c`,
+> sha256 `ae9fbf192c85b30c895b74f1ed709465c40b63c683b38e5d991c66bf75bb4299`.
 > Verified before the rebuild: 283 Python tests and 243 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK. The non-JSON-constants fix (2026-12-13:
@@ -417,11 +430,12 @@
 > the literals now, and a non-finite float can still arrive over
 > CBOR. Inference from the decoder contracts, not a phone
 > measurement) changed no Android main code at the time; that
-> build is superseded by the GATT entry-point-guard
-> rebuild above (2026-12-13 20:43 -03, `:core:test
+> build is superseded by the stale-uplink-connect
+> rebuild above (2026-12-13 21:18 -03, `:core:test
 > :app:assembleDebug` BUILD SUCCESSFUL, apksigner verify OK,
 > sha256 above).
-> Do not use an older APK copy (the 2026-12-13 20:19 build predates
+> Do not use an older APK copy (the 2026-12-13 20:43 build predates
+> the stale-uplink-connect fix; the 2026-12-13 20:19 build also predates
 > the GATT entry-point guard fix; the 2026-12-13 19:46 build also predates
 > the frame-delivery guard fix; the 2026-12-13 19:21 build also predates
 > the foreground-service refusal fix; the 2026-12-13 18:52 build also predates

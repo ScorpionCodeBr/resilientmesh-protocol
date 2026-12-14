@@ -1034,16 +1034,36 @@ class WifiDirectTransport(
                 socket = connected
                 uplinkSocket = connected
                 uplinkRetryAttempts.set(0)
+                uplinkOut = DataOutputStream(connected.getOutputStream())
                 // Connect phase over: from here the existing-socket
                 // check above is the duplicate guard, and a group
                 // change must be free to start a fresh uplink.
                 uplinkConnecting.set(false)
-                uplinkOut = DataOutputStream(connected.getOutputStream())
-                Log.i(TAG, "Wi-Fi Direct uplink connected to GO $address:$PORT.")
-                val input = DataInputStream(connected.getInputStream())
-                while (running && !connected.isClosed) {
-                    val frame = readFrame(input) ?: break
-                    deliverFrame(frame)
+                // The group may have changed while this connect was
+                // in flight (up to CONNECT_TIMEOUT_MS): the
+                // connection broadcast for the new group already
+                // called connectUplink, but the connecting flag
+                // above made that call return without doing
+                // anything, and nothing would ever call it again.
+                // Entering the reader loop here would keep a live
+                // uplink to the OLD group owner — broadcasts would
+                // write into the wrong group, or fail against a
+                // dead socket with no retry to the new owner — so
+                // unicast, which rides Wi-Fi Direct only in this
+                // build, stayed dead until STOP/START while the
+                // status still claimed the mesh was grouped. Skip
+                // the reader instead: the finally block closes this
+                // socket and connects to the current group owner.
+                // Inference from the code, not a phone measurement.
+                if (running && grouped && !isGroupOwner &&
+                    groupOwnerAddress == address
+                ) {
+                    Log.i(TAG, "Wi-Fi Direct uplink connected to GO $address:$PORT.")
+                    val input = DataInputStream(connected.getInputStream())
+                    while (running && !connected.isClosed) {
+                        val frame = readFrame(input) ?: break
+                        deliverFrame(frame)
+                    }
                 }
             } catch (e: IOException) {
                 if (running) {
@@ -1071,10 +1091,21 @@ class WifiDirectTransport(
                 // dead until STOP/START. A clean reader exit
                 // scheduled nothing at all. Inference from the
                 // code, not a phone measurement.
+                val currentOwner = groupOwnerAddress
                 if (running && grouped && !isGroupOwner &&
-                    groupOwnerAddress == address && uplinkSocket == null
+                    currentOwner != null && uplinkSocket == null
                 ) {
-                    scheduleUplinkRetry(address)
+                    if (currentOwner == address) {
+                        scheduleUplinkRetry(address)
+                    } else {
+                        // The group changed while this attempt was
+                        // in flight and its connectUplink call was
+                        // turned away by the connecting flag (see
+                        // the stale-connect check above): start the
+                        // uplink to the current owner now, or nobody
+                        // ever does.
+                        connectUplink(currentOwner)
+                    }
                 }
             }
         }, "rmp-wd-uplink")
