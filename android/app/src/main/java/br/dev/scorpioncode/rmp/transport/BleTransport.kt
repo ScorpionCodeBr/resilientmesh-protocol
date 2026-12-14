@@ -59,6 +59,8 @@ import androidx.core.content.ContextCompat
 import br.dev.scorpioncode.rmp.RmpTransport
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * BLE transport for RMP.
@@ -122,6 +124,28 @@ class BleTransport(
     // put on the status screen does not outlive its cause.
     @Volatile
     private var scanStartFailed = false
+
+    // Advertising failure state (see startAdvertising /
+    // advertisingFailed): a transient advertise failure used
+    // to be permanent — reported once, never retried, and
+    // startAdvertising is otherwise only called at start (real
+    // beacon frames are far larger than the scan-response path
+    // that re-issues it), so this phone stayed invisible to BLE
+    // discovery until STOP/START while scanning and the GATT
+    // server kept the mesh looking alive. Attempts are bounded
+    // and spaced so a phone that truly cannot advertise does not
+    // burn battery retrying forever.
+    @Volatile
+    private var advertiseFailed = false
+    private val advertiseAttempts = AtomicInteger(0)
+    private val advertiseRetryScheduled = AtomicBoolean(false)
+    // The beacon bytes the next (re)start of advertising must
+    // carry, kept separately from lastBeacon (what was actually
+    // issued): a failed attempt must not mark its beacon as
+    // announced, or broadcast() would report the scan-response
+    // path handed off for an advertisement that never ran.
+    @Volatile
+    private var desiredBeacon: ByteArray? = null
 
     // Peers we connected to as a GATT client (central), keyed by
     // address. Each link owns the queue of GATT operations for that
@@ -196,13 +220,19 @@ class BleTransport(
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
             Log.i(TAG, "BLE advertising started.")
+            if (advertiseFailed) {
+                // Recovery clears the stale error, like the scan
+                // restart does: a warning that outlives its cause
+                // reads as a failed test on the status screen.
+                advertiseFailed = false
+                advertiseAttempts.set(0)
+                onStatus("BLE advertising restarted.")
+            } else {
+                advertiseAttempts.set(0)
+            }
         }
 
         override fun onStartFailure(errorCode: Int) {
-            // Advertising failures are NOT retried in a loop: error
-            // codes such as ADVERTISE_FAILED_TOO_MANY_ADVERTISERS mean
-            // another app owns the advertiser, and retrying would
-            // burn battery for nothing. Report loudly instead.
             val reason = when (errorCode) {
                 ADVERTISE_FAILED_ALREADY_STARTED -> "already started"
                 ADVERTISE_FAILED_DATA_TOO_LARGE -> "advertise data too large"
@@ -211,8 +241,73 @@ class BleTransport(
                 ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> "too many advertisers"
                 else -> "unknown error $errorCode"
             }
-            onError("BLE advertising failed: $reason.")
+            // Transient causes (another app momentarily owning
+            // the advertiser, a stack internal error, a stop that
+            // had not taken effect yet) get a bounded, spaced
+            // retry: without one this phone is invisible to BLE
+            // discovery for the rest of the test, because nothing
+            // else ever calls startAdvertising again. Permanent
+            // causes (data too large, feature unsupported) are
+            // reported loudly and not retried — retrying those
+            // would only burn battery. Inference from the
+            // advertiser contract, not a phone measurement.
+            val retryable = errorCode != ADVERTISE_FAILED_DATA_TOO_LARGE &&
+                errorCode != ADVERTISE_FAILED_FEATURE_UNSUPPORTED
+            advertisingFailed("BLE advertising failed: $reason.", retryable)
         }
+    }
+
+    /**
+     * Record one advertising failure and, for a transient cause,
+     * schedule the bounded retry. [lastBeacon] is cleared so
+     * broadcast() never claims the scan-response path for an
+     * advertisement that is not running.
+     */
+    private fun advertisingFailed(message: String, retryable: Boolean) {
+        advertiseFailed = true
+        lastBeacon = null
+        if (!retryable || !running) {
+            onError(message)
+            return
+        }
+        if (!advertiseRetryScheduled.compareAndSet(false, true)) {
+            onError(message)
+            return
+        }
+        val attempt = advertiseAttempts.incrementAndGet()
+        if (attempt > MAX_ADVERTISE_ATTEMPTS) {
+            advertiseRetryScheduled.set(false)
+            onError(
+                "$message Giving up after $MAX_ADVERTISE_ATTEMPTS " +
+                    "retries; STOP and START the mesh to try again."
+            )
+            return
+        }
+        onError(
+            "$message Retrying in ${ADVERTISE_RETRY_MS / 1000} s " +
+                "(attempt $attempt)."
+        )
+        val posted = worker?.postDelayed(
+            {
+                advertiseRetryScheduled.set(false)
+                if (!running) return@postDelayed
+                val advertiser = adapter?.bluetoothLeAdvertiser
+                if (advertiser == null) {
+                    advertisingFailed(
+                        "BLE advertising could not restart: " +
+                            "advertiser unavailable.",
+                        retryable = true,
+                    )
+                } else {
+                    startAdvertising(advertiser, desiredBeacon)
+                }
+            },
+            ADVERTISE_RETRY_MS,
+        )
+        // A refused post (worker looper quitting) must not leave
+        // the guard claimed: every later failure would skip its
+        // retry and advertising would stay dead.
+        if (posted != true) advertiseRetryScheduled.set(false)
     }
 
     /**
@@ -804,11 +899,17 @@ class BleTransport(
             )
 
         running = true
-        startGattServer()
-        startAdvertising(advertiser, beacon = null)
+        advertiseFailed = false
+        advertiseAttempts.set(0)
+        advertiseRetryScheduled.set(false)
+        // Worker first: an advertising failure below schedules its
+        // retry on it, and with no worker yet that retry would be
+        // lost and discovery dead until STOP/START.
         val thread = HandlerThread("rmp-ble").apply { start() }
         workerThread = thread
         worker = Handler(thread.looper)
+        startGattServer()
+        startAdvertising(advertiser, beacon = null)
         // First scan window starts immediately; the duty-cycle loop
         // below keeps it going.
         startScanWindow(scanner)
@@ -870,7 +971,11 @@ class BleTransport(
         gattServer = null
         serverCharacteristic = null
         lastBeacon = null
+        desiredBeacon = null
         scanStartFailed = false
+        advertiseFailed = false
+        advertiseAttempts.set(0)
+        advertiseRetryScheduled.set(false)
         // onReceive and the state receiver survive stopInternal():
         // they are what lets a Bluetooth toggle restart BLE.
         // stop() clears both.
@@ -906,12 +1011,21 @@ class BleTransport(
         if (data.size > maxPayloadBytes) return false
         var handedOff = false
         if (data.size <= MAX_BEACON_BYTES) {
-            // Restart advertising only when the beacon bytes changed:
-            // every restart re-registers with the controller.
-            if (!data.contentEquals(lastBeacon)) {
+            if (advertiseFailed) {
+                // Advertising is down and its bounded retry owns
+                // the restart: remember the newest beacon for
+                // that retry, but do not claim this path handed
+                // the frame off — no advertisement is running.
+                desiredBeacon = data.copyOf()
+            } else if (!data.contentEquals(lastBeacon)) {
+                // Restart advertising only when the beacon bytes
+                // changed: every restart re-registers with the
+                // controller. Handed off only when the restart
+                // was actually issued.
                 val advertiser = adapter?.bluetoothLeAdvertiser
-                if (advertiser != null) {
+                if (advertiser != null &&
                     startAdvertising(advertiser, beacon = data)
+                ) {
                     handedOff = true
                 }
             } else {
@@ -976,11 +1090,27 @@ class BleTransport(
         serverCharacteristic = characteristic
     }
 
+    /**
+     * Issue one advertising (re)start. Returns true when the
+     * request was handed to the stack (the result still arrives
+     * in [advertiseCallback]); false when it threw synchronously
+     * — a revoked permission or a dying stack — in which case
+     * the failure is recorded and the bounded retry scheduled,
+     * exactly like an asynchronous onStartFailure. Before this,
+     * a throw escaped into broadcast()/startInternal() after
+     * stopAdvertising had already run and lastBeacon had already
+     * been set, so the phone stopped advertising while later
+     * broadcasts of the same beacon still reported handed off.
+     * Inference from the advertiser contract, not a phone
+     * measurement.
+     */
     @SuppressLint("MissingPermission")
     private fun startAdvertising(
         advertiser: BluetoothLeAdvertiser,
         beacon: ByteArray?,
-    ) {
+    ): Boolean {
+        desiredBeacon = beacon?.copyOf()
+        return try {
         // ADVERTISE_MODE_LOW_POWER + TX_POWER_MEDIUM: a mesh node
         // advertises for hours, so range is traded for battery. The
         // timeout is 0 (advertise until stopped); the foreground
@@ -1011,12 +1141,24 @@ class BleTransport(
                 }
             }
             .build()
-        lastBeacon = beacon?.copyOf()
-        try {
-            advertiser.stopAdvertising(advertiseCallback)
-        } catch (_: Exception) {
+            try {
+                advertiser.stopAdvertising(advertiseCallback)
+            } catch (_: Exception) {
+            }
+            advertiser.startAdvertising(
+                settings, advertiseData, scanResponse, advertiseCallback
+            )
+            // Only an issued request marks the beacon announced.
+            lastBeacon = beacon?.copyOf()
+            true
+        } catch (e: Exception) {
+            advertisingFailed(
+                "BLE advertising could not start: " +
+                    "${e.message ?: e.toString()}.",
+                retryable = true,
+            )
+            false
         }
-        advertiser.startAdvertising(settings, advertiseData, scanResponse, advertiseCallback)
     }
 
     @SuppressLint("MissingPermission")
@@ -1582,5 +1724,11 @@ class BleTransport(
 
         /** Delay before retrying a synchronously refused GATT operation. */
         const val GATT_OP_RETRY_MS: Long = 500L
+
+        /** Spacing between advertising retries (one scan cycle). */
+        const val ADVERTISE_RETRY_MS: Long = 30_000L
+
+        /** Transient advertising failures retried before giving up. */
+        const val MAX_ADVERTISE_ATTEMPTS: Int = 5
     }
 }

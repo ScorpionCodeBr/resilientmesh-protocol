@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 22:20 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 22:48 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -444,10 +444,23 @@
 > with a rival group. Reconnect is now one chain at a time, and
 > its timer releases the forming flag only for the attempt that
 > was already in flight when it was scheduled. Inference from the
-> code, not a phone measurement) —
-> 3,342,290 bytes,
-> md5 `2d859737ee81c5150ff61be27719111c`,
-> sha256 `8cde93dcac583c9d1625e380125c051cc30206efbf22507c7e520c938c45db97`.
+> code, not a phone measurement), and the BLE advertising-retry
+> fix (a transient advertising failure — another app momentarily
+> owning the advertiser, a stack internal error — was reported
+> once and never retried, and nothing else ever restarts
+> advertising, so this phone stayed invisible to BLE discovery
+> until STOP/START while scanning kept the mesh looking alive; a
+> synchronous throw from startAdvertising also escaped after the
+> previous advertisement had been stopped and the beacon marked
+> announced, so later broadcasts still reported handed off.
+> Transient failures now retry a bounded number of times, spaced
+> 30 s, permanent ones are reported without retry, a throw counts
+> as a failure, and no broadcast claims the scan-response path
+> while advertising is down. Inference from the advertiser
+> contract, not a phone measurement) —
+> 3,343,387 bytes,
+> md5 `1490b6452ba74da11d2f2a578feb1517`,
+> sha256 `6d54ad9cb9647b6e236aef407386cd95226ce35ce12a4c3c4edaa657d9b6014d`.
 > Verified before the rebuild: 283 Python tests and 243 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK. The non-JSON-constants fix (2026-12-13:
@@ -459,11 +472,12 @@
 > the literals now, and a non-finite float can still arrive over
 > CBOR. Inference from the decoder contracts, not a phone
 > measurement) changed no Android main code at the time; that
-> build is superseded by the reconnect-chain
-> rebuild above (2026-12-13 22:20 -03, `:core:test
+> build is superseded by the advertising-retry
+> rebuild above (2026-12-13 22:48 -03, `:core:test
 > :app:assembleDebug` BUILD SUCCESSFUL, apksigner verify OK,
 > sha256 above).
-> Do not use an older APK copy (the 2026-12-13 21:49 build predates
+> Do not use an older APK copy (the 2026-12-13 22:20 build predates
+> the BLE advertising-retry fix; the 2026-12-13 21:49 build also predates
 > the Wi-Fi Direct reconnect-chain fix; the 2026-12-13 21:18 build also predates
 > the Wi-Fi Direct role-flip fix; the 2026-12-13 20:43 build also predates
 > the stale-uplink-connect fix; the 2026-12-13 20:19 build also predates
