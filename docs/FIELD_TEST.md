@@ -8,8 +8,21 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 02:42 -03 from the
-> current source, including the BLE MTU wedge fix (a refused or
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 03:19 -03 from the
+> current source, including the Android-version honesty fix (this
+> script used to say any Android 8.0 / API 26 phone works, but
+> Ed25519/X25519 only exist in `java.security` from Android 13 /
+> API 33 and ChaCha20-Poly1305 from API 28, so on an older phone the
+> app installed and then died inside identity generation with a
+> message that read like a radio failure; the start now probes the
+> platform cryptography first and says plainly that the phone's
+> Android is too old and an Android 13+ phone is needed — record
+> that as a wrong-phone result, not a discovery failure. Step 0 and
+> the checklist now say Android 13+ up front. The same batch replaced
+> `Files.readString` (also API 33+) in identity loading with an
+> API-26-safe read, so a stored identity is never misread as corrupt
+> and silently regenerated. Inference from the platform API levels,
+> not a phone measurement), the BLE MTU wedge fix (a refused or
 > failed MTU exchange left the GATT link connected at the default
 > 23-byte MTU — 20 usable bytes, while a presence beacon alone is
 > ~164 — so every frame was refused for that peer while the
@@ -615,9 +628,17 @@
 
 ## 0. Install the APK on both phones
 
-Phone A and phone B are any two Android phones (Android 8.0 /
-API 26 or newer, Bluetooth + Wi-Fi) — borrowed phones work fine;
-nothing in this test needs a specific model. Install the **same
+Phone A and phone B are any two Android phones (**Android 13 /
+API 33 or newer**, Bluetooth + Wi-Fi) — borrowed phones work fine;
+nothing in this test needs a specific model. Check the version
+first (Settings > About phone > Android version): the APK declares
+minSdk 26, so it *installs* on older Android, but RMP's cryptography
+(Ed25519/X25519) only exists in `java.security` from Android 13, so
+on an older phone START MESH fails with "This phone's Android does
+not provide the cryptography RMP needs" — that is a wrong-phone
+result, not a radio failure: record the Android version and swap
+the phone instead of debugging discovery. (Inference from the
+platform API levels, not a phone measurement.) Install the **same
 APK file** on both phones.
 
 ### Get the APK onto the phones (pick one way)
@@ -693,6 +714,9 @@ APK file** on both phones.
 
 - [ ] Same APK installed on A and B (check: Settings > Apps >
       ResilientMesh > version 0.6.0 on both).
+- [ ] Each phone runs Android 13 or newer (Settings > About phone >
+      Android version) — older Android installs the app but cannot
+      start the mesh (see step 0); record both versions in the log.
 - [ ] Each phone: Bluetooth on, Wi-Fi on, location on, all runtime
       permissions granted (the app asks after you tap START MESH).
 - [ ] Wrote down each phone's short id from its status line

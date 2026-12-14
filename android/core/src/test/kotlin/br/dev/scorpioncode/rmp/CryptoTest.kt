@@ -11,6 +11,17 @@ import org.junit.jupiter.api.Test
 class CryptoTest {
 
     @Test
+    fun `platform crypto probe reports nothing missing on this runtime`() {
+        // The probe exists for older Android versions whose
+        // java.security lacks Ed25519/X25519 (pre-API 33): there it
+        // must name the missing algorithms so the start failure says
+        // "Android too old" instead of reading like a radio problem.
+        // On any runtime that can run the rest of this suite, it
+        // reports nothing missing.
+        assertEquals(emptyList<String>(), Crypto.missingPlatformAlgorithms())
+    }
+
+    @Test
     fun `ed25519 sign and verify round trip`() {
         val keyPair = Crypto.generateSigningKey()
         val pubkey = Crypto.publicKeyBytes(keyPair)

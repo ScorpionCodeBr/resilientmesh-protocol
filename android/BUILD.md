@@ -30,8 +30,13 @@
 - Android Studio (Hedgehog or newer) with Android SDK 34.
 - JDK 17 (the Gradle toolchain is 17; the project was developed
   against Temurin 17.0.21).
-- Two Android phones, API 26+ (Android 8.0), one with BLE and one
-  with Wi-Fi Direct at minimum — ideally both with both radios.
+- Two Android phones, API 33+ (Android 13) in practice — the APK
+  declares minSdk 26 and installs on older Android, but Ed25519 /
+  X25519 only exist in `java.security` from API 33, so the mesh
+  cannot start there (the app says so plainly instead of failing
+  like a radio problem; inference from the platform API levels, not
+  a phone measurement). One phone with BLE and one with Wi-Fi
+  Direct at minimum — ideally both with both radios.
 - The Gradle wrapper downloads Gradle 8.5 on first run (internet
   required). There is no `gradlew` binary in the repo, only
   `gradle/wrapper/gradle-wrapper.properties`; run `./gradlew` from
