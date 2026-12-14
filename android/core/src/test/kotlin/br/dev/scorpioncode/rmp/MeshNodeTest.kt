@@ -820,6 +820,78 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `restarting beaconing does not revive a thread stuck in a radio call`() {
+        // stopBeaconing() joins for only 2 s. A beacon thread stuck
+        // longer than that inside a radio call that ignores the
+        // interrupt (a binder call into a wedged Bluetooth stack)
+        // outlives the stop; with one shared stop boolean the next
+        // startBeaconing() reset it and revived the old thread
+        // beside the new one -- two beacon streams for the rest of
+        // the test. The stop flag is per generation now, so the old
+        // thread exits after its current round.
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val broadcasts = java.util.concurrent.atomic.AtomicInteger(0)
+        val beacons = java.util.concurrent.atomic.AtomicInteger(0)
+        val blocking = object : RmpTransport {
+            override val name = "blocking"
+            override val maxPayloadBytes = 1_000_000
+            override fun start(onReceive: (ByteArray) -> Unit) {}
+            override fun stop() {}
+            override fun broadcast(data: ByteArray): Boolean {
+                if (isBeacon(data)) beacons.incrementAndGet()
+                if (broadcasts.incrementAndGet() == 1) {
+                    entered.countDown()
+                    // Ignore interrupts until released, like a
+                    // binder call that never checks them.
+                    while (release.count > 0L) {
+                        try {
+                            release.await()
+                        } catch (e: InterruptedException) {
+                            // keep waiting
+                        }
+                    }
+                }
+                return true
+            }
+        }
+        val alice = MeshNode(
+            identity = Identity.generate("alice"),
+            transports = listOf(blocking),
+        )
+        try {
+            alice.startBeaconing(intervalS = 0.02)
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            // The join inside times out (2 s): the old thread is
+            // still stuck in the first broadcast.
+            alice.stopBeaconing()
+            // The new generation beacons once, then sleeps a minute:
+            // any beacon after the old thread is released can only
+            // come from the old thread looping again.
+            alice.startBeaconing(intervalS = 60.0)
+            // Wait for the new generation's immediate beacon (the
+            // second beacon overall) so it cannot land in the
+            // measurement window below.
+            val deadline = System.currentTimeMillis() + 2000
+            while (beacons.get() < 2 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20)
+            }
+            assertEquals(2, beacons.get())
+            release.countDown()
+            Thread.sleep(200) // let the old thread finish its round
+            val before = beacons.get()
+            Thread.sleep(500)
+            assertEquals(
+                before, beacons.get(),
+                "the stopped generation kept beaconing after restart",
+            )
+        } finally {
+            release.countDown()
+            alice.stopBeaconing()
+        }
+    }
+
+    @Test
     fun `node without transports does not break`() {
         val node = MeshNode(identity = Identity.generate("Solo"))
         node.sendText("bb".repeat(32), "Hello?")

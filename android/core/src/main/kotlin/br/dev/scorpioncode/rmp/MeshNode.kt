@@ -124,8 +124,20 @@ class MeshNode(
     var lastBeaconWarning: String = ""
         private set
     private var beaconWarningNode: String? = null
-    @Volatile
-    private var beaconStop = false
+    // One stop flag per beaconing generation, captured by its thread
+    // (the Python reference does the same with a fresh Event per
+    // start). A single shared boolean was a resurrection bug:
+    // stopBeaconing() joins for only 2 s, so a thread stuck longer
+    // than that inside a radio call (a binder call that ignores the
+    // interrupt) outlived the stop -- and the next startBeaconing()
+    // reset the shared flag to false, reviving the old thread
+    // beside the new one: two beacon streams, the counter advancing
+    // twice as fast, duplicate route advertisements and queued
+    // retries every round, for the rest of the field test. With a
+    // per-generation flag the old thread sees its own flag set and
+    // exits after its current round, whatever a later start does.
+    // Inference from the code, not a phone measurement.
+    private var beaconStop: java.util.concurrent.atomic.AtomicBoolean? = null
     private var beaconThread: Thread? = null
 
     // Fragments of large packets arriving over LoRa are reassembled
@@ -744,9 +756,10 @@ class MeshNode(
     fun startBeaconing(intervalS: Double = DEFAULT_BEACON_INTERVAL_S) {
         synchronized(lock) {
             if (beaconThread?.isAlive == true) return
-            beaconStop = false
+            val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+            beaconStop = stop
             val thread = Thread({
-                while (!beaconStop) {
+                while (!stop.get()) {
                     try {
                         sendBeacon()
                         // Routes are refreshed on the same
@@ -765,6 +778,11 @@ class MeshNode(
                     } catch (e: Exception) {
                         // Skip a failed beacon; the next one is still sent.
                     }
+                    // Stopped during the round (the interrupt may
+                    // have been swallowed by a radio call that
+                    // ignores it): leave now instead of sleeping a
+                    // whole interval first.
+                    if (stop.get()) break
                     try {
                         Thread.sleep((intervalS * 1000).toLong())
                     } catch (e: InterruptedException) {
@@ -781,7 +799,11 @@ class MeshNode(
     fun stopBeaconing() {
         val thread: Thread?
         synchronized(lock) {
-            beaconStop = true
+            // Set only this generation's flag (see beaconStop): a
+            // thread that outlives the join below must still exit,
+            // and a later start must not revive it.
+            beaconStop?.set(true)
+            beaconStop = null
             thread = beaconThread
             beaconThread = null
         }

@@ -290,6 +290,22 @@ limiting against DoS; no PKI/automatic key exchange.
   platform-crypto probe stays as a broken-provider guard. Still
   never run on a phone — inference from the platform API levels,
   not a phone measurement.
+* **Beacon-thread resurrection (Dec/2026):** the Kotlin core kept
+  one shared stop boolean for the beacon thread, while
+  `stopBeaconing()` joins for only 2 s — a thread stuck longer
+  than that inside a radio call that ignores the interrupt (a
+  binder call into a wedged Bluetooth stack) outlived the stop,
+  and the next `startBeaconing()` reset the shared flag and
+  revived the old thread beside the new one: two beacon streams,
+  the counter advancing twice as fast, duplicate route
+  advertisements and queued retries every round. The stop flag
+  is per generation now, captured by its thread like the Python
+  reference's fresh Event per start, so a stopped generation
+  exits after its current round whatever a later start does
+  (regression test: a transport whose first broadcast blocks
+  ignoring interrupts; the test fails on the old code). Still
+  never run on a phone — inference from the code, not a phone
+  measurement.
 
 ## v0.7 — LoRa and scale
 

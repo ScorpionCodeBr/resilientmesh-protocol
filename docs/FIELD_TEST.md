@@ -8,8 +8,19 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 08:58 -03 from the
-> current source, including the minSdk 33 raise (Android 13 is now
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 09:23 -03 from the
+> current source, including the beacon-thread resurrection fix
+> (stopping the mesh joins the beacon thread for only 2 s, so a
+> thread stuck longer than that inside a radio call that ignores
+> the interrupt outlived the stop — and the next START reset the
+> one shared stop flag and revived the old thread beside the new
+> one: two beacon streams, the beacon counter advancing twice as
+> fast, duplicate route advertisements every round. The stop flag
+> is per generation now, like the Python reference, so a stopped
+> generation exits after its current round. If the neighbor entry
+> ever shows the beacon counter jumping by 2 each round, record
+> it — that was this bug's signature. Inference from the code, not
+> a phone measurement), the minSdk 33 raise (Android 13 is now
 > the install floor: Ed25519/X25519 only exist in `java.security`
 > from API 33 and no pure-Kotlin crypto fallback is carried, so an
 > older phone now refuses the install instead of installing and
@@ -708,13 +719,14 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 7,503,052 bytes,
-> md5 `3b28e8d9f3e79a3ca4f4969d250e6c3d`,
-> sha256 `9e0d922bc6a791860a278b68e0130b975619982ff7692b6ae16478fbaebb2ce3`.
-> Verified before the rebuild: 290 Python tests and 252 Kotlin
+> 7,749,172 bytes,
+> md5 `09589fe5c3f0984e608f5897a1959b1f`,
+> sha256 `ad906955bc7d07f104c7ace00ffe488ae0b8d9d6e11c6aa434eda3ca148280d8`.
+> Verified before the rebuild: 290 Python tests and 253 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 07:51 build predates
+> Do not use an older APK copy (the 2026-12-14 08:58 build predates
+> the beacon-thread resurrection fix; the 2026-12-14 07:51 build predates
 > the minSdk 33 raise and the relayed/forged-origin neighbor fix;
 > the 2026-12-14 07:18 build predates
 > the Wi-Fi Direct socket write-queue fix; the 2026-12-14 06:55 build predates
