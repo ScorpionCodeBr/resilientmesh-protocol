@@ -68,15 +68,24 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * @param context Any context; the application context is kept, so
  *   passing an Activity does not leak it.
- * @param onError Best-effort error sink. The [RmpTransport] interface
- *   has no error callback, so failures that happen after [start]
- *   (advertising dropped, a GATT link died) are reported here instead
- *   of being swallowed. Defaults to logging only.
+ * @param onError Best-effort error sink, tagged with the subsystem
+ *   that failed ("bluetooth", "advertising", "scan", "gatt-server",
+ *   "link", "frame"). The [RmpTransport] interface has no error
+ *   callback, so failures that happen after [start] (advertising
+ *   dropped, a GATT link died) are reported here instead of being
+ *   swallowed. The tag matters: the subsystems fail and recover
+ *   independently, so a recovery reported through [onStatus] must
+ *   clear only its own subsystem's warning in the service — with
+ *   one warning per radio, the scan restarting erased a standing
+ *   advertising failure and the status line read healthy while
+ *   this phone was invisible to discovery. Defaults to logging.
+ * @param onStatus Recovery sink, tagged with the subsystem that
+ *   recovered, for the same reason.
  */
 class BleTransport(
     context: Context,
-    private val onError: (String) -> Unit = { Log.e(TAG, it) },
-    private val onStatus: (String) -> Unit = { Log.i(TAG, it) },
+    private val onError: (String, String) -> Unit = { _, msg -> Log.e(TAG, msg) },
+    private val onStatus: (String, String) -> Unit = { _, msg -> Log.i(TAG, msg) },
 ) : RmpTransport {
 
     override val name: String = "ble"
@@ -119,10 +128,12 @@ class BleTransport(
     private var workerThread: HandlerThread? = null
     private var worker: Handler? = null
 
-    // True while the last scan-window start threw and a retry is
-    // pending (see startScanWindow): the first window that starts
-    // cleanly after it reports recovery, so the error the failure
-    // put on the status screen does not outlive its cause.
+    // True while the last scan window failed to start — startScan
+    // threw, or the stack reported the failure asynchronously
+    // through onScanFailed — and a retry is pending (see
+    // startScanWindow): the first window that starts cleanly after
+    // it reports recovery, so the error the failure put on the
+    // status screen does not outlive its cause.
     @Volatile
     private var scanStartFailed = false
 
@@ -249,6 +260,7 @@ class BleTransport(
                 // desired (receiver kept registered): STATE_ON below
                 // restarts BLE without the user touching the app.
                 onError(
+                    "bluetooth",
                     "Bluetooth was turned off; BLE transport paused " +
                         "until Bluetooth is turned back on."
                 )
@@ -258,10 +270,10 @@ class BleTransport(
             ) {
                 try {
                     startInternal()
-                    onStatus("Bluetooth is back on; BLE transport restarted.")
+                    onStatus("bluetooth", "Bluetooth is back on; BLE transport restarted.")
                 } catch (e: Exception) {
                     stopInternal()
-                    onError("BLE transport could not restart: ${e.message}")
+                    onError("bluetooth", "BLE transport could not restart: ${e.message}")
                 }
             }
         }
@@ -277,7 +289,7 @@ class BleTransport(
                 advertiseFailed = false
                 advertiseAttempts.set(0)
                 advertisePaused.set(false)
-                onStatus("BLE advertising restarted.")
+                onStatus("advertising", "BLE advertising restarted.")
             } else {
                 advertiseAttempts.set(0)
                 advertisePaused.set(false)
@@ -319,7 +331,7 @@ class BleTransport(
         advertiseFailed = true
         lastBeacon = null
         if (!retryable || !running) {
-            onError(message)
+            onError("advertising", message)
             return
         }
         // Paused after exhausting the attempts: the next
@@ -328,7 +340,7 @@ class BleTransport(
         // another attempt nor repeat the pause message.
         if (advertisePaused.get()) return
         if (!advertiseRetryScheduled.compareAndSet(false, true)) {
-            onError(message)
+            onError("advertising", message)
             return
         }
         val attempt = advertiseAttempts.incrementAndGet()
@@ -336,12 +348,14 @@ class BleTransport(
             advertiseRetryScheduled.set(false)
             advertisePaused.set(true)
             onError(
+                "advertising",
                 "$message Pausing after $MAX_ADVERTISE_ATTEMPTS " +
                     "retries; the next beacon round will try again."
             )
             return
         }
         onError(
+            "advertising",
             "$message Retrying in ${ADVERTISE_RETRY_MS / 1000} s " +
                 "(attempt $attempt)."
         )
@@ -382,13 +396,26 @@ class BleTransport(
      * all still happen. Inference from the callback contracts, not a
      * phone measurement.
      */
+    // True while a dropped-frame warning stands: the next frame
+    // the protocol layer handles cleanly clears it, so a one-off
+    // throw does not warn for the rest of the test now that
+    // recoveries clear only their own subsystem.
+    @Volatile
+    private var frameWarningStanding = false
+
     private fun deliverFrame(frame: ByteArray) {
         try {
             onReceive?.invoke(frame)
+            if (frameWarningStanding) {
+                frameWarningStanding = false
+                onStatus("frame", "BLE frames are being handled again.")
+            }
         } catch (e: Exception) {
+            frameWarningStanding = true
             Log.w(TAG, "BLE frame dropped: protocol layer threw.", e)
             runCatching {
                 onError(
+                    "frame",
                     "A BLE frame was dropped because handling it " +
                         "failed (${e.message ?: e.toString()}); " +
                         "the radio stays up."
@@ -415,7 +442,18 @@ class BleTransport(
             // SCAN_FAILED_OUT_OF_HARDWARE_RESOURCES (5) happen when
             // the scanner is exhausted; the duty-cycle timer will try
             // again on the next window instead of hammering the API.
-            onError("BLE scan failed with error code $errorCode.")
+            // Mark the failure like the throwing-startScan path
+            // does: without the flag the next window started
+            // cleanly and said nothing, so this warning stood on
+            // the status screen for the rest of the test even
+            // though scanning had recovered — a transient scanner
+            // exhaustion recorded as a discovery failure.
+            scanStartFailed = true
+            onError(
+                "scan",
+                "BLE scan failed with error code $errorCode; " +
+                    "retrying on the next scan window.",
+            )
         }
     }
 
@@ -438,7 +476,7 @@ class BleTransport(
                     gattServerFailed = false
                     wasFailed
                 }
-                if (recovered) onStatus("BLE GATT server restarted.")
+                if (recovered) onStatus("gatt-server", "BLE GATT server restarted.")
                 return
             }
             synchronized(gattServerLock) {
@@ -453,6 +491,7 @@ class BleTransport(
             subscribers.clear()
             serverMtu.clear()
             onError(
+                "gatt-server",
                 "BLE GATT service could not be added (status " +
                     "$status); peers cannot write or subscribe to " +
                     "this phone until it is retried on the next " +
@@ -871,6 +910,7 @@ class BleTransport(
             }
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 onError(
+                    "link",
                     "BLE subscription to ${gatt.device.address} failed " +
                         "with status $status; frames from that peer " +
                         "may not arrive over BLE."
@@ -889,6 +929,7 @@ class BleTransport(
                 val payload = (peerMtu[gatt.device.address]
                     ?: DEFAULT_MTU) - ATT_HEADER_BYTES
                 onError(
+                    "link",
                     "BLE link to ${gatt.device.address} subscribed, " +
                         "but its MTU carries only $payload-byte " +
                         "frames; larger frames must ride Wi-Fi Direct."
@@ -904,6 +945,7 @@ class BleTransport(
                 // onStatus, so this cannot hide a radio that never
                 // started.)
                 onStatus(
+                    "link",
                     "BLE link to ${gatt.device.address} subscribed; " +
                         "frames can flow both ways."
                 )
@@ -1097,6 +1139,7 @@ class BleTransport(
             startScanWindow(scanner)
         } else {
             onError(
+                "scan",
                 "BLE scanning is not supported on this phone; " +
                     "advertising and the GATT server still run, so " +
                     "peers that discover this phone can connect."
@@ -1398,7 +1441,7 @@ class BleTransport(
         // Reported outside the lock: onError reaches the
         // notification manager, which must not run while other
         // broadcast threads contend for gattServerLock.
-        failure?.let { onError(it) }
+        failure?.let { onError("gatt-server", it) }
     }
 
     /**
@@ -1509,6 +1552,7 @@ class BleTransport(
             // phone measurement.
             scanStartFailed = true
             onError(
+                "scan",
                 "BLE scan could not start: ${e.message}; " +
                     "retrying in ${(SCAN_WINDOW_MS + SCAN_REST_MS) / 1000} s."
             )
@@ -1520,7 +1564,7 @@ class BleTransport(
         }
         if (scanStartFailed) {
             scanStartFailed = false
-            onStatus("BLE scan restarted.")
+            onStatus("scan", "BLE scan restarted.")
         }
         // Duty cycle: SCAN_WINDOW_MS on, SCAN_REST_MS off. Two reasons:
         // battery (the radio is the expensive part), and Android 7+
@@ -1588,6 +1632,7 @@ class BleTransport(
         // callbacks contend for clientLinks.
         if (failure != null) {
             onError(
+                "link",
                 "BLE connection to a scanned peer could not start " +
                     "($failure); the next scan window retries."
             )
@@ -1704,7 +1749,7 @@ class BleTransport(
             gatt.close()
         } catch (_: Exception) {
         }
-        onError(reason)
+        onError("link", reason)
     }
 
     // ---- GATT operation queues -------------------------------------------
@@ -1832,6 +1877,7 @@ class BleTransport(
                             // notifications do.
                             synchronized(link) { link.subscriptionDone = true }
                             onError(
+                                "link",
                                 "BLE subscription to $address was " +
                                     "refused $MAX_GATT_OP_ATTEMPTS " +
                                     "times; frames from that peer may " +
@@ -1840,6 +1886,7 @@ class BleTransport(
                             )
                         } else {
                             onError(
+                                "link",
                                 "BLE operation to $address was refused " +
                                     "$MAX_GATT_OP_ATTEMPTS times; dropping " +
                                     "one queued frame for that peer."
@@ -1875,6 +1922,7 @@ class BleTransport(
             // forever behind an impossible operation.
             synchronized(link) { link.subscriptionDone = true }
             onError(
+                "link",
                 "BLE peer ${gatt.device.address} has no subscribable " +
                     "characteristic; frames from that peer may not " +
                     "arrive over BLE."
@@ -1992,6 +2040,7 @@ class BleTransport(
                         }
                         if (released) {
                             onError(
+                                "link",
                                 "BLE notification to " +
                                     "${op.device.address} was not " +
                                     "confirmed within " +

@@ -362,6 +362,25 @@ limiting against DoS; no PKI/automatic key exchange.
   and discovery before removing the group. Still never run on a
   phone — inference from the WifiP2pManager contract, not a phone
   measurement.
+* **Per-subsystem status warnings (Dec/2026):** warnings were kept
+  per radio, but the subsystems inside a radio also fail and
+  recover independently — the BLE scan restarting erased a
+  standing advertising failure (phone invisible to discovery,
+  status line healthy), and the Wi-Fi Direct group forming erased
+  a standing relay-server failure (no client could connect,
+  status line healthy). Reports now carry their subsystem
+  (advertising / scan / GATT server / link / frame on BLE; group /
+  relay / relay-client / uplink / frame on Wi-Fi Direct) and a
+  recovery clears only its own subsystem's warning. The same
+  batch closes the scan warning that never cleared: an
+  asynchronous `onScanFailed` reported the error without marking
+  the failure, so the next scan window started cleanly and said
+  nothing, leaving a transient scanner exhaustion on the status
+  screen for the rest of the test; dropped-frame and
+  dead-relay-client warnings likewise clear on the next handled
+  frame / accepted client instead of standing forever. Still
+  never run on a phone — inference from the code, not a phone
+  measurement.
 
 ## v0.7 — LoRa and scale
 

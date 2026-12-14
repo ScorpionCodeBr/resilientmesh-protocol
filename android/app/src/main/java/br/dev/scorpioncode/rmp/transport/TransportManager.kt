@@ -23,33 +23,40 @@ import android.util.Log
  *   passing an Activity does not leak it.
  * @param onError Best-effort error sink, forwarded to both
  *   transports with the reporting radio's name ("ble" or
- *   "wifi-direct"). Failures that happen after [start] (a radio
- *   died, a group dropped) are reported here instead of being
- *   swallowed. The name matters: the two radios fail and recover
- *   independently, so a recovery on one must never clear the
- *   other's still-standing warning (see MeshService).
+ *   "wifi-direct") and the subsystem that failed. Failures that
+ *   happen after [start] (a radio died, a group dropped) are
+ *   reported here instead of being swallowed. Both tags matter:
+ *   the radios — and the subsystems inside each radio — fail and
+ *   recover independently, so a recovery on one must never clear
+ *   another's still-standing warning (see MeshService).
  * @param onStatus Recovery sink, likewise tagged with the radio
- *   that recovered.
+ *   and subsystem that recovered.
  */
 class TransportManager(
     context: Context,
-    private val onError: (String, String) -> Unit = { _, msg -> Log.e(TAG, msg) },
-    onStatus: (String, String) -> Unit = { _, msg -> Log.i(TAG, msg) },
+    private val onError: (String, String, String) -> Unit =
+        { _, _, msg -> Log.e(TAG, msg) },
+    onStatus: (String, String, String) -> Unit =
+        { _, _, msg -> Log.i(TAG, msg) },
 ) {
     private val appContext: Context = context.applicationContext
 
     /** BLE transport: short range, low power, frames up to 512 bytes. */
     val ble: BleTransport = BleTransport(
         appContext,
-        onError = { msg -> onError("ble", msg) },
-        onStatus = { msg -> onStatus("ble", msg) },
+        onError = { subsystem, msg -> onError("ble", subsystem, msg) },
+        onStatus = { subsystem, msg -> onStatus("ble", subsystem, msg) },
     )
 
     /** Wi-Fi Direct transport: longer range, faster, frames up to 1 MB. */
     val wifiDirect: WifiDirectTransport = WifiDirectTransport(
         appContext,
-        onError = { msg -> onError("wifi-direct", msg) },
-        onStatus = { msg -> onStatus("wifi-direct", msg) },
+        onError = { subsystem, msg ->
+            onError("wifi-direct", subsystem, msg)
+        },
+        onStatus = { subsystem, msg ->
+            onStatus("wifi-direct", subsystem, msg)
+        },
     )
 
     @Volatile
@@ -86,6 +93,7 @@ class TransportManager(
             // from missing frames.
             onError(
                 "wifi-direct",
+                "wifi",
                 "Wi-Fi Direct failed to start; continuing on BLE only: ${e.message}",
             )
             throw e

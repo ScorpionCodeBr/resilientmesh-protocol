@@ -85,9 +85,10 @@ class MeshService : Service() {
     // deep-sleeps with the screen off and beaconing stops.
     private var wakeLock: PowerManager.WakeLock? = null
 
-    // The last warning each radio reported, by radio name ("ble" /
-    // "wifi-direct"), plus the wake-lock warning when the lock
-    // could not be held. lastError is composed from these (see
+    // The last warning each radio subsystem reported, keyed by
+    // "radio/subsystem" ("ble/advertising", "wifi-direct/relay",
+    // ...), plus the wake-lock warning when the lock could not be
+    // held. lastError is composed from these (see
     // composeLastError) instead of being one string every callback
     // overwrites: the radios fail and recover independently, and
     // with a single string a recovery on one radio erased the
@@ -96,12 +97,18 @@ class MeshService : Service() {
     // a BLE warning reported moments earlier, e.g. a granted MTU
     // too small for full-size frames or a failed subscription, so
     // whether the field test recorded that limit depended on which
-    // radio happened to report last. The wake-lock warning had the
-    // same hole: it was written once at start and the first radio
-    // callback after it overwrote it, so a screen-off failure
-    // could read as a radio failure. A radio's own recovery still
-    // clears its own warning, like before. Inference from the
-    // code, not a phone measurement.
+    // radio happened to report last. One warning per radio still
+    // had the same hole one level down: the subsystems inside a
+    // radio also fail and recover independently, so the BLE scan
+    // restarting erased a standing advertising failure (this phone
+    // invisible to discovery, status line healthy) and the Wi-Fi
+    // Direct group forming erased a standing relay-server failure
+    // (no client could connect, status line healthy). The
+    // wake-lock warning had the same hole: it was written once at
+    // start and the first radio callback after it overwrote it, so
+    // a screen-off failure could read as a radio failure. A
+    // subsystem's own recovery still clears its own warning, like
+    // before. Inference from the code, not a phone measurement.
     private val radioWarnings =
         java.util.concurrent.ConcurrentHashMap<String, String>()
 
@@ -229,10 +236,10 @@ class MeshService : Service() {
         // is empty — those reports land in radioWarnings and are
         // composed into lastError below, beside the warning,
         // instead of being overwritten by it. A later recovery
-        // (onStatus) clears only the recovering radio's warning:
-        // the other radio's warning, a degraded-start warning and
-        // the wake-lock warning all stay standing (see
-        // radioWarnings).
+        // (onStatus) clears only the recovering subsystem's
+        // warning: every other subsystem's warning, a
+        // degraded-start warning and the wake-lock warning all
+        // stay standing (see radioWarnings).
         // A retry replaces the previous attempt's radios (already
         // stopped on failure; stopping again is harmless).
         runCatching { transports?.stop() }
@@ -251,24 +258,25 @@ class MeshService : Service() {
         wakeLockWarning = ""
         val manager = TransportManager(
             applicationContext,
-            onError = { radio, msg ->
+            onError = { radio, subsystem, msg ->
                 if (generation != reportGeneration.get()) {
                     Log.i(TAG, "dropping stale radio report: $msg")
                 } else {
                     Log.e(TAG, msg)
-                    radioWarnings[radio] = msg
+                    radioWarnings["$radio/$subsystem"] = msg
                     updateNotification("error: ${composeLastError()}")
                 }
             },
-            onStatus = { radio, msg ->
+            onStatus = { radio, subsystem, msg ->
                 if (generation != reportGeneration.get()) {
                     Log.i(TAG, "dropping stale radio report: $msg")
                 } else {
-                    // This radio recovered: clear its stale warning
-                    // so the status stops claiming its failure —
-                    // and only its warning (see radioWarnings).
+                    // This subsystem recovered: clear its stale
+                    // warning so the status stops claiming its
+                    // failure — and only its warning (see
+                    // radioWarnings).
                     Log.i(TAG, msg)
-                    radioWarnings.remove(radio)
+                    radioWarnings.remove("$radio/$subsystem")
                     composeLastError()
                     runningNotificationText()?.let { updateNotification(it) }
                 }

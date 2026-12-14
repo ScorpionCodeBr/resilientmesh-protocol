@@ -58,15 +58,24 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * @param context Any context; the application context is kept, so
  *   passing an Activity does not leak it.
- * @param onError Best-effort error sink. The [RmpTransport] interface
- *   has no error callback, so failures that happen after [start]
- *   (group dropped, relay socket died) are reported here instead of
- *   being swallowed. Defaults to logging only.
+ * @param onError Best-effort error sink, tagged with the subsystem
+ *   that failed ("wifi", "group", "relay", "relay-client",
+ *   "uplink", "frame"). The [RmpTransport] interface has no error
+ *   callback, so failures that happen after [start] (group
+ *   dropped, relay socket died) are reported here instead of being
+ *   swallowed. The tag matters: the subsystems fail and recover
+ *   independently, so a recovery reported through [onStatus] must
+ *   clear only its own subsystem's warning in the service — with
+ *   one warning per radio, the group forming erased a standing
+ *   relay-server failure and the status line read healthy while
+ *   no client could connect. Defaults to logging.
+ * @param onStatus Recovery sink, tagged with the subsystem that
+ *   recovered, for the same reason.
  */
 class WifiDirectTransport(
     context: Context,
-    private val onError: (String) -> Unit = { Log.e(TAG, it) },
-    private val onStatus: (String) -> Unit = { Log.i(TAG, it) },
+    private val onError: (String, String) -> Unit = { _, msg -> Log.e(TAG, msg) },
+    private val onStatus: (String, String) -> Unit = { _, msg -> Log.i(TAG, msg) },
 ) : RmpTransport {
 
     override val name: String = "wifi-direct"
@@ -266,6 +275,11 @@ class WifiDirectTransport(
     @Volatile
     private var connectionInfoGaveUp = false
 
+    // True while the dead-relay-client warning stands (see
+    // serveClient): the next client the relay accepts clears it.
+    @Volatile
+    private var relayClientWarningStanding = false
+
     // Lone-group-owner watchdog (see scheduleAloneGroupWatchdog):
     // consecutive checks with zero clients, and a guard so repeated
     // connection broadcasts cannot stack watchdog chains.
@@ -286,13 +300,29 @@ class WifiDirectTransport(
      * carry on with the next frame. Inference from the socket
      * contract, not a phone measurement.
      */
+    // True while a dropped-frame warning stands: the next frame
+    // the protocol layer handles cleanly clears it, so a one-off
+    // throw does not warn for the rest of the test now that
+    // recoveries clear only their own subsystem.
+    @Volatile
+    private var frameWarningStanding = false
+
     private fun deliverFrame(frame: ByteArray) {
         try {
             onReceive?.invoke(frame)
+            if (frameWarningStanding) {
+                frameWarningStanding = false
+                onStatus(
+                    "frame",
+                    "Wi-Fi Direct frames are being handled again.",
+                )
+            }
         } catch (e: Exception) {
+            frameWarningStanding = true
             Log.w(TAG, "Wi-Fi Direct frame dropped: protocol layer threw.", e)
             runCatching {
                 onError(
+                    "frame",
                     "A Wi-Fi Direct frame was dropped because " +
                         "handling it failed " +
                         "(${e.message ?: e.toString()}); the " +
@@ -317,6 +347,7 @@ class WifiDirectTransport(
                         // registered): the ENABLED broadcast below
                         // restarts Wi-Fi Direct by itself.
                         onError(
+                            "wifi",
                             "Wi-Fi was turned off; Wi-Fi Direct transport " +
                                 "paused until Wi-Fi is turned back on."
                         )
@@ -327,11 +358,13 @@ class WifiDirectTransport(
                         try {
                             startInternal()
                             onStatus(
+                                "wifi",
                                 "Wi-Fi is back on; Wi-Fi Direct transport restarted."
                             )
                         } catch (e: Exception) {
                             stopInternal()
                             onError(
+                                "wifi",
                                 "Wi-Fi Direct transport could not restart: ${e.message}"
                             )
                         }
@@ -372,7 +405,7 @@ class WifiDirectTransport(
         // The framework killed our channel (Wi-Fi restarted, system
         // reclaimed it). Re-initializing is the only recovery; the
         // reconnect logic below re-forms the group.
-        onError("Wi-Fi Direct channel disconnected; re-initializing.")
+        onError("group", "Wi-Fi Direct channel disconnected; re-initializing.")
         if (running) {
             reinitializeChannel()
             scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
@@ -720,6 +753,7 @@ class WifiDirectTransport(
                     return@postDelayed
                 }
                 onError(
+                    "group",
                     "Wi-Fi Direct group did not form within " +
                         "${FORMING_TIMEOUT_MS / 1000} s (invitation " +
                         "declined or expired?); retrying discovery."
@@ -779,11 +813,11 @@ class WifiDirectTransport(
                 override fun onFailure(reason: Int) {
                     // Reason 1 = P2P_UNSUPPORTED, 2 = BUSY, 0 = ERROR.
                     // BUSY is transient; the reconnect timer retries.
-                    onError("Wi-Fi Direct peer discovery failed (reason $reason).")
+                    onError("group", "Wi-Fi Direct peer discovery failed (reason $reason).")
                 }
             })
         } catch (e: Exception) {
-            onError("Wi-Fi Direct peer discovery could not start: ${e.message}")
+            onError("group", "Wi-Fi Direct peer discovery could not start: ${e.message}")
         }
     }
 
@@ -795,7 +829,7 @@ class WifiDirectTransport(
         try {
             manager.requestPeers(channel, peerListListener)
         } catch (e: Exception) {
-            onError("Wi-Fi Direct peer request could not start: ${e.message}")
+            onError("group", "Wi-Fi Direct peer request could not start: ${e.message}")
         }
     }
 
@@ -827,7 +861,7 @@ class WifiDirectTransport(
             // returning with it claimed wedges formation until the
             // 45 s timeout for a refusal known right now.
             formingGroup.set(false)
-            onError("Wi-Fi Direct group creation could not start: no channel.")
+            onError("group", "Wi-Fi Direct group creation could not start: no channel.")
             scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
             return
         }
@@ -854,7 +888,7 @@ class WifiDirectTransport(
                     // Re-discover and reconnect either way; the
                     // reconnect timer stands down if adoption
                     // lands first.
-                    onError("Wi-Fi Direct group creation failed (reason $reason).")
+                    onError("group", "Wi-Fi Direct group creation failed (reason $reason).")
                     if (running) {
                         if (reason == WifiP2pManager.BUSY) {
                             adoptExistingGroup()
@@ -866,7 +900,7 @@ class WifiDirectTransport(
             })
         } catch (e: Exception) {
             formingGroup.set(false)
-            onError("Wi-Fi Direct group creation could not start: ${e.message}")
+            onError("group", "Wi-Fi Direct group creation could not start: ${e.message}")
             if (running) scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
         }
     }
@@ -881,7 +915,7 @@ class WifiDirectTransport(
         }
         if (manager == null || channel == null) {
             formingGroup.set(false)
-            onError("Wi-Fi Direct connect could not start: no channel.")
+            onError("group", "Wi-Fi Direct connect could not start: no channel.")
             scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
             return
         }
@@ -909,13 +943,13 @@ class WifiDirectTransport(
                     // group adopted meanwhile is already carrying
                     // the mesh.
                     if (grouped) return
-                    onError("Wi-Fi Direct connect failed (reason $reason).")
+                    onError("group", "Wi-Fi Direct connect failed (reason $reason).")
                     if (running) scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
                 }
             })
         } catch (e: Exception) {
             formingGroup.set(false)
-            onError("Wi-Fi Direct connect could not start: ${e.message}")
+            onError("group", "Wi-Fi Direct connect could not start: ${e.message}")
             if (running) scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
         }
     }
@@ -926,7 +960,7 @@ class WifiDirectTransport(
             // Group dropped (peer left, GO went away). Tear down the
             // sockets and reconnect with backoff; see scheduleReconnect.
             if (grouped) {
-                onError("Wi-Fi Direct group dropped; reconnecting.")
+                onError("group", "Wi-Fi Direct group dropped; reconnecting.")
                 grouped = false
                 isGroupOwner = false
                 groupOwnerAddress = null
@@ -959,6 +993,7 @@ class WifiDirectTransport(
             // below is about to raise (see
             // scheduleConnectionInfoRetry).
             onStatus(
+                "group",
                 "Wi-Fi Direct group formed " +
                     "(${if (info.isGroupOwner) "group owner" else "client"})."
             )
@@ -1091,6 +1126,7 @@ class WifiDirectTransport(
             connectionInfoRetryScheduled.set(false)
             connectionInfoGaveUp = true
             onError(
+                "group",
                 "Joined a Wi-Fi Direct group but the group owner " +
                     "address is still unknown after " +
                     "$MAX_CONNECTION_INFO_ATTEMPTS re-queries; " +
@@ -1103,6 +1139,7 @@ class WifiDirectTransport(
             CONNECTION_INFO_RETRY_MAX_DELAY_MS,
         )
         onError(
+            "group",
             "Joined a Wi-Fi Direct group but the group owner " +
                 "address is not known yet; re-asking in " +
                 "${delay / 1000} s (attempt $attempt)."
@@ -1183,6 +1220,7 @@ class WifiDirectTransport(
             return
         }
         onError(
+            "group",
             "Wi-Fi Direct group owner with no clients; dissolving " +
                 "the lone group to look for a peer group to join."
         )
@@ -1238,6 +1276,7 @@ class WifiDirectTransport(
             // joined without STOP/START erasing the queued messages.
             reconnectGaveUp = true
             onError(
+                "group",
                 "Wi-Fi Direct paused reconnecting after " +
                     "$MAX_RECONNECT_ATTEMPTS attempts; the next " +
                     "broadcast restarts it."
@@ -1338,12 +1377,27 @@ class WifiDirectTransport(
                         failures = 0
                         serverGaveUp = false
                         onStatus(
+                            "relay",
                             "Wi-Fi Direct relay server is listening again."
                         )
                     }
                     while (isCurrentServer(generation) && !server.isClosed) {
                         val socket = server.accept()
                         failures = 0
+                        if (relayClientWarningStanding) {
+                            // A client connecting again proves the
+                            // relay path recovered; clear the
+                            // dead-socket warning instead of letting
+                            // it stand for the rest of the test now
+                            // that recoveries clear only their own
+                            // subsystem.
+                            relayClientWarningStanding = false
+                            onStatus(
+                                "relay-client",
+                                "Wi-Fi Direct relay is accepting " +
+                                    "clients again.",
+                            )
+                        }
                         // One thread per client: a slow or dead client must
                         // never block the relay for everyone else.
                         Thread({ serveClient(socket) }, "rmp-wd-client").start()
@@ -1358,6 +1412,7 @@ class WifiDirectTransport(
                         // itself later heals without STOP/START.
                         serverGaveUp = true
                         onError(
+                            "relay",
                             "Wi-Fi Direct relay server failed " +
                                 "$MAX_SERVER_ATTEMPTS times (${e.message}); " +
                                 "pausing until the next broadcast " +
@@ -1366,6 +1421,7 @@ class WifiDirectTransport(
                         break
                     }
                     onError(
+                        "relay",
                         "Wi-Fi Direct relay server failed (${e.message}); " +
                             "retrying (attempt $failures)."
                     )
@@ -1434,7 +1490,9 @@ class WifiDirectTransport(
             // reporting success. Closing it here makes the client's
             // own uplink retry reconnect when it comes back.
             if (running) {
+                relayClientWarningStanding = true
                 onError(
+                    "relay-client",
                     "Wi-Fi Direct client sent nothing for " +
                         "${SOCKET_READ_TIMEOUT_MS / 1000} s; closing " +
                         "the dead socket so it can reconnect."
@@ -1514,7 +1572,7 @@ class WifiDirectTransport(
                     // here, inside the still-current-group check: a
                     // stale connect closed by the finally block must
                     // not claim a recovery that never happened.
-                    onStatus("Wi-Fi Direct uplink connected to the group owner.")
+                    onStatus("uplink", "Wi-Fi Direct uplink connected to the group owner.")
                     val input = DataInputStream(connected.getInputStream())
                     while (running && !connected.isClosed) {
                         val frame = readFrame(input) ?: break
@@ -1533,6 +1591,7 @@ class WifiDirectTransport(
                 // closes the socket and runs the uplink retry.
                 if (running) {
                     onError(
+                        "uplink",
                         "Wi-Fi Direct group owner sent nothing for " +
                             "${SOCKET_READ_TIMEOUT_MS / 1000} s; " +
                             "closing the dead uplink and reconnecting."
@@ -1540,7 +1599,7 @@ class WifiDirectTransport(
                 }
             } catch (e: IOException) {
                 if (running) {
-                    onError("Wi-Fi Direct uplink to GO failed: ${e.message}")
+                    onError("uplink", "Wi-Fi Direct uplink to GO failed: ${e.message}")
                 }
             } finally {
                 // Only a failed connect still holds the connecting
@@ -1610,6 +1669,7 @@ class WifiDirectTransport(
             // STOP/START erasing the queued messages.
             uplinkGaveUp = true
             onError(
+                "uplink",
                 "Wi-Fi Direct uplink to the group owner failed " +
                     "$MAX_UPLINK_RETRY_ATTEMPTS times; pausing " +
                     "until the next broadcast restarts it."

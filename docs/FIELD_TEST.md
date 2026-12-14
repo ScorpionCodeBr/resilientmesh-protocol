@@ -8,8 +8,23 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 11:16 -03 from the
-> current source, including the stale-radio-report fix (radio
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 11:43 -03 from the
+> current source, including the per-subsystem status-warnings fix
+> (warnings were kept per radio, but the subsystems inside a radio
+> also fail and recover independently: the BLE scan restarting
+> erased a standing advertising failure — this phone invisible to
+> discovery while the status line read healthy — and the Wi-Fi
+> Direct group forming erased a standing relay-server failure, so
+> no client could connect while the status line read healthy.
+> Reports now carry their subsystem and a recovery clears only its
+> own subsystem's warning, so the status line can show several
+> warnings at once; record all of them. The same batch fixes the
+> BLE scan warning that never cleared: an asynchronous scan
+> failure reported the error without marking it, so the next scan
+> window recovered silently and a transient scanner exhaustion
+> stayed on the status screen for the rest of the test.
+> Inference from the code, not a phone measurement), the
+> stale-radio-report fix (radio
 > callbacks are asynchronous, but the service accepted every report
 > at face value: a retry replaces the radios, yet a late report
 > from the previous attempt could write its warning into the new
