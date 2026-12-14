@@ -244,6 +244,17 @@ limiting against DoS; no PKI/automatic key exchange.
   30 s instead of holding it forever. Still never run on a
   phone — inference from the GATT contract, not a phone
   measurement.
+* **Clock-skew beacon warning (Dec/2026):** a phone whose clock is
+  more than the 300 s skew guard ahead of the other has every
+  beacon rejected as future-dated — it never appears as a neighbor
+  there, while the other phone appears normally on it, so discovery
+  looks one-way with no radio cause and nothing on either screen
+  said why. Both cores now record the rejection
+  (`last_beacon_warning` / `lastBeaconWarning`, naming the skew in
+  minutes and the fix — automatic date and time on both phones),
+  the field-test screen shows it on the status line, and it clears
+  when that neighbor's beacon is accepted again. Still never run
+  on a phone — inference from the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

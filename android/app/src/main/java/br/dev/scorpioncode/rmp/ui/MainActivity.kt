@@ -387,6 +387,17 @@ class MainActivity : AppCompatActivity() {
                 "\nWarning: ${service.lastError}"
             } else {
                 ""
+            } +
+            // A neighbor whose clock is far ahead of this phone's
+            // has every beacon rejected as future-dated and never
+            // appears above, while this phone appears normally on
+            // it: discovery looks one-way with no radio cause. Name
+            // the clock skew on the status line so the test record
+            // reads a wrong clock, not a discovery failure.
+            if (node.lastBeaconWarning.isNotEmpty()) {
+                "\nWarning: ${node.lastBeaconWarning}"
+            } else {
+                ""
             }
 
         val newDestinations = listOf(BROADCAST_DESTINATION) + neighbors.map { it.nodeId }

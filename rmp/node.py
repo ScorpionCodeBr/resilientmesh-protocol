@@ -162,6 +162,19 @@ class Node:
         # increasing; restarts at 1 if the node restarts — see
         # presence.py).
         self._beacon_counter = 0
+        # Why a neighbor's beacons are being rejected for a reason the
+        # operator can fix (empty when none). A phone whose clock is
+        # more than the 300 s skew guard ahead of this one has every
+        # beacon rejected as future-dated: it never appears as a
+        # neighbor here, while this phone appears normally on it, so
+        # discovery looks one-way with no radio cause. The rejection
+        # used to be silent; the warning names the clock skew so the
+        # field test records a wrong clock, not a discovery failure.
+        # Cleared when that neighbor's beacon is accepted again (the
+        # clock was fixed). Inference from the code, not a phone
+        # measurement.
+        self.last_beacon_warning = ""
+        self._beacon_warning_node: str | None = None
         self._beacon_thread: threading.Thread | None = None
         self._beacon_stop: threading.Event | None = None
         self.trusted_official_keys: set[bytes] = set()  # accepted official keys
@@ -886,8 +899,11 @@ class Node:
         """A beacon frame arrived: validate it (signature, counter,
         rate limit — see `NeighborTable.update`) and, when accepted,
         record the neighbor and its X25519 key for automatic E2EE. A
-        forged, replayed, or rate-limited beacon is dropped silently.
-        Beacons are never relayed: presence means direct radio range."""
+        forged, replayed, or rate-limited beacon is dropped silently;
+        a future-dated one (the sender's clock far ahead of this
+        phone's) sets `last_beacon_warning` instead, because the
+        operator can fix a clock. Beacons are never relayed: presence
+        means direct radio range."""
         try:
             beacon = Beacon.from_bytes(raw)
         except ValueError:
@@ -897,8 +913,25 @@ class Node:
         if self.key_registry.is_revoked(beacon.node_id):
             return
         self.prune_neighbors()
-        if self.presence.update(beacon) != "accepted":
+        result = self.presence.update(beacon)
+        if result == "future-timestamp":
+            skew_minutes = round(
+                (beacon.timestamp_us / 1_000_000 - time.time()) / 60
+            )
+            self._beacon_warning_node = beacon.node_id
+            self.last_beacon_warning = (
+                f"A neighbor's clock is about {skew_minutes} minutes "
+                "ahead of this phone's clock, so its beacons are "
+                "being rejected and it will not appear as a neighbor. "
+                "Set both phones to automatic date and time, then "
+                "wait for the next beacon round."
+            )
             return
+        if result != "accepted":
+            return
+        if self._beacon_warning_node == beacon.node_id:
+            self._beacon_warning_node = None
+            self.last_beacon_warning = ""
         is_new = beacon.node_id not in self.neighbors
         self.neighbors.add(beacon.node_id)
         self._contact_keys[beacon.node_id] = beacon.encryption_pubkey

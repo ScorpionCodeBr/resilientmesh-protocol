@@ -8,8 +8,19 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 05:48 -03 from the
-> current source, including the BLE GATT timeouts fix (every exit
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 06:55 -03 from the
+> current source, including the clock-skew beacon warning (a phone
+> whose clock is more than 5 minutes ahead of the other has every
+> beacon rejected as future-dated: it never appears as a neighbor
+> on the other phone, while the other appears normally on it, so
+> discovery looks one-way with no radio cause and nothing on either
+> screen said why. Both cores now record the rejection and the
+> status line names the skew in minutes and the fix — automatic
+> date and time on both phones, then wait for the next beacon
+> round; the warning clears when that neighbor's beacon is accepted
+> again. The checklist below now asks for automatic date and time
+> up front. Inference from the code, not a phone measurement), the
+> BLE GATT timeouts fix (every exit
 > from a GATT client link waited for a callback — connected,
 > disconnected, services discovered, MTU changed, write or
 > descriptor finished — and a callback that never arrives wedged
@@ -659,14 +670,15 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 3,354,454 bytes,
-> md5 `9954162e9943c11b791da96e715ce84f`,
-> sha256 `d97d062d502d6686f1fac28f2223ecfbeb04bf1983f0b5219b3039a5bd55d746`.
-> Verified before the rebuild: 289 Python tests and 250 Kotlin
+> 3,413,878 bytes,
+> md5 `cc5383fe45acbdf5c1819e440f35cb51`,
+> sha256 `4c5902d9e40942a61db5094aa93ca223cfad376dfdce21d9667f95165dfdd74e`.
+> Verified before the rebuild: 290 Python tests and 251 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 05:51 build predates
-> the wake-lock fix; the 2026-12-14 05:23 build also predates
+> Do not use an older APK copy (the 2026-12-14 06:13 build predates
+> the clock-skew beacon warning; the 2026-12-14 05:51 build also
+> predates the wake-lock fix; the 2026-12-14 05:23 build also predates
 > the BLE GATT timeouts fix; the 2026-12-14 04:56 build also predates
 > the BLE advertising give-up fix; the 2026-12-14 04:26 build also predates
 > the Wi-Fi Direct group-owner address re-query fix; the
@@ -820,6 +832,17 @@ APK file** on both phones.
       start the mesh (see step 0); record both versions in the log.
 - [ ] Each phone: Bluetooth on, Wi-Fi on, location on, all runtime
       permissions granted (the app asks after you tap START MESH).
+- [ ] Each phone: automatic date and time on (Settings > Date &
+      time), so the two clocks agree within a few minutes. A phone
+      whose clock is more than 5 minutes ahead of the other has
+      every beacon rejected as future-dated: it never appears as a
+      neighbor on the other phone, while the other appears normally
+      on it — discovery looks one-way with no radio cause. This
+      build names that on the status line ("A neighbor's clock is
+      about N minutes ahead…"); if you see it, fix the clock, wait
+      for the next beacon round (~30 s), and record the skew instead
+      of a discovery failure. (Inference from the code, not a phone
+      measurement.)
 - [ ] Wrote down each phone's short id from its status line
       (`Node <shortId> — …`), so you can tell A from B in the
       neighbor list — both phones show as `node` (see "Phones and

@@ -620,6 +620,35 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `future beacon sets clock warning until accepted`() {
+        // A phone whose clock is an hour ahead never appears as a
+        // neighbor here, while this phone appears normally on it:
+        // discovery looks one-way with no radio cause. The rejection
+        // must name the clock skew (lastBeaconWarning) instead of
+        // staying silent, and clear once that neighbor's beacon is
+        // accepted again (the clock was fixed).
+        val node = MeshNode(
+            Identity.generate("here"),
+            transports = emptyList(),
+            presence = NeighborTable(minBeaconGapS = 0.0),
+        )
+        val ahead = Identity.generate("ahead")
+        val future = Beacon.create(
+            ahead, counter = 1,
+            timestampUs = (System.currentTimeMillis() + 3_600_000L) * 1000L,
+        )
+        assertEquals("beacon", node.receive(future.toBytes()))
+        assertTrue(ahead.nodeId !in node.presence)
+        assertTrue("60 minutes ahead" in node.lastBeaconWarning)
+        assertTrue("automatic date and time" in node.lastBeaconWarning)
+        // Clock fixed: the next beacon is accepted and clears it.
+        val fixed = Beacon.create(ahead, counter = 2)
+        assertEquals("beacon", node.receive(fixed.toBytes()))
+        assertTrue(ahead.nodeId in node.presence)
+        assertEquals("", node.lastBeaconWarning)
+    }
+
+    @Test
     fun `manual out-of-band key still works`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "bob")

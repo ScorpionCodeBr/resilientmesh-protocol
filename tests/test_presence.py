@@ -394,6 +394,33 @@ def test_future_timestamp_rejected():
     assert alice.node_id not in table
 
 
+def test_future_beacon_sets_clock_warning_until_accepted():
+    # A phone whose clock is an hour ahead never appears as a
+    # neighbor here, while this phone appears normally on it:
+    # discovery looks one-way with no radio cause. The rejection
+    # must name the clock skew (last_beacon_warning) instead of
+    # staying silent, and clear once that neighbor's beacon is
+    # accepted again (the clock was fixed).
+    node = Node(
+        Identity.generate("here"),
+        presence=NeighborTable(min_beacon_gap_s=0),
+    )
+    ahead = Identity.generate("ahead")
+    future = Beacon.create(
+        ahead, counter=1,
+        timestamp_us=int((time.time() + 3600) * 1_000_000),
+    )
+    assert node.receive(future.to_bytes()) == "beacon"
+    assert ahead.node_id not in node.presence
+    assert "60 minutes ahead" in node.last_beacon_warning
+    assert "automatic date and time" in node.last_beacon_warning
+    # Clock fixed: the next beacon is accepted and clears it.
+    fixed = Beacon.create(ahead, counter=2)
+    assert node.receive(fixed.to_bytes()) == "beacon"
+    assert ahead.node_id in node.presence
+    assert node.last_beacon_warning == ""
+
+
 # ---------------------------------------------------------------------------
 # Rate limiting
 # ---------------------------------------------------------------------------

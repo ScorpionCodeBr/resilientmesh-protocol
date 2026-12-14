@@ -106,6 +106,24 @@ class MeshNode(
     // Counter of the beacons this node sent (starts at 1, strictly
     // increasing; restarts at 1 if the node restarts).
     private var beaconCounter = 0
+
+    /**
+     * Why a neighbor's beacons are being rejected for a reason the
+     * operator can fix (empty when none). A phone whose clock is
+     * more than the 300 s skew guard ahead of this one has every
+     * beacon rejected as future-dated: it never appears as a
+     * neighbor here, while this phone appears normally on it, so
+     * discovery looks one-way with no radio cause. The rejection
+     * used to be silent; the warning names the clock skew so the
+     * field test records a wrong clock, not a discovery failure.
+     * Cleared when that neighbor's beacon is accepted again (the
+     * clock was fixed). Inference from the code, not a phone
+     * measurement.
+     */
+    @Volatile
+    var lastBeaconWarning: String = ""
+        private set
+    private var beaconWarningNode: String? = null
     @Volatile
     private var beaconStop = false
     private var beaconThread: Thread? = null
@@ -785,7 +803,26 @@ class MeshNode(
         // ignored, so it cannot rejoin the neighbor table (v0.7).
         if (keyRegistry.isRevoked(beacon.nodeId)) return
         pruneNeighbors()
-        if (presence.update(beacon) != "accepted") return
+        val result = presence.update(beacon)
+        if (result == "future-timestamp") {
+            val skewMinutes = Math.round(
+                (beacon.timestampUs / 1_000_000.0 -
+                    System.currentTimeMillis() / 1000.0) / 60.0
+            )
+            beaconWarningNode = beacon.nodeId
+            lastBeaconWarning =
+                "A neighbor's clock is about $skewMinutes minutes " +
+                    "ahead of this phone's clock, so its beacons are " +
+                    "being rejected and it will not appear as a " +
+                    "neighbor. Set both phones to automatic date " +
+                    "and time, then wait for the next beacon round."
+            return
+        }
+        if (result != "accepted") return
+        if (beaconWarningNode == beacon.nodeId) {
+            beaconWarningNode = null
+            lastBeaconWarning = ""
+        }
         val isNew = synchronized(lock) {
             val fresh = beacon.nodeId !in neighbors
             neighbors.add(beacon.nodeId)
