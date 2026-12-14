@@ -366,14 +366,41 @@ class WifiDirectTransport(
     @Volatile
     private var uplinkWarningStanding = false
 
-    /** Report a relay-server failure (see [relayWarningStanding]). */
+    /**
+     * Report a relay-server failure (see [relayWarningStanding]).
+     * Reports while the transport is not running are dropped,
+     * like [reportGroupError]: the relay thread checks it is
+     * still the current server before reporting, but Wi-Fi
+     * switched off (or STOP) can land between that check and
+     * this report — stopInternal had just reset the standing
+     * flags and the whole-radio warning already superseded
+     * this radio's subsystem warnings, so the late report
+     * wrote a fresh relay warning beside it that nothing
+     * cleared until this phone owned a group again and the
+     * server listened, or became a client and the moot clear
+     * ran. A relay still broken after the restart re-reports
+     * itself then. Inference from the code, not a phone
+     * measurement.
+     */
     private fun reportRelayError(message: String) {
+        if (!running) return
         relayWarningStanding = true
         onError("relay", message)
     }
 
-    /** Report an uplink failure (see [uplinkWarningStanding]). */
+    /**
+     * Report an uplink failure (see [uplinkWarningStanding]).
+     * Dropped while not running, for the same reason as
+     * [reportRelayError]: the uplink reader and the retry
+     * chain check the group before reporting, but a Wi-Fi
+     * toggle or STOP can land between that check and this
+     * report, stranding a fresh uplink warning beside the
+     * whole-radio one until an uplink next connects or this
+     * phone becomes the owner. An uplink still broken after
+     * the restart re-reports itself then.
+     */
     private fun reportUplinkError(message: String) {
+        if (!running) return
         uplinkWarningStanding = true
         onError("uplink", message)
     }

@@ -1366,7 +1366,17 @@ class BleTransport(
             // First scan window starts immediately; the duty-cycle
             // loop below keeps it going.
             startScanWindow(scanner)
-        } else {
+        } else if (running) {
+            // Only while running, like every other report here:
+            // Bluetooth switched off again during this start
+            // already put the whole-radio warning on the status
+            // line and reset scanStartFailed in stopInternal, so
+            // a late unsupported-scanner report would stand
+            // beside it — and beside a working scanner after the
+            // restart, whose first clean window reports no
+            // recovery because no failure flag is set (see
+            // advertisingFailed). A scanner still missing after
+            // the restart re-reports itself then.
             onError(
                 "scan",
                 "BLE scanning is not supported on this phone; " +
@@ -1672,8 +1682,20 @@ class BleTransport(
         }
         // Reported outside the lock: onError reaches the
         // notification manager, which must not run while other
-        // broadcast threads contend for gattServerLock.
-        failure?.let { onError("gatt-server", it) }
+        // broadcast threads contend for gattServerLock. Only
+        // while running, though: Bluetooth switched off (or STOP)
+        // between the failure above and this report already put
+        // the whole-radio warning on the status line and reset
+        // gattServerFailed in stopInternal, so a late report here
+        // wrote a fresh gatt-server warning beside it that the
+        // restart never cleared — the server reopened, the
+        // service-added success saw no failed flag and reported
+        // no recovery, and a working GATT server read as broken
+        // for the rest of the test (the same hole
+        // advertisingFailed already guards). A server still
+        // broken after the restart re-reports itself then.
+        // Inference from the code, not a phone measurement.
+        failure?.let { if (running) onError("gatt-server", it) }
     }
 
     /**

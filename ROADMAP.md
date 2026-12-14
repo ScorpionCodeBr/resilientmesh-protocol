@@ -590,6 +590,25 @@ limiting against DoS; no PKI/automatic key exchange.
   clears, dropped only on a full-size subscription or stop.
   Still never run on a phone — inference from the code, not
   a phone measurement.
+* **Late subsystem warnings beside the whole-radio one
+  (Dec/2026):** most radio reports already dropped themselves
+  when the transport was not running, because a failure from
+  before Bluetooth/Wi-Fi was switched off can arrive after the
+  whole-radio warning superseded that radio's subsystem
+  warnings — and the restart resets the failure flags, so a
+  subsystem that comes back healthy reports no recovery and
+  the late warning stands beside a working radio for the rest
+  of the test. Four reporters had no such guard: the BLE GATT
+  server failure (reported after its lock, exactly where a
+  toggle can land; the reopened server's service-added success
+  saw the reset flag and cleared nothing), the unsupported-BLE-
+  scanner report, and the Wi-Fi Direct relay-server and uplink
+  failure helpers (their callers check the group first, but a
+  toggle or STOP can land between that check and the report).
+  All four now drop reports while not running; a subsystem
+  still broken after the restart re-reports itself then.
+  Still never run on a phone — inference from the code, not
+  a phone measurement.
 
 ## v0.7 — LoRa and scale
 

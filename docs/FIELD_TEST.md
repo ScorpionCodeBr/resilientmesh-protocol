@@ -8,8 +8,25 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 18:21 -03 from the
-> current source, including the persistent-BLE-link-warning
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 18:53 -03 from the
+> current source, including the late-subsystem-warning fix
+> (most radio reports already dropped themselves when the
+> transport was not running, because a failure from before
+> Bluetooth/Wi-Fi was switched off can arrive after the
+> whole-radio warning superseded that radio's subsystem
+> warnings — and the restart resets the failure flags, so a
+> subsystem that comes back healthy reports no recovery and
+> the late warning stands beside a working radio. Four
+> reporters had no such guard: the BLE GATT server failure,
+> the unsupported-BLE-scanner report, and the Wi-Fi Direct
+> relay-server and uplink failure helpers. All four now drop
+> reports while not running; a subsystem still broken after
+> the restart re-reports itself then. If you toggle Bluetooth
+> or Wi-Fi during the test and a GATT-server, scan, relay or
+> uplink warning appears beside the "turned off" warning — or
+> survives the radio coming back — record the exact text and
+> order: that is this fix failing. Inference from the code,
+> not a phone measurement), the persistent-BLE-link-warning
 > fix (link warnings are persistent limits — a granted MTU too
 > small for full-size frames, a failed subscription — or
 > transient failures that the next confirmed write clears. In
@@ -949,8 +966,8 @@
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
 > 7,544,740 bytes,
-> md5 `7966dc14860ae24d74e4741b388bce56`,
-> sha256 `e390884ec46e4796999092568627d7a4aa164739e204b5b22af09383ade232cc`.
+> md5 `07ea85789b2d9ce06834012d4789bf4f`,
+> sha256 `5b5c9ee5ae25a28169276483b5270dc19da8ae847949be8d9bbdfd31de414ddb`.
 > Verified before the rebuild: 290 Python tests and 253 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
