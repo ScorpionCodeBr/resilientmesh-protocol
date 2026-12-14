@@ -319,6 +319,21 @@ limiting against DoS; no PKI/automatic key exchange.
   missing half named, instead of throwing. Still never run on a
   phone — inference from the BluetoothAdapter contract, not a
   phone measurement.
+* **Per-radio status warnings (Dec/2026):** the service kept one
+  warning string that every radio callback overwrote, so a
+  recovery on one radio erased the other radio's still-standing
+  warning — the Wi-Fi Direct group forming (a status report
+  seconds into every start) wiped a BLE warning reported moments
+  earlier, such as a granted MTU too small for full-size frames
+  or a failed subscription, and whether the field test recorded
+  that limit depended on which radio reported last. The wake-lock
+  warning had the same hole: written once at start, overwritten
+  by the first radio callback after it. Warnings are now kept per
+  radio (the transport manager tags each report with its radio),
+  a recovery clears only its own radio's warning, and the
+  degraded-start and wake-lock warnings stand beside them. Still
+  never run on a phone — inference from the code, not a phone
+  measurement.
 * **Pre-existing Wi-Fi Direct group adoption (Dec/2026):** start
   never asked the framework whether this phone was already in a
   P2P group (paired from Settings, left over from an earlier run,

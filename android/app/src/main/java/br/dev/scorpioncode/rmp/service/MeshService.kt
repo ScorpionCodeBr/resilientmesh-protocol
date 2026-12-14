@@ -85,6 +85,39 @@ class MeshService : Service() {
     // deep-sleeps with the screen off and beaconing stops.
     private var wakeLock: PowerManager.WakeLock? = null
 
+    // The last warning each radio reported, by radio name ("ble" /
+    // "wifi-direct"), plus the wake-lock warning when the lock
+    // could not be held. lastError is composed from these (see
+    // composeLastError) instead of being one string every callback
+    // overwrites: the radios fail and recover independently, and
+    // with a single string a recovery on one radio erased the
+    // other radio's still-standing warning — the Wi-Fi Direct
+    // group forming (an onStatus seconds into every start) wiped
+    // a BLE warning reported moments earlier, e.g. a granted MTU
+    // too small for full-size frames or a failed subscription, so
+    // whether the field test recorded that limit depended on which
+    // radio happened to report last. The wake-lock warning had the
+    // same hole: it was written once at start and the first radio
+    // callback after it overwrote it, so a screen-off failure
+    // could read as a radio failure. A radio's own recovery still
+    // clears its own warning, like before. Inference from the
+    // code, not a phone measurement.
+    private val radioWarnings =
+        java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    @Volatile
+    private var wakeLockWarning: String = ""
+
+    /** Rebuild [lastError] from every warning still standing. */
+    private fun composeLastError(): String =
+        (listOf(degradedWarning()) +
+            radioWarnings.entries.sortedBy { it.key }.map { it.value } +
+            wakeLockWarning)
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString(" ")
+            .also { lastError = it }
+
     override fun onCreate() {
         super.onCreate()
         // Publish the instance before starting the mesh, and keep it
@@ -170,44 +203,44 @@ class MeshService : Service() {
 
     private fun startMesh() {
         lastError = ""
-        // The last error a radio reported while the node was being
-        // constructed. Transports report partial failures through
-        // onError during MeshNode's init (a GATT server that would
-        // not open, an advertising or scan start that threw and is
-        // retrying) and then "start" successfully, so the
-        // degraded-start warning below is empty — and assigning it
-        // over lastError erased the only record of the failure,
-        // leaving a healthy status line on a half-dead radio. The
-        // construction-time error is kept and shown beside the
-        // warning; a later recovery (onStatus) clears both, like
-        // it already cleared lastError.
-        val startError = java.util.concurrent.atomic.AtomicReference("")
+        radioWarnings.clear()
+        wakeLockWarning = ""
+        // Transports report partial failures through onError during
+        // MeshNode's init (a GATT server that would not open, an
+        // advertising or scan start that threw and is retrying) and
+        // then "start" successfully, so the degraded-start warning
+        // is empty — those reports land in radioWarnings and are
+        // composed into lastError below, beside the warning,
+        // instead of being overwritten by it. A later recovery
+        // (onStatus) clears only the recovering radio's warning:
+        // the other radio's warning, a degraded-start warning and
+        // the wake-lock warning all stay standing (see
+        // radioWarnings).
         // A retry replaces the previous attempt's radios (already
         // stopped on failure; stopping again is harmless).
         runCatching { transports?.stop() }
         val manager = TransportManager(
             applicationContext,
-            onError = { msg ->
+            onError = { radio, msg ->
                 Log.e(TAG, msg)
-                startError.set(msg)
-                lastError = msg
-                updateNotification("error: $msg")
+                radioWarnings[radio] = msg
+                updateNotification("error: ${composeLastError()}")
             },
-            onStatus = { msg ->
-                startError.set("")
-                // A radio that was toggled off came back and its
-                // transport restarted itself: clear the stale error
-                // so the notification stops claiming failure — but
-                // keep a degraded-start warning: the radio that
-                // failed at start is still down, and clearing its
-                // warning because the other radio recovered would
-                // hide exactly what the field test must record.
+            onStatus = { radio, msg ->
+                // This radio recovered: clear its stale warning so
+                // the status stops claiming its failure — and only
+                // its warning (see radioWarnings).
                 Log.i(TAG, msg)
-                lastError = degradedWarning()
+                radioWarnings.remove(radio)
+                val standing = composeLastError()
                 node?.let {
                     updateNotification(
-                        "running as ${it.shortId} — " +
-                            "${it.presence.all().size} neighbors"
+                        if (standing.isNotEmpty()) {
+                            "DEGRADED: $standing"
+                        } else {
+                            "running as ${it.shortId} — " +
+                                "${it.presence.all().size} neighbors"
+                        }
                     )
                 }
             },
@@ -247,7 +280,7 @@ class MeshService : Service() {
             // A refusal does not kill the mesh — it still works with
             // the screen on — but it must be named, or a screen-off
             // failure reads as a radio failure.
-            val wakeLockWarning = if (acquireWakeLock()) {
+            wakeLockWarning = if (acquireWakeLock()) {
                 ""
             } else {
                 "Could not hold a wake lock: the mesh works with " +
@@ -260,13 +293,10 @@ class MeshService : Service() {
             // next to the running status (see MainActivity.refresh).
             // The failed radio does not retry by itself — fixing the
             // cause takes a STOP/START, which the warning says. A
-            // partial failure reported during construction (see
-            // startError) rides beside it instead of being
-            // overwritten by it.
-            lastError = listOf(degradedWarning(), startError.get(), wakeLockWarning)
-                .filter { it.isNotEmpty() }
-                .distinct()
-                .joinToString(" ")
+            // partial failure reported during construction rides
+            // beside it in radioWarnings instead of being
+            // overwritten by it (see composeLastError).
+            composeLastError()
             if (lastError.isNotEmpty()) {
                 Log.e(TAG, lastError)
                 updateNotification("DEGRADED: $lastError")
@@ -283,13 +313,20 @@ class MeshService : Service() {
             // cause and tapping START MESH again retries through
             // onStartCommand instead of needing a force-stop.
             Log.e(TAG, "mesh failed to start", e)
-            lastError = e.message ?: e.toString()
+            val failure = e.message ?: e.toString()
+            lastError = failure
             node = null
+            radioWarnings.clear()
+            wakeLockWarning = ""
             // No mesh, no wake lock: a failed start must not keep
             // the CPU awake (and drain the battery) for nothing.
             releaseWakeLock()
             runCatching { manager.stop() }
             transports = null
+            // A radio callback fired while stopping recomposes
+            // lastError from the (now cleared) warnings; the
+            // failure that killed the start is the record.
+            lastError = failure
             updateNotification("FAILED: $lastError")
         }
     }

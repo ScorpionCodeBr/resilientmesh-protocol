@@ -22,21 +22,35 @@ import android.util.Log
  * @param context Any context; the application context is kept, so
  *   passing an Activity does not leak it.
  * @param onError Best-effort error sink, forwarded to both
- *   transports. Failures that happen after [start] (a radio died, a
- *   group dropped) are reported here instead of being swallowed.
+ *   transports with the reporting radio's name ("ble" or
+ *   "wifi-direct"). Failures that happen after [start] (a radio
+ *   died, a group dropped) are reported here instead of being
+ *   swallowed. The name matters: the two radios fail and recover
+ *   independently, so a recovery on one must never clear the
+ *   other's still-standing warning (see MeshService).
+ * @param onStatus Recovery sink, likewise tagged with the radio
+ *   that recovered.
  */
 class TransportManager(
     context: Context,
-    private val onError: (String) -> Unit = { Log.e(TAG, it) },
-    onStatus: (String) -> Unit = { Log.i(TAG, it) },
+    private val onError: (String, String) -> Unit = { _, msg -> Log.e(TAG, msg) },
+    onStatus: (String, String) -> Unit = { _, msg -> Log.i(TAG, msg) },
 ) {
     private val appContext: Context = context.applicationContext
 
     /** BLE transport: short range, low power, frames up to 512 bytes. */
-    val ble: BleTransport = BleTransport(appContext, onError, onStatus)
+    val ble: BleTransport = BleTransport(
+        appContext,
+        onError = { msg -> onError("ble", msg) },
+        onStatus = { msg -> onStatus("ble", msg) },
+    )
 
     /** Wi-Fi Direct transport: longer range, faster, frames up to 1 MB. */
-    val wifiDirect: WifiDirectTransport = WifiDirectTransport(appContext, onError, onStatus)
+    val wifiDirect: WifiDirectTransport = WifiDirectTransport(
+        appContext,
+        onError = { msg -> onError("wifi-direct", msg) },
+        onStatus = { msg -> onStatus("wifi-direct", msg) },
+    )
 
     @Volatile
     private var running = false
@@ -70,7 +84,10 @@ class TransportManager(
             // keeps running; the error is rethrown so the caller
             // knows the mesh is degraded instead of discovering it
             // from missing frames.
-            onError("Wi-Fi Direct failed to start; continuing on BLE only: ${e.message}")
+            onError(
+                "wifi-direct",
+                "Wi-Fi Direct failed to start; continuing on BLE only: ${e.message}",
+            )
             throw e
         }
         running = true

@@ -8,8 +8,22 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 09:51 -03 from the
-> current source, including the single-advertiser BLE fix (the BLE
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 10:44 -03 from the
+> current source, including the per-radio status-warnings fix (the
+> service kept one warning string that every radio callback
+> overwrote, so a recovery on one radio erased the other radio's
+> still-standing warning — the Wi-Fi Direct group forming, a status
+> report seconds into every start, wiped a BLE warning reported
+> moments earlier, such as a granted MTU too small for full-size
+> frames or a failed subscription, and whether the test recorded
+> that limit depended on which radio reported last; the wake-lock
+> warning was likewise overwritten by the first radio callback
+> after start. Warnings are now kept per radio, a recovery clears
+> only its own radio's warning, and the degraded-start and
+> wake-lock warnings stand beside them. If the status line shows
+> two warnings at once, record both — that is this fix working.
+> Inference from the code, not a phone measurement), the
+> single-advertiser BLE fix (the BLE
 > start gated on `isMultipleAdvertisementSupported`, reading false
 > as "cannot advertise" — it means a single advertising instance,
 > which is all this app ever runs, so the gate killed the whole
@@ -740,14 +754,15 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 7,504,564 bytes,
-> md5 `42adc5aa990921648801ce1f8a0e0b86`,
-> sha256 `37ded511e320b81af895b94026aeb84092159a078012fe0b37dcbc385441e90d`.
+> 7,638,320 bytes,
+> md5 `50c1123f957d20b1abdd2861665cf1d1`,
+> sha256 `df3d281c44aa421a680165a220a74a61cd57dcdcc63b93b0683df51349985c30`.
 > Verified before the rebuild: 290 Python tests and 253 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 09:23 build predates
-> the single-advertiser BLE and pre-existing Wi-Fi Direct group
+> Do not use an older APK copy (the 2026-12-14 09:51 build predates
+> the per-radio status-warnings fix; the 2026-12-14 09:23 build
+> predates the single-advertiser BLE and pre-existing Wi-Fi Direct group
 > adoption fixes; the 2026-12-14 08:58 build predates
 > the beacon-thread resurrection fix; the 2026-12-14 07:51 build predates
 > the minSdk 33 raise and the relayed/forged-origin neighbor fix;
