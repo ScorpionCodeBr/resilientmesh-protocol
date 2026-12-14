@@ -4,7 +4,19 @@
 // mesh keeps relaying with the screen off (a background service is
 // killed minutes after the app leaves the foreground, and background
 // BLE scans are paused by the system — without this, the mesh would
-// silently stop whenever the user locks the phone).
+// silently stop whenever the user locks the phone). Foreground state
+// alone does not keep the CPU awake, though: in deep sleep the
+// beacon thread and every transport retry timer stop, beacons miss
+// their 30 s cadence, and each phone's neighbor entry expires after
+// ~90 s — two locked phones forget each other and queued packets
+// are never retried, so field test 6 (screen off) failed by design.
+// A partial wake lock is therefore held for exactly as long as the
+// mesh runs (acquired on a successful start, released on a failed
+// start and on destroy; the system also releases it if the process
+// dies). The cost is battery — the CPU never deep-sleeps while the
+// mesh runs — which is the honest price of a relay that must beacon
+// every 30 s, and what field test 8 measures. Inference from the
+// Android power-management contract, not a phone measurement.
 //
 // Wiring (read before changing):
 // - TransportManager owns the two radios (BLE + Wi-Fi Direct).
@@ -45,6 +57,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import br.dev.scorpioncode.rmp.Identity
@@ -67,6 +80,10 @@ class MeshService : Service() {
     // it must not start the radios and must not be restarted sticky.
     @Volatile
     private var foregroundFailed = false
+
+    // Held while the mesh runs (see the header): without it the CPU
+    // deep-sleeps with the screen off and beaconing stops.
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -140,6 +157,7 @@ class MeshService : Service() {
             Log.e(TAG, "error stopping node", e)
         }
         transports?.stop()
+        releaseWakeLock()
         node = null
         transports = null
         if (instance === this) {
@@ -227,6 +245,18 @@ class MeshService : Service() {
             )
             node = meshNode
             meshNode.startBeaconing()
+            // Keep the CPU awake while the mesh runs (see header).
+            // A refusal does not kill the mesh — it still works with
+            // the screen on — but it must be named, or a screen-off
+            // failure reads as a radio failure.
+            val wakeLockWarning = if (acquireWakeLock()) {
+                ""
+            } else {
+                "Could not hold a wake lock: the mesh works with " +
+                    "the screen on, but beaconing stops when the " +
+                    "phone deep-sleeps, so neighbors expire while " +
+                    "locked. Record this in the test record."
+            }
             // One radio down at start: the mesh runs degraded on the
             // other, and lastError carries the warning the UI shows
             // next to the running status (see MainActivity.refresh).
@@ -235,7 +265,7 @@ class MeshService : Service() {
             // partial failure reported during construction (see
             // startError) rides beside it instead of being
             // overwritten by it.
-            lastError = listOf(degradedWarning(), startError.get())
+            lastError = listOf(degradedWarning(), startError.get(), wakeLockWarning)
                 .filter { it.isNotEmpty() }
                 .distinct()
                 .joinToString(" ")
@@ -257,10 +287,50 @@ class MeshService : Service() {
             Log.e(TAG, "mesh failed to start", e)
             lastError = e.message ?: e.toString()
             node = null
+            // No mesh, no wake lock: a failed start must not keep
+            // the CPU awake (and drain the battery) for nothing.
+            releaseWakeLock()
             runCatching { manager.stop() }
             transports = null
             updateNotification("FAILED: $lastError")
         }
+    }
+
+    /**
+     * Hold a partial wake lock so beaconing and the transport retry
+     * timers keep running with the screen off (see the header).
+     * No timeout: the mesh is meant to run overnight (field test 8),
+     * and the lock's lifetime is tied to the mesh — released on a
+     * failed start and in onDestroy, and by the system if the
+     * process dies. Returns false when the lock could not be held.
+     */
+    private fun acquireWakeLock(): Boolean {
+        if (wakeLock?.isHeld == true) return true
+        return try {
+            val power = getSystemService(PowerManager::class.java)
+                ?: return false
+            val lock = power.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "rmp:mesh",
+            )
+            lock.setReferenceCounted(false)
+            lock.acquire()
+            wakeLock = lock
+            lock.isHeld
+        } catch (e: Exception) {
+            Log.e(TAG, "could not acquire wake lock", e)
+            wakeLock = null
+            false
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "wake lock release failed", e)
+        }
+        wakeLock = null
     }
 
     /**

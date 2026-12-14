@@ -72,6 +72,16 @@
     <!-- even for local Wi-Fi Direct traffic. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Partial wake lock while the mesh runs: a foreground service
+         keeps the process alive with the screen off, but it does not
+         keep the CPU awake — without this, the beacon thread and the
+         transports' retry timers stop in deep sleep, neighbors
+         expire after ~90 s of missed beacons, and the mesh silently
+         dies locked (field test 6). Normal permission, no prompt.
+         The price is battery: the CPU never deep-sleeps while the
+         mesh runs, which field test 8 measures. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
     <!-- Foreground service (keeps the radios alive, screen off). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />

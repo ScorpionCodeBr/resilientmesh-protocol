@@ -647,14 +647,26 @@
 > phone announcing a new incarnation and is accepted at once, with
 > a fresh link-quality window; a replayed frame carries its
 > original, older timestamp and is still rejected. Inference from
-> the code, not a phone measurement) —
+> the code, not a phone measurement), and the wake-lock fix (the
+> foreground service kept the process alive with the screen off
+> but nothing kept the CPU awake, so in deep sleep the 30 s beacon
+> thread and every transport retry timer stopped, neighbor entries
+> expired after ~90 s of missed beacons, and two locked phones
+> forgot each other — test 6, the central screen-off claim, failed
+> by design and queued packets were never retried while locked.
+> The service now holds a partial wake lock for exactly as long as
+> the mesh runs, released on a failed start and on stop, and names
+> it on the status line if the lock cannot be held; the price is
+> battery, which test 8 measures. Inference from the Android
+> power-management contract, not a phone measurement) —
 > 3,354,454 bytes,
-> md5 `5b4a09eaf4f2e5b6eca2547e9ba24ccf`,
-> sha256 `b0f6973fe94a31eb2b34eecc2029bd48ae88b6de79d1ca8561f23a9112a570b1`.
+> md5 `9954162e9943c11b791da96e715ce84f`,
+> sha256 `d97d062d502d6686f1fac28f2223ecfbeb04bf1983f0b5219b3039a5bd55d746`.
 > Verified before the rebuild: 289 Python tests and 250 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 05:23 build predates
+> Do not use an older APK copy (the 2026-12-14 05:51 build predates
+> the wake-lock fix; the 2026-12-14 05:23 build also predates
 > the BLE GATT timeouts fix; the 2026-12-14 04:56 build also predates
 > the BLE advertising give-up fix; the 2026-12-14 04:26 build also predates
 > the Wi-Fi Direct group-owner address re-query fix; the
@@ -997,6 +1009,14 @@ path intact.
    keep working with the screen off.
 4. **Fail if:** nothing arrives until B is unlocked — that means the
    foreground service is not keeping the radios alive.
+5. Note: this build holds a partial wake lock while the mesh runs.
+   A foreground service alone keeps the process alive but lets the
+   CPU deep-sleep, which stops the 30 s beacon thread — neighbors
+   then expire after ~90 s and two locked phones forget each other.
+   If the status line ever warns that the wake lock could not be
+   held, record it: screen-off delivery is expected to fail then.
+   (Inference from the Android power-management contract, not a
+   phone measurement.)
 
 ## Test 7 — Wi-Fi Direct (100 m)
 
@@ -1019,7 +1039,10 @@ path intact.
 2. In the morning: battery % on each phone, neighbors still listed,
    one text each way.
 3. Record `adb shell dumpsys batterystats` if you have adb access.
-   See `android/app/Battery.md` for the 8-scenario table.
+   See `android/app/Battery.md` for the 8-scenario table. Expect
+   real drain: the mesh holds a partial wake lock (see test 6), so
+   the CPU never deep-sleeps while it runs — this test measures
+   that price; it is not by itself a failure.
 
 ## Known limits of this build (read before testing)
 
