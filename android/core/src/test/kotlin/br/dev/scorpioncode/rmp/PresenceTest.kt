@@ -177,6 +177,52 @@ class PresenceTest {
         assertEquals(3, table.get(alice.nodeId)!!.counter)
     }
 
+    @Test
+    fun `restarted counter with a newer timestamp is accepted at once`() {
+        // A node that restarts resets its counter to 1 (STOP/START
+        // in the field test does exactly this). The signed
+        // timestamp is newer than the last accepted beacon's, so
+        // the restarted node is recognized immediately instead of
+        // reading as a replay until the old entry expires.
+        val clock = FakeClock()
+        val table = beaconTable(clock)
+        val alice = Identity.generate("Ana")
+        val t0 = 1_796_000_000_000_000L
+        // A lossy old incarnation: beacons 38, 40 (39 lost).
+        assertEquals("accepted", table.update(Beacon.create(alice, counter = 38, timestampUs = t0)))
+        clock.advance(1_000L)
+        assertEquals("accepted", table.update(Beacon.create(alice, counter = 40, timestampUs = t0)))
+        assertEquals(2.0 / 3.0, table.linkQuality(alice.nodeId)!!, 1e-9)
+        clock.advance(1_000L)
+        // Restart: counter back to 1, signed a minute later.
+        val restarted = Beacon.create(alice, counter = 1, timestampUs = t0 + 60_000_000L)
+        assertEquals("accepted", table.update(restarted))
+        assertEquals(1, table.get(alice.nodeId)!!.counter)
+        // The old incarnation's misses do not carry over.
+        assertEquals(1.0, table.linkQuality(alice.nodeId)!!, 0.0)
+        // A beacon from before the restart is still a replay.
+        clock.advance(1_000L)
+        val stale = Beacon.create(alice, counter = 1, timestampUs = t0)
+        assertEquals("replay", table.update(stale))
+    }
+
+    @Test
+    fun `restarted counter with an older timestamp waits for expiry`() {
+        // A restart whose clock also went backwards cannot be told
+        // from a replay: rejected while the old entry lives.
+        val clock = FakeClock()
+        val table = smallTable(clock)
+        val alice = Identity.generate("Ana")
+        val t0 = 1_796_000_000_000_000L
+        assertEquals("accepted", table.update(Beacon.create(alice, counter = 5, timestampUs = t0)))
+        clock.advance(1_000L)
+        val oldClock = Beacon.create(alice, counter = 1, timestampUs = t0 - 60_000_000L)
+        assertEquals("replay", table.update(oldClock))
+        clock.advance(31_000L)
+        table.prune()
+        assertEquals("accepted", table.update(oldClock))
+    }
+
     // -- link quality: beacon reception measures the link (v0.7, ETX-like) --
 
     @Test

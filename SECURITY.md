@@ -61,8 +61,11 @@ Read carefully — this is as important as the table above:
    bounded at 256, which limits the damage but does not prevent it).
    Never treat a beacon name as an authenticated identity, and never
    treat presence as a location proof. The beacon counter also
-   restarts at 1 when a node restarts — neighbors reject its beacons
-   until the old entry expires (at most 90 s).
+   restarts at 1 when a node restarts — neighbors accept the new
+   incarnation at once when its signed timestamp is newer than the
+   last accepted beacon's (a replay carries an older timestamp and
+   is still rejected); a restart whose clock also went backwards
+   waits for the old entry to expire (at most 90 s).
 
 ## How to report a vulnerability
 

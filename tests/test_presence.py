@@ -248,19 +248,90 @@ def test_expired_neighbor_message_goes_plaintext():
     assert packet2.payload.get("encrypted") is False
 
 
-def test_counter_restart_accepted_after_expiry():
-    # A node that restarts resets its counter to 1. Neighbors reject
-    # the restarted beacons while the old entry lives — then accept
-    # them once it expires (at most one expiry period later).
+def test_counter_restart_with_newer_timestamp_accepted_immediately():
+    # A node that restarts resets its counter to 1 (STOP/START in
+    # the field test does exactly this). The signed timestamp is
+    # newer than the last accepted beacon's, so the restarted node
+    # is recognized at once instead of reading as a replay until
+    # the old entry expires (up to 90 s of stale-then-gone neighbor).
     clock = FakeClock()
     table = _small_table(clock)
     alice = Identity.generate("Ana")
-    assert table.update(Beacon.create(alice, counter=5)) == "accepted"
+    t0 = int(time.time() * 1_000_000)
+    assert (
+        table.update(Beacon.create(alice, counter=40, timestamp_us=t0))
+        == "accepted"
+    )
     clock.advance(1.0)
-    assert table.update(Beacon.create(alice, counter=1)) == "replay"
+    restarted = Beacon.create(alice, counter=1, timestamp_us=t0 + 60_000_000)
+    assert table.update(restarted) == "accepted"
+    assert table.get(alice.node_id).counter == 1
+    # The new incarnation then counts up normally.
+    clock.advance(1.0)
+    assert (
+        table.update(
+            Beacon.create(alice, counter=2, timestamp_us=t0 + 90_000_000)
+        )
+        == "accepted"
+    )
+    # And a beacon from the OLD incarnation is still a replay: its
+    # timestamp is older than the last accepted one, even though
+    # its counter is larger.
+    clock.advance(1.0)
+    assert (
+        table.update(Beacon.create(alice, counter=41, timestamp_us=t0))
+        == "accepted"  # counter larger: the normal rule, unchanged
+    )
+    clock.advance(1.0)
+    assert (
+        table.update(Beacon.create(alice, counter=1, timestamp_us=t0))
+        == "replay"
+    )
+
+
+def test_counter_restart_with_older_timestamp_waits_for_expiry():
+    # A restart whose clock also went backwards cannot be told from
+    # a replay — its beacons wait for the old entry to expire, as
+    # before (at most one expiry period).
+    clock = FakeClock()
+    table = _small_table(clock)
+    alice = Identity.generate("Ana")
+    t0 = int(time.time() * 1_000_000)
+    assert (
+        table.update(Beacon.create(alice, counter=5, timestamp_us=t0))
+        == "accepted"
+    )
+    clock.advance(1.0)
+    old_clock = Beacon.create(alice, counter=1, timestamp_us=t0 - 60_000_000)
+    assert table.update(old_clock) == "replay"
     clock.advance(31.0)
     table.prune()
-    assert table.update(Beacon.create(alice, counter=1)) == "accepted"
+    assert table.update(old_clock) == "accepted"
+
+
+def test_counter_restart_resets_link_quality_window():
+    # The old incarnation's missed beacons say nothing about the
+    # link after a restart: the reception window starts fresh.
+    clock = FakeClock()
+    table = _beacon_table(clock)
+    alice = Identity.generate("Ana")
+    t0 = int(time.time() * 1_000_000)
+    for counter in (1, 2, 5):
+        assert (
+            table.update(
+                Beacon.create(alice, counter=counter, timestamp_us=t0)
+            )
+            == "accepted"
+        )
+    assert table.link_quality(alice.node_id) == pytest.approx(3 / 5)
+    clock.advance(1.0)
+    assert (
+        table.update(
+            Beacon.create(alice, counter=1, timestamp_us=t0 + 60_000_000)
+        )
+        == "accepted"
+    )
+    assert table.link_quality(alice.node_id) == 1.0
 
 
 # ---------------------------------------------------------------------------

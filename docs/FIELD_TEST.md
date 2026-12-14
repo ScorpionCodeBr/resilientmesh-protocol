@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 22:48 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 23:22 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -457,11 +457,24 @@
 > 30 s, permanent ones are reported without retry, a throw counts
 > as a failure, and no broadcast claims the scan-response path
 > while advertising is down. Inference from the advertiser
-> contract, not a phone measurement) —
-> 3,343,387 bytes,
-> md5 `1490b6452ba74da11d2f2a578feb1517`,
-> sha256 `6d54ad9cb9647b6e236aef407386cd95226ce35ce12a4c3c4edaa657d9b6014d`.
-> Verified before the rebuild: 283 Python tests and 243 Kotlin
+> contract, not a phone measurement), and the beacon-restart fix
+> (the beacon counter is in memory and resets to 1 when the mesh
+> restarts — and STOP/START is exactly what this script tells the
+> tester to do to retry a failed radio — while the identity
+> persists, so the other phone read the restarted phone's beacons
+> as replays and kept a stale neighbor entry that then expired and
+> was rediscovered, up to ~90 s of appearing/disappearing without
+> moving, which test 1 counts as a failure. The signed beacon
+> timestamp now tells a restart from a replay: a lower counter
+> with a newer timestamp than the last accepted beacon is the same
+> phone announcing a new incarnation and is accepted at once, with
+> a fresh link-quality window; a replayed frame carries its
+> original, older timestamp and is still rejected. Inference from
+> the code, not a phone measurement) —
+> 3,457,841 bytes,
+> md5 `4e617e89cfc356f8b7e7ce3d892871ef`,
+> sha256 `bef0356d4fc22ed1a0a4fef618d6791300376912945600161deee1ded4585e77`.
+> Verified before the rebuild: 285 Python tests and 245 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK. The non-JSON-constants fix (2026-12-13:
 > `NaN`/`Infinity`/`-Infinity` literals are not JSON, but the
@@ -472,11 +485,12 @@
 > the literals now, and a non-finite float can still arrive over
 > CBOR. Inference from the decoder contracts, not a phone
 > measurement) changed no Android main code at the time; that
-> build is superseded by the advertising-retry
-> rebuild above (2026-12-13 22:48 -03, `:core:test
+> build is superseded by the beacon-restart
+> rebuild above (2026-12-13 23:22 -03, `:core:test
 > :app:assembleDebug` BUILD SUCCESSFUL, apksigner verify OK,
 > sha256 above).
-> Do not use an older APK copy (the 2026-12-13 22:20 build predates
+> Do not use an older APK copy (the 2026-12-13 22:48 build predates
+> the beacon-restart fix; the 2026-12-13 22:20 build also predates
 > the BLE advertising-retry fix; the 2026-12-13 21:49 build also predates
 > the Wi-Fi Direct reconnect-chain fix; the 2026-12-13 21:18 build also predates
 > the Wi-Fi Direct role-flip fix; the 2026-12-13 20:43 build also predates

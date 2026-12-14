@@ -37,10 +37,14 @@ Design decisions (read before changing this file):
   with it, so automatic encryption stops. Wall-clock time is only
   used to reject beacons dated far in the future (clock-skew guard);
   expiry itself never depends on the wall clock jumping.
-* **The counter restarts at 1 when the node restarts.** A neighbor
-  that still holds the old entry rejects the restarted node's beacons
-  (counter went backwards) until that entry expires — at most 90 s
-  later. Persisting the counter across restarts is future work.
+* **The counter restarts at 1 when the node restarts.** The signed
+  timestamp tells that apart from a replay: a beacon whose counter
+  went backwards but whose timestamp is newer than the last accepted
+  beacon's was signed after it, so it is accepted as the same node
+  announcing a new incarnation (and the link-quality window starts
+  fresh). A replayed frame carries its original, older timestamp and
+  is still rejected. Only a restart whose clock also went backwards
+  waits for the old entry to expire — at most 90 s later.
 * **Beacons measure link quality (v0.7, ETX-like).** The counter is
   strictly increasing, so a gap between two accepted beacons means
   beacons were lost on that link. The neighbor table keeps the
@@ -364,7 +368,9 @@ class NeighborTable:
           frame from this node (dropped before verification);
         * ``"bad-signature"`` — forged or tampered beacon;
         * ``"future-timestamp"`` — dated too far in the future;
-        * ``"replay"`` — counter not larger than the last accepted one;
+        * ``"replay"`` — counter not larger than the last accepted
+          one, and not a restart either (a lower counter with a
+          newer signed timestamp is a restarted node, accepted);
         * ``"table-full"`` — unknown node and the table is full.
 
         A rejected beacon changes nothing except the rate-limiter
@@ -388,7 +394,30 @@ class NeighborTable:
             ):
                 return "future-timestamp"
             existing = self._neighbors.get(beacon.node_id)
-            if existing is not None and beacon.counter <= existing.counter:
+            # A restarted node resets its counter to 1 (the counter is
+            # in memory; the identity persists). Its first beacons
+            # would read as replays until the old entry expires —
+            # up to 90 s in which the neighbor list shows a stale
+            # entry, then drops it, then rediscovers it. The signed
+            # timestamp tells a restart from a replay: a beacon with
+            # a lower counter but a NEWER timestamp than the last
+            # accepted one was signed after it, so it is the same
+            # node announcing a new incarnation, not an old frame
+            # being replayed (a replay carries its original, older
+            # timestamp and is still rejected; the future-timestamp
+            # guard above bounds how far ahead a signed timestamp
+            # can be). An equal counter is never a restart — the
+            # restarted sequence passes below the old counter first.
+            restarted = (
+                existing is not None
+                and beacon.counter < existing.counter
+                and beacon.timestamp_us > existing.timestamp_us
+            )
+            if (
+                existing is not None
+                and beacon.counter <= existing.counter
+                and not restarted
+            ):
                 return "replay"
             if existing is None and len(self._neighbors) >= self.max_neighbors:
                 self._prune_locked(now)
@@ -400,13 +429,16 @@ class NeighborTable:
             # beacons (missed ones first, then this one received); a
             # huge gap (the neighbor was silent for a long time) only
             # fills the window once — older misses fell off it anyway.
-            if existing is not None:
+            if existing is not None and not restarted:
                 reception = deque(existing.reception, maxlen=LINK_QUALITY_WINDOW)
                 missed = beacon.counter - existing.counter - 1
                 for _ in range(min(missed, LINK_QUALITY_WINDOW)):
                     reception.append(False)
                 reception.append(True)
             else:
+                # A new neighbor — or a restarted one: the old
+                # incarnation's misses say nothing about this link
+                # now, so the window starts fresh either way.
                 reception = deque([True], maxlen=LINK_QUALITY_WINDOW)
             self._neighbors[beacon.node_id] = NeighborInfo(
                 node_id=beacon.node_id,

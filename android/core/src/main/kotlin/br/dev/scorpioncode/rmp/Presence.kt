@@ -11,7 +11,11 @@ package br.dev.scorpioncode.rmp
 //
 // The signature covers the fields (keys 1-6) as canonical CBOR, so
 // any implementation computes the same bytes. The counter must
-// strictly increase per node (replay protection). Rate limiting
+// strictly increase per node (replay protection) — with one
+// exception: a restarted node resets its counter to 1, and a lower
+// counter carrying a newer signed timestamp than the last accepted
+// beacon is that restart announcing itself, not a replay (a replay
+// carries its original, older timestamp). Rate limiting
 // happens BEFORE verification: a frame arriving less than 0.5 s after
 // the previous frame from the same node is dropped without verifying.
 //
@@ -321,7 +325,26 @@ class NeighborTable(
             return "future-timestamp"
         }
         val existing = neighbors[beacon.nodeId]
-        if (existing != null && beacon.counter <= existing.counter) return "replay"
+        // A restarted node resets its counter to 1 (the counter is
+        // in memory; the identity persists). Its first beacons
+        // would read as replays until the old entry expires — up
+        // to 90 s in which the neighbor list shows a stale entry,
+        // then drops it, then rediscovers it. The signed timestamp
+        // tells a restart from a replay: a beacon with a lower
+        // counter but a NEWER timestamp than the last accepted one
+        // was signed after it, so it is the same node announcing a
+        // new incarnation, not an old frame being replayed (a
+        // replay carries its original, older timestamp and is
+        // still rejected; the future-timestamp guard above bounds
+        // how far ahead a signed timestamp can be). An equal
+        // counter is never a restart — the restarted sequence
+        // passes below the old counter first.
+        val restarted = existing != null &&
+            beacon.counter < existing.counter &&
+            beacon.timestampUs > existing.timestampUs
+        if (existing != null && beacon.counter <= existing.counter && !restarted) {
+            return "replay"
+        }
         if (existing == null && neighbors.size >= maxNeighbors) {
             pruneLocked(current)
             if (neighbors.size >= maxNeighbors) return "table-full"
@@ -335,7 +358,13 @@ class NeighborTable(
         val reception = receptionWindows.getOrPut(beacon.nodeId) {
             ArrayDeque<Boolean>()
         }
-        if (existing != null) {
+        if (restarted) {
+            // The old incarnation's misses say nothing about this
+            // link now, so the window starts fresh — and the counter
+            // gap across a restart is not a count of lost beacons
+            // (it is negative, which repeat() would refuse).
+            reception.clear()
+        } else if (existing != null) {
             val missed = beacon.counter - existing.counter - 1
             repeat(minOf(missed, LINK_QUALITY_WINDOW)) { reception.addLast(false) }
         }

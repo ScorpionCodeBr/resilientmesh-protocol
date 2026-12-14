@@ -360,9 +360,10 @@ frame (`rmp/presence.py`).
   `node_id` does not match its signing key, is discarded.
 * **Replay-proof by counter.** A beacon is accepted only when its
   counter is strictly larger than the last accepted counter from
-  that node. Replaying an old beacon — or the newest one twice —
-  is rejected. A beacon dated more than 5 minutes in the future is
-  also rejected (clock-skew guard).
+  that node — with one exception, the restart below. Replaying an
+  old beacon — or the newest one twice — is rejected. A beacon
+  dated more than 5 minutes in the future is also rejected
+  (clock-skew guard).
 * **Expiry by silence.** A neighbor stays listed while its beacons
   keep arriving; after 3 missed intervals (default 90 s) of silence
   it is removed — and its learned X25519 key is removed with it, so
@@ -408,11 +409,17 @@ triggers a retry of the packets stored for it.
   free, so an attacker can announce many fake neighbors and fill the
   table (bounded at 256) or confuse the user interface. The table
   bound limits the damage; it does not prevent it.
-* **The counter restarts at 1 when the node restarts.** A neighbor
-  that still holds the old entry rejects the restarted node's
-  beacons until that entry expires — at most one expiry period
-  (90 s) later. Persisting the counter across restarts is future
-  work.
+* **The counter restarts at 1 when the node restarts.** The signed
+  timestamp tells that apart from a replay: a beacon whose counter
+  went backwards but whose timestamp is newer than the last
+  accepted beacon's was signed after it, so a neighbor accepts it
+  at once as the same node announcing a new incarnation (the
+  link-quality window starts fresh; an equal counter is never a
+  restart). A replayed frame carries its original, older timestamp
+  and is still rejected, and the 5-minute future guard bounds how
+  far ahead a signed timestamp can be. Only a restart whose clock
+  also went backwards waits for the old entry to expire — at most
+  one expiry period (90 s) later.
 
 Implementation: `rmp/presence.py`, `rmp/node.py` (beacon handling and
 automatic encryption).
