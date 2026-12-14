@@ -518,6 +518,26 @@ limiting against DoS; no PKI/automatic key exchange.
   shared), like the discovery-failure callback already did.
   Still never run on a phone — inference from the
   WifiP2pManager contract, not a phone measurement.
+* **Early-MTU BLE subscription (Dec/2026):** the CCCD
+  subscription was enqueued from `onMtuChanged` alone, assuming
+  service discovery always finished first — but on the symmetric
+  two-phone setup both phones connect as clients over one ACL,
+  so the second link (or a reconnect while the reverse link
+  holds the ACL) can be told the already-negotiated MTU before
+  its own discovery finishes. The subscription then ran against
+  an undiscovered service table (no characteristic yet, or a
+  descriptor write refused as a second outstanding operation
+  during discovery), `subscriptionEnqueued` was never reset, no
+  second `onMtuChanged` comes for an already-negotiated MTU,
+  and `subscriptionDone` disarmed the link watchdog — peer -> us
+  notifications dead for the life of the link, one-way BLE with
+  a permanent warning; any transient CCCD failure was terminal
+  the same way. The subscription is now enqueued only when both
+  discovery and MTU are done, in either callback order (an
+  already-negotiated MTU skips the redundant request), and a
+  failed subscription retries boundedly (5 x 30 s) while writes
+  continue. Still never run on a phone — inference from the
+  GATT contract, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

@@ -893,6 +893,36 @@ class BleTransport(
                 )
                 return
             }
+            // Record discovery before anything else: the CCCD
+            // subscription may only be enqueued once BOTH discovery
+            // and the MTU exchange are done (see enqueueSubscription).
+            // The MTU callback can arrive first — on the symmetric
+            // two-phone setup both phones connect as clients over
+            // one ACL, so the second link (or a reconnect while the
+            // reverse link holds the ACL) can be told the already-
+            // negotiated MTU before its own discovery finishes.
+            // Enqueueing the subscription from that early callback
+            // ran it against an undiscovered service table: no
+            // characteristic yet, or a descriptor write refused as a
+            // second outstanding operation during discovery — and
+            // with subscriptionEnqueued never reset and no second
+            // onMtuChanged coming for an already-negotiated MTU,
+            // the peer -> us notification path stayed dead for the
+            // life of the link while the watchdog saw
+            // subscriptionDone and left it alone. Inference from
+            // the GATT contract, not a phone measurement.
+            val mtuAlreadyReady = synchronized(link) {
+                link.servicesDiscovered = true
+                link.mtuReady
+            }
+            if (mtuAlreadyReady) {
+                // MTU already negotiated on this ACL: asking again
+                // may be refused or answered with no callback at
+                // all, and either way there is nothing to wait for —
+                // subscribe now that discovery has finished.
+                enqueueSubscription(gatt.device.address)
+                return
+            }
             // Ask for the largest MTU the link supports before any
             // frame is written. The default ATT MTU is 23 bytes, so
             // without this a 512-byte frame can never be written in
@@ -1002,9 +1032,14 @@ class BleTransport(
             // refuses frames larger than mtu - 3 (ATT opcode + handle)
             // for that peer instead of silently truncating them.
             peerMtu[gatt.device.address] = mtu
+            synchronized(link) { link.mtuReady = true }
             // The MTU exchange is done, so the GATT client is free
             // for the next operation: now enqueue the CCCD
-            // subscription that onServicesDiscovered deferred.
+            // subscription that onServicesDiscovered deferred — if
+            // discovery has finished. If this callback arrived
+            // first (already-negotiated MTU on a shared ACL, see
+            // onServicesDiscovered), enqueueSubscription holds off
+            // and discovery enqueues it instead.
             enqueueSubscription(gatt.device.address)
         }
 
@@ -1057,13 +1092,24 @@ class BleTransport(
             synchronized(link) {
                 link.inFlight = false
                 link.subscriptionDone = true
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    link.subscribed = true
+                }
             }
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 reportPersistentLinkError(
                     "BLE subscription to ${gatt.device.address} failed " +
                         "with status $status; frames from that peer " +
-                        "may not arrive over BLE."
+                        "may not arrive over BLE yet — retrying the " +
+                        "subscription while writes continue."
                 )
+                // A failed subscription used to be terminal for the
+                // life of the link (subscriptionDone opened the
+                // write gate and disarmed the watchdog, and nothing
+                // ever re-subscribed): one transient GATT error
+                // silently killed peer -> us notifications until
+                // STOP/START. Retry it boundedly instead.
+                scheduleSubscriptionRetry(gatt.device.address, link)
             } else if ((peerMtu[gatt.device.address] ?: DEFAULT_MTU) -
                 ATT_HEADER_BYTES < maxPayloadBytes
             ) {
@@ -1951,7 +1997,18 @@ class BleTransport(
     private fun enqueueSubscription(address: String) {
         val link = clientLinks[address] ?: return
         synchronized(link) {
-            if (link.closed || link.subscriptionEnqueued) return
+            // Both halves of setup must be done (see
+            // onServicesDiscovered): subscribing before discovery
+            // finds no characteristic, and subscribing before the
+            // MTU exchange collides with it as a second outstanding
+            // GATT operation. Whichever callback finishes second
+            // calls this again, so holding off here loses nothing.
+            if (link.closed || link.subscriptionEnqueued ||
+                link.subscribed || !link.servicesDiscovered ||
+                !link.mtuReady
+            ) {
+                return
+            }
             link.subscriptionEnqueued = true
             // Ahead of frame writes queued while the MTU exchange
             // was still running: subscribing first is what opens
@@ -1963,6 +2020,35 @@ class BleTransport(
             link.queue.addFirst(ClientOp.Subscribe())
         }
         drainClientQueue(address, link)
+    }
+
+    /**
+     * Re-arm a failed CCCD subscription after
+     * [SUBSCRIPTION_RETRY_MS], at most [MAX_SUBSCRIPTION_RETRIES]
+     * times per link. The write gate stays open meanwhile
+     * (subscriptionDone), so our frames keep flowing; only the
+     * peer -> us notification path waits for the retry. A retry
+     * that finds the link dropped, replaced or already subscribed
+     * does nothing.
+     */
+    private fun scheduleSubscriptionRetry(address: String, link: ClientLink) {
+        synchronized(link) {
+            if (link.closed || link.subscribed ||
+                link.subscriptionRetries >= MAX_SUBSCRIPTION_RETRIES
+            ) {
+                return
+            }
+            link.subscriptionRetries++
+            link.subscriptionEnqueued = false
+        }
+        worker?.postDelayed(
+            {
+                if (running && clientLinks[address] === link) {
+                    enqueueSubscription(address)
+                }
+            },
+            SUBSCRIPTION_RETRY_MS,
+        )
     }
 
     @SuppressLint("MissingPermission")
@@ -2043,9 +2129,11 @@ class BleTransport(
                                 "BLE subscription to $address was " +
                                     "refused $MAX_GATT_OP_ATTEMPTS " +
                                     "times; frames from that peer may " +
-                                    "not arrive over BLE, but writes " +
-                                    "to it continue."
+                                    "not arrive over BLE yet, but writes " +
+                                    "to it continue and the subscription " +
+                                    "is retried."
                             )
+                            scheduleSubscriptionRetry(address, link)
                         } else {
                             reportTransientLinkError(
                                 "BLE operation to $address was refused " +
@@ -2085,8 +2173,10 @@ class BleTransport(
             reportPersistentLinkError(
                 "BLE peer ${gatt.device.address} has no subscribable " +
                     "characteristic; frames from that peer may not " +
-                    "arrive over BLE."
+                    "arrive over BLE yet — retrying the subscription " +
+                    "while writes continue."
             )
+            scheduleSubscriptionRetry(gatt.device.address, link)
             return OpStart.DONE
         }
         gatt.setCharacteristicNotification(characteristic, true)
@@ -2290,8 +2380,19 @@ class BleTransport(
     private class ClientLink(val gatt: BluetoothGatt) {
         val queue = ArrayDeque<ClientOp>()
         var inFlight = false
+        // Setup halves, in either callback order (see
+        // onServicesDiscovered): the subscription is enqueued
+        // only when both are true.
+        var servicesDiscovered = false
+        var mtuReady = false
         var subscriptionEnqueued = false
+        // subscriptionDone opens the frame-write gate once a
+        // subscription attempt has finished, success or not;
+        // subscribed is the peer -> us notification path actually
+        // being open, and is what stops subscription retries.
         var subscriptionDone = false
+        var subscribed = false
+        var subscriptionRetries = 0
         var closed = false
         // Watchdog clocks (see checkClientLink): when this link was
         // registered, and when the operation now in flight was
@@ -2389,6 +2490,12 @@ class BleTransport(
 
         /** Delay before retrying a synchronously refused GATT operation. */
         const val GATT_OP_RETRY_MS: Long = 500L
+
+        /** Spacing between CCCD subscription retries (one beacon round). */
+        const val SUBSCRIPTION_RETRY_MS: Long = 30_000L
+
+        /** Failed subscriptions retried per link before leaving the warning standing. */
+        const val MAX_SUBSCRIPTION_RETRIES: Int = 5
 
         /** Spacing between advertising retries (one scan cycle). */
         const val ADVERTISE_RETRY_MS: Long = 30_000L

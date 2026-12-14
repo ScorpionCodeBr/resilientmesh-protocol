@@ -8,8 +8,24 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 15:39 -03 from the
-> current source, including the late-Wi-Fi-Direct-query-answer fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 16:38 -03 from the
+> current source, including the early-MTU BLE subscription fix
+> (the CCCD subscription was enqueued from the MTU callback
+> alone, assuming service discovery always finished first — but
+> both phones connect as BLE clients over one ACL, so the second
+> link can be told the already-negotiated MTU before its own
+> discovery finishes; the subscription then ran against an
+> undiscovered service table, was never re-armed, and no second
+> MTU callback comes — notifications from that peer dead for the
+> life of the link, BLE one-way with a permanent warning, and
+> any transient subscription failure was terminal the same way.
+> The subscription now waits for both discovery and MTU, in
+> either order, and a failed subscription retries up to 5 times
+> 30 s apart while writes continue. If a "subscription failed"
+> warning appears and then clears by itself within a minute or
+> two, record both: that is the retry recovering. Inference
+> from the GATT contract, not a phone measurement), the
+> late-Wi-Fi-Direct-query-answer fix
 > (the connection-info and peer-list query callbacks accepted
 > answers from any channel, but every restart — Wi-Fi toggle,
 > STOP/START, channel re-initialization — replaces the channel,
