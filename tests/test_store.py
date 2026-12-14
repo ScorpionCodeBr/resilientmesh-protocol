@@ -232,12 +232,16 @@ def test_origin_stores_unicast_when_nobody_in_range():
     medium.set_position(b.node_id, 500, 0)  # out of range
     pkt = a.send_text(b.node_id, "hello B, later")
     assert pkt.packet_id in a.store
+    # Callers reporting the send's outcome ask is_queued so a queued
+    # packet is never reported as transmitted.
+    assert a.is_queued(pkt.packet_id)
     assert b.inbox == []
     # B walks into range and speaks: A retries what it stored for B.
     medium.set_position(b.node_id, 10, 0)
     b.send_text(a.node_id, "I'm here")
     assert any(p.packet_id == pkt.packet_id for p in b.inbox)
     assert pkt.packet_id not in a.store
+    assert not a.is_queued(pkt.packet_id)
 
 
 def test_origin_stores_sos_when_nobody_in_range():
@@ -252,6 +256,7 @@ def test_origin_stores_sos_when_nobody_in_range():
     medium.set_position(b.node_id, 500, 0)
     sos = a.send_sos("help needed")
     assert sos.packet_id in a.store
+    assert a.is_queued(sos.packet_id)
     medium.set_position(b.node_id, 10, 0)
     b.send_text(a.node_id, "I'm here")
     assert any(p.packet_id == sos.packet_id for p in b.inbox)

@@ -1404,6 +1404,18 @@ class MeshNode(
 
     // -- store-and-forward ---------------------------------------------------
 
+    /**
+     * True while [packetId] sits in this node's store-and-forward
+     * queue: the send reached no known neighbor (or a relay copy is
+     * still waiting for its destination), so it has NOT left this
+     * phone yet and will be retried when a neighbor appears. The
+     * field-test UI asks this right after sending, because clearing
+     * the input / claiming "SOS sent" for a queued packet reads as a
+     * successful transmission in the test record when nothing was
+     * transmitted at all.
+     */
+    fun isQueued(packetId: String): Boolean = packetId in store
+
     /** Retry all stored packets, for every destination that has something pending. Returns {destination: [delivered packet_ids]}. */
     fun retryPending(): Map<String, List<String>> {
         val result = LinkedHashMap<String, List<String>>()

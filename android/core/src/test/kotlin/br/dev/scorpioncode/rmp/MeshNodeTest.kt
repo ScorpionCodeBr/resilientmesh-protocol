@@ -800,6 +800,10 @@ class MeshNodeTest {
         val packet = alice.sendText(bob.nodeId, "hello Bob, later")
         val sos = alice.sendSos("help needed")
         assertEquals(2, alice.store.size())
+        // The UI asks isQueued right after sending so a queued packet
+        // is never reported as transmitted.
+        assertTrue(alice.isQueued(packet.packetId))
+        assertTrue(alice.isQueued(sos.packetId))
         assertEquals(0, bob.inbox.size)
         // Bob appears (link + beacon): Alice retries both stored
         // packets -- the unicast for Bob, the SOS for any neighbor.
@@ -809,6 +813,8 @@ class MeshNodeTest {
         assertTrue(bob.inbox.any { it.packetId == packet.packetId })
         assertTrue(bob.inbox.any { it.packetId == sos.packetId })
         assertEquals(0, alice.store.size())
+        assertFalse(alice.isQueued(packet.packetId))
+        assertFalse(alice.isQueued(sos.packetId))
     }
 
     @Test
@@ -823,6 +829,7 @@ class MeshNodeTest {
         bob.sendBeacon()
         val packet = alice.sendText(carol.nodeId, "via Bob")
         assertFalse(packet.packetId in alice.store)
+        assertFalse(alice.isQueued(packet.packetId))
         assertTrue(packet.packetId in bob.store)
     }
 

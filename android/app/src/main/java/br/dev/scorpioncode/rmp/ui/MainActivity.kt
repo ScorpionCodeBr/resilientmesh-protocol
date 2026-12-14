@@ -223,6 +223,7 @@ class MainActivity : AppCompatActivity() {
         // thread; the input is cleared only if it still holds the
         // sent text, so a next message typed meanwhile survives.
         sendExecutor.execute {
+            var queued = false
             val failure = try {
                 // The mesh may have been stopped while this send sat
                 // in the queue: sending on a stopped node hands the
@@ -230,7 +231,15 @@ class MainActivity : AppCompatActivity() {
                 check(MeshService.currentNode === node) {
                     "mesh stopped before the send ran"
                 }
-                node.sendText(destination, text)
+                val packet = node.sendText(destination, text)
+                // Reached no known neighbor: the packet is queued in
+                // store-and-forward, not transmitted. Clearing the
+                // input silently read as a successful send in the
+                // field-test record; say it is queued instead (it
+                // still goes out when a neighbor appears, so the
+                // input is cleared either way — retyping it would
+                // only duplicate the queued copy).
+                queued = node.isQueued(packet.packetId)
                 null
             } catch (e: Exception) {
                 e
@@ -241,6 +250,14 @@ class MainActivity : AppCompatActivity() {
                         messageInput.text.toString().trim() == text
                     ) {
                         messageInput.setText("")
+                    }
+                    if (queued) {
+                        Toast.makeText(
+                            applicationContext,
+                            "No neighbor reached — message queued, " +
+                                "it will go out when one appears.",
+                            Toast.LENGTH_LONG,
+                        ).show()
                     }
                 } else {
                     Toast.makeText(
@@ -262,11 +279,16 @@ class MainActivity : AppCompatActivity() {
         // Same main-thread rule as sendMessage: the SOS broadcast
         // also writes the Wi-Fi Direct socket synchronously.
         sendExecutor.execute {
+            var queued = false
             val failure = try {
                 check(MeshService.currentNode === node) {
                     "mesh stopped before the send ran"
                 }
-                node.sendSos("SOS — help needed")
+                val packet = node.sendSos("SOS — help needed")
+                // Same honesty rule as sendMessage: an SOS that
+                // reached no known neighbor is queued, not sent, and
+                // "SOS broadcast sent" would falsify the test record.
+                queued = node.isQueued(packet.packetId)
                 null
             } catch (e: Exception) {
                 e
@@ -275,8 +297,13 @@ class MainActivity : AppCompatActivity() {
                 if (failure == null) {
                     Toast.makeText(
                         applicationContext,
-                        "SOS broadcast sent.",
-                        Toast.LENGTH_SHORT,
+                        if (queued) {
+                            "SOS queued — no neighbor reached yet; " +
+                                "it will go out when one appears."
+                        } else {
+                            "SOS broadcast sent."
+                        },
+                        Toast.LENGTH_LONG,
                     ).show()
                 } else {
                     Toast.makeText(
@@ -324,6 +351,10 @@ class MainActivity : AppCompatActivity() {
         val neighbors = node.presence.all()
         statusView.text = "Node ${node.shortId} — ${node.nodeId.take(8)}…\n" +
             "Inbox: ${inbox.size} messages — neighbors: ${neighbors.size}" +
+            // Queued = stored here, reached nobody yet. Showing the
+            // count lets the tester record "sent too early, queued,
+            // delivered on discovery" instead of guessing.
+            " — queued: ${node.store.size()}" +
             // A radio that failed at start (or died later) leaves the
             // mesh degraded on the other radio: say so on the running
             // screen, or a field test reads a one-radio failure as a

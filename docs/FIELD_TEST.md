@@ -8,8 +8,18 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 00:25 -03 from the
-> current source, including the immediate-first-beacon fix (the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 00:49 -03 from the
+> current source, including the queued-send honesty fix (a text or
+> SOS sent before any neighbor was discovered — or with every radio
+> refusing the frame — is stored in store-and-forward and reaches
+> nobody, yet the screen cleared the input silently and the SOS
+> button claimed "SOS broadcast sent", so the test record could
+> read a queued packet as a successful transmission. The screen
+> now says the message/SOS is queued and will go out when a
+> neighbor appears, and the status line shows the queued count;
+> both cores expose `isQueued`/`is_queued` for exactly this check.
+> Inference from the code, not a phone measurement), the
+> immediate-first-beacon fix (the
 > beacon thread slept a full 30 s interval before its first
 > announcement, so a freshly started phone could not be discovered
 > at all during that window — and with the BLE scan duty cycle
@@ -487,13 +497,14 @@
 > a fresh link-quality window; a replayed frame carries its
 > original, older timestamp and is still rejected. Inference from
 > the code, not a phone measurement) —
-> 3,408,724 bytes,
-> md5 `e72ad0fb846db58bde5b33f3a93ff90e`,
-> sha256 `37ef92f4f8c90c2bde9b1fbcf39847e48868457653bfcaf05970185d335fae56`.
+> 3,408,717 bytes,
+> md5 `ff14978ca12b956fa3ff3278da67f0fd`,
+> sha256 `bb1e032690b1b96a062ffb7bcd77217c94cc0a03522f76cab9f37bea905cd7c2`.
 > Verified before the rebuild: 287 Python tests and 247 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-13 23:58 build predates
+> Do not use an older APK copy (the 2026-12-14 00:25 build predates
+> the queued-send honesty fix; the 2026-12-13 23:58 build also predates
 > the immediate-first-beacon fix; the 2026-12-13 23:22 build also
 > predates the BLE-unicast fix; the 2026-12-13 22:48 build also predates
 > the beacon-restart fix; the 2026-12-13 22:20 build also predates

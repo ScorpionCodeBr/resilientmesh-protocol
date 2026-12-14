@@ -105,6 +105,13 @@ limiting against DoS; no PKI/automatic key exchange.
   beaconing starts, in both implementations (287 Python / 247
   Kotlin `:core` tests). Inference from the code, not a phone
   measurement.
+* **Queued-send honesty (Dec/2026):** a text or SOS sent before any
+  neighbor was discovered is queued in store-and-forward and reaches
+  nobody, yet the field-test screen cleared the input silently and
+  claimed "SOS broadcast sent" — a queued packet could be recorded
+  as a successful transmission. Both cores now expose
+  `isQueued`/`is_queued`, the screen says the message/SOS is queued
+  and shows the queued count. Still never run on a phone.
 
 ## v0.7 — LoRa and scale
 

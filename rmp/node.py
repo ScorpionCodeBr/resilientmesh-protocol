@@ -1542,6 +1542,16 @@ class Node:
 
     # -- store-and-forward ---------------------------------------------------
 
+    def is_queued(self, packet_id: str) -> bool:
+        """True while `packet_id` sits in this node's store-and-forward
+        queue: the send reached no known neighbor (or a relay copy is
+        still waiting for its destination), so it has NOT left this
+        node yet and will be retried when a neighbor appears. Callers
+        that report a send's outcome must ask this first — claiming
+        "sent" for a queued packet records a transmission that never
+        happened."""
+        return packet_id in self.store
+
     def retry_pending(self) -> dict[str, list[str]]:
         """Retry all stored packets, for every destination that has
         something pending. Returns {destination: [delivered packet_ids]}."""
