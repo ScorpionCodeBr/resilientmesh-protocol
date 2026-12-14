@@ -8,8 +8,24 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 02:14 -03 from the
-> current source, including the degraded-start-on-denied-permission
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 02:42 -03 from the
+> current source, including the BLE MTU wedge fix (a refused or
+> failed MTU exchange left the GATT link connected at the default
+> 23-byte MTU — 20 usable bytes, while a presence beacon alone is
+> ~164 — so every frame was refused for that peer while the
+> subscription succeeded and the status line claimed frames could
+> flow both ways: discovery failing with no warning naming the
+> cause, and the scan never reconnecting because the address stayed
+> registered. Such links are now dropped so the next scan window
+> retries the exchange; if the status line says an MTU exchange
+> ended too small and the link was dropped, wait for the next scan
+> window (~30 s) before recording a failure. A granted MTU that
+> cannot carry full-size frames is now named on the status line
+> instead of reported healthy, and the requested MTU is 517, the
+> ATT maximum — requesting 512 left the usable payload at 509, so
+> 510–512-byte frames were refused on every BLE link. Inference
+> from the GATT contract, not a phone measurement), the
+> degraded-start-on-denied-permission
 > fix (the permission gate was all-or-nothing: denying one radio's
 > permission — location on Android 12, nearby Wi-Fi on Android 13+ —
 > refused the whole mesh even though the other radio held every

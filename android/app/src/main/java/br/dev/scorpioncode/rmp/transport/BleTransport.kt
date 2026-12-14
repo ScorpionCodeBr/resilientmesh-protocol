@@ -635,9 +635,10 @@ class BleTransport(
             // "BLE works one way" failure. The subscription therefore
             // goes through the link's operation queue (see
             // ClientLink), ahead of any frame writes: enqueued from
-            // onMtuChanged once the exchange finishes, or immediately
-            // when requestMtu itself is refused outright (no
-            // exchange will happen). Frame writes queued before the
+            // onMtuChanged once the exchange finishes with a usable
+            // MTU (a refused request or a failed/too-small exchange
+            // drops the link instead — see below). Frame writes
+            // queued before the
             // subscription completes wait behind it in the same
             // queue, so no write can collide with it either.
             // requestMtu can throw instead of returning false
@@ -646,6 +647,19 @@ class BleTransport(
             // behind subscriptionDone forever, and broadcast()
             // keeps reporting frames handed off to a link that
             // writes nothing. A throw is a refusal, like false.
+            //
+            // A refused request is not a reason to carry on at the
+            // default MTU either: at 23 bytes the usable payload is
+            // 20, and every RMP frame is far larger (the presence
+            // beacon alone is ~164 bytes), so broadcast() would
+            // refuse every frame for this peer while the link sat
+            // connected, the subscription succeeded, and the status
+            // line claimed frames could flow both ways — discovery
+            // failing with no warning naming the cause. The link
+            // can carry nothing, so drop it like a failed service
+            // discovery: the next scan window reconnects and the
+            // MTU exchange is retried from scratch. Inference from
+            // the GATT contract, not a phone measurement.
             val mtuRequested = try {
                 gatt.requestMtu(REQUESTED_MTU)
             } catch (e: Exception) {
@@ -657,8 +671,14 @@ class BleTransport(
                 false
             }
             if (!mtuRequested) {
-                peerMtu[gatt.device.address] = DEFAULT_MTU
-                enqueueSubscription(gatt.device.address)
+                dropClientLink(
+                    gatt,
+                    "BLE MTU request was refused for " +
+                        "${gatt.device.address}; at the default " +
+                        "$DEFAULT_MTU-byte MTU no RMP frame fits, " +
+                        "so dropping the link for the next scan " +
+                        "window to retry.",
+                )
             }
         }
 
@@ -677,14 +697,37 @@ class BleTransport(
             // enqueues its subscription at the right time.
             val link = clientLinks[gatt.device.address]
             if (link == null || link.gatt !== gatt) return
+            // A failed exchange, or a granted MTU too small to carry
+            // even a presence beacon (~164 bytes; see
+            // MIN_USEFUL_PAYLOAD_BYTES), leaves a link that can
+            // carry no RMP frame at all: broadcast() refuses every
+            // frame for this peer, yet the subscription below would
+            // still succeed and report the link healthy both ways,
+            // so the field test would record a discovery failure
+            // with nothing naming the MTU as the cause — and the
+            // scan would never reconnect, because the address is
+            // already in clientLinks. Drop the link instead, like
+            // a failed service discovery, so the next scan window
+            // retries the exchange from scratch. Inference from
+            // the GATT contract, not a phone measurement.
+            if (status != BluetoothGatt.GATT_SUCCESS ||
+                mtu - ATT_HEADER_BYTES < MIN_USEFUL_PAYLOAD_BYTES
+            ) {
+                dropClientLink(
+                    gatt,
+                    "BLE MTU exchange with ${gatt.device.address} " +
+                        "ended at MTU $mtu (status $status); a " +
+                        "presence beacon needs " +
+                        "$MIN_USEFUL_PAYLOAD_BYTES bytes of payload, " +
+                        "so dropping the link for the next scan " +
+                        "window to retry.",
+                )
+                return
+            }
             // Store the MTU the peer actually granted. broadcast()
             // refuses frames larger than mtu - 3 (ATT opcode + handle)
             // for that peer instead of silently truncating them.
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                peerMtu[gatt.device.address] = mtu
-            } else {
-                peerMtu[gatt.device.address] = DEFAULT_MTU
-            }
+            peerMtu[gatt.device.address] = mtu
             // The MTU exchange is done, so the GATT client is free
             // for the next operation: now enqueue the CCCD
             // subscription that onServicesDiscovered deferred.
@@ -731,6 +774,24 @@ class BleTransport(
                     "BLE subscription to ${gatt.device.address} failed " +
                         "with status $status; frames from that peer " +
                         "may not arrive over BLE."
+                )
+            } else if ((peerMtu[gatt.device.address] ?: DEFAULT_MTU) -
+                ATT_HEADER_BYTES < maxPayloadBytes
+            ) {
+                // Subscribed, but the granted MTU cannot carry a
+                // full-size frame: beacons and route updates fit,
+                // larger frames (an encrypted unicast is ~245
+                // bytes) are refused on BLE and must ride Wi-Fi
+                // Direct. Reporting the link simply healthy would
+                // clear exactly the warning the field test needs
+                // to record why a unicast did not cross BLE, so
+                // name the limit instead of claiming both ways.
+                val payload = (peerMtu[gatt.device.address]
+                    ?: DEFAULT_MTU) - ATT_HEADER_BYTES
+                onError(
+                    "BLE link to ${gatt.device.address} subscribed, " +
+                        "but its MTU carries only $payload-byte " +
+                        "frames; larger frames must ride Wi-Fi Direct."
                 )
             } else {
                 // A working subscription proves this BLE link is
@@ -1688,8 +1749,22 @@ class BleTransport(
         /** ATT MTU before negotiation; usable payload is MTU - 3. */
         const val DEFAULT_MTU: Int = 23
 
-        /** MTU requested from every peer (512-byte frames need it). */
-        const val REQUESTED_MTU: Int = 512
+        /**
+         * MTU requested from every peer: 517 is the ATT maximum,
+         * and a 512-byte frame needs MTU 515 (512 + 3 header
+         * bytes) — requesting 512 left the usable payload at 509,
+         * so the largest frames this transport claims to accept
+         * were refused on every BLE link.
+         */
+        const val REQUESTED_MTU: Int = 517
+
+        /**
+         * Smallest usable payload (MTU - 3) worth keeping a link
+         * for: a presence beacon is ~164 bytes today, so below
+         * that no discovery frame can cross and the link is
+         * useless to the mesh however healthy it looks.
+         */
+        const val MIN_USEFUL_PAYLOAD_BYTES: Int = 164
 
         /** Bytes of ATT header in every ATT packet (opcode + handle). */
         const val ATT_HEADER_BYTES: Int = 3

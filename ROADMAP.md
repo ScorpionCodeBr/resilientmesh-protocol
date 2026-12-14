@@ -149,6 +149,20 @@ limiting against DoS; no PKI/automatic key exchange.
   status line naming the radio that is down; it refuses only when
   neither radio can run. Still never run on a phone — inference
   from the code, not a phone measurement.
+* **BLE MTU wedge (Dec/2026):** a refused or failed MTU exchange
+  left the GATT link connected at the default 23-byte MTU (20 usable
+  bytes; a presence beacon alone is ~164), so every frame was
+  refused for that peer while the subscription succeeded and the
+  status line claimed frames could flow both ways — discovery
+  failing with no warning naming the cause, and the scan never
+  reconnecting because the address stayed registered. Such links
+  are now dropped so the next scan window retries the exchange,
+  a granted MTU that cannot carry full-size frames is named on the
+  status line instead of reported healthy, and the requested MTU
+  is 517 (the ATT maximum): requesting 512 left the usable payload
+  at 509, so 510–512-byte frames were refused on every BLE link.
+  Still never run on a phone — inference from the GATT contract,
+  not a phone measurement.
 
 ## v0.7 — LoRa and scale
 
