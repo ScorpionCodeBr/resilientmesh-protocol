@@ -198,6 +198,16 @@ class BleTransport(
     private val notifyQueue = ArrayDeque<NotifyOp>()
     private var notifyInFlight = false
     private var notifyInFlightAddress: String? = null
+    // The exact notification in flight, for the timeout in
+    // drainNotifyQueue: onNotificationSent is the
+    // only normal release, so a callback that never arrives (peer
+    // vanished without a disconnect callback, stack wedged) held
+    // notifyInFlight forever and every later notification to every
+    // subscriber queued behind a dead one while broadcast() kept
+    // reporting frames handed off. Identity, not just address: a
+    // late timeout for one notification must not release the next
+    // notification to the same peer.
+    private var notifyInFlightOp: NotifyOp? = null
 
     private var gattServer: BluetoothGattServer? = null
     private var serverCharacteristic: BluetoothGattCharacteristic? = null
@@ -467,6 +477,7 @@ class BleTransport(
                     if (notifyInFlightAddress == device.address) {
                         notifyInFlight = false
                         notifyInFlightAddress = null
+                        notifyInFlightOp = null
                         released = true
                     }
                 }
@@ -499,6 +510,7 @@ class BleTransport(
                 } else {
                     notifyInFlight = false
                     notifyInFlightAddress = null
+                    notifyInFlightOp = null
                     true
                 }
             }
@@ -1113,6 +1125,7 @@ class BleTransport(
             notifyQueue.clear()
             notifyInFlight = false
             notifyInFlightAddress = null
+            notifyInFlightOp = null
         }
         try {
             gattServer?.close()
@@ -1513,6 +1526,8 @@ class BleTransport(
         // retries the peer from scratch. Inference from the GATT
         // client contract, not a phone measurement.
         var failure: String? = null
+        var createdAddress: String? = null
+        var createdLink: ClientLink? = null
         try {
             val address = device.address
             // Scan callbacks can arrive on more than one binder
@@ -1531,8 +1546,11 @@ class BleTransport(
                     appContext, false, gattClientCallback,
                     BluetoothDevice.TRANSPORT_LE,
                 ) ?: return
-                clientLinks[address] = ClientLink(gatt)
+                val link = ClientLink(gatt)
+                clientLinks[address] = link
                 peerMtu[address] = DEFAULT_MTU
+                createdAddress = address
+                createdLink = link
             }
         } catch (e: Exception) {
             Log.w(TAG, "BLE connectAsClient threw.", e)
@@ -1547,6 +1565,81 @@ class BleTransport(
                     "($failure); the next scan window retries."
             )
         }
+        // Arm this link's watchdog (see checkClientLink). A refused
+        // post means the worker is quitting (transport stopping),
+        // and stopInternal clears the link anyway.
+        val address = createdAddress
+        val link = createdLink
+        if (address != null && link != null) {
+            worker?.postDelayed(
+                { checkClientLink(address, link) },
+                GATT_LINK_CHECK_MS,
+            )
+        }
+    }
+
+    /**
+     * Watchdog for one GATT client link, re-armed every
+     * [GATT_LINK_CHECK_MS] while the link is the registered one
+     * for its peer. Every other exit from a link waits for a
+     * callback — connected, disconnected, services discovered, MTU
+     * changed, write/descriptor finished — and a callback that
+     * never arrives wedged the link for the rest of the test: a
+     * peer that advertised and then walked out of range (or a
+     * stack that simply never answers connectGatt) left the
+     * address in clientLinks, so the scan never reconnected,
+     * frame writes queued behind a subscription that never
+     * happened while broadcast() reported them handed off until
+     * the queue filled, and a few such peers filled
+     * [MAX_GATT_CONNECTIONS] outright; the same hole held a
+     * subscribed link whose write callback was lost, inFlight
+     * set forever. The Wi-Fi Direct side already times its
+     * formation and its socket connect; this is the BLE side of
+     * the same rule. Setup (connect + discovery + MTU +
+     * subscription) normally takes seconds and the ATT
+     * transaction timeout is 30 s (Bluetooth Core Spec, Vol 3,
+     * Part F, 3.3.3), so a link still unsubscribed after
+     * [GATT_SETUP_TIMEOUT_MS], or one operation still in flight
+     * after [GATT_OP_TIMEOUT_MS], is dead by definition: drop it
+     * so the next scan window reconnects from scratch, and say
+     * why on the status line. Inference from the GATT contract,
+     * not a phone measurement.
+     */
+    private fun checkClientLink(address: String, link: ClientLink) {
+        if (!running) return
+        // Dropped and possibly replaced: the replacement has its
+        // own watchdog, and this stale check must not act on it.
+        if (clientLinks[address] !== link) return
+        val now = SystemClock.elapsedRealtime()
+        val wedge: String? = synchronized(link) {
+            when {
+                link.closed -> return
+                !link.subscriptionDone &&
+                    now - link.createdAtMs > GATT_SETUP_TIMEOUT_MS ->
+                    "BLE link to $address did not finish connecting " +
+                        "and subscribing within " +
+                        "${GATT_SETUP_TIMEOUT_MS / 1000} s; dropping " +
+                        "it so the next scan window reconnects."
+                link.inFlight && link.inFlightSinceMs != 0L &&
+                    now - link.inFlightSinceMs > GATT_OP_TIMEOUT_MS ->
+                    "BLE operation to $address was not confirmed " +
+                        "within ${GATT_OP_TIMEOUT_MS / 1000} s; " +
+                        "dropping the link so the next scan window " +
+                        "reconnects."
+                else -> null
+            }
+        }
+        if (wedge != null) {
+            dropClientLink(link.gatt, wedge)
+            return
+        }
+        // Still healthy (or still within its budget): check again
+        // later. A refused post means the worker is quitting;
+        // stopInternal clears the link, so nothing is lost.
+        worker?.postDelayed(
+            { checkClientLink(address, link) },
+            GATT_LINK_CHECK_MS,
+        )
     }
 
     /**
@@ -1651,6 +1744,7 @@ class BleTransport(
                 }
                 link.queue.removeFirst()
                 link.inFlight = true
+                link.inFlightSinceMs = SystemClock.elapsedRealtime()
                 head
             }
             // Issuing the operation can throw instead of refusing
@@ -1816,6 +1910,7 @@ class BleTransport(
                 notifyQueue.removeFirst()
                 notifyInFlight = true
                 notifyInFlightAddress = head.device.address
+                notifyInFlightOp = head
                 head
             }
             val server = gattServer
@@ -1840,7 +1935,50 @@ class BleTransport(
                 )
                 false
             }
-            if (sent) return // onNotificationSent drains the next one
+            if (sent) {
+                // onNotificationSent normally drains the next one,
+                // but it is the ONLY release: if it never arrives
+                // (the peer vanished without a disconnect callback,
+                // the stack wedged) the queue stayed held forever —
+                // every later notification to every subscriber
+                // queued behind this one while broadcast() reported
+                // frames handed off. The ATT transaction timeout is
+                // 30 s (Bluetooth Core Spec, Vol 3, Part F, 3.3.3):
+                // past it the transaction is dead by definition, so
+                // release the queue then and say so. The check is
+                // by operation identity, so it cannot release a
+                // newer notification to the same peer, and a refused
+                // post (worker quitting) loses nothing stopInternal
+                // does not already clear. Inference from the GATT
+                // contract, not a phone measurement.
+                worker?.postDelayed(
+                    {
+                        val released = synchronized(notifyQueue) {
+                            if (notifyInFlightOp !== op) {
+                                false
+                            } else {
+                                notifyInFlight = false
+                                notifyInFlightAddress = null
+                                notifyInFlightOp = null
+                                true
+                            }
+                        }
+                        if (released) {
+                            onError(
+                                "BLE notification to " +
+                                    "${op.device.address} was not " +
+                                    "confirmed within " +
+                                    "${GATT_OP_TIMEOUT_MS / 1000} s; " +
+                                    "releasing the notification " +
+                                    "queue so later frames can flow."
+                            )
+                            drainNotifyQueue()
+                        }
+                    },
+                    GATT_OP_TIMEOUT_MS,
+                )
+                return
+            }
             // Refused or no longer sendable (peer gone, MTU shrank,
             // server closed): drop this notification and move on —
             // holding the queue behind it would stall every later
@@ -1848,6 +1986,7 @@ class BleTransport(
             synchronized(notifyQueue) {
                 notifyInFlight = false
                 notifyInFlightAddress = null
+                notifyInFlightOp = null
             }
         }
     }
@@ -1919,6 +2058,12 @@ class BleTransport(
         var subscriptionEnqueued = false
         var subscriptionDone = false
         var closed = false
+        // Watchdog clocks (see checkClientLink): when this link was
+        // registered, and when the operation now in flight was
+        // issued (0 when none is). Guarded by synchronized(link),
+        // like every other field here.
+        val createdAtMs = SystemClock.elapsedRealtime()
+        var inFlightSinceMs = 0L
     }
 
     /**
@@ -2018,5 +2163,24 @@ class BleTransport(
 
         /** Spacing between GATT server reopen attempts (one beacon round). */
         const val GATT_SERVER_RETRY_MS: Long = 30_000L
+
+        /** How often each GATT client link's watchdog checks it. */
+        const val GATT_LINK_CHECK_MS: Long = 10_000L
+
+        /**
+         * Longest a client link may take to connect, discover,
+         * exchange MTU and subscribe before the watchdog drops it
+         * (see checkClientLink). Generous: the whole sequence
+         * normally takes seconds, and 30 s is one scan cycle.
+         */
+        const val GATT_SETUP_TIMEOUT_MS: Long = 30_000L
+
+        /**
+         * Longest one GATT operation (client write/descriptor, or
+         * server notification) may stay unconfirmed before it is
+         * treated as dead: the ATT transaction timeout is 30 s
+         * (Bluetooth Core Spec, Vol 3, Part F, 3.3.3).
+         */
+        const val GATT_OP_TIMEOUT_MS: Long = 30_000L
     }
 }

@@ -224,6 +224,26 @@ limiting against DoS; no PKI/automatic key exchange.
   large, feature unsupported) are still reported without retry.
   Still never run on a phone — inference from the advertiser
   contract, not a phone measurement.
+* **BLE GATT timeouts (Dec/2026):** every exit from a GATT client
+  link waited for a callback — connected, disconnected, services
+  discovered, MTU changed, write/descriptor finished — and a
+  callback that never arrives wedged the link for the rest of the
+  test: a peer that advertised and then walked out of range left
+  its address registered, so the scan never reconnected, frame
+  writes queued behind a subscription that never happened while
+  `broadcast()` reported them handed off until the queue filled,
+  and a few such peers filled the connection cap outright; a lost
+  write callback held a subscribed link the same way, and a lost
+  `onNotificationSent` held every later server notification to
+  every subscriber. The Wi-Fi Direct side already timed its
+  formation and its socket connect; BLE now has the same rule: a
+  per-link watchdog drops a link still unsubscribed after 30 s or
+  with one operation unconfirmed after 30 s (the ATT transaction
+  timeout), so the next scan window reconnects, and an
+  unconfirmed notification releases the notification queue after
+  30 s instead of holding it forever. Still never run on a
+  phone — inference from the GATT contract, not a phone
+  measurement.
 
 ## v0.7 — LoRa and scale
 

@@ -8,8 +8,29 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 05:23 -03 from the
-> current source, including the BLE advertising give-up fix
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 05:48 -03 from the
+> current source, including the BLE GATT timeouts fix (every exit
+> from a GATT client link waited for a callback — connected,
+> disconnected, services discovered, MTU changed, write or
+> descriptor finished — and a callback that never arrives wedged
+> the link for the rest of the test: a peer that advertised and
+> then walked out of range left its address registered, so the
+> scan never reconnected to it, frame writes queued behind a
+> subscription that never happened while broadcasts reported them
+> handed off until the queue filled, and a few such peers filled
+> the connection cap outright; a lost write callback held a
+> subscribed link the same way, and a lost notification
+> confirmation held every later notification to every
+> subscriber. A per-link watchdog now drops a link still
+> unsubscribed after 30 s, or with one operation unconfirmed
+> after 30 s (the ATT transaction timeout), so the next scan
+> window reconnects, and an unconfirmed notification releases
+> the notification queue after 30 s. If the status line says a
+> BLE link or operation was not confirmed within 30 s and was
+> dropped or released, wait at least 60 s before recording a
+> discovery failure — recovery is supposed to happen on its own
+> now. Inference from the GATT contract, not a phone
+> measurement), the BLE advertising give-up fix
 > (the bounded advertising retry chain — 5 attempts, 30 s apart —
 > was the last chain that still gave up for good: a transient
 > cause lasting longer than the ~2.5 minutes of retries, another
@@ -627,13 +648,14 @@
 > a fresh link-quality window; a replayed frame carries its
 > original, older timestamp and is still rejected. Inference from
 > the code, not a phone measurement) —
-> 3,352,993 bytes,
-> md5 `738fa6a86ef3c414c8a3f337c78ba345`,
-> sha256 `b53e5848e94422f7d977a6bb78ca23d037e6c443d2145ff814557dc45cc4a043`.
+> 3,354,454 bytes,
+> md5 `5b4a09eaf4f2e5b6eca2547e9ba24ccf`,
+> sha256 `b0f6973fe94a31eb2b34eecc2029bd48ae88b6de79d1ca8561f23a9112a570b1`.
 > Verified before the rebuild: 289 Python tests and 250 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 04:56 build predates
+> Do not use an older APK copy (the 2026-12-14 05:23 build predates
+> the BLE GATT timeouts fix; the 2026-12-14 04:56 build also predates
 > the BLE advertising give-up fix; the 2026-12-14 04:26 build also predates
 > the Wi-Fi Direct group-owner address re-query fix; the
 > 2026-12-14 04:13 build also predates the Wi-Fi Direct reconnect
