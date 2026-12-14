@@ -139,6 +139,16 @@ limiting against DoS; no PKI/automatic key exchange.
   Broadcasts during the normal backoff do not bypass it. Android
   transport only; still never run on a phone — inference from the
   code, not a phone measurement.
+* **Degraded start on a denied radio permission (Dec/2026):** the
+  permission gate was all-or-nothing — denying one radio's
+  permission (location on Android 12, nearby Wi-Fi on Android 13+)
+  refused the whole mesh even though the other radio held every
+  permission it needs, while a radio failing to start for any other
+  reason already degraded to the survivor. The mesh now starts
+  degraded when at least one radio is fully permitted, with the
+  status line naming the radio that is down; it refuses only when
+  neither radio can run. Still never run on a phone — inference
+  from the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

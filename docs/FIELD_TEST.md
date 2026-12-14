@@ -8,8 +8,18 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 01:46 -03 from the
-> current source, including the Wi-Fi Direct socket give-up
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 02:14 -03 from the
+> current source, including the degraded-start-on-denied-permission
+> fix (the permission gate was all-or-nothing: denying one radio's
+> permission — location on Android 12, nearby Wi-Fi on Android 13+ —
+> refused the whole mesh even though the other radio held every
+> permission it needs and could still prove discovery and SOS,
+> while a radio failing to start for any other reason already
+> degraded to the survivor. The mesh now starts degraded when at
+> least one radio is fully permitted, a toast says so, and the
+> status line names the radio that is down; it refuses only when
+> neither radio can run. Inference from the code, not a phone
+> measurement), the Wi-Fi Direct socket give-up
 > recovery fix (the client uplink and the group owner's relay
 > server each retried 12 times and then gave up for the rest of
 > the group: a relay server that came back after the uplink chain
@@ -529,12 +539,13 @@
 > original, older timestamp and is still rejected. Inference from
 > the code, not a phone measurement) —
 > 3,409,002 bytes,
-> md5 `1f45fdfd738f3d954bdeb476c90e067a`,
-> sha256 `289acc24b2d3b1fcc4d9b517d9b63ee36295dbdf574e3191a44a95b9ac024ccd`.
+> md5 `f7209fdf0e6afef9a95b870cee3f0bc4`,
+> sha256 `bf6d2eea8da8d1ec2e4297835eca17ab8ea107b164aae2eb1cf7eafb7139116d`.
 > Verified before the rebuild: 289 Python tests and 249 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 01:21 build predates
+> Do not use an older APK copy (the 2026-12-14 01:46 build predates
+> the degraded-start-on-denied-permission fix; the 2026-12-14 01:21 build also predates
 > the Wi-Fi Direct socket give-up recovery fix; the 2026-12-14 00:49 build also predates
 > the queued-packet retry fix; the 2026-12-14 00:25 build also predates
 > the queued-send honesty fix; the 2026-12-13 23:58 build also predates
@@ -618,9 +629,13 @@ APK file** on both phones.
    icon is still the Android default — that is cosmetic).
 2. Tap **START MESH** first — the permission prompts only appear
    after that tap, not on first open.
-3. Grant every permission it then asks for (if a radio permission
-   is denied, the mesh does not start and a toast says so;
-   Notifications is the one exception — see below):
+3. Grant every permission it then asks for (if one radio's
+   permission is denied, the mesh still starts degraded on the
+   radio that has permission, a toast says so, and the status line
+   names the radio that is down — record that and run the tests
+   the surviving radio can prove; the mesh refuses to start only
+   when neither radio can run. Notifications never blocks the
+   start — see below):
    - **Nearby devices** (Bluetooth scan/connect/advertise, and on
      Android 13+ also Wi-Fi) — needed for BLE discovery.
    - **Location** (Android 12 and older only) — Android requires

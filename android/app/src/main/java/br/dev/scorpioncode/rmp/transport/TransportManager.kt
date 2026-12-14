@@ -145,6 +145,19 @@ class TransportManager(
         ble.hasRequiredPermissions() && wifiDirect.hasRequiredPermissions()
 
     /**
+     * True when at least one radio holds every permission it needs.
+     * The UI's permission gate uses this, not [hasRequiredPermissions]:
+     * denying one radio's permission (location on Android 12, nearby
+     * Wi-Fi on Android 13+) must not block the whole mesh when the
+     * other radio can still run — the node starts degraded on the
+     * surviving radio and names the failed one, the same rule a radio
+     * that fails to start already follows. Only when neither radio
+     * can start is the start refused outright.
+     */
+    fun hasAnyRadioPermissions(): Boolean =
+        ble.hasRequiredPermissions() || wifiDirect.hasRequiredPermissions()
+
+    /**
      * One-line status snapshot for the UI / logs. "started" means
      * start() was called, not that both radios are healthy — a radio
      * can die after start, in which case [onError] was already called

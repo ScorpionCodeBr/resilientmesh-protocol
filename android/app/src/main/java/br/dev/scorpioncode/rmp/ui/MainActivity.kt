@@ -80,16 +80,40 @@ class MainActivity : AppCompatActivity() {
 
     private val permissionRequest =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
-            // A denied radio permission blocks the start; a denied
-            // notification permission does not — it only hides the
-            // foreground-service notice (including its DEGRADED /
-            // FAILED text), so the mesh still starts and the tester
+            // A denied radio permission blocks the start only when
+            // it leaves NEITHER radio able to run: denying location
+            // on Android 12 (Wi-Fi Direct's permission there) or
+            // nearby Wi-Fi on Android 13+ used to refuse the whole
+            // mesh even though BLE held every permission it needs
+            // and could still prove discovery and SOS — while a
+            // radio that fails to start for any other reason already
+            // degrades to the surviving radio instead of killing the
+            // mesh. So with one radio fully permitted the mesh starts
+            // degraded and the status line names the radio that
+            // could not start. A denied notification permission never
+            // blocks — it only hides the foreground-service notice
+            // (including its DEGRADED / FAILED text), and the tester
             // is told the notice will stay hidden.
             val radioDenied = granted.any { (permission, ok) ->
                 permission != Manifest.permission.POST_NOTIFICATIONS && !ok
             }
-            if (!radioDenied) {
+            val anyRadioPermitted = try {
+                br.dev.scorpioncode.rmp.transport.TransportManager(this)
+                    .hasAnyRadioPermissions()
+            } catch (e: Exception) {
+                false
+            }
+            if (!radioDenied || anyRadioPermitted) {
                 startMesh()
+                if (radioDenied) {
+                    Toast.makeText(
+                        this,
+                        "A radio permission was denied: the mesh starts " +
+                            "degraded on the radio that has permission. " +
+                            "The status line names the radio that is down.",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
                 if (granted[Manifest.permission.POST_NOTIFICATIONS] == false) {
                     Toast.makeText(
                         this,
