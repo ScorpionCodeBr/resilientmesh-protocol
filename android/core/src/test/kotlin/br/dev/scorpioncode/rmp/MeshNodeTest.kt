@@ -724,6 +724,30 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `beaconing announces immediately, not after one interval`() {
+        // The first beacon must go out at start: with the default
+        // 30 s interval a freshly started phone used to be
+        // undiscoverable for the first 30 s, and a BLE link that
+        // formed just after a scheduled beacon waited another whole
+        // interval for the next one.
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        try {
+            alice.startBeaconing(intervalS = 60.0)
+            val deadline = System.currentTimeMillis() + 2000
+            while (alice.nodeId !in bob.neighbors &&
+                System.currentTimeMillis() < deadline
+            ) {
+                Thread.sleep(20)
+            }
+            assertTrue(alice.nodeId in bob.neighbors)
+        } finally {
+            alice.stopBeaconing()
+        }
+    }
+
+    @Test
     fun `node without transports does not break`() {
         val node = MeshNode(identity = Identity.generate("Solo"))
         node.sendText("bb".repeat(32), "Hello?")

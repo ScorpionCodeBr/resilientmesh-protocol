@@ -800,10 +800,21 @@ class Node:
     def start_beaconing(
         self, interval_s: float = DEFAULT_BEACON_INTERVAL_S
     ) -> None:
-        """Send a beacon every `interval_s` seconds, in the background
-        (daemon thread). Calling it twice does nothing the second time;
-        `stop_beaconing()` ends it. A failed beacon never kills the
-        node: it is skipped and the next one is still sent."""
+        """Send a beacon now and then every `interval_s` seconds, in
+        the background (daemon thread). Calling it twice does nothing
+        the second time; `stop_beaconing()` ends it. A failed beacon
+        never kills the node: it is skipped and the next one is still
+        sent.
+
+        The first beacon goes out immediately, not after one interval:
+        waiting a full 30 s before the first announcement meant a
+        freshly started node could not be discovered at all during
+        that window, and on a real radio (BLE scan duty cycle, GATT
+        connection setup) a link that formed just after a scheduled
+        beacon then waited another whole interval for the next one --
+        field-test discovery read as failure while the mesh was only
+        waiting for its own timer. Inference from the code, not a
+        phone measurement."""
         with self._lock:
             if self._beacon_thread is not None and self._beacon_thread.is_alive():
                 return
@@ -811,7 +822,7 @@ class Node:
             stop = self._beacon_stop
 
             def _loop() -> None:
-                while not stop.wait(interval_s):
+                while True:
                     try:
                         self.send_beacon()
                         # Routes are refreshed on the same schedule as
@@ -819,7 +830,9 @@ class Node:
                         # round, so neighbors and routes expire together.
                         self.advertise_routes()
                     except Exception:
-                        continue
+                        pass
+                    if stop.wait(interval_s):
+                        break
 
             self._beacon_thread = threading.Thread(target=_loop, daemon=True)
             self._beacon_thread.start()

@@ -682,10 +682,21 @@ class MeshNode(
     }
 
     /**
-     * Send a beacon every `intervalS` seconds, in the background
-     * (daemon thread). Calling it twice does nothing the second time;
-     * [stopBeaconing] ends it. A failed beacon never kills the node:
-     * it is skipped and the next one is still sent.
+     * Send a beacon now and then every `intervalS` seconds, in the
+     * background (daemon thread). Calling it twice does nothing the
+     * second time; [stopBeaconing] ends it. A failed beacon never
+     * kills the node: it is skipped and the next one is still sent.
+     *
+     * The first beacon goes out immediately, not after one interval:
+     * waiting a full 30 s before the first announcement meant a
+     * freshly started phone could not be discovered at all during
+     * that window, and with the BLE scan duty cycle (10 s on, 20 s
+     * off) plus GATT connection setup, a link that formed just after
+     * a scheduled beacon then waited another whole interval for the
+     * next one -- field-test discovery (test 1: neighbor listed
+     * within 60 s, failure at 90 s) could read as a radio failure
+     * while the mesh was only waiting for its own timer. Inference
+     * from the code, not a phone measurement.
      */
     fun startBeaconing(intervalS: Double = DEFAULT_BEACON_INTERVAL_S) {
         synchronized(lock) {
@@ -694,21 +705,19 @@ class MeshNode(
             val thread = Thread({
                 while (!beaconStop) {
                     try {
+                        sendBeacon()
+                        // Routes are refreshed on the same
+                        // schedule as presence (v0.7): a full
+                        // advertisement each round, so neighbors
+                        // and routes expire together.
+                        advertiseRoutes()
+                    } catch (e: Exception) {
+                        // Skip a failed beacon; the next one is still sent.
+                    }
+                    try {
                         Thread.sleep((intervalS * 1000).toLong())
                     } catch (e: InterruptedException) {
                         break
-                    }
-                    if (!beaconStop) {
-                        try {
-                            sendBeacon()
-                            // Routes are refreshed on the same
-                            // schedule as presence (v0.7): a full
-                            // advertisement each round, so neighbors
-                            // and routes expire together.
-                            advertiseRoutes()
-                        } catch (e: Exception) {
-                            // Skip a failed beacon; the next one is still sent.
-                        }
                     }
                 }
             }, "rmp-beacon")

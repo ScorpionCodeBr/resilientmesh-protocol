@@ -8,8 +8,18 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 23:58 -03 from the
-> current source, including the BLE-unicast fix (an encrypted
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 00:25 -03 from the
+> current source, including the immediate-first-beacon fix (the
+> beacon thread slept a full 30 s interval before its first
+> announcement, so a freshly started phone could not be discovered
+> at all during that window — and with the BLE scan duty cycle
+> (10 s on, 20 s off) plus GATT connection setup, a link that
+> formed just after a scheduled beacon waited another whole
+> interval for the next one, so test 1 could read as a radio
+> failure while the mesh was only waiting for its own timer; the
+> first beacon and route advertisement now go out at once when
+> beaconing starts, in both implementations. Inference from the
+> code, not a phone measurement), the BLE-unicast fix (an encrypted
 > unicast is ~648 bytes as JSON, over BLE's 512-byte cap, and
 > ~245 as CBOR; the node now sends CBOR on any transport whose
 > cap the JSON form exceeds, so a short unicast rides BLE as
@@ -477,25 +487,15 @@
 > a fresh link-quality window; a replayed frame carries its
 > original, older timestamp and is still rejected. Inference from
 > the code, not a phone measurement) —
-> 3,457,841 bytes,
-> md5 `4e617e89cfc356f8b7e7ce3d892871ef`,
-> sha256 `bef0356d4fc22ed1a0a4fef618d6791300376912945600161deee1ded4585e77`.
-> Verified before the rebuild: 285 Python tests and 245 Kotlin
-> `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
-> apksigner verify OK. The non-JSON-constants fix (2026-12-13:
-> `NaN`/`Infinity`/`-Infinity` literals are not JSON, but the
-> Python reference accepted them — its parser does by default and
-> the canonical signing form spells a non-finite float that way,
-> so a signed LOCATION packet with a NaN latitude verified there
-> while this app rejected the same bytes; both decoders reject
-> the literals now, and a non-finite float can still arrive over
-> CBOR. Inference from the decoder contracts, not a phone
-> measurement) changed no Android main code at the time; that
-> build is superseded by the beacon-restart
-> rebuild above (2026-12-13 23:22 -03, `:core:test
-> :app:assembleDebug` BUILD SUCCESSFUL, apksigner verify OK,
-> sha256 above).
-> Do not use an older APK copy (the 2026-12-13 22:48 build predates
+> 3,408,724 bytes,
+> md5 `e72ad0fb846db58bde5b33f3a93ff90e`,
+> sha256 `37ef92f4f8c90c2bde9b1fbcf39847e48868457653bfcaf05970185d335fae56`.
+> Verified before the rebuild: 287 Python tests and 247 Kotlin
+> `:core` tests pass, `:core:test :app:assembleDebug` BUILD
+> SUCCESSFUL, apksigner verify OK.
+> Do not use an older APK copy (the 2026-12-13 23:58 build predates
+> the immediate-first-beacon fix; the 2026-12-13 23:22 build also
+> predates the BLE-unicast fix; the 2026-12-13 22:48 build also predates
 > the beacon-restart fix; the 2026-12-13 22:20 build also predates
 > the BLE advertising-retry fix; the 2026-12-13 21:49 build also predates
 > the Wi-Fi Direct reconnect-chain fix; the 2026-12-13 21:18 build also predates

@@ -355,7 +355,10 @@ frame (`rmp/presence.py`).
   are hops away. Beacons are not sent over TCP (TCP peers are not
   radio neighbors).
 * **Periodic.** Default every 30 s (`Node.start_beaconing()` sends
-  them in the background; `Node.send_beacon()` sends one now).
+  them in the background; `Node.send_beacon()` sends one now). The
+  first beacon goes out immediately when beaconing starts, not after
+  one interval — a freshly started node must be discoverable at
+  once, not 30 s later.
 * **Signed.** A beacon whose signature does not verify, or whose
   `node_id` does not match its signing key, is discarded.
 * **Replay-proof by counter.** A beacon is accepted only when its

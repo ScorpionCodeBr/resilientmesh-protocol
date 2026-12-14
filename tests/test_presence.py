@@ -519,6 +519,22 @@ def test_start_beaconing_discovers_neighbor():
     a.stop_beaconing()
 
 
+def test_start_beaconing_announces_immediately_not_after_one_interval():
+    # The first beacon must go out at start, not after one interval:
+    # with the default 30 s interval a freshly started node used to be
+    # undiscoverable for the first 30 s, and a radio link that formed
+    # just after a scheduled beacon waited another whole interval.
+    _medium, a, b, _c = make_chain()
+    a.start_beaconing(interval_s=60)
+    try:
+        deadline = time.time() + 2.0
+        while a.node_id not in b.presence and time.time() < deadline:
+            time.sleep(0.02)
+        assert a.node_id in b.presence
+    finally:
+        a.stop_beaconing()
+
+
 def test_node_without_medium_beacon_is_harmless():
     # A node with no radio attached can still "send" a beacon: it goes
     # nowhere, but nothing crashes and the counter advances.

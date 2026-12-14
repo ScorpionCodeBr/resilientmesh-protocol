@@ -97,6 +97,14 @@ limiting against DoS; no PKI/automatic key exchange.
   signature verifies in both). Long texts whose CBOR form also
   exceeds 512 bytes still need Wi-Fi Direct (no BLE fragmentation).
   Still never run on a phone — simulation/test evidence only.
+* **Immediate first beacon (Dec/2026):** the beacon thread slept a
+  full 30 s interval before its first announcement, so a freshly
+  started node was undiscoverable for that window and a radio link
+  forming just after a scheduled beacon waited another interval.
+  The first beacon and route advertisement now go out at once when
+  beaconing starts, in both implementations (287 Python / 247
+  Kotlin `:core` tests). Inference from the code, not a phone
+  measurement.
 
 ## v0.7 — LoRa and scale
 
