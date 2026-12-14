@@ -648,6 +648,20 @@ limiting against DoS; no PKI/automatic key exchange.
   dies, and its read-timeout warning is generation-checked
   too. Still never run on a phone — inference from the socket
   contract, not a phone measurement.
+* **Stale GATT service-added answer (Dec/2026):** the
+  `onServiceAdded` callback is asynchronous and shared across
+  server generations, but it acted on whichever server was
+  current when it arrived — a failure answer for a server a
+  Bluetooth toggle or STOP had already closed could land after
+  the restart opened a new server (the running check passes
+  again by then) and close the healthy new server, clear its
+  subscribers and write a gatt-server warning beside a recovered
+  radio; a stale success likewise cleared the new server's
+  failure flag before its own answer arrived. Only the current
+  server's service object may now answer, checked under the
+  same lock that registers it. Still never run on a phone —
+  inference from the GATT server contract, not a phone
+  measurement.
 
 ## v0.7 — LoRa and scale
 

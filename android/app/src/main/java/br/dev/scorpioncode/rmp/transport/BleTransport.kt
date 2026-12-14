@@ -223,6 +223,21 @@ class BleTransport(
     private var gattServer: BluetoothGattServer? = null
     private var serverCharacteristic: BluetoothGattCharacteristic? = null
 
+    // The service object handed to the current server's addService.
+    // onServiceAdded is asynchronous and the callback object is
+    // shared across server generations, so the service identity is
+    // the only thing that tells a current answer from a stale one:
+    // a failure for a server closed by a Bluetooth toggle (or STOP)
+    // can arrive after the restart opened a new server, and acting
+    // on it closed the healthy new server, cleared its subscribers
+    // and wrote a gatt-server warning beside a radio that had just
+    // recovered; a stale success likewise cleared the new server's
+    // failure flag before its own answer arrived. Guarded by
+    // synchronized(gattServerLock), like the fields it identifies.
+    // Inference from the GATT server contract, not a phone
+    // measurement.
+    private var serverService: BluetoothGattService? = null
+
     // GATT server failure state (see startGattServer): opening the
     // server used to be the one start step with no retry and no
     // lasting report — openGattServer returning null was reported
@@ -588,11 +603,25 @@ class BleTransport(
             // Close the half-open server so the broadcast retry in
             // startGattServer reopens it from scratch, and report
             // the reason. A success after a failure is the recovery
-            // that clears the stale error. Inference from the GATT
-            // server contract, not a phone measurement.
+            // that clears the stale error. Only the current
+            // server's service may answer, though: an answer for a
+            // server a Bluetooth toggle or STOP already closed can
+            // arrive after the restart opened a new one, and the
+            // running check passes again by then — a stale failure
+            // closed the healthy new server and a stale success
+            // cleared its failure flag (see serverService).
+            // Inference from the GATT server contract, not a phone
+            // measurement.
             if (!running) return
+            synchronized(gattServerLock) {
+                if (service !== serverService) return
+            }
             if (status == BluetoothGatt.GATT_SUCCESS) {
+                // Re-check under the lock: a toggle landing between
+                // the guard above and here replaced the server, and
+                // this answer no longer describes it.
                 val recovered = synchronized(gattServerLock) {
+                    if (service !== serverService) return
                     val wasFailed = gattServerFailed
                     gattServerFailed = false
                     wasFailed
@@ -601,6 +630,7 @@ class BleTransport(
                 return
             }
             synchronized(gattServerLock) {
+                if (service !== serverService) return
                 gattServerFailed = true
                 try {
                     gattServer?.close()
@@ -608,6 +638,7 @@ class BleTransport(
                 }
                 gattServer = null
                 serverCharacteristic = null
+                serverService = null
             }
             subscribers.clear()
             serverMtu.clear()
@@ -1442,7 +1473,11 @@ class BleTransport(
         }
         gattServer = null
         serverCharacteristic = null
+        // No current service: a late onServiceAdded for the server
+        // just closed is stale and must not act on its replacement
+        // (see serverService).
         synchronized(gattServerLock) {
+            serverService = null
             gattServerFailed = false
             lastGattServerAttemptMs = 0L
         }
@@ -1652,6 +1687,9 @@ class BleTransport(
                         if (server.addService(service)) {
                             gattServer = server
                             serverCharacteristic = characteristic
+                            // Only this service's onServiceAdded may
+                            // act on this server (see serverService).
+                            serverService = service
                             server = null // ownership moved; do not close
                         } else {
                             gattServerFailed = true

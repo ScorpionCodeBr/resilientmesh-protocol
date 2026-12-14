@@ -8,8 +8,20 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 19:56 -03 from the
-> current source, including the ghost-relay-client fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 20:24 -03 from the
+> current source, including the stale-GATT-service-added fix
+> (the asynchronous onServiceAdded answer acted on whichever
+> GATT server was current when it arrived, so a failure answer
+> for a server a Bluetooth toggle or STOP had already closed
+> could land after the restart and close the healthy new
+> server, clearing its subscribers and warning beside a
+> recovered radio; only the current server's service object may
+> now answer. If you toggle Bluetooth during the test and a
+> "GATT service could not be added" warning appears right after
+> BLE comes back — or peers suddenly cannot subscribe until the
+> next beacon round — record the exact order: that is this fix
+> failing. Inference from the GATT server contract, not a phone
+> measurement), the ghost-relay-client fix
 > (the relay server handed each accepted socket to a reader
 > thread that registered it checking only that the transport
 > was running, so a client accepted just before a group drop
@@ -997,13 +1009,14 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 7,544,740 bytes,
-> md5 `ef14fe614fc00e890c46f50746fadc38`,
-> sha256 `82b7d72ea2491f8b49e60c07ade0ad397de22fd744420e625940e28ecc843ba9`.
+> 7,670,420 bytes,
+> md5 `8117fe362190440a0aa54b2116dac2de`,
+> sha256 `d8456960e67406387b6f686849478000bf896261ca20e9e570a43bf59dbcefdb`.
 > Verified before the rebuild: 290 Python tests and 253 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 18:53 build predates
+> Do not use an older APK copy (the 2026-12-14 19:56 build predates
+> the stale-GATT-service-added fix; the 2026-12-14 18:53 build predates
 > the Wi-Fi Direct channel re-initialization retry fix; the
 > 2026-12-14 11:43 build predates
 > the whole-radio warning fix; the 2026-12-14 10:44 build predates
