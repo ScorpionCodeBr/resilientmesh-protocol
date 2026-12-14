@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ResilientMesh launcher icon foreground: mesh nodes and links.
+     Drawn inside the adaptive-icon safe zone (the center 72 of
+     108 dp) so no launcher mask crops a node. The field test
+     installs the same APK on two or three phones and the tester
+     has to find the app again after locking the screen; the
+     Android default icon this replaces is indistinguishable from
+     any other sideloaded debug build. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Links between nodes. -->
+    <path
+        android:pathData="M54,34 L34,68 M54,34 L76,64 M34,68 L76,64 M54,34 L54,78 M34,68 L54,78 M76,64 L54,78"
+        android:strokeWidth="4"
+        android:strokeColor="#A5D6A7"
+        android:strokeLineCap="round" />
+    <!-- Nodes. -->
+    <path
+        android:pathData="M54,27 a7,7 0 1,0 0.01,0"
+        android:fillColor="#FFFFFF" />
+    <path
+        android:pathData="M34,61 a7,7 0 1,0 0.01,0"
+        android:fillColor="#FFFFFF" />
+    <path
+        android:pathData="M76,57 a7,7 0 1,0 0.01,0"
+        android:fillColor="#FFFFFF" />
+    <path
+        android:pathData="M54,72 a6,6 0 1,0 0.01,0"
+        android:fillColor="#C8E6C9" />
+</vector>

@@ -93,10 +93,7 @@ wiring, cross-language vectors) and the v0.7 router TTL fix tests.
    `notifyCharacteristicChanged` / `writeCharacteristic` signatures,
    Wi-Fi Direct `EXTRA_WIFI_P2P_INFO` and `WifiP2pConfig` on API 34,
    and whether the foreground service also needs `dataSync`).
-4. Add a launcher icon (Android Studio > Image Asset) and restore
-   `android:icon="@mipmap/ic_launcher"` in the manifest (it was
-   removed because `res/mipmap` is empty).
-5. `./gradlew :app:assembleDebug`, install the APK on two phones.
+4. `./gradlew :app:assembleDebug`, install the APK on two phones.
 
 ## Regenerate the cross-language vectors
 

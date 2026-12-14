@@ -8,8 +8,19 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 16:38 -03 from the
-> current source, including the early-MTU BLE subscription fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 16:57 -03 from the
+> current source, including the field-test entry-points fix
+> (the foreground-service notice — what you see with the screen
+> locked — did nothing when tapped, truncated long DEGRADED
+> warnings to one line, and carried the generic system info
+> icon, while the app itself still had the Android default
+> launcher icon, indistinguishable from any other sideloaded
+> debug build. Tapping the notice now opens the field-test
+> screen, expanding the notice shows the full warning text,
+> and the app has its own launcher icon: white mesh nodes on
+> dark green. If a tap on the notice does not open the app,
+> record that. Inference from the notification contract, not
+> a phone measurement), the early-MTU BLE subscription fix
 > (the CCCD subscription was enqueued from the MTU callback
 > alone, assuming service discovery always finished first — but
 > both phones connect as BLE clients over one ACL, so the second
@@ -1018,8 +1029,9 @@ phones.
 
 ### First start (on each phone)
 
-1. Open the app (name: "ResilientMesh"; note: the launcher
-   icon is still the Android default — that is cosmetic).
+1. Open the app (name: "ResilientMesh", launcher icon: white
+   mesh nodes on dark green). While the mesh runs, tapping its
+   foreground-service notice also opens this screen.
 2. Tap **START MESH** first — the permission prompts only appear
    after that tap, not on first open.
 3. Grant every permission it then asks for (if one radio's
@@ -1329,7 +1341,6 @@ path intact.
   build, so every phone shows as `node` in the neighbor list and
   the inbox. Identify phones by their short id (see "Phones and
   names") — do not expect a name field anywhere in the app.
-- **No launcher icon** yet (cosmetic).
 - **Debug build**: slower than release, logging on, no Play Store
   signature. Fine for a field test.
 - **`PacketStore` is in-memory only** on Android: restarting the app

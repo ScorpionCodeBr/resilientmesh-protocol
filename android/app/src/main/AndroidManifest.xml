@@ -100,10 +100,14 @@
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"
         android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Theme.AppCompat.Light.NoActionBar">
-        <!-- No android:icon yet: there is no launcher icon in
-             res/mipmap. The UI agent must add one (Android Studio >
-             Image Asset) and restore android:icon="@mipmap/ic_launcher". -->
+        <!-- Adaptive launcher icon (mesh nodes on dark green):
+             the field test sideloads this APK on two or three
+             phones and the tester must find the app again after
+             locking the screen; the Android default icon was
+             indistinguishable from any other debug build. -->
 
         <!-- One-screen field-test UI. -->
         <activity

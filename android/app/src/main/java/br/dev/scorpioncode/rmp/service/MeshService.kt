@@ -53,6 +53,7 @@ package br.dev.scorpioncode.rmp.service
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -501,13 +502,46 @@ class MeshService : Service() {
             ?.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(text: String): Notification =
-        NotificationCompat.Builder(this, CHANNEL_ID)
+    private fun buildNotification(text: String): Notification {
+        // Tapping the notice opens the field-test screen. The
+        // notice is what a tester with the screen locked sees
+        // (running / DEGRADED / FAILED), and the standard Android
+        // expectation is that tapping it opens the app; without a
+        // content intent the tap did nothing, so the tester had
+        // to unlock and hunt for the app (until this build, under
+        // the Android default icon) to read the warning the
+        // notice was showing. CLEAR_TOP + SINGLE_TOP reuse the
+        // existing screen instead of stacking a second copy of it
+        // over the first. Inference from the notification
+        // contract, not a phone measurement.
+        val openIntent = Intent(
+            this,
+            br.dev.scorpioncode.rmp.ui.MainActivity::class.java,
+        ).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("ResilientMesh")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            // Long warnings (DEGRADED names the radio and the
+            // fix) do not fit one line: expanded, the notice
+            // shows the whole text instead of truncating the
+            // part the tester must record.
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setSmallIcon(br.dev.scorpioncode.rmp.R.drawable.ic_stat_mesh)
+            .setContentIntent(contentIntent)
             .setOngoing(true)
             .build()
+    }
 
     private fun updateNotification(text: String) {
         // Best-effort, never a crash: this runs inside radio

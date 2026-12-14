@@ -538,6 +538,19 @@ limiting against DoS; no PKI/automatic key exchange.
   failed subscription retries boundedly (5 x 30 s) while writes
   continue. Still never run on a phone — inference from the
   GATT contract, not a phone measurement.
+* **Field-test entry points (Dec/2026):** the foreground-service
+  notice — what a tester with the screen locked sees (running /
+  DEGRADED / FAILED) — had no content intent, so tapping it did
+  nothing, its long warnings were truncated to one line, and its
+  small icon was the generic system info icon; the app itself
+  still carried the Android default launcher icon, indistinguishable
+  from any other sideloaded debug build on the two or three test
+  phones. The notice now opens the field-test screen on tap
+  (reusing the existing screen), expands to the full warning
+  text, and carries a mesh-nodes small icon; the app has an
+  adaptive launcher icon (mesh nodes on dark green, verified in
+  the built APK). Still never run on a phone — inference from
+  the notification contract, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 
