@@ -48,6 +48,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -1333,6 +1334,7 @@ class WifiDirectTransport(
         // this registration on the way out.
         val replaced = clientSockets.put(key, socket)
         if (replaced != null && replaced !== socket) closeQuietly(replaced)
+        armSocketTimeout(socket)
         try {
             val input = DataInputStream(socket.getInputStream())
             while (running && !socket.isClosed) {
@@ -1349,6 +1351,20 @@ class WifiDirectTransport(
                         closeQuietly(otherSocket)
                     }
                 }
+            }
+        } catch (_: SocketTimeoutException) {
+            // Half-open link (see armSocketTimeout): the client
+            // vanished without a FIN — out of range, battery dead —
+            // and this reader would otherwise block forever while
+            // broadcasts keep writing into the dead socket and
+            // reporting success. Closing it here makes the client's
+            // own uplink retry reconnect when it comes back.
+            if (running) {
+                onError(
+                    "Wi-Fi Direct client sent nothing for " +
+                        "${SOCKET_READ_TIMEOUT_MS / 1000} s; closing " +
+                        "the dead socket so it can reconnect."
+                )
             }
         } catch (_: IOException) {
             // Client went away; the finally block cleans up.
@@ -1388,6 +1404,7 @@ class WifiDirectTransport(
                     connect(InetSocketAddress(address, PORT), CONNECT_TIMEOUT_MS)
                 }
                 socket = connected
+                armSocketTimeout(connected)
                 uplinkSocket = connected
                 uplinkRetryAttempts.set(0)
                 uplinkGaveUp = false
@@ -1429,6 +1446,23 @@ class WifiDirectTransport(
                         val frame = readFrame(input) ?: break
                         deliverFrame(frame)
                     }
+                }
+            } catch (_: SocketTimeoutException) {
+                // Half-open link (see armSocketTimeout): the group
+                // owner vanished without a FIN, so without a read
+                // timeout this reader blocked forever, uplinkSocket
+                // stayed non-null, broadcasts wrote into the dead
+                // socket and reported success, and nothing ever
+                // reconnected — Wi-Fi Direct dead until STOP/START
+                // erased the queued messages, while the status still
+                // claimed a formed group. The finally block below
+                // closes the socket and runs the uplink retry.
+                if (running) {
+                    onError(
+                        "Wi-Fi Direct group owner sent nothing for " +
+                            "${SOCKET_READ_TIMEOUT_MS / 1000} s; " +
+                            "closing the dead uplink and reconnecting."
+                    )
                 }
             } catch (e: IOException) {
                 if (running) {
@@ -1575,6 +1609,34 @@ class WifiDirectTransport(
         }
     }
 
+    /**
+     * Bound how long a socket read may wait for the peer. A peer
+     * that walks out of range or loses power sends no FIN, so the
+     * TCP connection is half-open: reads block forever, writes keep
+     * succeeding into the send buffer, and the transport reports
+     * frames handed off to a phone that is gone — no retry chain
+     * ever runs because nothing ever fails. The mesh beacons every
+     * ~30 s in both directions (the group owner writes beacons to
+     * its clients, a client writes them up the uplink), so 90 s of
+     * silence is three missed beacons — the same horizon at which
+     * the neighbor entry expires — and can only mean a dead link.
+     * The read then throws SocketTimeoutException, the reader
+     * closes the socket (which also unblocks any writer wedged on
+     * it), and the existing retry chains reconnect. TCP keepalive
+     * is armed as a second, slower witness for a peer that stops
+     * acknowledging altogether. Inference from the socket contract
+     * and the beacon cadence, not a phone measurement.
+     */
+    private fun armSocketTimeout(socket: Socket) {
+        try {
+            socket.soTimeout = SOCKET_READ_TIMEOUT_MS
+            socket.keepAlive = true
+        } catch (_: IOException) {
+            // A socket that refuses these options still works; it
+            // just keeps the old unbounded-read behaviour.
+        }
+    }
+
     // ---- Framing: 4-byte big-endian length + bytes -------------------------
     //
     // Same framing as the Python LoopbackTCP transport: DataInputStream
@@ -1587,6 +1649,12 @@ class WifiDirectTransport(
     private fun readFrame(input: DataInputStream): ByteArray? {
         val length = try {
             input.readInt()
+        } catch (e: SocketTimeoutException) {
+            // Not a clean end of stream: the peer went silent past
+            // the read timeout (see armSocketTimeout). The caller
+            // reports and reconnects; swallowing it as EOF here
+            // would close the socket silently.
+            throw e
         } catch (_: IOException) {
             return null // Stream ended; the caller closes the socket.
         }
@@ -1630,6 +1698,12 @@ class WifiDirectTransport(
 
         /** Connect timeout for the client uplink socket. */
         const val CONNECT_TIMEOUT_MS: Int = 5_000
+
+        /**
+         * Read timeout on the uplink and relay-client sockets:
+         * three missed 30 s beacon rounds (see armSocketTimeout).
+         */
+        const val SOCKET_READ_TIMEOUT_MS: Int = 90_000
 
         /** How long to discover peers before creating our own group. */
         const val DISCOVERY_WINDOW_MS: Long = 8_000L

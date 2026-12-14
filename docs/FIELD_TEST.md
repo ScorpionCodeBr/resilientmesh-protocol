@@ -8,8 +8,22 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 06:55 -03 from the
-> current source, including the clock-skew beacon warning (a phone
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 10:18 -03 from the
+> current source, including the Wi-Fi Direct half-open socket fix
+> (a peer that walks out of range or loses power sends no FIN, so
+> the TCP uplink/relay sockets were half-open: reads blocked
+> forever, writes kept succeeding into the send buffer, broadcasts
+> reported frames handed off to a phone that was gone, and no retry
+> chain ever ran because nothing ever failed — Wi-Fi Direct dead
+> until STOP/START erased the queued messages. Both sockets now
+> carry a 90 s read timeout — three missed 30 s beacon rounds, the
+> same horizon at which a neighbor entry expires — plus TCP
+> keepalive; silence past that closes the dead socket, names it on
+> the status line, and the existing retry chains reconnect. If the
+> status line says a socket sent nothing for 90 s and is
+> reconnecting, wait at least 60 s before recording a failure.
+> Inference from the socket contract and the beacon cadence, not a
+> phone measurement), the clock-skew beacon warning (a phone
 > whose clock is more than 5 minutes ahead of the other has every
 > beacon rejected as future-dated: it never appears as a neighbor
 > on the other phone, while the other appears normally on it, so
@@ -671,12 +685,13 @@
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
 > 3,413,878 bytes,
-> md5 `cc5383fe45acbdf5c1819e440f35cb51`,
-> sha256 `4c5902d9e40942a61db5094aa93ca223cfad376dfdce21d9667f95165dfdd74e`.
+> md5 `504da780415a6fc02e725eabc2d62d14`,
+> sha256 `b458eb0e16b1efca4613cc9efa4196f55b8ce99b002c33416f24897f6ee765e2`.
 > Verified before the rebuild: 290 Python tests and 251 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 06:13 build predates
+> Do not use an older APK copy (the 2026-12-14 06:55 build predates
+> the Wi-Fi Direct half-open socket fix; the 2026-12-14 06:13 build predates
 > the clock-skew beacon warning; the 2026-12-14 05:51 build also
 > predates the wake-lock fix; the 2026-12-14 05:23 build also predates
 > the BLE GATT timeouts fix; the 2026-12-14 04:56 build also predates

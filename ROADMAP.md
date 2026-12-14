@@ -244,6 +244,18 @@ limiting against DoS; no PKI/automatic key exchange.
   30 s instead of holding it forever. Still never run on a
   phone — inference from the GATT contract, not a phone
   measurement.
+* **Wi-Fi Direct half-open sockets (Dec/2026):** a peer that walks
+  out of range or loses power sends no FIN, so the TCP uplink and
+  relay-client sockets were half-open — reads blocked forever,
+  writes kept succeeding into the send buffer, broadcasts reported
+  frames handed off to a phone that was gone, and no retry chain
+  ever ran because nothing ever failed. Both sockets now carry a
+  90 s read timeout (three missed 30 s beacon rounds, the neighbor
+  expiry horizon) plus TCP keepalive; silence past that closes the
+  dead socket, names it on the status line, and the existing retry
+  chains reconnect. Still never run on a phone — inference from
+  the socket contract and the beacon cadence, not a phone
+  measurement.
 * **Clock-skew beacon warning (Dec/2026):** a phone whose clock is
   more than the 300 s skew guard ahead of the other has every
   beacon rejected as future-dated — it never appears as a neighbor
