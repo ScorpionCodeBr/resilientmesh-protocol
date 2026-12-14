@@ -8,8 +8,20 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 12:42 -03 from the
-> current source, including the transient BLE link-warning fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 13:11 -03 from the
+> current source, including the group-owner-address warning fix
+> (a client told a group had formed while the group owner's
+> address was still null re-asks for the address, but that
+> warning shared the "group" subsystem, whose only recovery
+> fires when a group first forms — and this phone already
+> counted itself grouped when the address arrived, so "address
+> is not known yet" stood for the rest of the test beside a
+> working uplink. It now clears when the address arrives,
+> when this phone becomes the owner, or when the group drops.
+> If that warning appears and then clears by itself, record
+> both: that is recovery, not a glitch. Inference from the
+> code, not a phone measurement), the transient BLE
+> link-warning fix
 > (the only BLE link recovery was a fresh successful
 > subscription, which a healthy link that stays up never
 > repeats — one dropped frame or unconfirmed notification

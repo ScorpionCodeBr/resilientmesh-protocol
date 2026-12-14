@@ -410,6 +410,19 @@ limiting against DoS; no PKI/automatic key exchange.
   a full subscription, so a successful small write cannot hide
   them. Still never run on a phone — inference from the code,
   not a phone measurement.
+* **Group-owner-address warning clears when the address arrives
+  (Dec/2026):** a Wi-Fi Direct client told a group had formed
+  while the group owner's address was still null re-asks for
+  the address with backoff, but that warning shared the
+  "group" subsystem, whose only recovery fires on the
+  ungrouped -> grouped edge — and grouped was already true
+  when the address finally arrived, so "address is not known
+  yet" stood on the status line for the rest of the test
+  beside a working uplink. The warning now has its own
+  subsystem and clears on any usable group report (address
+  known, or this phone now the owner) and when the group
+  drops. Still never run on a phone — inference from the
+  code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

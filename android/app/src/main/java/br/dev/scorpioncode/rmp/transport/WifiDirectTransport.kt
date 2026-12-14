@@ -275,6 +275,24 @@ class WifiDirectTransport(
     @Volatile
     private var connectionInfoGaveUp = false
 
+    // True while the group-owner-address warning stands. It is
+    // reported under its own subsystem ("group-address"), not
+    // "group": the address arriving is not a group formation —
+    // grouped was already true, so the group-formed recovery in
+    // onConnectionInfo (which fires only on the ungrouped ->
+    // grouped edge) never ran for it, and the "address is not
+    // known yet" warning stood on the status line for the rest
+    // of the test beside a working uplink, a recovered radio
+    // recorded as broken. Sharing the "group" subsystem would
+    // also have let a later group warning overwrite it (or its
+    // recovery clear that newer warning). The warning now
+    // clears when a usable group report arrives — the address
+    // known, or this phone now the owner — and when the group
+    // drops, which makes it moot. Inference from the code, not
+    // a phone measurement.
+    @Volatile
+    private var groupAddressWarningStanding = false
+
     // True while the dead-relay-client warning stands (see
     // serveClient): the next client the relay accepts clears it.
     @Volatile
@@ -576,6 +594,7 @@ class WifiDirectTransport(
         connectionInfoAttempts.set(0)
         connectionInfoRetryScheduled.set(false)
         connectionInfoGaveUp = false
+        groupAddressWarningStanding = false
         worker?.removeCallbacksAndMessages(null)
         workerThread?.quitSafely()
         workerThread = null
@@ -973,6 +992,16 @@ class WifiDirectTransport(
                 scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
             }
             formingGroup.set(false)
+            // The group the address warning described is gone;
+            // the group-drop warning above is the record now.
+            if (groupAddressWarningStanding) {
+                groupAddressWarningStanding = false
+                onStatus(
+                    "group-address",
+                    "Wi-Fi Direct group dropped; the unknown " +
+                        "group-owner address no longer applies.",
+                )
+            }
             return
         }
         formingGroup.set(false)
@@ -1026,6 +1055,28 @@ class WifiDirectTransport(
         grouped = true
         isGroupOwner = info.isGroupOwner
         groupOwnerAddress = if (info.isGroupOwner) null else info.groupOwnerAddress
+        // A usable group report — this phone is the owner, or
+        // the owner's address is finally known — retires the
+        // group-owner-address warning (see
+        // groupAddressWarningStanding). This must run on every
+        // usable report, not only the ungrouped -> grouped
+        // edge: the address normally arrives in a later report
+        // for a group this phone already counted itself in.
+        if (groupAddressWarningStanding &&
+            (info.isGroupOwner || info.groupOwnerAddress != null)
+        ) {
+            groupAddressWarningStanding = false
+            onStatus(
+                "group-address",
+                if (info.isGroupOwner) {
+                    "This phone is now the Wi-Fi Direct group " +
+                        "owner; no group-owner address is needed."
+                } else {
+                    "Wi-Fi Direct group owner address is known; " +
+                        "the uplink can connect."
+                },
+            )
+        }
         if (info.isGroupOwner) {
             connectionInfoAttempts.set(0)
             connectionInfoGaveUp = false
@@ -1125,8 +1176,9 @@ class WifiDirectTransport(
         if (attempt > MAX_CONNECTION_INFO_ATTEMPTS) {
             connectionInfoRetryScheduled.set(false)
             connectionInfoGaveUp = true
+            groupAddressWarningStanding = true
             onError(
-                "group",
+                "group-address",
                 "Joined a Wi-Fi Direct group but the group owner " +
                     "address is still unknown after " +
                     "$MAX_CONNECTION_INFO_ATTEMPTS re-queries; " +
@@ -1138,8 +1190,9 @@ class WifiDirectTransport(
             CONNECTION_INFO_RETRY_INITIAL_DELAY_MS * (1L shl (attempt - 1)),
             CONNECTION_INFO_RETRY_MAX_DELAY_MS,
         )
+        groupAddressWarningStanding = true
         onError(
-            "group",
+            "group-address",
             "Joined a Wi-Fi Direct group but the group owner " +
                 "address is not known yet; re-asking in " +
                 "${delay / 1000} s (attempt $attempt)."
