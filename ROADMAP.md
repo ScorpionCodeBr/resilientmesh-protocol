@@ -461,6 +461,27 @@ limiting against DoS; no PKI/automatic key exchange.
   surfacing after a drop or flip is no longer reported at all.
   Still never run on a phone — inference from the code, not a
   phone measurement.
+* **Late BLE callbacks after Bluetooth off (Dec/2026):** the
+  whole-radio warning supersedes a radio's subsystem warnings
+  when Bluetooth is switched off, but the BLE callbacks are
+  asynchronous and most had no running guard — an advertising
+  failure from before the toggle arriving after it wrote a
+  fresh advertising warning beside the whole-radio one, and
+  nothing ever cleared it: the restart resets the failure
+  flag, so the successful re-advertise reported no recovery,
+  and a recovered radio read as broken for the rest of the
+  test. Late scan failures, notification failures, link
+  reports and stale frames had the same hole, a duplicate or
+  stale link drop reported over a healthy replacement link
+  that had already cleared the warning, and late GATT server
+  reports repopulated the subscriber/MTU maps the stop had
+  cleared. Callbacks and reports from a transport that is not
+  running are now dropped (the whole-radio warning is the
+  record; a subsystem still broken after the restart
+  re-reports itself), a link drop reports only when it
+  actually dropped the registered link, and the frame-warning
+  flag resets on stop in both transports. Still never run on
+  a phone — inference from the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

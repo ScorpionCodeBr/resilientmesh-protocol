@@ -8,8 +8,25 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 14:13 -03 from the
-> current source, including the socket-warnings fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 14:44 -03 from the
+> current source, including the late-BLE-callback fix
+> (the whole-radio warning supersedes a radio's subsystem
+> warnings when Bluetooth is switched off, but the BLE
+> callbacks are asynchronous and most had no running guard —
+> an advertising failure from before the toggle arriving
+> after it wrote a fresh advertising warning beside the
+> whole-radio one, and nothing cleared it: the restart resets
+> the failure flag, so the successful re-advertise reported
+> no recovery. Late scan/notification/link reports and stale
+> frames had the same hole, a duplicate link drop reported
+> over a healthy replacement, and late GATT server reports
+> repopulated the subscriber/MTU maps the stop had cleared.
+> Reports from a transport that is not running are now
+> dropped; a subsystem still broken after the restart
+> re-reports itself. If you toggle Bluetooth during the test
+> and a warning from before the toggle stands after it,
+> record that. Inference from the code, not a phone
+> measurement), the socket-warnings fix
 > (the relay, relay-client and uplink warnings could only be
 > cleared from inside their own role, but a group drop or role
 > flip resets the give-up flags and kills the threads — a relay

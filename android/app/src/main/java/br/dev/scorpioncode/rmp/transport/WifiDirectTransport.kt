@@ -412,6 +412,12 @@ class WifiDirectTransport(
     private var frameWarningStanding = false
 
     private fun deliverFrame(frame: ByteArray) {
+        // A frame read just before Wi-Fi was switched off (or
+        // the mesh stopped) is stale: delivering it would hand
+        // the node traffic from a radio that is down, and a
+        // handling failure would write a frame warning beside
+        // the whole-radio one that superseded it.
+        if (!running) return
         try {
             onReceive?.invoke(frame)
             if (frameWarningStanding) {
@@ -697,6 +703,7 @@ class WifiDirectTransport(
         relayWarningStanding = false
         relayClientWarningStanding = false
         uplinkWarningStanding = false
+        frameWarningStanding = false
         worker?.removeCallbacksAndMessages(null)
         workerThread?.quitSafely()
         workerThread = null

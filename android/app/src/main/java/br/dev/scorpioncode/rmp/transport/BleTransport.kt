@@ -281,6 +281,14 @@ class BleTransport(
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+            // A success arriving after Bluetooth was switched off
+            // (or the mesh stopped) describes an advertisement
+            // that no longer exists: acting on it would clear the
+            // failure flag and warning of whatever came next.
+            // The restart re-issues advertising and its own
+            // callback reports the outcome. Inference from the
+            // advertiser contract, not a phone measurement.
+            if (!running) return
             Log.i(TAG, "BLE advertising started.")
             if (advertiseFailed) {
                 // Recovery clears the stale error, like the scan
@@ -326,11 +334,27 @@ class BleTransport(
      * schedule the bounded retry. [lastBeacon] is cleared so
      * broadcast() never claims the scan-response path for an
      * advertisement that is not running.
+     *
+     * A failure reported while the transport is not running is
+     * dropped, not recorded: the advertise callback is
+     * asynchronous, so a failure from before Bluetooth was
+     * switched off can arrive after the whole-radio warning
+     * already superseded this radio's subsystem warnings — and
+     * nothing would ever clear the fresh advertising warning it
+     * wrote, because the restart resets [advertiseFailed], so
+     * the successful re-advertise reports no recovery. A
+     * recovered radio recorded as broken for the rest of the
+     * test (the same hole the Wi-Fi Direct channel listener
+     * and the GATT service-added callback already guard). A
+     * subsystem still broken after the restart re-reports
+     * itself then. Inference from the code, not a phone
+     * measurement.
      */
     private fun advertisingFailed(message: String, retryable: Boolean) {
+        if (!running) return
         advertiseFailed = true
         lastBeacon = null
-        if (!retryable || !running) {
+        if (!retryable) {
             onError("advertising", message)
             return
         }
@@ -426,15 +450,21 @@ class BleTransport(
     /**
      * Report a persistent link limit (see above): it replaces any
      * transient warning in the service, so the transient flag
-     * must not let a later confirmed write clear it.
+     * must not let a later confirmed write clear it. Reports
+     * while the transport is not running are dropped (see
+     * advertisingFailed): a late link failure after Bluetooth
+     * off would strand its warning beside the whole-radio one,
+     * cleared only if a peer later subscribes or confirms.
      */
     private fun reportPersistentLinkError(message: String) {
+        if (!running) return
         transientLinkWarningStanding = false
         onError("link", message)
     }
 
     /** Report a transient link failure (see above). */
     private fun reportTransientLinkError(message: String) {
+        if (!running) return
         transientLinkWarningStanding = true
         onError("link", message)
     }
@@ -447,6 +477,12 @@ class BleTransport(
     }
 
     private fun deliverFrame(frame: ByteArray) {
+        // A frame arriving after Bluetooth was switched off (or
+        // the mesh stopped) is stale: delivering it would hand
+        // the node traffic from a radio that is down, and a
+        // handling failure would write a frame warning beside
+        // the whole-radio one that superseded it.
+        if (!running) return
         try {
             onReceive?.invoke(frame)
             if (frameWarningStanding) {
@@ -469,6 +505,10 @@ class BleTransport(
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            // Late result after Bluetooth off / STOP: the peer
+            // it names belongs to a radio that is down (see
+            // advertisingFailed).
+            if (!running) return
             val device = result.device ?: return
             // Tiny frames arrive in the scan response service data.
             val beacon = result.scanRecord?.getServiceData(SERVICE_PARCEL_UUID)
@@ -491,6 +531,11 @@ class BleTransport(
             // the status screen for the rest of the test even
             // though scanning had recovered — a transient scanner
             // exhaustion recorded as a discovery failure.
+            // A failure arriving after Bluetooth off / STOP is
+            // dropped instead (see advertisingFailed): the
+            // whole-radio warning is the record, and the restart
+            // re-reports a scanner still broken.
+            if (!running) return
             scanStartFailed = true
             onError(
                 "scan",
@@ -570,7 +615,12 @@ class BleTransport(
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
             // The peer requested a larger MTU and the stack settled
             // on this value: notifications to this peer may now be
-            // up to mtu - 3 bytes (see serverMtu).
+            // up to mtu - 3 bytes (see serverMtu). A late report
+            // after Bluetooth off / STOP must not repopulate the
+            // map stopInternal cleared: after a restart, broadcast
+            // would trust a stale MTU the new link never granted
+            // and hand the stack frames it truncates.
+            if (!running) return
             serverMtu[device.address] = mtu
         }
 
@@ -586,6 +636,13 @@ class BleTransport(
             // and put two notifications in flight at once — before
             // API 33 both read the same shared characteristic
             // value, so one peer could receive the other's frame.
+            // A report after Bluetooth off / STOP is dropped:
+            // stopInternal already cleared the queue, and a
+            // failure status would write a link warning beside
+            // the whole-radio one, cleared only if a peer later
+            // subscribes or confirms a frame (see
+            // advertisingFailed).
+            if (!running) return
             val released = synchronized(notifyQueue) {
                 if (notifyInFlightAddress != device.address) {
                     false
@@ -656,8 +713,10 @@ class BleTransport(
             // Descriptor (0x2902) to subscribe to / unsubscribe from
             // notifications. Without this subscription, notify calls
             // silently go nowhere — the most common "BLE works one
-            // way" bug.
-            if (descriptor.uuid == CCCD_UUID) {
+            // way" bug. A late write after Bluetooth off / STOP
+            // must not repopulate the subscriber map stopInternal
+            // cleared (the response below still goes out).
+            if (running && descriptor.uuid == CCCD_UUID) {
                 if (value.contentEquals(
                         BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                     )
@@ -708,6 +767,20 @@ class BleTransport(
         ) {
             val address = gatt.device.address
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                // A connection completing after Bluetooth off /
+                // STOP belongs to a radio that is down: close it
+                // instead of discovering services on it — a
+                // refused discovery would drop-and-report a link
+                // warning beside the whole-radio one (see
+                // advertisingFailed), and a successful one would
+                // act on a link stopInternal already forgot.
+                if (!running) {
+                    try {
+                        gatt.close()
+                    } catch (_: Exception) {
+                    }
+                    return
+                }
                 // Discover services first; nothing can be written
                 // until the peer's service table is known. A refused
                 // discoverServices() (returns false) means no
@@ -1286,6 +1359,7 @@ class BleTransport(
         lastBeacon = null
         desiredBeacon = null
         scanStartFailed = false
+        frameWarningStanding = false
         transientLinkWarningStanding = false
         advertiseFailed = false
         advertiseAttempts.set(0)
@@ -1802,14 +1876,25 @@ class BleTransport(
      * connection is still up, so that callback may never come).
      * Idempotent against the disconnect callback, which only cleans
      * up a link that is still the registered one. The reason is
-     * reported through [onError]; a later successful subscription
-     * clears it through [onStatus] (see onDescriptorWrite).
+     * reported through [onError] only when this call actually
+     * dropped the registered link while the transport is running:
+     * a duplicate or stale drop (the disconnect callback or the
+     * watchdog got there first, a replacement link already
+     * subscribed and cleared the warning) used to report anyway,
+     * overwriting the healthy state with a dead link's reason
+     * that no later subscription would clear — the replacement
+     * already had its subscription. A drop after Bluetooth off /
+     * STOP likewise stays silent beside the whole-radio warning
+     * (see advertisingFailed). A later successful subscription
+     * clears a reported reason through [onStatus] (see
+     * onDescriptorWrite).
      */
     @SuppressLint("MissingPermission")
     private fun dropClientLink(gatt: BluetoothGatt, reason: String) {
         val address = gatt.device.address
         val link = clientLinks[address]
-        if (link != null && link.gatt === gatt) {
+        val droppedRegistered = link != null && link.gatt === gatt
+        if (link != null && droppedRegistered) {
             clientLinks.remove(address)
             synchronized(link) {
                 link.closed = true
@@ -1825,7 +1910,9 @@ class BleTransport(
             gatt.close()
         } catch (_: Exception) {
         }
-        reportPersistentLinkError(reason)
+        if (droppedRegistered && running) {
+            reportPersistentLinkError(reason)
+        }
     }
 
     // ---- GATT operation queues -------------------------------------------
