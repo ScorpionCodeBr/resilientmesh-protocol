@@ -8,8 +8,18 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 11:43 -03 from the
-> current source, including the per-subsystem status-warnings fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 12:10 -03 from the
+> current source, including the whole-radio warning fix
+> (switching Bluetooth or Wi-Fi off and back on restarted the
+> transport, but the restart resets its failure flags, so a
+> subsystem that came back healthy reported no recovery and its
+> pre-toggle warning stood on the status line for the rest of
+> the test — a recovered radio recorded as broken. A
+> whole-radio report now supersedes that radio's subsystem
+> warnings; a subsystem still broken after the restart
+> re-reports itself, and the other radio's warnings stand.
+> Inference from the code, not a phone measurement), the
+> per-subsystem status-warnings fix
 > (warnings were kept per radio, but the subsystems inside a radio
 > also fail and recover independently: the BLE scan restarting
 > erased a standing advertising failure — this phone invisible to
@@ -783,13 +793,14 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 7,510,472 bytes,
-> md5 `8236058f7915829cce87fcf4bdd0d508`,
-> sha256 `7c23110e55c0808dd8f1f67d12899321fb6620d5c6eea4c28b5948ceeb629434`.
+> 7,645,740 bytes,
+> md5 `ce1663ce072163f0786c8e8d238949f8`,
+> sha256 `086408afb73c98b24584c8ca863b4a1a0788a56ff3fa5a541cddeed07d2759e4`.
 > Verified before the rebuild: 290 Python tests and 253 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 10:44 build predates
+> Do not use an older APK copy (the 2026-12-14 11:43 build predates
+> the whole-radio warning fix; the 2026-12-14 10:44 build predates
 > the stale-radio-report fix; the 2026-12-14 09:51 build predates
 > the per-radio status-warnings fix; the 2026-12-14 09:23 build
 > predates the single-advertiser BLE and pre-existing Wi-Fi Direct group

@@ -381,6 +381,20 @@ limiting against DoS; no PKI/automatic key exchange.
   frame / accepted client instead of standing forever. Still
   never run on a phone — inference from the code, not a phone
   measurement.
+* **Whole-radio warning supersedes subsystem warnings
+  (Dec/2026):** switching Bluetooth or Wi-Fi off and back on
+  restarted the transport, but the restart resets its failure
+  flags, so a subsystem that came back healthy (advertising,
+  scan, GATT server) reported no recovery and its pre-toggle
+  warning stood on the status line for the rest of the test —
+  a recovered radio recorded as broken; a Wi-Fi Direct relay
+  warning likewise outlived a restart that made the phone a
+  client, where no relay ever runs to clear it. A whole-radio
+  report (radio off, or restart failed) now supersedes that
+  radio's subsystem warnings, a subsystem still broken after
+  the restart re-reports itself during the restart, and the
+  other radio's warnings are untouched. Still never run on a
+  phone — inference from the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

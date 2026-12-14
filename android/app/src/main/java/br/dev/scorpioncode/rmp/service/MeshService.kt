@@ -263,6 +263,27 @@ class MeshService : Service() {
                     Log.i(TAG, "dropping stale radio report: $msg")
                 } else {
                     Log.e(TAG, msg)
+                    // A whole-radio report (Bluetooth or Wi-Fi
+                    // switched off, or the transport could not
+                    // restart when it came back) supersedes that
+                    // radio's subsystem warnings: they describe a
+                    // radio that no longer exists, and the restart
+                    // resets the transports' failure flags, so a
+                    // subsystem that comes back healthy reports
+                    // nothing and its old warning would stand for
+                    // the rest of the test — a recovered radio
+                    // recorded as broken. A subsystem still broken
+                    // after the restart re-reports itself during
+                    // startInternal, before the whole-radio
+                    // recovery clears only its own warning. The
+                    // other radio's warnings are untouched.
+                    // Inference from the code, not a phone
+                    // measurement.
+                    if (subsystem == "bluetooth" || subsystem == "wifi") {
+                        radioWarnings.keys.removeAll {
+                            it.startsWith("$radio/")
+                        }
+                    }
                     radioWarnings["$radio/$subsystem"] = msg
                     updateNotification("error: ${composeLastError()}")
                 }
