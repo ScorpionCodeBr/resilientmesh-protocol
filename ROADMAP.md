@@ -334,6 +334,21 @@ limiting against DoS; no PKI/automatic key exchange.
   degraded-start and wake-lock warnings stand beside them. Still
   never run on a phone — inference from the code, not a phone
   measurement.
+* **Stale radio reports and the delivered-message notice
+  (Dec/2026):** radio callbacks are asynchronous, but the service
+  accepted every report at face value — a retry replaces the
+  radios, yet a late report from the previous attempt could write
+  its warning into the new attempt or clear a warning the new
+  radio had just reported, a report fired while a failed start was
+  stopping overwrote the FAILED record, and one arriving after
+  STOP re-posted the notification of a stopped mesh. Reports now
+  carry their start attempt's generation and a dead attempt's are
+  dropped. The same batch closes the last notice path that bypassed
+  the warning composition: a delivered message posted the plain
+  "running" line unconditionally, erasing DEGRADED from the
+  foreground notice (what a tester with the screen locked sees)
+  while the radio was still down. Still never run on a phone —
+  inference from the code, not a phone measurement.
 * **Pre-existing Wi-Fi Direct group adoption (Dec/2026):** start
   never asked the framework whether this phone was already in a
   P2P group (paired from Settings, left over from an earlier run,

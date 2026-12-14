@@ -108,6 +108,22 @@ class MeshService : Service() {
     @Volatile
     private var wakeLockWarning: String = ""
 
+    // Which start attempt radio reports belong to. A retry replaces
+    // the radios, and stopping (or a failed start) tears them down,
+    // but radio callbacks are asynchronous: a report from the
+    // previous attempt can still arrive after the retry has begun
+    // or after STOP. Unguarded, a stale onError wrote its warning
+    // into the new attempt (or overwrote the FAILED record of the
+    // attempt that just died, and re-posted the notification of a
+    // mesh the tester had stopped), and a stale onStatus cleared a
+    // warning the new attempt's radio had just reported. Each
+    // startMesh claims a fresh generation for its manager's
+    // callbacks; a failed start and onDestroy advance it again, so
+    // reports from a dead attempt are dropped. Inference from the
+    // code, not a phone measurement.
+    private val reportGeneration =
+        java.util.concurrent.atomic.AtomicInteger(0)
+
     /** Rebuild [lastError] from every warning still standing. */
     private fun composeLastError(): String =
         (listOf(degradedWarning()) +
@@ -184,6 +200,10 @@ class MeshService : Service() {
     }
 
     override fun onDestroy() {
+        // Reports from the radios being torn down must not re-post
+        // the notification or rewrite lastError after STOP (see
+        // reportGeneration).
+        reportGeneration.incrementAndGet()
         try {
             node?.stop()
         } catch (e: Exception) {
@@ -202,9 +222,6 @@ class MeshService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startMesh() {
-        lastError = ""
-        radioWarnings.clear()
-        wakeLockWarning = ""
         // Transports report partial failures through onError during
         // MeshNode's init (a GATT server that would not open, an
         // advertising or scan start that threw and is retrying) and
@@ -219,29 +236,41 @@ class MeshService : Service() {
         // A retry replaces the previous attempt's radios (already
         // stopped on failure; stopping again is harmless).
         runCatching { transports?.stop() }
+        // Claim this attempt's generation after stopping the old
+        // radios: their late reports carry the old generation and
+        // are dropped instead of polluting this attempt (see
+        // reportGeneration). The warning state is cleared only
+        // now, for the same reason: a report fired while the old
+        // radios were stopping above still carried the then-live
+        // generation and wrote into radioWarnings, and clearing
+        // before the stop would have let that stale warning ride
+        // into this attempt.
+        val generation = reportGeneration.incrementAndGet()
+        lastError = ""
+        radioWarnings.clear()
+        wakeLockWarning = ""
         val manager = TransportManager(
             applicationContext,
             onError = { radio, msg ->
-                Log.e(TAG, msg)
-                radioWarnings[radio] = msg
-                updateNotification("error: ${composeLastError()}")
+                if (generation != reportGeneration.get()) {
+                    Log.i(TAG, "dropping stale radio report: $msg")
+                } else {
+                    Log.e(TAG, msg)
+                    radioWarnings[radio] = msg
+                    updateNotification("error: ${composeLastError()}")
+                }
             },
             onStatus = { radio, msg ->
-                // This radio recovered: clear its stale warning so
-                // the status stops claiming its failure — and only
-                // its warning (see radioWarnings).
-                Log.i(TAG, msg)
-                radioWarnings.remove(radio)
-                val standing = composeLastError()
-                node?.let {
-                    updateNotification(
-                        if (standing.isNotEmpty()) {
-                            "DEGRADED: $standing"
-                        } else {
-                            "running as ${it.shortId} — " +
-                                "${it.presence.all().size} neighbors"
-                        }
-                    )
+                if (generation != reportGeneration.get()) {
+                    Log.i(TAG, "dropping stale radio report: $msg")
+                } else {
+                    // This radio recovered: clear its stale warning
+                    // so the status stops claiming its failure —
+                    // and only its warning (see radioWarnings).
+                    Log.i(TAG, msg)
+                    radioWarnings.remove(radio)
+                    composeLastError()
+                    runningNotificationText()?.let { updateNotification(it) }
                 }
             },
         )
@@ -314,19 +343,22 @@ class MeshService : Service() {
             // onStartCommand instead of needing a force-stop.
             Log.e(TAG, "mesh failed to start", e)
             val failure = e.message ?: e.toString()
-            lastError = failure
+            // Retire this attempt's generation before stopping its
+            // radios: a report fired while (or after) stopping
+            // would otherwise recompose lastError from the cleared
+            // warnings and overwrite the FAILED record — the
+            // failure that killed the start is the record (see
+            // reportGeneration).
+            reportGeneration.incrementAndGet()
             node = null
             radioWarnings.clear()
             wakeLockWarning = ""
+            lastError = failure
             // No mesh, no wake lock: a failed start must not keep
             // the CPU awake (and drain the battery) for nothing.
             releaseWakeLock()
             runCatching { manager.stop() }
             transports = null
-            // A radio callback fired while stopping recomposes
-            // lastError from the (now cleared) warnings; the
-            // failure that killed the start is the record.
-            lastError = failure
             updateNotification("FAILED: $lastError")
         }
     }
@@ -394,6 +426,27 @@ class MeshService : Service() {
         }
     }
 
+    /**
+     * The notification text for a live node: DEGRADED with every
+     * warning still standing, or the plain running line. Null when
+     * no node is live. Every path that refreshes the notice for a
+     * running mesh goes through here — onDelivered used to post
+     * the plain running line unconditionally, so the first message
+     * delivered on a degraded mesh erased the DEGRADED warning
+     * from the notice even though the radio was still down (the
+     * status screen kept it; the notice, which is what a tester
+     * with the screen locked sees, did not).
+     */
+    private fun runningNotificationText(): String? {
+        val live = node ?: return null
+        val standing = composeLastError()
+        return if (standing.isNotEmpty()) {
+            "DEGRADED: $standing"
+        } else {
+            "running as ${live.shortId} — ${live.presence.all().size} neighbors"
+        }
+    }
+
     private fun onDelivered(packet: RmpPacket) {
         synchronized(listeners) {
             for (listener in listeners) {
@@ -404,9 +457,7 @@ class MeshService : Service() {
                 }
             }
         }
-        updateNotification(
-            "running as ${node?.shortId} — ${node?.presence?.all()?.size ?: 0} neighbors"
-        )
+        runningNotificationText()?.let { updateNotification(it) }
     }
 
     private fun createNotificationChannel() {

@@ -8,8 +8,22 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 10:44 -03 from the
-> current source, including the per-radio status-warnings fix (the
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 11:16 -03 from the
+> current source, including the stale-radio-report fix (radio
+> callbacks are asynchronous, but the service accepted every report
+> at face value: a retry replaces the radios, yet a late report
+> from the previous attempt could write its warning into the new
+> attempt or clear a warning the new radio had just reported, a
+> report fired while a failed start was stopping overwrote the
+> FAILED record, and one arriving after STOP re-posted the
+> notification of a stopped mesh. Reports now carry their start
+> attempt's generation and a dead attempt's are dropped. The same
+> batch closes the last notice path that bypassed the warning
+> composition: a delivered message posted the plain "running" line
+> unconditionally, erasing DEGRADED from the foreground notice —
+> what you see with the screen locked — while the radio was still
+> down. Inference from the code, not a phone measurement), the
+> per-radio status-warnings fix (the
 > service kept one warning string that every radio callback
 > overwrote, so a recovery on one radio erased the other radio's
 > still-standing warning — the Wi-Fi Direct group forming, a status
@@ -754,13 +768,14 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 7,638,320 bytes,
-> md5 `50c1123f957d20b1abdd2861665cf1d1`,
-> sha256 `df3d281c44aa421a680165a220a74a61cd57dcdcc63b93b0683df51349985c30`.
+> 7,510,472 bytes,
+> md5 `8236058f7915829cce87fcf4bdd0d508`,
+> sha256 `7c23110e55c0808dd8f1f67d12899321fb6620d5c6eea4c28b5948ceeb629434`.
 > Verified before the rebuild: 290 Python tests and 253 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 09:51 build predates
+> Do not use an older APK copy (the 2026-12-14 10:44 build predates
+> the stale-radio-report fix; the 2026-12-14 09:51 build predates
 > the per-radio status-warnings fix; the 2026-12-14 09:23 build
 > predates the single-advertiser BLE and pre-existing Wi-Fi Direct group
 > adoption fixes; the 2026-12-14 08:58 build predates
