@@ -436,6 +436,49 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `relayed or forged origin does not become a neighbor`() {
+        // A neighbor is a node in direct radio range. The origin of
+        // a relayed packet may be several hops away, and the origin
+        // of an unverified packet may be forged outright — yet both
+        // used to be recorded as neighbors (permanently: they are
+        // not in the presence table, so expiry never removed them),
+        // which also made a queued packet for that origin count as
+        // delivered the moment any broadcast was accepted, and let
+        // a forged packet trigger store-and-forward retries. The
+        // relayed copy coming back even recorded this node as its
+        // own neighbor.
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice", "carol")
+        val carol = wifiNode("carol", medium, "bob")
+        alice.sendText(carol.nodeId, "Hello via relay!")
+        assertEquals(1, carol.inbox.size)
+        assertFalse(alice.nodeId in carol.neighbors)
+        assertFalse(alice.nodeId in alice.neighbors)
+        // A direct, genuine packet still teaches the neighbor.
+        assertTrue(alice.nodeId in bob.neighbors)
+        // A forged packet naming Alice as origin (signed by someone
+        // else) teaches Carol nothing and is dropped as invalid.
+        val mallory = Identity.generate("mallory")
+        val forged = RmpPacket(
+            type = PacketType.TEXT,
+            origin = alice.nodeId,
+            originPubkey = alice.identity.publicKeyBytes,
+            destination = carol.nodeId,
+            payload = linkedMapOf<String, JsonValue>(
+                "encrypted" to false,
+                "text" to "forged",
+            ),
+        ).sign { mallory.sign(it) }
+        assertEquals("invalid", carol.receive(forged.toJsonBytes()))
+        assertFalse(alice.nodeId in carol.neighbors)
+        assertEquals(1, carol.inbox.size)
+        alice.stop()
+        bob.stop()
+        carol.stop()
+    }
+
+    @Test
     fun `duplicate packets are delivered once`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "bob")

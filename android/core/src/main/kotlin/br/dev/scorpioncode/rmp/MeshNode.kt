@@ -645,7 +645,7 @@ class MeshNode(
                 } catch (e: IllegalArgumentException) {
                     null
                 }
-                if (packet == null) "invalid" else handlePacket(packet)
+                if (packet == null) "invalid" else handlePacket(packet, fromNode)
             }
         }
         // Triggered updates are advertised AFTER releasing the lock
@@ -656,7 +656,7 @@ class MeshNode(
     }
 
     private fun noteNeighbor(fromNode: String?) {
-        if (fromNode.isNullOrEmpty()) return
+        if (fromNode.isNullOrEmpty() || fromNode == nodeId) return
         val isNew = synchronized(lock) {
             val fresh = fromNode !in neighbors
             neighbors.add(fromNode)
@@ -670,13 +670,38 @@ class MeshNode(
         }
     }
 
-    private fun handlePacket(packet: RmpPacket): String {
+    private fun handlePacket(packet: RmpPacket, fromNode: String? = null): String {
         // Packets from a revoked origin are dropped before anything
         // else (v0.7): not delivered, not relayed, not stored — and
         // the sender is not recorded as a neighbor, so nothing stored
         // for it is retried either.
         if (keyRegistry.isRevoked(packet.origin)) return "revoked"
-        noteNeighbor(packet.origin)
+        // A neighbor is a node in direct radio range, so the packet
+        // origin is not automatically one: a relayed packet's origin
+        // may be several hops away, and an unverified packet's
+        // origin may be forged outright. Both used to be recorded
+        // here — permanently, since such entries are not in the
+        // presence table and expiry never removed them — so a queued
+        // packet for a distant origin counted as delivered the
+        // moment any broadcast was accepted, a forged packet could
+        // trigger store-and-forward retries naming any victim, and
+        // a relayed copy of this node's own packet recorded this
+        // node as its own neighbor. Record the sender the transport
+        // reports (the Python reference's rule); where the
+        // transport cannot report one (the Android radios today),
+        // only an unrelayed packet — full TTL, signature verified,
+        // origin consistent with its key — proves its origin is the
+        // direct sender. A flood-fallback copy with a restarted TTL
+        // can still pass that check for a relayed origin; it is at
+        // least a genuine packet from a real node, and beacons
+        // remain the neighbor source the field test reads.
+        // Inference from the code, not a phone measurement.
+        val directSender = fromNode ?: packet.origin.takeIf {
+            packet.ttl == DEFAULT_TTL &&
+                Crypto.nodeIdFromPublicKey(packet.originPubkey) == packet.origin &&
+                packet.verify()
+        }
+        noteNeighbor(directSender)
         return router.handle(packet)
     }
 
@@ -1256,7 +1281,7 @@ class MeshNode(
             // message dropped here. Signed empty-bitmap reset instead
             // (a TTL-0 dead copy gets no reset).
             if (packet.ttl > 0) sendResetAck(fragment, fromNode)
-            return handlePacket(packet)
+            return handlePacket(packet, fromNode)
         }
         if (packet.destination == nodeId) {
             // Remember the completion, then confirm it: the sender
@@ -1275,7 +1300,7 @@ class MeshNode(
                 sendAck(Ack(packet.packetId, fragment.total, (0 until fragment.total).toSet()), nextHop = fromNode)
             }
         }
-        return handlePacket(packet)
+        return handlePacket(packet, fromNode)
     }
 
     private fun deliver(packet: RmpPacket) {

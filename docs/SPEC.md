@@ -274,9 +274,16 @@ signature and budget checks, store-and-forward — is unchanged.
 
 ### 4.2 Neighbor discovery
 
-A node learns a neighbor in two ways: when it **receives a packet from
-it** (the packet's `origin`, as in v0.1) and — since v0.5 — when it
-**receives its signed presence beacon** (section 4.4). Beacons are how
+A node learns a neighbor in two ways: when it **receives a packet
+directly from it** and — since v0.5 — when it
+**receives its signed presence beacon** (section 4.4). "Directly"
+matters: the origin of a relayed packet may be several hops away, and
+the origin of an unverified packet may be forged, so neither makes
+the origin a neighbor. Where the transport reports who handed over
+the frame, that sender is the neighbor (the Python reference); where
+it cannot (the Android radios today), only an unrelayed packet
+(full TTL) whose signature verifies teaches the origin as a neighbor.
+Beacons are how
 a node finds out who is in direct radio range *before* anyone sends a
 message, and how it learns their X25519 keys for automatic encryption.
 Transmission itself still needs no prior discovery (flooding), but
