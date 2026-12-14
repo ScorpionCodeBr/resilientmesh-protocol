@@ -8,9 +8,24 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 17:30 -03 from the
-> current source, including the declined-invitation
-> Wi-Fi Direct wedge fix (the 45 s formation timeout was the
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 18:21 -03 from the
+> current source, including the persistent-BLE-link-warning
+> fix (link warnings are persistent limits — a granted MTU too
+> small for full-size frames, a failed subscription — or
+> transient failures that the next confirmed write clears. In
+> the ordinary order, subscription succeeds at a small MTU and
+> names the limit, then one write at range fails: the
+> transient warning overwrote the persistent one in the
+> service's one slot per subsystem, and the next confirmed
+> write emptied the slot, so the status line read healthy for
+> the rest of the test while larger frames still never crossed
+> BLE and nothing re-reported the limit. The persistent
+> message is now kept and restored when a transient warning
+> clears. If a "MTU carries only N-byte frames" warning
+> disappears after a failed write and then comes back by
+> itself, record both: that is the restore working. Inference
+> from the code, not a phone measurement), the
+> declined-invitation Wi-Fi Direct wedge fix (the 45 s formation timeout was the
 > only exit when an invitation was declined or expired, but a
 > "no group" report arriving while already ungrouped cleared
 > the forming flag unconditionally — disarming that timeout,
@@ -933,9 +948,9 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 7,645,740 bytes,
-> md5 `ce1663ce072163f0786c8e8d238949f8`,
-> sha256 `086408afb73c98b24584c8ca863b4a1a0788a56ff3fa5a541cddeed07d2759e4`.
+> 7,544,740 bytes,
+> md5 `7966dc14860ae24d74e4741b388bce56`,
+> sha256 `e390884ec46e4796999092568627d7a4aa164739e204b5b22af09383ade232cc`.
 > Verified before the rebuild: 290 Python tests and 253 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.

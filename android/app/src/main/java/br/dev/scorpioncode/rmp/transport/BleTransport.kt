@@ -447,6 +447,26 @@ class BleTransport(
     @Volatile
     private var transientLinkWarningStanding = false
 
+    // The standing persistent link warning, if any. The service
+    // keeps one warning slot per subsystem, so a transient link
+    // failure reported after a persistent limit (the ordinary
+    // order: subscription succeeds at a small MTU and names the
+    // limit, then one write at range fails) overwrites the
+    // persistent warning in that slot — and when the next
+    // confirmed write cleared the transient warning, the slot
+    // emptied and the status line read healthy for the rest of
+    // the test while broadcast() still refused every frame over
+    // the MTU payload for that peer. Nothing re-reports the
+    // limit: its only reporter is the subscription callback,
+    // which a healthy already-subscribed link never repeats.
+    // The persistent message is therefore kept here and
+    // restored when a transient warning clears; it is dropped
+    // only where the limit is genuinely lifted — a full-size
+    // subscription succeeding, or the transport stopping.
+    // Inference from the code, not a phone measurement.
+    @Volatile
+    private var persistentLinkWarning: String? = null
+
     /**
      * Report a persistent link limit (see above): it replaces any
      * transient warning in the service, so the transient flag
@@ -459,6 +479,7 @@ class BleTransport(
     private fun reportPersistentLinkError(message: String) {
         if (!running) return
         transientLinkWarningStanding = false
+        persistentLinkWarning = message
         onError("link", message)
     }
 
@@ -469,11 +490,23 @@ class BleTransport(
         onError("link", message)
     }
 
-    /** A confirmed GATT operation proves frames flow again. */
+    /**
+     * A confirmed GATT operation proves frames flow again. When
+     * a persistent limit stands underneath the transient
+     * warning, restoring it (not claiming recovery) is the
+     * honest report: the confirmed write lifted only the
+     * transient failure, and the service's one slot must go
+     * back to naming the limit (see persistentLinkWarning).
+     */
     private fun clearTransientLinkWarning(proof: String) {
         if (!transientLinkWarningStanding) return
         transientLinkWarningStanding = false
-        onStatus("link", proof)
+        val persistent = persistentLinkWarning
+        if (persistent != null) {
+            onError("link", persistent)
+        } else {
+            onStatus("link", proof)
+        }
     }
 
     private fun deliverFrame(frame: ByteArray) {
@@ -1139,6 +1172,7 @@ class BleTransport(
                 // onStatus, so this cannot hide a radio that never
                 // started.)
                 transientLinkWarningStanding = false
+                persistentLinkWarning = null
                 onStatus(
                     "link",
                     "BLE link to ${gatt.device.address} subscribed; " +
@@ -1407,6 +1441,7 @@ class BleTransport(
         scanStartFailed = false
         frameWarningStanding = false
         transientLinkWarningStanding = false
+        persistentLinkWarning = null
         advertiseFailed = false
         advertiseAttempts.set(0)
         advertiseRetryScheduled.set(false)

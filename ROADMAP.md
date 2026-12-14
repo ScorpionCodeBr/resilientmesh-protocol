@@ -570,6 +570,26 @@ limiting against DoS; no PKI/automatic key exchange.
   clears the flag when it forms. Still never run on a phone —
   inference from the WifiP2pManager contract, not a phone
   measurement.
+* **Persistent BLE link warning erased by a transient one
+  (Dec/2026):** link warnings come in two kinds — persistent
+  limits (a granted MTU too small for full-size frames, a
+  failed subscription) that a successful small write must not
+  clear, and transient failures (one write or notification
+  failing) that the next confirmed operation clears. The
+  guard covered only persistent-after-transient. In the
+  ordinary order — subscription succeeds at a small MTU and
+  names the limit, then one write at range fails — the
+  transient warning overwrote the persistent one in the
+  service's one slot per subsystem, and the next confirmed
+  write emptied the slot: the status line read healthy for
+  the rest of the test while larger frames still never
+  crossed BLE, and nothing re-reported the limit because its
+  only reporter is the subscription callback a healthy
+  already-subscribed link never repeats. The persistent
+  message is now kept and restored when a transient warning
+  clears, dropped only on a full-size subscription or stop.
+  Still never run on a phone — inference from the code, not
+  a phone measurement.
 
 ## v0.7 — LoRa and scale
 
