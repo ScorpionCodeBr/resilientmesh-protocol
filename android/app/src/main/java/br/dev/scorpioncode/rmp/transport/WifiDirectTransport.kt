@@ -123,6 +123,16 @@ class WifiDirectTransport(
     // field does not retry forever.
     private val reconnectAttempts = AtomicInteger(0)
 
+    // One reconnect chain at a time (see scheduleReconnect): several
+    // failure paths can report the same episode — a group drop and a
+    // channel disconnect together, a create failure followed by the
+    // forming timeout — and each used to stack its own timer and
+    // increment the attempt counter, so the cap could be exhausted
+    // by stacked calls for one episode instead of by sequential
+    // attempts, leaving Wi-Fi Direct, the only radio unicast rides
+    // in this build, dead until STOP/START.
+    private val reconnectScheduled = AtomicBoolean(false)
+
     private var workerThread: HandlerThread? = null
     private var worker: Handler? = null
 
@@ -394,6 +404,7 @@ class WifiDirectTransport(
         }
         running = true
         reconnectAttempts.set(0)
+        reconnectScheduled.set(false)
         val thread = HandlerThread("rmp-wifi-direct").apply { start() }
         workerThread = thread
         worker = Handler(thread.looper)
@@ -439,6 +450,7 @@ class WifiDirectTransport(
         formingGeneration.incrementAndGet()
         aloneChecks.set(0)
         aloneWatchdogScheduled.set(false)
+        reconnectScheduled.set(false)
         uplinkRetryAttempts.set(0)
         uplinkRetryScheduled.set(false)
         worker?.removeCallbacksAndMessages(null)
@@ -879,8 +891,15 @@ class WifiDirectTransport(
 
     private fun scheduleReconnect(delayMs: Long) {
         if (!running) return
+        // One chain at a time (see reconnectScheduled): a second
+        // failure report for the same episode neither stacks a
+        // timer nor burns an attempt. The pending chain already
+        // re-discovers and re-creates; a genuinely new failure
+        // after it fires schedules the next attempt then.
+        if (!reconnectScheduled.compareAndSet(false, true)) return
         val attempt = reconnectAttempts.incrementAndGet()
         if (attempt > MAX_RECONNECT_ATTEMPTS) {
+            reconnectScheduled.set(false)
             // Give up loudly instead of retrying forever in an empty
             // field. The app (or user) restarts the transport when
             // peers are expected again.
@@ -894,10 +913,25 @@ class WifiDirectTransport(
         // backoff, two phones that both lost the group would hammer
         // discoverPeers/createGroup in lockstep and never settle.
         val delay = minOf(delayMs * (1L shl (attempt - 1)), RECONNECT_MAX_DELAY_MS)
-        worker?.postDelayed(
+        // The forming generation at schedule time: the timer may
+        // release the forming flag only for the attempt that was
+        // already in flight when this reconnect was scheduled (a
+        // channel disconnect orphans that attempt — it was issued
+        // on the dead channel and will never confirm). Clearing the
+        // flag unconditionally, as before, also cancelled a NEWER
+        // attempt begun after scheduling — a peer appearing during
+        // the backoff, its connect invitation still awaiting the
+        // other phone — and the create timer below could then claim
+        // the flag and race that connect with a rival group.
+        // Inference from the code, not a phone measurement.
+        val formingAtSchedule = formingGeneration.get()
+        val posted = worker?.postDelayed(
             {
-                if (!running) return@postDelayed
-                formingGroup.set(false)
+                reconnectScheduled.set(false)
+                if (!running || grouped) return@postDelayed
+                if (formingGeneration.get() == formingAtSchedule) {
+                    formingGroup.set(false)
+                }
                 discoverPeers()
                 worker?.postDelayed(
                     {
@@ -910,6 +944,10 @@ class WifiDirectTransport(
             },
             delay,
         )
+        // A refused post (worker looper quitting) must not leave
+        // the guard claimed: every later schedule call would return
+        // early and reconnect would never run again.
+        if (posted != true) reconnectScheduled.set(false)
     }
 
     @SuppressLint("MissingPermission")

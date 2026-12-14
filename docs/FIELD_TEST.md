@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 21:49 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 22:20 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -430,10 +430,24 @@
 > closes only the uplink socket that failed, not a healthy
 > replacement, and a refused lone-group watchdog post no longer
 > leaves its guard claimed so a lone group owner can still
-> dissolve. Inference from the code, not a phone measurement) —
-> 3,342,132 bytes,
-> md5 `30204227213ceaf0c8b85ca76b452eba`,
-> sha256 `e13fdc3e346c44ecd768b7434ca7f9f74a905b0d90dc50857a3b0615a4384aa3`.
+> dissolve. Inference from the code, not a phone measurement), and
+> the Wi-Fi Direct reconnect-chain fix (several failure paths can
+> report the same episode — a group drop and a channel disconnect
+> together, a create failure followed by the forming timeout — and
+> each stacked its own reconnect timer and incremented the attempt
+> counter, so the 5-attempt cap could be exhausted by stacked
+> calls for one episode instead of by sequential attempts, leaving
+> Wi-Fi Direct, the only radio unicast rides in this build, dead
+> until STOP/START; the stacked timer also cleared the forming
+> flag unconditionally, cancelling a newer connect attempt begun
+> during the backoff so its create timer could race that connect
+> with a rival group. Reconnect is now one chain at a time, and
+> its timer releases the forming flag only for the attempt that
+> was already in flight when it was scheduled. Inference from the
+> code, not a phone measurement) —
+> 3,342,290 bytes,
+> md5 `2d859737ee81c5150ff61be27719111c`,
+> sha256 `8cde93dcac583c9d1625e380125c051cc30206efbf22507c7e520c938c45db97`.
 > Verified before the rebuild: 283 Python tests and 243 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK. The non-JSON-constants fix (2026-12-13:
@@ -445,11 +459,12 @@
 > the literals now, and a non-finite float can still arrive over
 > CBOR. Inference from the decoder contracts, not a phone
 > measurement) changed no Android main code at the time; that
-> build is superseded by the role-flip
-> rebuild above (2026-12-13 21:49 -03, `:core:test
+> build is superseded by the reconnect-chain
+> rebuild above (2026-12-13 22:20 -03, `:core:test
 > :app:assembleDebug` BUILD SUCCESSFUL, apksigner verify OK,
 > sha256 above).
-> Do not use an older APK copy (the 2026-12-13 21:18 build predates
+> Do not use an older APK copy (the 2026-12-13 21:49 build predates
+> the Wi-Fi Direct reconnect-chain fix; the 2026-12-13 21:18 build also predates
 > the Wi-Fi Direct role-flip fix; the 2026-12-13 20:43 build also predates
 > the stale-uplink-connect fix; the 2026-12-13 20:19 build also predates
 > the GATT entry-point guard fix; the 2026-12-13 19:46 build also predates
