@@ -313,8 +313,23 @@ class WifiDirectTransport(
     @Volatile
     private var groupWarningStanding = false
 
-    /** Report a group-subsystem failure (see [groupWarningStanding]). */
+    /**
+     * Report a group-subsystem failure (see [groupWarningStanding]).
+     * Reports while the transport is not running are dropped: the
+     * WifiP2pManager action callbacks are asynchronous, so a failure
+     * from before Wi-Fi was switched off (or the mesh stopped) can
+     * arrive after the whole-radio warning already superseded this
+     * radio's subsystem warnings — and stopInternal had just reset
+     * [groupWarningStanding], so the late report wrote a fresh
+     * group warning beside the whole-radio one that nothing
+     * cleared until a group formed after the restart (the same
+     * hole the BLE transport's report helpers and this transport's
+     * channel listener already guard). A group still broken after
+     * the restart re-reports itself then. Inference from the code,
+     * not a phone measurement.
+     */
     private fun reportGroupError(message: String) {
+        if (!running) return
         groupWarningStanding = true
         onError("group", message)
     }
@@ -943,13 +958,21 @@ class WifiDirectTransport(
                     // A failure arriving after a group formed is
                     // moot — discovery is not needed while grouped,
                     // and no formation edge follows to clear the
-                    // warning (see groupWarningStanding).
+                    // warning (see groupWarningStanding). A failure
+                    // from a dead channel (Wi-Fi toggled off and
+                    // back on, STOP/START, channel re-initialized
+                    // under us) is likewise dropped: it describes
+                    // discovery the current channel never ran, and
+                    // reporting it would strand a stale warning
+                    // beside the restarted radio (see
+                    // reportGroupError).
+                    if (!running || this@WifiDirectTransport.channel !== channel) return
                     if (grouped) return
                     reportGroupError("Wi-Fi Direct peer discovery failed (reason $reason).")
                 }
             })
         } catch (e: Exception) {
-            if (!grouped) {
+            if (running && !grouped) {
                 reportGroupError("Wi-Fi Direct peer discovery could not start: ${e.message}")
             }
         }
@@ -990,8 +1013,23 @@ class WifiDirectTransport(
     private fun createGroup() {
         val manager = this.manager
         val channel = this.channel
+        // The forming generation this attempt belongs to. The
+        // action callback is asynchronous: a failure from an
+        // attempt a stop, a Wi-Fi toggle or the forming timeout
+        // already superseded must not release the NEW attempt's
+        // forming flag (the create timer could then claim it and
+        // race a connect invitation with a rival group — the
+        // race scheduleReconnect's generation guard exists to
+        // prevent), report its stale reason over the new attempt,
+        // or burn the new generation's reconnect budget.
+        // stopInternal and beginForming both advance the
+        // generation, so one comparison covers every supersede.
+        // Inference from the code, not a phone measurement.
+        val generation = formingGeneration.get()
         if (!running) {
-            formingGroup.set(false)
+            if (generation == formingGeneration.get()) {
+                formingGroup.set(false)
+            }
             return
         }
         if (manager == null || channel == null) {
@@ -1012,6 +1050,11 @@ class WifiDirectTransport(
                 }
 
                 override fun onFailure(reason: Int) {
+                    // A superseded attempt's failure (see the
+                    // generation capture above): the current
+                    // attempt owns the flag, the warning and the
+                    // reconnect budget now.
+                    if (generation != formingGeneration.get()) return
                     formingGroup.set(false)
                     // A group adopted while this attempt was in
                     // flight (see adoptExistingGroup) makes the
@@ -1037,6 +1080,7 @@ class WifiDirectTransport(
                 }
             })
         } catch (e: Exception) {
+            if (generation != formingGeneration.get()) return
             formingGroup.set(false)
             // Same moot-failure guard as onFailure above: a group
             // adopted meanwhile is already carrying the mesh.
@@ -1050,8 +1094,15 @@ class WifiDirectTransport(
     private fun connectTo(device: WifiP2pDevice) {
         val manager = this.manager
         val channel = this.channel
+        // The forming generation this attempt belongs to (see
+        // createGroup): a superseded attempt's late failure must
+        // not release the new attempt's forming flag, report over
+        // it, or burn its reconnect budget.
+        val generation = formingGeneration.get()
         if (!running) {
-            formingGroup.set(false)
+            if (generation == formingGeneration.get()) {
+                formingGroup.set(false)
+            }
             return
         }
         if (manager == null || channel == null) {
@@ -1079,6 +1130,9 @@ class WifiDirectTransport(
                 }
 
                 override fun onFailure(reason: Int) {
+                    // A superseded attempt's failure (see the
+                    // generation capture above).
+                    if (generation != formingGeneration.get()) return
                     formingGroup.set(false)
                     // Same moot-failure guard as createGroup: a
                     // group adopted meanwhile is already carrying
@@ -1089,6 +1143,7 @@ class WifiDirectTransport(
                 }
             })
         } catch (e: Exception) {
+            if (generation != formingGeneration.get()) return
             formingGroup.set(false)
             // Same moot-failure guard as onFailure above.
             if (grouped) return

@@ -482,6 +482,24 @@ limiting against DoS; no PKI/automatic key exchange.
   actually dropped the registered link, and the frame-warning
   flag resets on stop in both transports. Still never run on
   a phone — inference from the code, not a phone measurement.
+* **Late Wi-Fi Direct action failures (Dec/2026):** the same
+  hole on the other radio — the WifiP2pManager action callbacks
+  (discoverPeers, createGroup, connect) had no running or
+  generation guard, so a failure from before Wi-Fi was switched
+  off arriving after it wrote a fresh group warning beside the
+  whole-radio one that nothing cleared until a group formed
+  after the restart, and a failure from a superseded formation
+  attempt (stop, Wi-Fi toggle, forming timeout) released the
+  new attempt's forming flag — the create timer could then
+  claim it and race a connect invitation with a rival group,
+  the race the reconnect timer's generation guard exists to
+  prevent — reported its stale reason over the new attempt,
+  and burned the new generation's reconnect budget. Group
+  reports from a transport that is not running are now
+  dropped, a discovery failure from a dead channel is dropped,
+  and create/connect failures act only for the forming
+  generation that issued them. Still never run on a phone —
+  inference from the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

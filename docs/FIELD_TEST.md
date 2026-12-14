@@ -8,8 +8,23 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 14:44 -03 from the
-> current source, including the late-BLE-callback fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 15:12 -03 from the
+> current source, including the late-Wi-Fi-Direct-action-failure fix
+> (the WifiP2pManager action callbacks — discoverPeers,
+> createGroup, connect — had no running or generation guard, so
+> a failure from before Wi-Fi was switched off arriving after it
+> wrote a fresh group warning beside the whole-radio one that
+> nothing cleared until a group formed after the restart, and a
+> failure from a superseded formation attempt released the new
+> attempt's forming flag, letting the create timer race a
+> connect invitation with a rival group. Group reports from a
+> transport that is not running are now dropped, a discovery
+> failure from a dead channel is dropped, and create/connect
+> failures act only for the forming generation that issued
+> them. If you toggle Wi-Fi during the test and a group warning
+> from before the toggle stands after it, record that.
+> Inference from the code, not a phone measurement), the
+> late-BLE-callback fix
 > (the whole-radio warning supersedes a radio's subsystem
 > warnings when Bluetooth is switched off, but the BLE
 > callbacks are asynchronous and most had no running guard —
