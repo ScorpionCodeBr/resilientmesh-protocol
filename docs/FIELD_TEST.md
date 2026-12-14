@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 21:18 -03 from the
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 21:49 -03 from the
 > current source, including the v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
@@ -415,10 +415,25 @@
 > group this phone has left is now closed without entering the
 > reader loop, and the attempt's cleanup connects to the
 > current group owner instead. Inference from the code, not a
-> phone measurement) —
-> 3,292,516 bytes,
-> md5 `2bc97d1d118962be7f8d499dad5dfc1c`,
-> sha256 `ae9fbf192c85b30c895b74f1ed709465c40b63c683b38e5d991c66bf75bb4299`.
+> phone measurement), and the Wi-Fi Direct role-flip fix (a role
+> change inside a formed group — group owner becoming client or
+> client becoming group owner, with no group-dropped broadcast in
+> between — retired neither side's sockets: an ex-owner's relay
+> server kept listening and relaying for a group it no longer
+> owned, and an ex-client's uplink reader kept delivering frames
+> from the old group owner, competing with the new role for the
+> rest of the group; the old role's sockets are now closed on the
+> flip. The same batch makes every client-socket removal remove
+> only the socket that failed or exited — a reconnect registered
+> under the same remote address could be evicted from broadcasts
+> and relays by its predecessor's cleanup — a failed broadcast
+> closes only the uplink socket that failed, not a healthy
+> replacement, and a refused lone-group watchdog post no longer
+> leaves its guard claimed so a lone group owner can still
+> dissolve. Inference from the code, not a phone measurement) —
+> 3,342,132 bytes,
+> md5 `30204227213ceaf0c8b85ca76b452eba`,
+> sha256 `e13fdc3e346c44ecd768b7434ca7f9f74a905b0d90dc50857a3b0615a4384aa3`.
 > Verified before the rebuild: 283 Python tests and 243 Kotlin
 > `:core` tests pass, `:app:assembleDebug` BUILD SUCCESSFUL,
 > apksigner verify OK. The non-JSON-constants fix (2026-12-13:
@@ -430,11 +445,12 @@
 > the literals now, and a non-finite float can still arrive over
 > CBOR. Inference from the decoder contracts, not a phone
 > measurement) changed no Android main code at the time; that
-> build is superseded by the stale-uplink-connect
-> rebuild above (2026-12-13 21:18 -03, `:core:test
+> build is superseded by the role-flip
+> rebuild above (2026-12-13 21:49 -03, `:core:test
 > :app:assembleDebug` BUILD SUCCESSFUL, apksigner verify OK,
 > sha256 above).
-> Do not use an older APK copy (the 2026-12-13 20:43 build predates
+> Do not use an older APK copy (the 2026-12-13 21:18 build predates
+> the Wi-Fi Direct role-flip fix; the 2026-12-13 20:43 build also predates
 > the stale-uplink-connect fix; the 2026-12-13 20:19 build also predates
 > the GATT entry-point guard fix; the 2026-12-13 19:46 build also predates
 > the frame-delivery guard fix; the 2026-12-13 19:21 build also predates

@@ -477,7 +477,13 @@ class WifiDirectTransport(
                 if (writeFrame(socket, data)) {
                     sent = true
                 } else {
-                    clientSockets.remove(key)
+                    // Remove only this socket's entry: the same
+                    // remote address may already have reconnected
+                    // and registered a replacement under this key,
+                    // and removing by key alone would evict the
+                    // healthy replacement from every later
+                    // broadcast and relay while its reader stays up.
+                    clientSockets.remove(key, socket)
                     closeQuietly(socket)
                 }
             }
@@ -495,7 +501,11 @@ class WifiDirectTransport(
                 // it would discover peers and then do nothing,
                 // leaving unicast dead until STOP/START.
                 val address = groupOwnerAddress
-                closeUplink()
+                // Close only the socket that failed: a group change
+                // may already have replaced the uplink, and closing
+                // "the current one" would kill the healthy
+                // replacement for the old socket's failure.
+                closeUplink(socket)
                 if (address != null) scheduleUplinkRetry(address)
                 return false
             }
@@ -744,6 +754,24 @@ class WifiDirectTransport(
                     "(${if (info.isGroupOwner) "group owner" else "client"})."
             )
         }
+        // A role flip inside a formed group (owner -> client or
+        // client -> owner, with no groupFormed=false broadcast in
+        // between) must retire the old role's sockets: an ex-owner
+        // whose relay server keeps listening accepts and relays for
+        // a group it no longer owns, and an ex-client whose uplink
+        // reader stays up keeps delivering frames from the old
+        // group owner. Neither was closed before — only a group
+        // drop (closeAllSockets) or a client-side owner change
+        // (connectUplink) cleaned up — so the stale side competed
+        // with the new role for the rest of the group. Inference
+        // from the broadcast contract, not a phone measurement.
+        if (grouped && isGroupOwner != info.isGroupOwner) {
+            if (isGroupOwner) {
+                closeRelayServer()
+            } else {
+                closeUplink()
+            }
+        }
         grouped = true
         isGroupOwner = info.isGroupOwner
         groupOwnerAddress = if (info.isGroupOwner) null else info.groupOwnerAddress
@@ -778,7 +806,7 @@ class WifiDirectTransport(
 
     private fun scheduleAloneGroupWatchdog() {
         if (!aloneWatchdogScheduled.compareAndSet(false, true)) return
-        worker?.postDelayed(
+        val posted = worker?.postDelayed(
             {
                 aloneWatchdogScheduled.set(false)
                 if (!running || !grouped || !isGroupOwner) return@postDelayed
@@ -793,10 +821,19 @@ class WifiDirectTransport(
                 }
                 val jitterMs =
                     kotlin.random.Random.nextLong(0, ALONE_DISSOLVE_JITTER_MS)
-                worker?.postDelayed({ dissolveAloneGroup() }, jitterMs)
+                // A refused dissolve post must not end the chain:
+                // re-arm the watchdog instead of leaving a lone
+                // group owner that never dissolves.
+                if (worker?.postDelayed({ dissolveAloneGroup() }, jitterMs) != true) {
+                    scheduleAloneGroupWatchdog()
+                }
             },
             ALONE_CHECK_MS,
-        ) ?: aloneWatchdogScheduled.set(false)
+        )
+        // A refused post (worker looper quitting) must not leave
+        // the guard claimed: every later schedule call would return
+        // early and a lone group owner would never dissolve.
+        if (posted != true) aloneWatchdogScheduled.set(false)
     }
 
     @SuppressLint("MissingPermission")
@@ -978,7 +1015,13 @@ class WifiDirectTransport(
 
     private fun serveClient(socket: Socket) {
         val key = socket.remoteSocketAddress?.toString() ?: socket.hashCode().toString()
-        clientSockets[key] = socket
+        // A reconnect from the same remote address replaces the old
+        // entry; close the replaced socket so its reader exits
+        // instead of relaying alongside its replacement. Its
+        // cleanup removes by (key, socket), so it cannot evict
+        // this registration on the way out.
+        val replaced = clientSockets.put(key, socket)
+        if (replaced != null && replaced !== socket) closeQuietly(replaced)
         try {
             val input = DataInputStream(socket.getInputStream())
             while (running && !socket.isClosed) {
@@ -991,7 +1034,7 @@ class WifiDirectTransport(
                 for ((otherKey, otherSocket) in clientSockets) {
                     if (otherKey == key) continue
                     if (!writeFrame(otherSocket, frame)) {
-                        clientSockets.remove(otherKey)
+                        clientSockets.remove(otherKey, otherSocket)
                         closeQuietly(otherSocket)
                     }
                 }
@@ -999,7 +1042,9 @@ class WifiDirectTransport(
         } catch (_: IOException) {
             // Client went away; the finally block cleans up.
         } finally {
-            clientSockets.remove(key)
+            // By (key, socket): a replacement registered under this
+            // key while this reader was exiting must survive it.
+            clientSockets.remove(key, socket)
             closeQuietly(socket)
         }
     }
@@ -1173,14 +1218,14 @@ class WifiDirectTransport(
         uplinkAddress = null
     }
 
-    private fun closeAllSockets() {
+    /** Closes the group-owner side only: relay server + client sockets. */
+    private fun closeRelayServer() {
         // Invalidate the relay-server thread first: closing its
         // socket below makes accept() throw, and the generation
         // check is how it knows that was a stop, not a failure
         // to retry (or report) — including when a new group has
         // already restarted the transport.
         serverGeneration.incrementAndGet()
-        closeUplink()
         clientSockets.values.forEach { closeQuietly(it) }
         clientSockets.clear()
         try {
@@ -1189,6 +1234,11 @@ class WifiDirectTransport(
         }
         serverSocket = null
         serverThread = null
+    }
+
+    private fun closeAllSockets() {
+        closeRelayServer()
+        closeUplink()
     }
 
     private fun closeQuietly(socket: Socket?) {
