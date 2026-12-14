@@ -8,7 +8,7 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 11:58 -03 from the
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 08:58 -03 from the
 > current source, including the minSdk 33 raise (Android 13 is now
 > the install floor: Ed25519/X25519 only exist in `java.security`
 > from API 33 and no pure-Kotlin crypto fallback is carried, so an

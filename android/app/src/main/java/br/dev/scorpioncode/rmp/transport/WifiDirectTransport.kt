@@ -34,7 +34,6 @@ import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pDeviceList
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
-import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -382,19 +381,14 @@ class WifiDirectTransport(
 
     /**
      * Runtime permissions this transport needs on this device.
-     * NEARBY_WIFI_DEVICES (API 33+) covers Wi-Fi Direct discovery
-     * without location; below API 33 discovery needs
-     * ACCESS_FINE_LOCATION because peer results can reveal location.
+     * minSdk is 33, so NEARBY_WIFI_DEVICES always covers Wi-Fi
+     * Direct discovery and no location permission is involved.
      * The UI must request these and receive the grant BEFORE calling
      * [start]; [start] throws SecurityException if they are missing
      * instead of failing silently mid-discovery.
      */
     fun requiredPermissions(): List<String> =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            listOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-        } else {
-            listOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
+        listOf(Manifest.permission.NEARBY_WIFI_DEVICES)
 
     /**
      * True when every permission in [requiredPermissions] is granted.
