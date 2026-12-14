@@ -847,7 +847,12 @@ LoRa are still rejected (the test
 **What v0.2 fixed:** the CBOR encoding (section 2.2) shrinks the same
 packet to **~175 bytes**, so short TEXT, SOS, LOCATION and BROADCAST
 packets now travel over (simulated) LoRa. Nodes send CBOR on LoRa and
-keep JSON on the other transports; `Packet.from_bytes` accepts both.
+keep JSON on the other transports when it fits their frame cap; when
+JSON does not fit but CBOR does — an encrypted unicast is ~648 bytes
+as JSON, over BLE's 512-byte cap, and ~245 as CBOR — the node sends
+CBOR on that transport too, so an encrypted text can ride BLE instead
+of depending entirely on Wi-Fi Direct. `Packet.from_bytes` accepts
+both, and the signature verifies in either encoding.
 The tests `test_lora_cbor_cabe_na_v02` and `test_lora_cbor_sos_chega`
 prove the delivery.
 

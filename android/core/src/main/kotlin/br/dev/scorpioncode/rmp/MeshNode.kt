@@ -1255,6 +1255,27 @@ class MeshNode(
     }
 
     /**
+     * The wire bytes for [packet] on one transport. LoRa-like
+     * transports (200 bytes or less) always get CBOR. The others
+     * keep JSON when it fits their cap, and fall back to CBOR when
+     * JSON does not fit but CBOR does: an encrypted unicast is
+     * ~648 bytes as JSON — over BLE's 512-byte cap — and ~245 as
+     * CBOR, so with JSON-or-nothing it could never ride BLE and
+     * depended entirely on Wi-Fi Direct group formation, the field
+     * test's flakiest step. The receiver auto-detects the encoding
+     * and the signature verifies in both (SPEC section 2.2), so
+     * this is a transcode, not a format change. When neither fits,
+     * CBOR is returned anyway: it is the smaller refusal, and on
+     * LoRa-like transports it is what fragmentation splits.
+     * Mirrors `_encode_for_profile` in the Python reference.
+     */
+    private fun encodeForTransport(packet: RmpPacket, transport: RmpTransport): ByteArray {
+        if (transport.maxPayloadBytes <= MAX_FRAGMENT_BYTES) return packet.toCbor()
+        val json = packet.toJsonBytes()
+        return if (json.size <= transport.maxPayloadBytes) json else packet.toCbor()
+    }
+
+    /**
      * Transmit a packet on all of this node's transports. Returns the
      * node_ids that received the packet — approximated as the known
      * direct neighbors when at least one transport accepted the frame
@@ -1301,7 +1322,7 @@ class MeshNode(
         val route = routeFor(packet)
         for (transport in transports) {
             val isLoraLike = transport.maxPayloadBytes <= MAX_FRAGMENT_BYTES
-            var raw = if (isLoraLike) packet.toCbor() else packet.toJsonBytes()
+            var raw = encodeForTransport(packet, transport)
             val fragmented = isLoraLike && raw.size > transport.maxPayloadBytes
             var fallbackNextHop: String? = null
             if (route != null && !fragmented && transport.supportsUnicast) {
@@ -1318,7 +1339,7 @@ class MeshNode(
                 // while this send is still in progress — and it must
                 // look like a duplicate, not a second flood.
                 val restarted = packet.withTtl(DEFAULT_TTL)
-                raw = if (isLoraLike) restarted.toCbor() else restarted.toJsonBytes()
+                raw = encodeForTransport(restarted, transport)
                 router.noteRelayedTtl(packet.packetId, DEFAULT_TTL)
                 fallbackNextHop = route.nextHop
             }

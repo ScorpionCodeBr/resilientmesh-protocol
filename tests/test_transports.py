@@ -184,3 +184,35 @@ def test_medium_deterministico_mesma_seed():
                 entregues += 1
         resultados.append(entregues)
     assert resultados[0] == resultados[1]
+
+
+def test_ble_unicast_cifrado_viaja_em_cbor():
+    """An encrypted unicast is ~648 bytes as JSON — over BLE's
+    512-byte cap — and ~245 as CBOR. With JSON-or-nothing on
+    non-LoRa transports it could never ride BLE at all, so the
+    field test's unicast depended entirely on Wi-Fi Direct group
+    formation. When JSON does not fit a transport but CBOR does,
+    the node now sends CBOR there (the receiver auto-detects the
+    encoding; the signature verifies in both)."""
+    from dataclasses import replace
+
+    lossless_ble = replace(BLE, loss_rate=0.0)
+    medium = SimulatedMedium(seed=1)
+    a = make_node("A", medium=medium, profiles=[lossless_ble])
+    b = make_node("B", medium=medium, profiles=[lossless_ble])
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 10, 0)
+    a.send_beacon()
+    b.send_beacon()  # beacon key exchange: the unicast is encrypted
+    pkt = a.send_text(b.node_id, "hello B")
+    assert pkt.payload["encrypted"] is True
+    assert len(pkt.to_bytes()) > BLE.max_payload_bytes
+    assert len(pkt.to_cbor()) <= BLE.max_payload_bytes
+    received = [p for p in b.inbox if p.packet_id == pkt.packet_id]
+    assert len(received) == 1
+    assert b.decrypt_text(received[0]) == "hello B"
+    # And the reply rides BLE back the same way.
+    reply = b.send_text(a.node_id, "hello A")
+    received = [p for p in a.inbox if p.packet_id == reply.packet_id]
+    assert len(received) == 1
+    assert a.decrypt_text(received[0]) == "hello A"

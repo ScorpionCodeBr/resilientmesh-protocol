@@ -8,8 +8,14 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 23:22 -03 from the
-> current source, including the v0.8 fixes (flood fallback restarts
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-13 23:58 -03 from the
+> current source, including the BLE-unicast fix (an encrypted
+> unicast is ~648 bytes as JSON, over BLE's 512-byte cap, and
+> ~245 as CBOR; the node now sends CBOR on any transport whose
+> cap the JSON form exceeds, so a short unicast rides BLE as
+> well as Wi-Fi Direct instead of depending entirely on Wi-Fi
+> Direct group formation — see "Which radio proves what"), the
+> v0.8 fixes (flood fallback restarts
 > TTL to 5; PacketStore keeps the best-TTL copy), the
 > forged-fragment false-delivery fix (a complete ACK is sent only
 > after signature verification), the destination-spinner fix
@@ -647,16 +653,23 @@ that timing is itself field data. (Inference from the code, not
 a phone measurement: no phone has run this yet.)
 
 **Which radio proves what (read this before interpreting results):**
-in this build an encrypted unicast text is ~650 bytes as JSON
-(measured in the Python reference, same JSON format: "hello B"
-unicast = 648 bytes), which is larger than the BLE transport's
-512-byte cap — and Android does not fragment (fragmentation only
-runs on LoRa-like transports of 200 bytes or less). So **unicast
-texts (tests 2, 4, 5) travel over Wi-Fi Direct only in this
-build**, even at 2 m. BLE is proven by test 1 (discovery) and
-test 3 (SOS broadcast, ~452 bytes, fits BLE). If test 2 fails but
-tests 1 and 3 pass both ways, record exactly that — BLE works,
-Wi-Fi Direct unicast does not — instead of "the mesh failed".
+an encrypted unicast text is ~650 bytes as JSON (measured in the
+Python reference, same JSON format: "hello B" unicast = 648 bytes),
+larger than the BLE transport's 512-byte cap — but ~245 bytes as
+CBOR, and the node now sends CBOR on any transport whose cap the
+JSON form exceeds (the receiver auto-detects the encoding; the
+signature verifies in both). So a short unicast (tests 2 and 4)
+rides **both** BLE and Wi-Fi Direct, and either radio alone can
+deliver it at 2 m. A long text (test 5, 500 characters) exceeds
+the BLE cap in both encodings and Android does not fragment
+(fragmentation only runs on LoRa-like transports of 200 bytes or
+less), so test 5 still proves Wi-Fi Direct specifically, as does
+test 7 (out of BLE range). BLE specifically is proven by test 1
+(discovery) and test 3 (SOS broadcast, ~452 bytes, fits BLE). If
+test 2 passes but tests 5 and 7 fail, record exactly that — BLE
+unicast works, Wi-Fi Direct does not — instead of "the mesh
+failed". (Inference from the code and the Python/Kotlin tests,
+not a phone measurement.)
 
 **If Bluetooth or Wi-Fi is switched off and back on mid-test,**
 give that radio a minute to restart itself and re-form its links
@@ -700,7 +713,7 @@ wrote down for the other phone.
 4. **Fail if:** either list is empty after 90 s, or a neighbor
    appears and disappears without moving.
 
-## Test 2 — Text, one hop (unicast; Wi-Fi Direct in this build)
+## Test 2 — Text, one hop (unicast; BLE and Wi-Fi Direct)
 
 1. On A, set the destination spinner to B's entry —
    `node (<first 8 characters of B's id>)` — and re-check that
@@ -803,14 +816,13 @@ path intact.
   phone. If discovery or sending fails, one of these is a prime
   suspect — note which step failed, do not assume the radio is broken.
 - **No ACK indicator in the UI** (see "About ACKs" above).
-- **Unicast texts do not use BLE in this build**: an encrypted
-  unicast is ~650 bytes as JSON, over the BLE transport's
-  512-byte cap, and Android does not fragment (fragmentation is
-  LoRa-only here). Unicast and long texts depend entirely on
-  Wi-Fi Direct; BLE carries discovery beacons and broadcasts
-  (SOS ~452 bytes). Whether BLE should carry CBOR/fragmented
-  unicast is a post-field-test decision, not something to change
-  before the first real-phone run.
+- **Long unicast texts do not use BLE in this build**: a short
+  encrypted unicast rides BLE as CBOR (~245 bytes, under the
+  512-byte cap), but a text whose CBOR form also exceeds 512
+  bytes (roughly 270+ characters encrypted) depends entirely on
+  Wi-Fi Direct, because Android does not fragment (fragmentation
+  is LoRa-only here). Whether BLE should fragment long unicast is
+  a post-field-test decision.
 - **No phone names in the UI**: the identity name is empty in this
   build, so every phone shows as `node` in the neighbor list and
   the inbox. Identify phones by their short id (see "Phones and

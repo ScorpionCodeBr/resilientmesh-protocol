@@ -88,6 +88,15 @@ limiting against DoS; no PKI/automatic key exchange.
   `docs/FIELD_TEST.md`; build guide: `android/BUILD.md`.
 * Python reference implementation unchanged (still 0.5.0); 0.6.0 is
   the Android app version only.
+* **Encrypted unicast over BLE (Dec/2026):** an encrypted unicast is
+  ~648 bytes as JSON — over BLE's 512-byte cap — and ~245 as CBOR, so
+  with JSON-or-nothing on non-LoRa transports it could never ride BLE
+  and the field test's unicast depended entirely on Wi-Fi Direct
+  group formation. Both implementations now send CBOR on any
+  transport whose cap the JSON form exceeds (receiver auto-detects;
+  signature verifies in both). Long texts whose CBOR form also
+  exceeds 512 bytes still need Wi-Fi Direct (no BLE fragmentation).
+  Still never run on a phone — simulation/test evidence only.
 
 ## v0.7 — LoRa and scale
 

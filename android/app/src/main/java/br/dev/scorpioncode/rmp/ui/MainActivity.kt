@@ -16,8 +16,8 @@
 //   the neighbor's key was learned from its beacon), or SOS broadcast
 //   to everyone in range. SOS has no location in v0.6 (no GPS wired
 //   in yet — see FIELD_TEST.md). Sends run on a single background
-//   thread, never on the main thread: a unicast rides Wi-Fi Direct
-//   only in this build, and writing its socket from a click handler
+//   thread, never on the main thread: a unicast also rides Wi-Fi
+//   Direct in this build, and writing its socket from a click handler
 //   is a networking operation on the main thread, which Android
 //   refuses with NetworkOnMainThreadException (and a slow or dead
 //   peer could block the UI even where the write is allowed).

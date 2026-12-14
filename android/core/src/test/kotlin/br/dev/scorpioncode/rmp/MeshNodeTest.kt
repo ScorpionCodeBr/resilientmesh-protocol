@@ -272,6 +272,41 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `encrypted unicast rides BLE as CBOR when JSON does not fit`() {
+        // An encrypted unicast is ~648 bytes as JSON — over BLE's
+        // 512-byte cap — and ~245 as CBOR. With JSON-or-nothing on
+        // non-LoRa transports it could never ride BLE at all, so
+        // the field test's unicast depended entirely on Wi-Fi
+        // Direct group formation. When JSON does not fit a
+        // transport but CBOR does, the node sends CBOR there (the
+        // receiver auto-detects; the signature verifies in both).
+        val medium = FakeMedium()
+        val alice = MeshNode(
+            identity = Identity.generate("alice"),
+            transports = listOf(FakeTransport("ble", 512, medium, "alice")),
+        )
+        val bob = MeshNode(
+            identity = Identity.generate("bob"),
+            transports = listOf(FakeTransport("ble", 512, medium, "bob")),
+        )
+        medium.link("alice", "bob")
+        alice.sendBeacon()
+        bob.sendBeacon() // beacon key exchange: the unicast is encrypted
+        val packet = alice.sendText(bob.nodeId, "hello B")
+        assertEquals(true, packet.payload["encrypted"])
+        assertTrue(packet.toJsonBytes().size > 512)
+        assertTrue(packet.toCbor().size <= 512)
+        assertEquals(1, bob.inbox.size)
+        assertEquals("hello B", bob.decryptText(bob.inbox[0]))
+        // And the reply rides BLE back the same way.
+        bob.sendText(alice.nodeId, "hello A")
+        assertEquals(1, alice.inbox.size)
+        assertEquals("hello A", alice.decryptText(alice.inbox[0]))
+        alice.stop()
+        bob.stop()
+    }
+
+    @Test
     fun `one transport failing to start leaves the node degraded on the other`() {
         // A phone whose BLE cannot start (Bluetooth off, or no BLE
         // advertising — permanent on some cheap phones) must still

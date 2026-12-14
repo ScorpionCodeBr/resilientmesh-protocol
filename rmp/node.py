@@ -108,6 +108,24 @@ MAX_ACK_BREADCRUMBS = 256
 MAX_SENT_PACKETS = 1_000
 
 
+def _encode_for_profile(packet: Packet, profile, json_raw: bytes) -> bytes:
+    """The wire bytes for `packet` on one transport profile.
+
+    LoRa always gets CBOR (its 200-byte frame is what CBOR exists
+    for). Other transports keep JSON when it fits their cap, and
+    fall back to CBOR when JSON does not fit but CBOR does — an
+    encrypted unicast is ~648 bytes as JSON (over BLE's 512-byte
+    cap) and ~245 as CBOR, so without the fallback it could never
+    ride BLE. When neither fits, CBOR is returned anyway: it is the
+    smaller refusal, and on LoRa it is what fragmentation splits.
+    """
+    if profile.name == LORA.name:
+        return packet.to_cbor()
+    if len(json_raw) <= profile.max_payload_bytes:
+        return json_raw
+    return packet.to_cbor()
+
+
 class Node:
     """A node in the mesh network."""
 
@@ -1406,12 +1424,22 @@ class Node:
         if self.medium is not None:
             for profile in self.profiles:
                 # LoRa frames are only 200 bytes: packets sent over LoRa
-                # use the compact CBOR encoding (v0.2, see rmp/codec.py);
-                # the other transports keep JSON. A CBOR packet that
-                # still does not fit is split into fragments (see
-                # rmp/fragment.py) — each fragment fits the frame, and
-                # the receiver reassembles before routing.
-                profile_raw = packet.to_cbor() if profile.name == LORA.name else raw
+                # use the compact CBOR encoding (v0.2, see rmp/codec.py).
+                # The other transports keep JSON when it fits — but an
+                # encrypted unicast is ~648 bytes as JSON, over BLE's
+                # 512-byte cap, while its CBOR form is ~245 bytes: with
+                # JSON-or-nothing, an encrypted text could never ride
+                # BLE at all and depended entirely on Wi-Fi Direct
+                # group formation (the field test's flakiest step).
+                # When JSON does not fit a transport but CBOR does,
+                # send CBOR there: the receiver auto-detects the
+                # encoding and the signature verifies in both (SPEC
+                # section 2.2), so this is a transcode, not a format
+                # change. A CBOR packet that still does not fit LoRa
+                # is split into fragments (see rmp/fragment.py) —
+                # each fragment fits the frame, and the receiver
+                # reassembles before routing.
+                profile_raw = _encode_for_profile(packet, profile, raw)
                 fragmented = profile.name == LORA.name and needs_fragmentation(
                     profile_raw, profile.max_payload_bytes
                 )
@@ -1431,10 +1459,8 @@ class Node:
                     # still in progress — and it must look like a
                     # duplicate, not a second flood.
                     restarted_packet = packet.with_ttl(DEFAULT_TTL)
-                    profile_raw = (
-                        restarted_packet.to_cbor()
-                        if profile.name == LORA.name
-                        else restarted_packet.to_bytes()
+                    profile_raw = _encode_for_profile(
+                        restarted_packet, profile, restarted_packet.to_bytes()
                     )
                     self.router.note_relayed_ttl(
                         packet.packet_id, DEFAULT_TTL
