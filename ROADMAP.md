@@ -551,6 +551,25 @@ limiting against DoS; no PKI/automatic key exchange.
   adaptive launcher icon (mesh nodes on dark green, verified in
   the built APK). Still never run on a phone — inference from
   the notification contract, not a phone measurement.
+* **Declined-invitation Wi-Fi Direct wedge (Dec/2026):** the
+  formation timeout was the only exit when an invitation was
+  declined or expired, but a `groupFormed=false` report arriving
+  while already ungrouped cleared the forming flag
+  unconditionally — disarming that timeout (its compare-and-set
+  then failed and it exited silently) while scheduling no
+  reconnect, because the reconnect chain only starts on a group
+  drop and the broadcast restart only fires after that chain
+  gave up. A late `removeGroup` broadcast from a dissolved lone
+  group landing on a newer attempt wedged it the same way.
+  Wi-Fi Direct stayed dead with a healthy status line until
+  STOP/START erased the queued messages. A not-formed report
+  now clears the flag only when a group actually dropped;
+  while ungrouped it leaves the attempt to its timeout, which
+  reports, cancels the pending invitation and re-enters
+  discovery — and an invitation that was in fact still pending
+  clears the flag when it forms. Still never run on a phone —
+  inference from the WifiP2pManager contract, not a phone
+  measurement.
 
 ## v0.7 — LoRa and scale
 

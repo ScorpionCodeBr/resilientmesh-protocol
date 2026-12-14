@@ -1200,8 +1200,29 @@ class WifiDirectTransport(
                     "Wi-Fi Direct group dropped; the uplink " +
                         "warning no longer applies."
                 )
+                formingGroup.set(false)
             }
-            formingGroup.set(false)
+            // Already ungrouped: do NOT clear the forming flag
+            // here. A not-formed report in this state is either
+            // the declined/expired invitation this attempt was
+            // waiting on, a late removeGroup broadcast from a
+            // dissolved lone group landing on a newer attempt, or
+            // a stale report while an invitation is still
+            // pending — and clearing the flag disarms the
+            // attempt's 45 s timeout (its compareAndSet then
+            // fails and it exits silently), while nothing else
+            // re-runs discovery: the reconnect chain never ran,
+            // so broadcast() does not restart it, and the
+            // one-shot create timer was already turned away by
+            // the claimed flag. Wi-Fi Direct stayed dead with a
+            // healthy status line until STOP/START erased the
+            // queued messages. Leaving the flag claimed lets
+            // the timeout do its job — report, cancelConnect,
+            // scheduleReconnect — and if the invitation was in
+            // fact still pending and forms, the formed report
+            // below clears the flag as usual. Inference from
+            // the WifiP2pManager contract, not a phone
+            // measurement.
             // The group the address warning described is gone;
             // the group-drop warning above is the record now.
             if (groupAddressWarningStanding) {

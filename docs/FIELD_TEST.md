@@ -8,8 +8,27 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 16:57 -03 from the
-> current source, including the field-test entry-points fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 17:30 -03 from the
+> current source, including the declined-invitation
+> Wi-Fi Direct wedge fix (the 45 s formation timeout was the
+> only exit when an invitation was declined or expired, but a
+> "no group" report arriving while already ungrouped cleared
+> the forming flag unconditionally — disarming that timeout,
+> which then exited silently, while scheduling no reconnect:
+> the reconnect chain only starts on a group drop, and the
+> broadcast restart only fires after that chain gave up. A
+> late group-removal broadcast from a dissolved lone group
+> landing on a newer attempt wedged it the same way, so
+> Wi-Fi Direct stayed dead with a healthy status line until
+> STOP/START erased the queued messages. A "no group" report
+> now clears the flag only when a group actually dropped;
+> while ungrouped, the attempt keeps its timeout, which
+> reports "group did not form within 45 s", cancels the
+> pending invitation and retries discovery. If you decline
+> an invitation during the test, wait at least 60 s for that
+> message and the retry before recording a failure.
+> Inference from the WifiP2pManager contract, not a phone
+> measurement), the field-test entry-points fix
 > (the foreground-service notice — what you see with the screen
 > locked — did nothing when tapped, truncated long DEGRADED
 > warnings to one line, and carried the generic system info
