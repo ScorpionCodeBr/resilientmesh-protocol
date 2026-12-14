@@ -627,6 +627,27 @@ limiting against DoS; no PKI/automatic key exchange.
   so the channel-death warning clears on a usable answer.
   Still never run on a phone — inference from the
   WifiP2pManager contract, not a phone measurement.
+* **Ghost relay client after a group drop (Dec/2026):** the
+  relay server handed each accepted socket to a new reader
+  thread without the server generation, and the reader
+  registered it checking only that the transport was running —
+  but a group drop or role flip does not clear that flag, and
+  the cleanup closes only the sockets registered at that
+  instant (closing the ServerSocket does not close connections
+  already accepted). A client accepted just before the drop,
+  whose reader thread ran after the cleanup, registered as a
+  ghost from the dead group: its frames were delivered and
+  relayed, the lone-owner watchdog counted it as a client and
+  never dissolved a rival group, and broadcast reported frames
+  handed off into its writer queue, so a message too large for
+  BLE was neither delivered nor queued for store-and-forward,
+  with a success record. The reader now carries its server
+  generation, registers only while that server is still live
+  (check and registration atomic with the cleanup's generation
+  bump and map clear), stops relaying when the generation
+  dies, and its read-timeout warning is generation-checked
+  too. Still never run on a phone — inference from the socket
+  contract, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

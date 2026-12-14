@@ -204,6 +204,13 @@ class WifiDirectTransport(
     private val serverGeneration = AtomicInteger(0)
     private val clientSockets = ConcurrentHashMap<String, Socket>()
 
+    // Guards registering an accepted client against closeRelayServer
+    // clearing the map (see serveClient): the generation check and
+    // the put must be atomic with the generation bump and the
+    // clear, or a socket accepted just before a group drop can
+    // register after the clear and outlive its group.
+    private val clientSocketsLock = Any()
+
     // One bounded writer queue + thread per socket (see writeFrame):
     // a socket write has no timeout, so writing synchronously on the
     // caller's thread let one peer that walked out of range — send
@@ -1869,7 +1876,10 @@ class WifiDirectTransport(
                         )
                         // One thread per client: a slow or dead client must
                         // never block the relay for everyone else.
-                        Thread({ serveClient(socket) }, "rmp-wd-client").start()
+                        Thread(
+                            { serveClient(socket, generation) },
+                            "rmp-wd-client",
+                        ).start()
                     }
                 } catch (e: IOException) {
                     if (!isCurrentServer(generation)) break
@@ -1922,25 +1932,57 @@ class WifiDirectTransport(
         running && grouped && isGroupOwner &&
             serverGeneration.get() == generation
 
-    private fun serveClient(socket: Socket) {
+    private fun serveClient(socket: Socket, generation: Int) {
         val key = socket.remoteSocketAddress?.toString() ?: socket.hashCode().toString()
-        // A reconnect from the same remote address replaces the old
+        // Register only while the server that accepted this socket
+        // is still the live one. accept() hands the socket to this
+        // thread, but a group drop or role flip can land before it
+        // runs: closeRelayServer bumps the generation and closes
+        // the sockets registered at that instant — this one is not
+        // among them, and closing the ServerSocket does not close
+        // connections already accepted. Registering it anyway (the
+        // old code checked only `running`, which a drop does not
+        // clear) left a ghost client from the dead group: its
+        // frames were delivered and relayed, the lone-owner
+        // watchdog counted it as a client and never dissolved a
+        // rival group, and broadcast() reported frames handed off
+        // into its writer queue — so a message too large for BLE
+        // was neither delivered nor queued for store-and-forward,
+        // with a success record. The check and the put run under
+        // clientSocketsLock, the same lock closeRelayServer holds
+        // while it bumps the generation and clears the map, so one
+        // of the two orders always wins cleanly: registered before
+        // the clear (and closed by it), or refused after it. A
+        // reconnect from the same remote address replaces the old
         // entry; close the replaced socket so its reader exits
         // instead of relaying alongside its replacement. Its
         // cleanup removes by (key, socket), so it cannot evict
-        // this registration on the way out.
-        val replaced = clientSockets.put(key, socket)
+        // this registration on the way out. Inference from the
+        // socket contract, not a phone measurement.
+        val replaced: Socket?
+        synchronized(clientSocketsLock) {
+            if (!isCurrentServer(generation)) {
+                closeQuietly(socket)
+                return
+            }
+            replaced = clientSockets.put(key, socket)
+        }
         if (replaced != null && replaced !== socket) closeQuietly(replaced)
         armSocketTimeout(socket)
         try {
             val input = DataInputStream(socket.getInputStream())
-            while (running && !socket.isClosed) {
+            while (isCurrentServer(generation) && !socket.isClosed) {
                 val frame = readFrame(input) ?: break
                 // Deliver locally first, then relay to every OTHER
                 // client. The sender already has the frame, so it is
                 // excluded — otherwise it would receive its own frame
                 // back and the protocol layer would see a duplicate.
                 deliverFrame(frame)
+                // The group may have dropped while this frame was
+                // being read: relaying it now would write a
+                // dead group's frame to whatever clients the map
+                // holds for the next group.
+                if (!isCurrentServer(generation)) break
                 for ((otherKey, otherSocket) in clientSockets) {
                     if (otherKey == key) continue
                     if (!writeFrame(otherSocket, frame)) {
@@ -1956,12 +1998,15 @@ class WifiDirectTransport(
             // broadcasts keep writing into the dead socket and
             // reporting success. Closing it here makes the client's
             // own uplink retry reconnect when it comes back.
-            // Only while this phone still owns the group: a
-            // timeout surfacing after a drop or role flip
+            // Only while this reader's server is still the live
+            // one: a timeout surfacing after a drop or role flip
             // describes a socket that no longer exists, and the
             // group-drop / moot clear already ran, so reporting
-            // it would strand the warning beside the new role.
-            if (running && grouped && isGroupOwner) {
+            // it would strand the warning beside the new role —
+            // or beside a new group this phone owns again, where
+            // running/grouped/isGroupOwner all pass again and
+            // only the generation tells the reader is stale.
+            if (isCurrentServer(generation)) {
                 relayClientWarningStanding = true
                 onError(
                     "relay-client",
@@ -2201,10 +2246,19 @@ class WifiDirectTransport(
         // socket below makes accept() throw, and the generation
         // check is how it knows that was a stop, not a failure
         // to retry (or report) — including when a new group has
-        // already restarted the transport.
-        serverGeneration.incrementAndGet()
-        clientSockets.values.forEach { closeQuietly(it) }
-        clientSockets.clear()
+        // already restarted the transport. The bump and the
+        // clear run under clientSocketsLock so an accepted
+        // client registering concurrently (see serveClient)
+        // either lands in the map before the clear and is
+        // closed here, or sees the new generation and refuses
+        // to register at all.
+        val staleClients: List<Socket>
+        synchronized(clientSocketsLock) {
+            serverGeneration.incrementAndGet()
+            staleClients = clientSockets.values.toList()
+            clientSockets.clear()
+        }
+        staleClients.forEach { closeQuietly(it) }
         try {
             serverSocket?.close()
         } catch (_: IOException) {

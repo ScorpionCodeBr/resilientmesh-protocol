@@ -8,8 +8,24 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 19:20 -03 from the
-> current source, including the Wi-Fi Direct channel
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 19:56 -03 from the
+> current source, including the ghost-relay-client fix
+> (the relay server handed each accepted socket to a reader
+> thread that registered it checking only that the transport
+> was running, so a client accepted just before a group drop
+> or role flip — whose reader ran after the cleanup closed the
+> registered sockets — came back as a ghost from the dead
+> group: its frames were delivered and relayed, the lone-owner
+> watchdog counted it as a client and never dissolved a rival
+> group, and broadcasts reported success writing into its
+> queue, so a message too large for BLE could be lost with a
+> success record instead of queued. The reader now carries its
+> server generation and registers only while that server is
+> still live. If a group drops and reforms during the test and
+> a long message sent right after is neither received nor
+> shown queued, record the exact order: that is this fix
+> failing. Inference from the socket contract, not a phone
+> measurement), the Wi-Fi Direct channel
 > re-initialization retry fix (when the framework killed the
 > WifiP2pManager channel, the listener assigned initialize()'s
 > result unchecked — a null return or a throw left the channel
