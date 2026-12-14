@@ -263,6 +263,72 @@ def test_origin_stores_sos_when_nobody_in_range():
     assert sos.packet_id not in a.store
 
 
+def test_queued_packet_retries_on_beacon_round_when_radio_returns():
+    """Destination already known, send queued because the path was
+    down, path comes back: no new-neighbor event ever fires, so the
+    beacon round itself must retry the queued packet. Before this,
+    it sat in the store until expiry while the sender had been told
+    it would go out."""
+    from rmp.transports import SimulatedMedium
+
+    medium = SimulatedMedium(seed=1)
+    a = make_node("A", medium=medium)
+    b = make_node("B", medium=medium)
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 10, 0)
+    b.send_beacon()  # A discovers B first (the BLE-first order)
+    assert b.node_id in a.neighbors
+    medium.set_online(b.node_id, False)  # the carrying radio is down
+    pkt = a.send_text(b.node_id, "queued while the radio was down")
+    assert a.is_queued(pkt.packet_id)
+    assert b.inbox == []
+    medium.set_online(b.node_id, True)  # the radio comes back
+    b.send_beacon()  # a known neighbor beaconing again is not "new"
+    assert a.is_queued(pkt.packet_id)
+    assert b.inbox == []
+    # The next beacon round retries it — no manual retry_pending().
+    a.start_beaconing(interval_s=0.05)
+    try:
+        for _ in range(100):
+            if any(p.packet_id == pkt.packet_id for p in b.inbox):
+                break
+            time.sleep(0.02)
+    finally:
+        a.stop_beaconing()
+    assert any(p.packet_id == pkt.packet_id for p in b.inbox)
+    assert not a.is_queued(pkt.packet_id)
+
+
+def test_beacon_round_does_not_reflood_packet_for_absent_destination():
+    """The per-round retry only fires for destinations with a
+    plausible path: a packet for a destination that is neither a
+    neighbor nor routed via one stays queued and is not re-flooded
+    to the neighbors that happen to be present every round."""
+    from rmp.transports import SimulatedMedium
+
+    medium = SimulatedMedium(seed=1)
+    a = make_node("A", medium=medium)
+    b = make_node("B", medium=medium)
+    c = make_node("C", medium=medium)
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 10, 0)
+    medium.set_position(c.node_id, 500, 0)  # absent, never discovered
+    b.send_beacon()
+    assert b.node_id in a.neighbors
+    medium.set_online(b.node_id, False)
+    pkt = a.send_text(c.node_id, "for someone absent")
+    assert a.is_queued(pkt.packet_id)
+    medium.set_online(b.node_id, True)
+    a.start_beaconing(interval_s=0.05)
+    try:
+        time.sleep(0.3)  # several beacon rounds
+    finally:
+        a.stop_beaconing()
+    assert a.is_queued(pkt.packet_id)
+    assert not any(p.packet_id == pkt.packet_id for p in b.inbox)
+    assert c.inbox == []
+
+
 def test_origin_does_not_store_when_a_neighbor_heard_it():
     """When a relay heard the packet, the relay owns the retry; the
     origin keeps no copy that would linger after delivery."""

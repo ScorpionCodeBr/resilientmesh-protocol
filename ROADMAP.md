@@ -112,6 +112,18 @@ limiting against DoS; no PKI/automatic key exchange.
   as a successful transmission. Both cores now expose
   `isQueued`/`is_queued`, the screen says the message/SOS is queued
   and shows the queued count. Still never run on a phone.
+* **Queued-packet retry (Dec/2026):** the queued packet above was
+  only retried when a *new* neighbor appeared, so a send queued
+  while the destination was already discovered — BLE beacons first,
+  Wi-Fi Direct group not yet converged, or a frame too large for
+  the BLE link — was never retransmitted when that radio came
+  back: the destination never becomes "new" again, and the packet
+  sat queued until expiry (or STOP/START erased the in-memory
+  queue). Each beacon round now also retries queued packets whose
+  destination is a current neighbor, broadcasts with any neighbor
+  present, and packets routed via a current neighbor — filtered,
+  so an absent destination is not re-flooded every round. Still
+  never run on a phone — simulation/test evidence only.
 
 ## v0.7 — LoRa and scale
 

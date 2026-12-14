@@ -314,6 +314,22 @@ neighbor sent something (discovery) or via an explicit attempt
   delivery, evicting packets that still need it. Stored broadcasts
   expire with the same 24 h bound — a day-old SOS is not retried
   forever.
+* Fixed (Dec/2026): a queued packet is also retried once per
+  beacon round when its destination is already a known neighbor
+  (or a broadcast with any neighbor present, or routed via a
+  current neighbor). The other retry triggers fire only when a
+  *new* neighbor appears, which misses the ordinary order on a
+  real phone: the destination is discovered first over BLE, a send
+  is queued because the radio that can carry the frame is not up
+  yet (Wi-Fi Direct group not converged, frame too large for the
+  BLE link), and then that radio comes back — the destination
+  never becomes "new" again, so nothing retransmitted the packet
+  and it sat queued until expiry (or a restart erased the
+  in-memory queue) while the sending screen had promised it would
+  go out. The per-round retry is filtered to destinations with a
+  plausible path, so a packet for an absent destination is not
+  re-flooded every round. Inference from the code, not a phone
+  measurement.
 * Fixed (Dec/2026): the store keeps the best copy of a packet — a
   copy arriving later with more TTL left replaces the stored one
   (`rmp/store.py`, `PacketStore.add`; mirrored in the Kotlin

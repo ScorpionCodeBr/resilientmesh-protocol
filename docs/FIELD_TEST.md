@@ -8,8 +8,22 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 00:49 -03 from the
-> current source, including the queued-send honesty fix (a text or
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 01:21 -03 from the
+> current source, including the queued-packet retry fix (a queued
+> packet was only retried when a *new* neighbor appeared, so a send
+> queued while the destination was already discovered — beacons
+> arriving over BLE while the Wi-Fi Direct group had not converged
+> yet, or a frame too large for the BLE link — was never
+> retransmitted when that radio came back: the destination never
+> becomes "new" again, and the packet sat queued until expiry, or
+> STOP/START erased the in-memory queue, while the screen had
+> promised it would go out. Each beacon round (~30 s) now also
+> retries queued packets whose destination is a current neighbor,
+> broadcasts with any neighbor present, and packets routed via a
+> current neighbor — filtered, so a packet for an absent
+> destination is not re-flooded every round; see the queued-wait
+> note under the 2-phone minimum path. Inference from the code, not
+> a phone measurement), the queued-send honesty fix (a text or
 > SOS sent before any neighbor was discovered — or with every radio
 > refusing the frame — is stored in store-and-forward and reaches
 > nobody, yet the screen cleared the input silently and the SOS
@@ -497,13 +511,14 @@
 > a fresh link-quality window; a replayed frame carries its
 > original, older timestamp and is still rejected. Inference from
 > the code, not a phone measurement) —
-> 3,408,717 bytes,
-> md5 `ff14978ca12b956fa3ff3278da67f0fd`,
-> sha256 `bb1e032690b1b96a062ffb7bcd77217c94cc0a03522f76cab9f37bea905cd7c2`.
-> Verified before the rebuild: 287 Python tests and 247 Kotlin
+> 3,409,002 bytes,
+> md5 `c5ce25dd3ad0d01c037e6a8c05756f75`,
+> sha256 `82fef06b63200bfcec31113e056d1ebc6b0eff13aa5bda74823f490e5d520c03`.
+> Verified before the rebuild: 289 Python tests and 249 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 00:25 build predates
+> Do not use an older APK copy (the 2026-12-14 00:49 build predates
+> the queued-packet retry fix; the 2026-12-14 00:25 build also predates
 > the queued-send honesty fix; the 2026-12-13 23:58 build also predates
 > the immediate-first-beacon fix; the 2026-12-13 23:22 build also
 > predates the BLE-unicast fix; the 2026-12-13 22:48 build also predates
@@ -663,6 +678,33 @@ long after starting the mesh the first unicast got through —
 that timing is itself field data. (Inference from the code, not
 a phone measurement: no phone has run this yet.)
 
+**Watch both phones for a system Wi-Fi Direct invitation dialog
+while the group forms, and accept it on whichever phone shows
+it.** Joining a group is a system-level connection: Android may
+ask the receiving phone to accept the invitation (the exact
+wording varies by phone), and an invitation nobody accepts
+expires — the app then retries discovery, so the dialog can
+appear again a minute later. Keep both screens on and unlocked
+until test 2 passes, and record whether a dialog appeared, on
+which phone, and whether accepting it was what let the group
+form. If you are testing alone at a distance (test 7), form the
+group while the phones are together first, then move apart —
+you cannot accept a dialog on a phone 80 m away before it
+expires. (Inference from the Wi-Fi Direct contract, not a phone
+measurement.)
+
+**If a send says it is queued, wait at least 60 s before
+re-sending or recording a failure.** A queued packet is retried
+when a neighbor appears and once per beacon round (~30 s) while
+its destination is a known neighbor, so a message sent while the
+Wi-Fi Direct group was still converging can arrive up to about a
+beacon round after the group forms — with the original text, in
+the other phone's inbox, and the queued count back to 0.
+Re-sending sooner creates a second copy and muddies which send
+the arrival proves; record the queued toast, the wait, and
+whether the original arrived on its own. (Inference from the
+code, not a phone measurement.)
+
 **Which radio proves what (read this before interpreting results):**
 an encrypted unicast text is ~650 bytes as JSON (measured in the
 Python reference, same JSON format: "hello B" unicast = 648 bytes),
@@ -754,10 +796,11 @@ wrote down for the other phone.
 
 ## Test 4 — Multi-hop (A — B — C) — needs a 3rd phone
 
-Note: unicast texts ride Wi-Fi Direct in this build (see "Which
-radio proves what"), whose range is longer than BLE's, so the
-distances below may not isolate A from C. The neighbor-list check
-in step 3 is what decides whether the test proved relaying.
+Note: a short unicast rides both BLE and Wi-Fi Direct in this
+build (see "Which radio proves what"), and Wi-Fi Direct's range
+is longer than BLE's, so the distances below may not isolate A
+from C. The neighbor-list check in step 3 is what decides
+whether the test proved relaying.
 
 1. Place the phones in a line, A–B 20 m, B–C 20 m, A–C 40 m
    (out of BLE range: BLE is ~30 m, so A cannot reach C directly).

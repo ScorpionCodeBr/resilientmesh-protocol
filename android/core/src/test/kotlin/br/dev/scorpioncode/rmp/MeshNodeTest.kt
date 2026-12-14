@@ -818,6 +818,70 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `queued packet retries on beacon round when radio returns`() {
+        // Destination already known, send queued because the path
+        // was down, path comes back: no new-neighbor event ever
+        // fires, so the beacon round itself must retry the queued
+        // packet. Before this, it sat in the store until expiry
+        // while the screen had promised it would go out.
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        bob.sendBeacon() // Alice discovers Bob first (BLE-first order)
+        assertTrue(bob.nodeId in alice.neighbors)
+        medium.setOnline("bob", false) // the carrying radio is down
+        val packet = alice.sendText(bob.nodeId, "queued while radio down")
+        assertTrue(alice.isQueued(packet.packetId))
+        assertEquals(0, bob.inbox.size)
+        medium.setOnline("bob", true) // the radio comes back
+        bob.sendBeacon() // a known neighbor beaconing again is not new
+        assertTrue(alice.isQueued(packet.packetId))
+        assertEquals(0, bob.inbox.size)
+        // The next beacon round retries it -- no manual retryPending().
+        alice.startBeaconing(intervalS = 0.05)
+        try {
+            var waitedMs = 0
+            while (bob.inbox.none { it.packetId == packet.packetId } &&
+                waitedMs < 2000
+            ) {
+                Thread.sleep(20)
+                waitedMs += 20
+            }
+        } finally {
+            alice.stopBeaconing()
+        }
+        assertTrue(bob.inbox.any { it.packetId == packet.packetId })
+        assertFalse(alice.isQueued(packet.packetId))
+    }
+
+    @Test
+    fun `beacon round does not reflood packet for absent destination`() {
+        // The per-round retry only fires for destinations with a
+        // plausible path: a packet for a destination that is
+        // neither a neighbor nor routed via one stays queued and is
+        // not re-flooded to present neighbors every round.
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        val carol = wifiNode("carol", medium) // absent, never discovered
+        bob.sendBeacon()
+        assertTrue(bob.nodeId in alice.neighbors)
+        medium.setOnline("bob", false)
+        val packet = alice.sendText(carol.nodeId, "for someone absent")
+        assertTrue(alice.isQueued(packet.packetId))
+        medium.setOnline("bob", true)
+        alice.startBeaconing(intervalS = 0.05)
+        try {
+            Thread.sleep(300) // several beacon rounds
+        } finally {
+            alice.stopBeaconing()
+        }
+        assertTrue(alice.isQueued(packet.packetId))
+        assertTrue(bob.inbox.none { it.packetId == packet.packetId })
+        assertEquals(0, carol.inbox.size)
+    }
+
+    @Test
     fun `origin does not store when a neighbor heard it`() {
         // When a relay heard the packet, the relay owns the retry;
         // the origin keeps no copy that would linger after delivery.

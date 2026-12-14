@@ -829,6 +829,13 @@ class Node:
                         # presence (v0.7): a full advertisement each
                         # round, so neighbors and routes expire together.
                         self.advertise_routes()
+                        # Queued packets get a retry on the same round
+                        # (see _retry_queued_for_known_neighbors): the
+                        # radio path can come back while the
+                        # destination is already a known neighbor, and
+                        # no new-neighbor event will ever fire to
+                        # retry them.
+                        self._retry_queued_for_known_neighbors()
                     except Exception:
                         pass
                     if stop.wait(interval_s):
@@ -1561,6 +1568,48 @@ class Node:
             if delivered:
                 result[destination] = delivered
         return result
+
+    def _retry_queued_for_known_neighbors(self) -> None:
+        """Retry queued packets whose path may exist again.
+
+        The other retry triggers fire only when a NEW neighbor
+        appears (see `_note_neighbor` / `_handle_beacon`). That
+        misses the ordinary field-test order: the destination is
+        discovered first (its beacons arrive over BLE), a send is
+        queued because the radio that can carry the frame is not
+        up yet (the Wi-Fi Direct group has not converged, or the
+        frame does not fit the BLE link), and then that radio
+        comes back. The destination never becomes "new" again, so
+        nothing ever retransmitted the queued packet — it sat in
+        the store until expiry (or a STOP/START erased it, the
+        queue being in memory on Android) while the screen had
+        promised it would go out. Inference from the code, not a
+        phone measurement.
+
+        Called once per beacon round. Only destinations with a
+        plausible path are retried — the destination itself is a
+        current neighbor, a broadcast with any neighbor present,
+        or a route whose next hop is a current neighbor — so a
+        packet for an absent destination is not re-flooded every
+        round for up to 24 h. A destination with no path yet is
+        still retried the moment it (or a neighbor) first appears,
+        by the triggers above."""
+        if len(self.store) == 0:
+            return
+        neighbors = set(self.neighbors)
+        if not neighbors:
+            return
+        for destination in list(self.store.destinations()):
+            resolved = self.key_registry.resolve(destination)
+            if (
+                destination == BROADCAST_DESTINATION
+                or resolved in neighbors
+            ):
+                self.router.retry_pending(destination)
+                continue
+            route = self._route_to(destination)
+            if route is not None and route.next_hop in neighbors:
+                self.router.retry_pending(destination)
 
     # -- real TCP (localhost) ------------------------------------------------
 

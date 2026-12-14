@@ -711,6 +711,14 @@ class MeshNode(
                         // advertisement each round, so neighbors
                         // and routes expire together.
                         advertiseRoutes()
+                        // Queued packets get a retry on the same
+                        // round (see
+                        // retryQueuedForKnownNeighbors): the radio
+                        // path can come back while the destination
+                        // is already a known neighbor, and no
+                        // new-neighbor event will ever fire to
+                        // retry them.
+                        retryQueuedForKnownNeighbors()
                     } catch (e: Exception) {
                         // Skip a failed beacon; the next one is still sent.
                     }
@@ -1424,6 +1432,52 @@ class MeshNode(
             if (delivered.isNotEmpty()) result[destination] = delivered
         }
         return result
+    }
+
+    /**
+     * Retry queued packets whose path may exist again.
+     *
+     * The other retry triggers fire only when a NEW neighbor
+     * appears (see `noteNeighbor` / `handleBeacon`). That misses
+     * the ordinary field-test order: the destination is discovered
+     * first (its beacons arrive over BLE), a send is queued
+     * because the radio that can carry the frame is not up yet
+     * (the Wi-Fi Direct group has not converged, or the frame does
+     * not fit the BLE link), and then that radio comes back. The
+     * destination never becomes "new" again, so nothing ever
+     * retransmitted the queued packet — it sat in the store until
+     * expiry (or a STOP/START erased it, the queue being in
+     * memory on Android) while the screen had promised it would
+     * go out. Inference from the code, not a phone measurement.
+     *
+     * Called once per beacon round. Only destinations with a
+     * plausible path are retried — the destination itself is a
+     * current neighbor, a broadcast with any neighbor present, or
+     * a route whose next hop is a current neighbor — so a packet
+     * for an absent destination is not re-flooded every round for
+     * up to 24 h. A destination with no path yet is still retried
+     * the moment it (or a neighbor) first appears, by the triggers
+     * above. Mirrors `_retry_queued_for_known_neighbors` in the
+     * Python reference.
+     */
+    private fun retryQueuedForKnownNeighbors() {
+        if (store.size() == 0) return
+        // Snapshot under the lock, retry outside it: transmitting
+        // can deliver synchronously to a neighbor whose reply
+        // needs this node's lock back (see `receive`).
+        val known = synchronized(lock) { neighbors.toSet() }
+        if (known.isEmpty()) return
+        for (destination in store.destinations()) {
+            val resolved = keyRegistry.resolve(destination)
+            if (destination == BROADCAST_DESTINATION || resolved in known) {
+                router.retryPending(destination)
+                continue
+            }
+            val route = routeTo(destination)
+            if (route != null && route.nextHop in known) {
+                router.retryPending(destination)
+            }
+        }
     }
 }
 
