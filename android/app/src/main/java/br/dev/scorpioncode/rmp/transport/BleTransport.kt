@@ -134,12 +134,30 @@ class BleTransport(
     // that re-issues it), so this phone stayed invisible to BLE
     // discovery until STOP/START while scanning and the GATT
     // server kept the mesh looking alive. Attempts are bounded
-    // and spaced so a phone that truly cannot advertise does not
-    // burn battery retrying forever.
+    // and spaced; exhausting them pauses until the next
+    // broadcast restarts the chain (see advertisePaused), so a
+    // phone that truly cannot advertise retries at most once
+    // per beacon round instead of hammering the stack.
     @Volatile
     private var advertiseFailed = false
     private val advertiseAttempts = AtomicInteger(0)
     private val advertiseRetryScheduled = AtomicBoolean(false)
+    // True when the bounded retry chain exhausted its attempts
+    // while advertising was still down. Exhausting the attempts
+    // used to be a death: nothing else ever calls
+    // startAdvertising again (real beacon frames are far larger
+    // than the scan-response path that re-issues it), so a
+    // transient cause lasting longer than the ~2.5 minutes of
+    // retries — another app owning the advertiser, too many
+    // advertisers — left this phone invisible to BLE discovery
+    // until STOP/START, which erases the queued messages. It is
+    // now a pause, like every Wi-Fi Direct chain: the next
+    // broadcast (the beacon round guarantees one every ~30 s)
+    // restarts advertising with a fresh attempt budget. The flag
+    // (not the attempt counter) is what broadcast() checks, and
+    // claiming it with compareAndSet keeps a burst of broadcasts
+    // from issuing rival restarts.
+    private val advertisePaused = AtomicBoolean(false)
     // The beacon bytes the next (re)start of advertising must
     // carry, kept separately from lastBeacon (what was actually
     // issued): a failed attempt must not mark its beacon as
@@ -248,9 +266,11 @@ class BleTransport(
                 // reads as a failed test on the status screen.
                 advertiseFailed = false
                 advertiseAttempts.set(0)
+                advertisePaused.set(false)
                 onStatus("BLE advertising restarted.")
             } else {
                 advertiseAttempts.set(0)
+                advertisePaused.set(false)
             }
         }
 
@@ -292,6 +312,11 @@ class BleTransport(
             onError(message)
             return
         }
+        // Paused after exhausting the attempts: the next
+        // broadcast owns the restart (see broadcast), so a late
+        // failure report for the same episode must neither burn
+        // another attempt nor repeat the pause message.
+        if (advertisePaused.get()) return
         if (!advertiseRetryScheduled.compareAndSet(false, true)) {
             onError(message)
             return
@@ -299,9 +324,10 @@ class BleTransport(
         val attempt = advertiseAttempts.incrementAndGet()
         if (attempt > MAX_ADVERTISE_ATTEMPTS) {
             advertiseRetryScheduled.set(false)
+            advertisePaused.set(true)
             onError(
-                "$message Giving up after $MAX_ADVERTISE_ATTEMPTS " +
-                    "retries; STOP and START the mesh to try again."
+                "$message Pausing after $MAX_ADVERTISE_ATTEMPTS " +
+                    "retries; the next beacon round will try again."
             )
             return
         }
@@ -1025,6 +1051,7 @@ class BleTransport(
         advertiseFailed = false
         advertiseAttempts.set(0)
         advertiseRetryScheduled.set(false)
+        advertisePaused.set(false)
         // Worker first: an advertising failure below schedules its
         // retry on it, and with no worker yet that retry would be
         // lost and discovery dead until STOP/START.
@@ -1103,6 +1130,7 @@ class BleTransport(
         advertiseFailed = false
         advertiseAttempts.set(0)
         advertiseRetryScheduled.set(false)
+        advertisePaused.set(false)
         // onReceive and the state receiver survive stopInternal():
         // they are what lets a Bluetooth toggle restart BLE.
         // stop() clears both.
@@ -1156,6 +1184,39 @@ class BleTransport(
                     handedOff = true
                 }
             } else {
+                handedOff = true
+            }
+        }
+        // Advertising whose bounded retry chain exhausted its
+        // attempts is paused, not dead: this broadcast restarts
+        // it with a fresh attempt budget. The beacon round
+        // guarantees a broadcast every ~30 s whatever the frame
+        // size (real beacons are far larger than the
+        // scan-response path above, so keying the restart to
+        // that path alone would never fire), so a transient
+        // cause that outlasted the retries — another app owning
+        // the advertiser for a few minutes — recovers on its own
+        // instead of leaving this phone invisible to BLE
+        // discovery until STOP/START erases the queued messages.
+        // Broadcasts during the normal retry spacing do not
+        // bypass it: the paused flag is only set once that chain
+        // has given up, and claiming it keeps a burst from
+        // issuing rival restarts. A restart that fails again
+        // re-enters the bounded chain through advertisingFailed.
+        if (advertisePaused.compareAndSet(true, false)) {
+            advertiseAttempts.set(0)
+            val advertiser = adapter?.bluetoothLeAdvertiser
+            if (advertiser == null) {
+                advertisingFailed(
+                    "BLE advertising could not restart: " +
+                        "advertiser unavailable.",
+                    retryable = true,
+                )
+            } else if (startAdvertising(advertiser, desiredBeacon) &&
+                data.size <= MAX_BEACON_BYTES
+            ) {
+                // The restart just issued carries this frame as
+                // its scan-response beacon (stored above).
                 handedOff = true
             }
         }
@@ -1952,7 +2013,7 @@ class BleTransport(
         /** Spacing between advertising retries (one scan cycle). */
         const val ADVERTISE_RETRY_MS: Long = 30_000L
 
-        /** Transient advertising failures retried before giving up. */
+        /** Transient advertising failures retried before pausing (next broadcast restarts). */
         const val MAX_ADVERTISE_ATTEMPTS: Int = 5
 
         /** Spacing between GATT server reopen attempts (one beacon round). */

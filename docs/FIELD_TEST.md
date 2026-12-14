@@ -8,8 +8,22 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 04:56 -03 from the
-> current source, including the Wi-Fi Direct group-owner address
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 05:23 -03 from the
+> current source, including the BLE advertising give-up fix
+> (the bounded advertising retry chain — 5 attempts, 30 s apart —
+> was the last chain that still gave up for good: a transient
+> cause lasting longer than the ~2.5 minutes of retries, another
+> app owning the advertiser or too many advertisers, left this
+> phone invisible to BLE discovery until STOP/START erased the
+> queued messages, because nothing else ever restarts
+> advertising — real beacon frames are far larger than the
+> scan-response path that re-issues it. Giving up is now a pause,
+> like every Wi-Fi Direct chain: the next broadcast (the beacon
+> round, ~30 s) restarts advertising with a fresh attempt
+> budget. If the status line says advertising is "pausing", wait
+> at least 60 s before recording a discovery failure — recovery
+> is supposed to happen on its own now. Inference from the
+> advertiser contract, not a phone measurement), the Wi-Fi Direct group-owner address
 > re-query fix (a client could be told a group had formed while
 > the group owner's address in that same report was still null —
 > grouped with nobody to connect the uplink to, peer handling and
@@ -613,13 +627,14 @@
 > a fresh link-quality window; a replayed frame carries its
 > original, older timestamp and is still rejected. Inference from
 > the code, not a phone measurement) —
-> 3,352,852 bytes,
-> md5 `4ba3c12af5f3b9ee67976a2930d99279`,
-> sha256 `627643ac5df6f4e496966c1e6e618540c8d6103edfdbda038f86f9cb6a3c9c9e`.
+> 3,352,993 bytes,
+> md5 `738fa6a86ef3c414c8a3f337c78ba345`,
+> sha256 `b53e5848e94422f7d977a6bb78ca23d037e6c443d2145ff814557dc45cc4a043`.
 > Verified before the rebuild: 289 Python tests and 250 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 04:26 build predates
+> Do not use an older APK copy (the 2026-12-14 04:56 build predates
+> the BLE advertising give-up fix; the 2026-12-14 04:26 build also predates
 > the Wi-Fi Direct group-owner address re-query fix; the
 > 2026-12-14 04:13 build also predates the Wi-Fi Direct reconnect
 > give-up fix; the 2026-12-14 03:19 build also

@@ -207,6 +207,23 @@ limiting against DoS; no PKI/automatic key exchange.
   report without an address no longer clears the warning as a
   healthy group. Still never run on a phone — inference from the
   code, not a phone measurement.
+* **BLE advertising give-up (Dec/2026):** the bounded advertising
+  retry chain (5 attempts, 30 s apart) was the last chain that
+  still gave up for good — a transient cause lasting longer than
+  the ~2.5 minutes of retries (another app owning the advertiser,
+  too many advertisers) left the phone invisible to BLE discovery
+  until STOP/START erased the queued messages, because nothing
+  else ever calls `startAdvertising` again: real beacon frames are
+  far larger than the scan-response path that re-issues it.
+  Giving up is now a pause, like every Wi-Fi Direct chain: the
+  next broadcast (the beacon round, ~30 s, whatever the frame
+  size) restarts advertising with a fresh attempt budget,
+  broadcasts during the normal retry spacing do not bypass it,
+  and a late failure report while paused neither burns an attempt
+  nor repeats the pause message. Permanent causes (data too
+  large, feature unsupported) are still reported without retry.
+  Still never run on a phone — inference from the advertiser
+  contract, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 
