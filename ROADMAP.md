@@ -179,6 +179,19 @@ limiting against DoS; no PKI/automatic key exchange.
   instead of overwriting them. Still never run on a phone —
   inference from the GATT server contract, not a phone
   measurement.
+* **Wi-Fi Direct reconnect give-up (Dec/2026):** the group
+  reconnect chain exhausted its 5 attempts and stopped for good —
+  `broadcast()` returned false at once while ungrouped and nothing
+  re-ran discovery, so a peer that appeared (or finally accepted
+  the invitation) after the cap was never joined and Wi-Fi Direct
+  stayed dead until STOP/START, which erases the queued messages.
+  Giving up is now a pause, like the uplink and relay-server
+  chains already were: the next broadcast (the beacon round,
+  ~30 s) restarts reconnect with a fresh attempt budget, broadcasts
+  during the normal backoff do not bypass it, and a late failure
+  report while paused neither burns an attempt nor repeats the
+  give-up message. Still never run on a phone — inference from
+  the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

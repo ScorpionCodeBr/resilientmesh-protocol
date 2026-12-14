@@ -120,8 +120,25 @@ class WifiDirectTransport(
 
     // Reconnection attempts since the group last dropped. Reset on
     // every successful group formation; capped so a phone in an empty
-    // field does not retry forever.
+    // field does not retry in a tight loop forever — exhausting the
+    // cap is a pause, not a death (see reconnectGaveUp).
     private val reconnectAttempts = AtomicInteger(0)
+
+    // True when the reconnect chain exhausted its attempts while this
+    // phone stayed ungrouped. The next broadcast (the beacon round
+    // guarantees one every ~30 s) restarts it with a fresh attempt
+    // budget — the same rule the uplink and the relay server already
+    // follow. Giving up used to be terminal: broadcast() returned
+    // false at once while ungrouped and nothing re-ran discovery, so
+    // a peer that appeared (or finally accepted the invitation) after
+    // the cap was never joined, Wi-Fi Direct stayed dead until
+    // STOP/START, and STOP/START erases the queued messages the field
+    // test was waiting on. The flag (not the attempt counter) is what
+    // broadcast checks, so broadcasts during the normal backoff
+    // cannot bypass it and hammer discovery. Inference from the code,
+    // not a phone measurement.
+    @Volatile
+    private var reconnectGaveUp = false
 
     // One reconnect chain at a time (see scheduleReconnect): several
     // failure paths can report the same episode — a group drop and a
@@ -432,6 +449,7 @@ class WifiDirectTransport(
         running = true
         reconnectAttempts.set(0)
         reconnectScheduled.set(false)
+        reconnectGaveUp = false
         val thread = HandlerThread("rmp-wifi-direct").apply { start() }
         workerThread = thread
         worker = Handler(thread.looper)
@@ -478,6 +496,7 @@ class WifiDirectTransport(
         aloneChecks.set(0)
         aloneWatchdogScheduled.set(false)
         reconnectScheduled.set(false)
+        reconnectGaveUp = false
         uplinkRetryAttempts.set(0)
         uplinkRetryScheduled.set(false)
         uplinkGaveUp = false
@@ -510,8 +529,29 @@ class WifiDirectTransport(
      * only the GO's address is routable.
      */
     override fun broadcast(data: ByteArray): Boolean {
-        if (!running || !grouped) return false
+        if (!running) return false
         if (data.size > maxPayloadBytes) return false
+        if (!grouped) {
+            // No group: this frame cannot ride Wi-Fi Direct. While
+            // the reconnect chain is still working that is just its
+            // backoff — leave it alone. But a chain that gave up
+            // (see reconnectGaveUp) left this phone ungrouped with
+            // nothing that would ever re-run discovery, even after
+            // a peer appeared or accepted: every broadcast returned
+            // false and queued packets retried into the same dead
+            // end each beacon round. Restart the chain from here,
+            // with a fresh attempt budget; this frame is still
+            // refused, and the queued-packet retry on a later beacon
+            // round resends what matters once a group forms. Not
+            // while a formation attempt is in flight: that attempt
+            // owns the outcome and its timeout re-enters the chain.
+            if (reconnectGaveUp && !formingGroup.get()) {
+                reconnectGaveUp = false
+                reconnectAttempts.set(0)
+                scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+            }
+            return false
+        }
         return if (isGroupOwner) {
             // A relay server that gave up (see serverGaveUp) gets a
             // fresh start from this broadcast — the beacon round
@@ -819,6 +859,7 @@ class WifiDirectTransport(
         }
         formingGroup.set(false)
         reconnectAttempts.set(0)
+        reconnectGaveUp = false
         aloneChecks.set(0)
         if (!grouped) {
             // A formed group proves this radio recovered, so clear
@@ -968,6 +1009,11 @@ class WifiDirectTransport(
 
     private fun scheduleReconnect(delayMs: Long) {
         if (!running) return
+        // Paused after giving up: the next broadcast owns the restart
+        // (see reconnectGaveUp). A late failure report for the same
+        // episode must neither burn another attempt nor repeat the
+        // give-up message on the status screen.
+        if (reconnectGaveUp) return
         // One chain at a time (see reconnectScheduled): a second
         // failure report for the same episode neither stacks a
         // timer nor burns an attempt. The pending chain already
@@ -977,12 +1023,16 @@ class WifiDirectTransport(
         val attempt = reconnectAttempts.incrementAndGet()
         if (attempt > MAX_RECONNECT_ATTEMPTS) {
             reconnectScheduled.set(false)
-            // Give up loudly instead of retrying forever in an empty
-            // field. The app (or user) restarts the transport when
-            // peers are expected again.
+            // Pause loudly instead of retrying in a tight loop in an
+            // empty field — but only pause: the next broadcast (the
+            // beacon round, every ~30 s) restarts the chain with a
+            // fresh budget, so a peer that shows up later is still
+            // joined without STOP/START erasing the queued messages.
+            reconnectGaveUp = true
             onError(
-                "Wi-Fi Direct gave up reconnecting after " +
-                    "$MAX_RECONNECT_ATTEMPTS attempts; restart the transport."
+                "Wi-Fi Direct paused reconnecting after " +
+                    "$MAX_RECONNECT_ATTEMPTS attempts; the next " +
+                    "broadcast restarts it."
             )
             return
         }
@@ -1465,7 +1515,7 @@ class WifiDirectTransport(
         /** Maximum delay between reconnect attempts. */
         const val RECONNECT_MAX_DELAY_MS: Long = 32_000L
 
-        /** Give up reconnecting after this many attempts (loudly). */
+        /** Pause reconnecting after this many attempts (next broadcast restarts). */
         const val MAX_RECONNECT_ATTEMPTS: Int = 5
 
         /** First client-uplink retry delay; doubled up to the cap. */

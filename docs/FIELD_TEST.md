@@ -8,8 +8,20 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 04:13 -03 from the
-> current source, including the GATT server open-failure fix
+> minSdk 26 / targetSdk 34). Rebuilt 2026-12-14 04:26 -03 from the
+> current source, including the Wi-Fi Direct reconnect give-up fix
+> (the group reconnect chain exhausted its 5 attempts and stopped
+> for good — broadcasts returned false at once while ungrouped and
+> nothing re-ran discovery, so a peer that appeared, or finally
+> accepted the invitation, after the cap was never joined and
+> Wi-Fi Direct stayed dead until STOP/START, which erases the
+> queued messages. Giving up is now a pause, like the uplink and
+> relay-server chains already were: the next broadcast (the beacon
+> round, ~30 s) restarts reconnect with a fresh attempt budget. If
+> the status line says reconnecting is "paused", wait at least
+> 60 s before recording a failure — recovery is supposed to happen
+> on its own now. Inference from the code, not a phone
+> measurement), the GATT server open-failure fix
 > (opening the BLE GATT server was the one start step with no
 > retry and no lasting report: `openGattServer` returning null
 > was reported once while the node was being constructed, where
@@ -585,14 +597,15 @@
 > a fresh link-quality window; a replayed frame carries its
 > original, older timestamp and is still rejected. Inference from
 > the code, not a phone measurement) —
-> 3,298,248 bytes,
-> md5 `d568e5bb21a3c675950c11b6ffef4e4d`,
-> sha256 `08e837030c701942d40a412bbe48f41494382b5e48f8e42a171d205f4a1cd456`.
+> 3,351,788 bytes,
+> md5 `7184e06cdb3e5d2de46084fc8e17f745`,
+> sha256 `115e09703ed421dbc149d707c209a888175874f313bba2636f05ab5a4a66b1e9`.
 > Verified before the rebuild: 289 Python tests and 250 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 03:19 build predates
-> the GATT server open-failure fix; the 2026-12-14 02:57 build also
+> Do not use an older APK copy (the 2026-12-14 04:13 build predates
+> the Wi-Fi Direct reconnect give-up fix; the 2026-12-14 03:19 build also
+> predates the GATT server open-failure fix; the 2026-12-14 02:57 build also
 > predates the Android-version honesty fix; the 2026-12-14 02:20
 > build also predates the BLE MTU wedge fix; the 2026-12-14 01:46 build predates
 > the degraded-start-on-denied-permission fix; the 2026-12-14 01:21 build also predates
