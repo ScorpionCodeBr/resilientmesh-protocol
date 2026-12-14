@@ -423,6 +423,26 @@ limiting against DoS; no PKI/automatic key exchange.
   known, or this phone now the owner) and when the group
   drops. Still never run on a phone — inference from the
   code, not a phone measurement.
+* **Group warning clears on any usable group report
+  (Dec/2026):** the "group" subsystem's own recovery still
+  fired only on the ungrouped -> grouped edge, but several
+  group warnings are reported while already grouped — the
+  framework channel dying under a formed group, a peer
+  discovery/request failure arriving after the group formed,
+  a create/connect throw racing an adopted group — and none
+  is followed by a formation edge, so the warning stood for
+  the rest of the test beside a working group. Group warnings
+  are now tracked and clear on any usable group report (owner,
+  or owner's address known; an address-less client report
+  still clears nothing), moot discovery/request/create/connect
+  failures while grouped are not reported at all, and a dead
+  channel is re-initialized and then asked for the connection
+  info, so a group that survived the channel death clears its
+  own warning instead of waiting for a broadcast that may
+  never come. A channel disconnect reported after stop or
+  Wi-Fi off no longer writes a fresh warning beside the
+  whole-radio one. Still never run on a phone — inference
+  from the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

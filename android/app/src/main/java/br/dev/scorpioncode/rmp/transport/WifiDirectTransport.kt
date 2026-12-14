@@ -293,6 +293,32 @@ class WifiDirectTransport(
     @Volatile
     private var groupAddressWarningStanding = false
 
+    // True while a "group" warning stands. Its recovery used to
+    // fire only on the ungrouped -> grouped edge in
+    // onConnectionInfo, but several group warnings are reported
+    // while this phone already counts itself grouped: the
+    // framework channel dying under a formed group, a peer
+    // discovery/request failure arriving after the group formed,
+    // a create/connect throw racing an adopted group. None of
+    // those is followed by a formation edge — the group is
+    // already there — so the warning stood on the status line
+    // for the rest of the test beside a working group, a
+    // recovered radio recorded as broken (the same hole the
+    // group-address warning had, one subsystem over). The
+    // warning now clears on any usable group report — this
+    // phone the owner, or the owner's address known — not only
+    // the first one; a client report without an address still
+    // proves nothing and clears nothing. Inference from the
+    // code, not a phone measurement.
+    @Volatile
+    private var groupWarningStanding = false
+
+    /** Report a group-subsystem failure (see [groupWarningStanding]). */
+    private fun reportGroupError(message: String) {
+        groupWarningStanding = true
+        onError("group", message)
+    }
+
     // True while the dead-relay-client warning stands (see
     // serveClient): the next client the relay accepts clears it.
     @Volatile
@@ -422,12 +448,24 @@ class WifiDirectTransport(
     private val channelListener = WifiP2pManager.ChannelListener {
         // The framework killed our channel (Wi-Fi restarted, system
         // reclaimed it). Re-initializing is the only recovery; the
-        // reconnect logic below re-forms the group.
-        onError("group", "Wi-Fi Direct channel disconnected; re-initializing.")
-        if (running) {
-            reinitializeChannel()
-            scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
-        }
+        // reconnect logic below re-forms the group. A disconnect
+        // reported after stop (or after Wi-Fi was switched off and
+        // the whole-radio warning already superseded this radio's
+        // warnings) must not write a fresh group warning beside
+        // it: nothing would clear that warning until a group
+        // formed, and the radio is off. And when the group
+        // survives the channel death — sockets still up, grouped
+        // still true — the reconnect timer returns early and no
+        // formation edge ever follows, so ask the new channel for
+        // the connection info: a usable answer clears the warning
+        // through onConnectionInfo, an unformed answer takes the
+        // ordinary group-dropped path. Inference from the
+        // WifiP2pManager contract, not a phone measurement.
+        if (!running) return@ChannelListener
+        reportGroupError("Wi-Fi Direct channel disconnected; re-initializing.")
+        reinitializeChannel()
+        requestConnectionInfo()
+        scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
     }
 
     /**
@@ -595,6 +633,7 @@ class WifiDirectTransport(
         connectionInfoRetryScheduled.set(false)
         connectionInfoGaveUp = false
         groupAddressWarningStanding = false
+        groupWarningStanding = false
         worker?.removeCallbacksAndMessages(null)
         workerThread?.quitSafely()
         workerThread = null
@@ -771,8 +810,7 @@ class WifiDirectTransport(
                 if (!formingGroup.compareAndSet(true, false)) {
                     return@postDelayed
                 }
-                onError(
-                    "group",
+                reportGroupError(
                     "Wi-Fi Direct group did not form within " +
                         "${FORMING_TIMEOUT_MS / 1000} s (invitation " +
                         "declined or expired?); retrying discovery."
@@ -832,11 +870,18 @@ class WifiDirectTransport(
                 override fun onFailure(reason: Int) {
                     // Reason 1 = P2P_UNSUPPORTED, 2 = BUSY, 0 = ERROR.
                     // BUSY is transient; the reconnect timer retries.
-                    onError("group", "Wi-Fi Direct peer discovery failed (reason $reason).")
+                    // A failure arriving after a group formed is
+                    // moot — discovery is not needed while grouped,
+                    // and no formation edge follows to clear the
+                    // warning (see groupWarningStanding).
+                    if (grouped) return
+                    reportGroupError("Wi-Fi Direct peer discovery failed (reason $reason).")
                 }
             })
         } catch (e: Exception) {
-            onError("group", "Wi-Fi Direct peer discovery could not start: ${e.message}")
+            if (!grouped) {
+                reportGroupError("Wi-Fi Direct peer discovery could not start: ${e.message}")
+            }
         }
     }
 
@@ -848,7 +893,11 @@ class WifiDirectTransport(
         try {
             manager.requestPeers(channel, peerListListener)
         } catch (e: Exception) {
-            onError("group", "Wi-Fi Direct peer request could not start: ${e.message}")
+            // Peers-changed broadcasts keep arriving while grouped;
+            // a request failure then is moot (see discoverPeers).
+            if (!grouped) {
+                reportGroupError("Wi-Fi Direct peer request could not start: ${e.message}")
+            }
         }
     }
 
@@ -880,7 +929,7 @@ class WifiDirectTransport(
             // returning with it claimed wedges formation until the
             // 45 s timeout for a refusal known right now.
             formingGroup.set(false)
-            onError("group", "Wi-Fi Direct group creation could not start: no channel.")
+            reportGroupError("Wi-Fi Direct group creation could not start: no channel.")
             scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
             return
         }
@@ -907,7 +956,7 @@ class WifiDirectTransport(
                     // Re-discover and reconnect either way; the
                     // reconnect timer stands down if adoption
                     // lands first.
-                    onError("group", "Wi-Fi Direct group creation failed (reason $reason).")
+                    reportGroupError("Wi-Fi Direct group creation failed (reason $reason).")
                     if (running) {
                         if (reason == WifiP2pManager.BUSY) {
                             adoptExistingGroup()
@@ -919,7 +968,10 @@ class WifiDirectTransport(
             })
         } catch (e: Exception) {
             formingGroup.set(false)
-            onError("group", "Wi-Fi Direct group creation could not start: ${e.message}")
+            // Same moot-failure guard as onFailure above: a group
+            // adopted meanwhile is already carrying the mesh.
+            if (grouped) return
+            reportGroupError("Wi-Fi Direct group creation could not start: ${e.message}")
             if (running) scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
         }
     }
@@ -934,7 +986,7 @@ class WifiDirectTransport(
         }
         if (manager == null || channel == null) {
             formingGroup.set(false)
-            onError("group", "Wi-Fi Direct connect could not start: no channel.")
+            reportGroupError("Wi-Fi Direct connect could not start: no channel.")
             scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
             return
         }
@@ -962,13 +1014,15 @@ class WifiDirectTransport(
                     // group adopted meanwhile is already carrying
                     // the mesh.
                     if (grouped) return
-                    onError("group", "Wi-Fi Direct connect failed (reason $reason).")
+                    reportGroupError("Wi-Fi Direct connect failed (reason $reason).")
                     if (running) scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
                 }
             })
         } catch (e: Exception) {
             formingGroup.set(false)
-            onError("group", "Wi-Fi Direct connect could not start: ${e.message}")
+            // Same moot-failure guard as onFailure above.
+            if (grouped) return
+            reportGroupError("Wi-Fi Direct connect could not start: ${e.message}")
             if (running) scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
         }
     }
@@ -979,7 +1033,7 @@ class WifiDirectTransport(
             // Group dropped (peer left, GO went away). Tear down the
             // sockets and reconnect with backoff; see scheduleReconnect.
             if (grouped) {
-                onError("group", "Wi-Fi Direct group dropped; reconnecting.")
+                reportGroupError("Wi-Fi Direct group dropped; reconnecting.")
                 grouped = false
                 isGroupOwner = false
                 groupOwnerAddress = null
@@ -1008,23 +1062,36 @@ class WifiDirectTransport(
         reconnectAttempts.set(0)
         reconnectGaveUp = false
         aloneChecks.set(0)
-        if (!grouped && (info.isGroupOwner || info.groupOwnerAddress != null)) {
-            // A formed group proves this radio recovered, so clear
-            // any stale error an earlier timed-out or failed
-            // formation reported — otherwise the status screen
-            // keeps warning about a failure that already healed
-            // and the field test records a working radio as
-            // broken. (The service keeps a degraded-start warning
-            // across onStatus, so this cannot hide a radio that
-            // never started.) A client report with no group-owner
-            // address proves no such thing: no uplink can connect
-            // yet, so it must not clear the warning the re-query
-            // below is about to raise (see
-            // scheduleConnectionInfoRetry).
+        if (groupWarningStanding &&
+            (info.isGroupOwner || info.groupOwnerAddress != null)
+        ) {
+            // A usable group report proves this radio recovered,
+            // so clear any stale error an earlier timed-out or
+            // failed formation reported — otherwise the status
+            // screen keeps warning about a failure that already
+            // healed and the field test records a working radio
+            // as broken. This must run on every usable report,
+            // not only the ungrouped -> grouped edge: a warning
+            // reported while already grouped (the channel dying
+            // under a formed group, a discovery failure arriving
+            // late) is never followed by a formation edge (see
+            // groupWarningStanding). (The service keeps a
+            // degraded-start warning across onStatus, so this
+            // cannot hide a radio that never started.) A client
+            // report with no group-owner address proves no such
+            // thing: no uplink can connect yet, so it must not
+            // clear the warning the re-query below is about to
+            // raise (see scheduleConnectionInfoRetry).
+            groupWarningStanding = false
             onStatus(
                 "group",
-                "Wi-Fi Direct group formed " +
-                    "(${if (info.isGroupOwner) "group owner" else "client"})."
+                if (grouped) {
+                    "Wi-Fi Direct group is still formed " +
+                        "(${if (info.isGroupOwner) "group owner" else "client"})."
+                } else {
+                    "Wi-Fi Direct group formed " +
+                        "(${if (info.isGroupOwner) "group owner" else "client"})."
+                },
             )
         }
         // A role flip inside a formed group (owner -> client or
@@ -1272,8 +1339,7 @@ class WifiDirectTransport(
             scheduleAloneGroupWatchdog()
             return
         }
-        onError(
-            "group",
+        reportGroupError(
             "Wi-Fi Direct group owner with no clients; dissolving " +
                 "the lone group to look for a peer group to join."
         )
@@ -1328,8 +1394,7 @@ class WifiDirectTransport(
             // fresh budget, so a peer that shows up later is still
             // joined without STOP/START erasing the queued messages.
             reconnectGaveUp = true
-            onError(
-                "group",
+            reportGroupError(
                 "Wi-Fi Direct paused reconnecting after " +
                     "$MAX_RECONNECT_ATTEMPTS attempts; the next " +
                     "broadcast restarts it."

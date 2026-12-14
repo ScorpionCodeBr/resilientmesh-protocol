@@ -8,8 +8,20 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 13:11 -03 from the
-> current source, including the group-owner-address warning fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 13:43 -03 from the
+> current source, including the group-warning fix
+> (several Wi-Fi Direct group warnings are reported while this
+> phone already counts itself grouped — the framework channel
+> dying under a formed group, a discovery failure arriving
+> late — and the group recovery only fired when a group first
+> formed, so the warning stood for the rest of the test beside
+> a working group. It now clears on any usable group report,
+> a dead channel is re-initialized and asked whether the group
+> survived, and moot failures while grouped are not reported.
+> If a "channel disconnected" warning appears and then clears
+> by itself, record both: that is recovery, not a glitch.
+> Inference from the code, not a phone measurement), the
+> group-owner-address warning fix
 > (a client told a group had formed while the group owner's
 > address was still null re-asks for the address, but that
 > warning shared the "group" subsystem, whose only recovery
