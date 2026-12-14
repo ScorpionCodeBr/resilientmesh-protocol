@@ -8,8 +8,21 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 12:10 -03 from the
-> current source, including the whole-radio warning fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 12:42 -03 from the
+> current source, including the transient BLE link-warning fix
+> (the only BLE link recovery was a fresh successful
+> subscription, which a healthy link that stays up never
+> repeats — one dropped frame or unconfirmed notification
+> warned for the rest of the test while later frames flowed,
+> and a write/notification completing with a failure status was
+> silent or log-only. Transient link failures now report and
+> clear on the next confirmed write or notification; persistent
+> limits — MTU too small for full-size frames, failed or
+> impossible subscription, dropped link — still clear only on
+> a full subscription. If a link warning appears and then
+> clears by itself, record both: that is recovery, not a
+> glitch. Inference from the code, not a phone measurement),
+> the whole-radio warning fix
 > (switching Bluetooth or Wi-Fi off and back on restarted the
 > transport, but the restart resets its failure flags, so a
 > subsystem that came back healthy reported no recovery and its

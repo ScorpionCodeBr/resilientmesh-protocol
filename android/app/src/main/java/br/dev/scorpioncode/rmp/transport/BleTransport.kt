@@ -403,6 +403,49 @@ class BleTransport(
     @Volatile
     private var frameWarningStanding = false
 
+    // True while the standing "link" warning is a transient one —
+    // a queued frame dropped after refused operations, a write or
+    // notification that completed with a failure status, a
+    // notification never confirmed. The only link recovery used
+    // to be a fresh successful subscription (see
+    // onDescriptorWrite), which a healthy link that simply stays
+    // up never repeats: one dropped frame or one unconfirmed
+    // notification warned on the status line for the rest of the
+    // test while later frames flowed fine, so a recovered link
+    // was recorded as broken. A transient warning now clears on
+    // the next confirmed write or notification. Persistent link
+    // limits — a granted MTU too small for full-size frames, a
+    // failed or impossible subscription — do NOT set this flag:
+    // a successful small write does not lift them, and clearing
+    // them would hide exactly the limit the field test must
+    // record; they still clear only on a full subscription.
+    // Inference from the code, not a phone measurement.
+    @Volatile
+    private var transientLinkWarningStanding = false
+
+    /**
+     * Report a persistent link limit (see above): it replaces any
+     * transient warning in the service, so the transient flag
+     * must not let a later confirmed write clear it.
+     */
+    private fun reportPersistentLinkError(message: String) {
+        transientLinkWarningStanding = false
+        onError("link", message)
+    }
+
+    /** Report a transient link failure (see above). */
+    private fun reportTransientLinkError(message: String) {
+        transientLinkWarningStanding = true
+        onError("link", message)
+    }
+
+    /** A confirmed GATT operation proves frames flow again. */
+    private fun clearTransientLinkWarning(proof: String) {
+        if (!transientLinkWarningStanding) return
+        transientLinkWarningStanding = false
+        onStatus("link", proof)
+    }
+
     private fun deliverFrame(frame: ByteArray) {
         try {
             onReceive?.invoke(frame)
@@ -553,7 +596,26 @@ class BleTransport(
                     true
                 }
             }
-            if (released) drainNotifyQueue()
+            if (released) {
+                // A failed notification used to be silent (the
+                // status was never read): the frame was lost and
+                // nothing on the status line said so. A confirmed
+                // one is the recovery that clears a transient
+                // link warning (see transientLinkWarningStanding).
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    clearTransientLinkWarning(
+                        "BLE notifications are being confirmed again; " +
+                            "frames can flow."
+                    )
+                } else {
+                    reportTransientLinkError(
+                        "BLE notification to ${device.address} failed " +
+                            "with status $status; that frame was lost, " +
+                            "later notifications continue."
+                    )
+                }
+                drainNotifyQueue()
+            }
         }
 
         override fun onCharacteristicWriteRequest(
@@ -884,10 +946,25 @@ class BleTransport(
             if (link.gatt !== gatt) return
             synchronized(link) { link.inFlight = false }
             if (status != BluetoothGatt.GATT_SUCCESS) {
+                // Log-only used to hide a lost frame from the
+                // status line entirely; report it as the
+                // transient warning it is, and let the next
+                // confirmed write clear it (see
+                // transientLinkWarningStanding).
                 Log.w(
                     TAG,
                     "BLE write to ${gatt.device.address} failed " +
                         "with status $status.",
+                )
+                reportTransientLinkError(
+                    "BLE write to ${gatt.device.address} failed " +
+                        "with status $status; that frame was lost, " +
+                        "later writes continue."
+                )
+            } else {
+                clearTransientLinkWarning(
+                    "BLE writes are being confirmed again; " +
+                        "frames can flow."
                 )
             }
             drainClientQueue(gatt.device.address, link)
@@ -909,8 +986,7 @@ class BleTransport(
                 link.subscriptionDone = true
             }
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                onError(
-                    "link",
+                reportPersistentLinkError(
                     "BLE subscription to ${gatt.device.address} failed " +
                         "with status $status; frames from that peer " +
                         "may not arrive over BLE."
@@ -928,8 +1004,7 @@ class BleTransport(
                 // name the limit instead of claiming both ways.
                 val payload = (peerMtu[gatt.device.address]
                     ?: DEFAULT_MTU) - ATT_HEADER_BYTES
-                onError(
-                    "link",
+                reportPersistentLinkError(
                     "BLE link to ${gatt.device.address} subscribed, " +
                         "but its MTU carries only $payload-byte " +
                         "frames; larger frames must ride Wi-Fi Direct."
@@ -944,6 +1019,7 @@ class BleTransport(
                 // service keeps a degraded-start warning across
                 // onStatus, so this cannot hide a radio that never
                 // started.)
+                transientLinkWarningStanding = false
                 onStatus(
                     "link",
                     "BLE link to ${gatt.device.address} subscribed; " +
@@ -1210,6 +1286,7 @@ class BleTransport(
         lastBeacon = null
         desiredBeacon = null
         scanStartFailed = false
+        transientLinkWarningStanding = false
         advertiseFailed = false
         advertiseAttempts.set(0)
         advertiseRetryScheduled.set(false)
@@ -1631,8 +1708,7 @@ class BleTransport(
         // notification manager, which must not run while scan
         // callbacks contend for clientLinks.
         if (failure != null) {
-            onError(
-                "link",
+            reportPersistentLinkError(
                 "BLE connection to a scanned peer could not start " +
                     "($failure); the next scan window retries."
             )
@@ -1749,7 +1825,7 @@ class BleTransport(
             gatt.close()
         } catch (_: Exception) {
         }
-        onError("link", reason)
+        reportPersistentLinkError(reason)
     }
 
     // ---- GATT operation queues -------------------------------------------
@@ -1876,8 +1952,7 @@ class BleTransport(
                             // subscription; only peer -> us
                             // notifications do.
                             synchronized(link) { link.subscriptionDone = true }
-                            onError(
-                                "link",
+                            reportPersistentLinkError(
                                 "BLE subscription to $address was " +
                                     "refused $MAX_GATT_OP_ATTEMPTS " +
                                     "times; frames from that peer may " +
@@ -1885,8 +1960,7 @@ class BleTransport(
                                     "to it continue."
                             )
                         } else {
-                            onError(
-                                "link",
+                            reportTransientLinkError(
                                 "BLE operation to $address was refused " +
                                     "$MAX_GATT_OP_ATTEMPTS times; dropping " +
                                     "one queued frame for that peer."
@@ -1921,8 +1995,7 @@ class BleTransport(
             // subscription done so queued frame writes are not held
             // forever behind an impossible operation.
             synchronized(link) { link.subscriptionDone = true }
-            onError(
-                "link",
+            reportPersistentLinkError(
                 "BLE peer ${gatt.device.address} has no subscribable " +
                     "characteristic; frames from that peer may not " +
                     "arrive over BLE."
@@ -2039,8 +2112,7 @@ class BleTransport(
                             }
                         }
                         if (released) {
-                            onError(
-                                "link",
+                            reportTransientLinkError(
                                 "BLE notification to " +
                                     "${op.device.address} was not " +
                                     "confirmed within " +

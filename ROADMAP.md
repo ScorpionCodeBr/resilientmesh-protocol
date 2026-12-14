@@ -395,6 +395,21 @@ limiting against DoS; no PKI/automatic key exchange.
   the restart re-reports itself during the restart, and the
   other radio's warnings are untouched. Still never run on a
   phone — inference from the code, not a phone measurement.
+* **Transient BLE link warnings clear on recovery (Dec/2026):**
+  the only BLE link recovery was a fresh successful
+  subscription, which a healthy link that simply stays up never
+  repeats — one queued frame dropped after refused operations
+  or one unconfirmed notification warned on the status line for
+  the rest of the test while later frames flowed fine, and a
+  write or notification that completed with a failure status
+  was silent or log-only, so a lost frame left no record at
+  all. Transient link failures now report and clear on the
+  next confirmed write or notification; persistent limits (a
+  granted MTU too small for full-size frames, a failed or
+  impossible subscription, a dropped link) still clear only on
+  a full subscription, so a successful small write cannot hide
+  them. Still never run on a phone — inference from the code,
+  not a phone measurement.
 
 ## v0.7 — LoRa and scale
 
