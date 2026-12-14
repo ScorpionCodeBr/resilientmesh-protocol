@@ -8,8 +8,19 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 13:43 -03 from the
-> current source, including the group-warning fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 14:13 -03 from the
+> current source, including the socket-warnings fix
+> (the relay, relay-client and uplink warnings could only be
+> cleared from inside their own role, but a group drop or role
+> flip resets the give-up flags and kills the threads — a relay
+> that failed, lost its group and then listened cleanly in the
+> next group never cleared its warning, and an uplink warning
+> stood beside a working relay once this phone became the
+> owner. They now clear on their own recovery, on a group drop,
+> and on any grouped report in the other role. If a socket
+> warning appears and then clears by itself, record both: that
+> is recovery, not a glitch. Inference from the code, not a
+> phone measurement), the group-warning fix
 > (several Wi-Fi Direct group warnings are reported while this
 > phone already counts itself grouped — the framework channel
 > dying under a formed group, a discovery failure arriving

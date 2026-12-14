@@ -324,6 +324,66 @@ class WifiDirectTransport(
     @Volatile
     private var relayClientWarningStanding = false
 
+    // True while a relay-server / uplink warning stands. Each
+    // socket subsystem's recovery used to be reachable only from
+    // inside its own role: the relay warning cleared only when
+    // the same server thread recovered (failures > 0) or a
+    // give-up was restarted by a broadcast, and the uplink
+    // warning only when an uplink connected. A group drop or a
+    // role flip resets the give-up flags and kills the threads,
+    // so a relay that failed, lost its group, and then listened
+    // cleanly as owner of the next group (fresh thread, zero
+    // failures) never cleared its warning; an uplink warning
+    // likewise stood for the rest of the test beside a working
+    // relay once this phone became the owner, and the relay
+    // warnings beside a working uplink once it became a client
+    // — a recovered radio recorded as broken (the same hole the
+    // group and group-address warnings had). The warnings are
+    // now tracked, cleared by their own recovery wherever it
+    // happens, and cleared as moot when the group drops (the
+    // group-drop warning is the record then) or when a grouped
+    // report puts this phone in the other role, where that
+    // socket does not exist. Inference from the code, not a
+    // phone measurement.
+    @Volatile
+    private var relayWarningStanding = false
+
+    @Volatile
+    private var uplinkWarningStanding = false
+
+    /** Report a relay-server failure (see [relayWarningStanding]). */
+    private fun reportRelayError(message: String) {
+        relayWarningStanding = true
+        onError("relay", message)
+    }
+
+    /** Report an uplink failure (see [uplinkWarningStanding]). */
+    private fun reportUplinkError(message: String) {
+        uplinkWarningStanding = true
+        onError("uplink", message)
+    }
+
+    /** Clear a standing relay warning, if any, with [message]. */
+    private fun clearRelayWarning(message: String) {
+        if (!relayWarningStanding) return
+        relayWarningStanding = false
+        onStatus("relay", message)
+    }
+
+    /** Clear a standing relay-client warning, if any. */
+    private fun clearRelayClientWarning(message: String) {
+        if (!relayClientWarningStanding) return
+        relayClientWarningStanding = false
+        onStatus("relay-client", message)
+    }
+
+    /** Clear a standing uplink warning, if any, with [message]. */
+    private fun clearUplinkWarning(message: String) {
+        if (!uplinkWarningStanding) return
+        uplinkWarningStanding = false
+        onStatus("uplink", message)
+    }
+
     // Lone-group-owner watchdog (see scheduleAloneGroupWatchdog):
     // consecutive checks with zero clients, and a guard so repeated
     // connection broadcasts cannot stack watchdog chains.
@@ -634,6 +694,9 @@ class WifiDirectTransport(
         connectionInfoGaveUp = false
         groupAddressWarningStanding = false
         groupWarningStanding = false
+        relayWarningStanding = false
+        relayClientWarningStanding = false
+        uplinkWarningStanding = false
         worker?.removeCallbacksAndMessages(null)
         workerThread?.quitSafely()
         workerThread = null
@@ -1044,6 +1107,26 @@ class WifiDirectTransport(
                 connectionInfoGaveUp = false
                 closeAllSockets()
                 scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+                // The sockets those warnings described belonged
+                // to the dropped group; the group-drop warning
+                // above is the record now. Left standing, a
+                // relay warning survived a clean listen in the
+                // next group and an uplink warning survived this
+                // phone becoming the owner (see
+                // relayWarningStanding). A socket still broken
+                // in the next group re-reports itself there.
+                clearRelayWarning(
+                    "Wi-Fi Direct group dropped; the relay-server " +
+                        "warning no longer applies."
+                )
+                clearRelayClientWarning(
+                    "Wi-Fi Direct group dropped; the dead-client " +
+                        "warning no longer applies."
+                )
+                clearUplinkWarning(
+                    "Wi-Fi Direct group dropped; the uplink " +
+                        "warning no longer applies."
+                )
             }
             formingGroup.set(false)
             // The group the address warning described is gone;
@@ -1142,6 +1225,31 @@ class WifiDirectTransport(
                     "Wi-Fi Direct group owner address is known; " +
                         "the uplink can connect."
                 },
+            )
+        }
+        // A grouped report also retires the other role's socket
+        // warnings as moot: an owner has no uplink and a client
+        // has no relay server, so those recoveries can never run
+        // in this role — a role flip inside a formed group (or a
+        // late socket failure reported after one) otherwise left
+        // the old role's warning standing beside the working new
+        // role for the rest of the test (see
+        // relayWarningStanding). This runs on every grouped
+        // report, not only the flip: the failure report can
+        // arrive after the flip's report.
+        if (info.isGroupOwner) {
+            clearUplinkWarning(
+                "This phone is the Wi-Fi Direct group owner; " +
+                    "the uplink warning no longer applies."
+            )
+        } else {
+            clearRelayWarning(
+                "This phone is a Wi-Fi Direct client; the " +
+                    "relay-server warning no longer applies."
+            )
+            clearRelayClientWarning(
+                "This phone is a Wi-Fi Direct client; the " +
+                    "dead-client warning no longer applies."
             )
         }
         if (info.isGroupOwner) {
@@ -1486,14 +1594,23 @@ class WifiDirectTransport(
                     }
                     serverSocket = server
                     Log.i(TAG, "Wi-Fi Direct relay server listening on port $PORT.")
-                    if (failures > 0 || serverGaveUp) {
+                    if (failures > 0 || serverGaveUp ||
+                        relayWarningStanding
+                    ) {
                         // Clear the stale error the retries (or the
                         // give-up a broadcast restarted from)
                         // reported: the relay is listening again, and
                         // a warning that outlives its cause reads as
-                        // a failed test on the status screen.
+                        // a failed test on the status screen. The
+                        // standing-warning check covers a warning
+                        // from a previous group whose thread died
+                        // with it: this fresh thread listened with
+                        // zero failures, so neither counter above
+                        // would have cleared it (see
+                        // relayWarningStanding).
                         failures = 0
                         serverGaveUp = false
+                        relayWarningStanding = false
                         onStatus(
                             "relay",
                             "Wi-Fi Direct relay server is listening again."
@@ -1502,20 +1619,16 @@ class WifiDirectTransport(
                     while (isCurrentServer(generation) && !server.isClosed) {
                         val socket = server.accept()
                         failures = 0
-                        if (relayClientWarningStanding) {
-                            // A client connecting again proves the
-                            // relay path recovered; clear the
-                            // dead-socket warning instead of letting
-                            // it stand for the rest of the test now
-                            // that recoveries clear only their own
-                            // subsystem.
-                            relayClientWarningStanding = false
-                            onStatus(
-                                "relay-client",
-                                "Wi-Fi Direct relay is accepting " +
-                                    "clients again.",
-                            )
-                        }
+                        // A client connecting again proves the
+                        // relay path recovered; clear the
+                        // dead-socket warning instead of letting
+                        // it stand for the rest of the test now
+                        // that recoveries clear only their own
+                        // subsystem.
+                        clearRelayClientWarning(
+                            "Wi-Fi Direct relay is accepting " +
+                                "clients again."
+                        )
                         // One thread per client: a slow or dead client must
                         // never block the relay for everyone else.
                         Thread({ serveClient(socket) }, "rmp-wd-client").start()
@@ -1529,8 +1642,7 @@ class WifiDirectTransport(
                         // serverGaveUp), so a port that frees
                         // itself later heals without STOP/START.
                         serverGaveUp = true
-                        onError(
-                            "relay",
+                        reportRelayError(
                             "Wi-Fi Direct relay server failed " +
                                 "$MAX_SERVER_ATTEMPTS times (${e.message}); " +
                                 "pausing until the next broadcast " +
@@ -1538,8 +1650,7 @@ class WifiDirectTransport(
                         )
                         break
                     }
-                    onError(
-                        "relay",
+                    reportRelayError(
                         "Wi-Fi Direct relay server failed (${e.message}); " +
                             "retrying (attempt $failures)."
                     )
@@ -1607,7 +1718,12 @@ class WifiDirectTransport(
             // broadcasts keep writing into the dead socket and
             // reporting success. Closing it here makes the client's
             // own uplink retry reconnect when it comes back.
-            if (running) {
+            // Only while this phone still owns the group: a
+            // timeout surfacing after a drop or role flip
+            // describes a socket that no longer exists, and the
+            // group-drop / moot clear already ran, so reporting
+            // it would strand the warning beside the new role.
+            if (running && grouped && isGroupOwner) {
                 relayClientWarningStanding = true
                 onError(
                     "relay-client",
@@ -1690,6 +1806,7 @@ class WifiDirectTransport(
                     // here, inside the still-current-group check: a
                     // stale connect closed by the finally block must
                     // not claim a recovery that never happened.
+                    uplinkWarningStanding = false
                     onStatus("uplink", "Wi-Fi Direct uplink connected to the group owner.")
                     val input = DataInputStream(connected.getInputStream())
                     while (running && !connected.isClosed) {
@@ -1707,17 +1824,27 @@ class WifiDirectTransport(
                 // erased the queued messages, while the status still
                 // claimed a formed group. The finally block below
                 // closes the socket and runs the uplink retry.
-                if (running) {
-                    onError(
-                        "uplink",
+                // Only while still a client of this owner: a
+                // failure surfacing after a group drop or role
+                // flip (closeUplink closing the socket under the
+                // reader is the ordinary case) describes a
+                // socket that no longer exists, and the moot
+                // clear already ran, so reporting it would
+                // strand the warning beside the new role.
+                if (running && grouped && !isGroupOwner &&
+                    groupOwnerAddress == address
+                ) {
+                    reportUplinkError(
                         "Wi-Fi Direct group owner sent nothing for " +
                             "${SOCKET_READ_TIMEOUT_MS / 1000} s; " +
                             "closing the dead uplink and reconnecting."
                     )
                 }
             } catch (e: IOException) {
-                if (running) {
-                    onError("uplink", "Wi-Fi Direct uplink to GO failed: ${e.message}")
+                if (running && grouped && !isGroupOwner &&
+                    groupOwnerAddress == address
+                ) {
+                    reportUplinkError("Wi-Fi Direct uplink to GO failed: ${e.message}")
                 }
             } finally {
                 // Only a failed connect still holds the connecting
@@ -1786,8 +1913,7 @@ class WifiDirectTransport(
             // after this chain gave up is reconnected to without
             // STOP/START erasing the queued messages.
             uplinkGaveUp = true
-            onError(
-                "uplink",
+            reportUplinkError(
                 "Wi-Fi Direct uplink to the group owner failed " +
                     "$MAX_UPLINK_RETRY_ATTEMPTS times; pausing " +
                     "until the next broadcast restarts it."

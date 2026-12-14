@@ -444,6 +444,24 @@ limiting against DoS; no PKI/automatic key exchange.
   whole-radio one. Still never run on a phone — inference
   from the code, not a phone measurement.
 
+* **Socket warnings clear when the role makes them moot
+  (Dec/2026):** the relay, relay-client and uplink warnings could
+  only be cleared from inside their own role — the relay warning
+  only when the same server thread recovered or a give-up was
+  restarted, the uplink warning only when an uplink connected —
+  but a group drop or role flip resets the give-up flags and
+  kills the threads, so a relay that failed, lost its group and
+  then listened cleanly in the next group never cleared its
+  warning, and an uplink warning stood beside a working relay
+  once this phone became the owner (and the relay warnings
+  beside a working uplink once it became a client). The three
+  warnings are now tracked, cleared by their own recovery
+  wherever it happens, and cleared as moot on a group drop and
+  on any grouped report in the other role; a socket failure
+  surfacing after a drop or flip is no longer reported at all.
+  Still never run on a phone — inference from the code, not a
+  phone measurement.
+
 ## v0.7 — LoRa and scale
 
 * **Routing at scale:** ✅ evaluated in the Python reference
