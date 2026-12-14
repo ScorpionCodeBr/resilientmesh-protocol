@@ -8,8 +8,24 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 18:53 -03 from the
-> current source, including the late-subsystem-warning fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 19:20 -03 from the
+> current source, including the Wi-Fi Direct channel
+> re-initialization retry fix (when the framework killed the
+> WifiP2pManager channel, the listener assigned initialize()'s
+> result unchecked — a null return or a throw left the channel
+> null for good: discovery returned silently, create/connect
+> reported "no channel" and burned the reconnect budget, and
+> nothing ever called initialize() again, so once the group
+> dropped, formation looped on the missing channel until
+> STOP/START erased the queued messages. Every manager call
+> now retries initialization through ensureChannel(), and the
+> beacon-round broadcast retries too. If a "channel
+> disconnected" warning appears during the test and Wi-Fi
+> Direct never forms a group again afterwards — or "no
+> channel" repeats — record the exact text and order: that is
+> this fix failing. Inference from the WifiP2pManager
+> contract, not a phone measurement), the
+> late-subsystem-warning fix
 > (most radio reports already dropped themselves when the
 > transport was not running, because a failure from before
 > Bluetooth/Wi-Fi was switched off can arrive after the
@@ -966,12 +982,14 @@
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
 > 7,544,740 bytes,
-> md5 `07ea85789b2d9ce06834012d4789bf4f`,
-> sha256 `5b5c9ee5ae25a28169276483b5270dc19da8ae847949be8d9bbdfd31de414ddb`.
+> md5 `ef14fe614fc00e890c46f50746fadc38`,
+> sha256 `82b7d72ea2491f8b49e60c07ade0ad397de22fd744420e625940e28ecc843ba9`.
 > Verified before the rebuild: 290 Python tests and 253 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 11:43 build predates
+> Do not use an older APK copy (the 2026-12-14 18:53 build predates
+> the Wi-Fi Direct channel re-initialization retry fix; the
+> 2026-12-14 11:43 build predates
 > the whole-radio warning fix; the 2026-12-14 10:44 build predates
 > the stale-radio-report fix; the 2026-12-14 09:51 build predates
 > the per-radio status-warnings fix; the 2026-12-14 09:23 build

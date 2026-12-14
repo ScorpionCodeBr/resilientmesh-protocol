@@ -609,6 +609,24 @@ limiting against DoS; no PKI/automatic key exchange.
   still broken after the restart re-reports itself then.
   Still never run on a phone — inference from the code, not
   a phone measurement.
+* **Wi-Fi Direct channel re-initialization retry (Dec/2026):**
+  when the framework killed the WifiP2pManager channel, the
+  listener assigned `initialize()`'s result unchecked — a null
+  return (which start treats as Wi-Fi Direct unavailable) or a
+  throw left the channel null for good: discovery and peer
+  requests returned silently, create/connect reported "no
+  channel" and burned the reconnect budget, the address
+  re-query stood down while grouped, and nothing ever called
+  `initialize()` again. A formed group's sockets hid it; once
+  the group dropped, formation looped on the missing channel
+  until STOP/START erased the queued messages. Every manager
+  call now goes through `ensureChannel()`, which retries
+  initialization (guarded against rival channels and a stop
+  landing mid-retry), and the beacon-round broadcast retries
+  too, asking the recovered channel for the connection info
+  so the channel-death warning clears on a usable answer.
+  Still never run on a phone — inference from the
+  WifiP2pManager contract, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

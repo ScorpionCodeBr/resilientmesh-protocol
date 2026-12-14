@@ -93,9 +93,22 @@ class WifiDirectTransport(
     private val manager: WifiP2pManager? =
         appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
 
-    // The WifiP2pManager channel. initialize() must be called once;
-    // a null channel means Wi-Fi Direct is unavailable on this device.
+    // The WifiP2pManager channel. A null channel at start means
+    // Wi-Fi Direct is unavailable on this device; a null channel
+    // later means re-initialization after a channel death failed
+    // and must be retried (see ensureChannel) — every manager call
+    // needs a channel, so a channel that stays null wedges
+    // discovery, formation and group removal while the sockets
+    // of a formed group keep working and hide it.
+    @Volatile
     private var channel: WifiP2pManager.Channel? = null
+
+    // Guards channel (re)initialization: broadcast threads, the
+    // main-thread receiver and the worker timers can all find a
+    // null channel at once, and two rival initialize() calls
+    // would leave one channel overwritten — its query answers
+    // then dropped as stale-channel reports.
+    private val channelLock = Any()
 
     @Volatile
     private var onReceive: ((ByteArray) -> Unit)? = null
@@ -672,14 +685,21 @@ class WifiDirectTransport(
         val thread = HandlerThread("rmp-wifi-direct").apply { start() }
         workerThread = thread
         worker = Handler(thread.looper)
-        channel = manager.initialize(appContext, Looper.getMainLooper(), channelListener)
-            ?: run {
-                running = false
-                throw IllegalStateException(
-                    "WifiP2pManager.initialize returned a null channel; " +
-                        "Wi-Fi Direct cannot start on this device."
-                )
-            }
+        // Under channelLock, like ensureChannel: a peers-changed
+        // broadcast landing during this start must not initialize
+        // a rival channel that this assignment then overwrites.
+        synchronized(channelLock) {
+            channel = manager.initialize(
+                appContext, Looper.getMainLooper(), channelListener,
+            )
+        }
+        if (channel == null) {
+            running = false
+            throw IllegalStateException(
+                "WifiP2pManager.initialize returned a null channel; " +
+                    "Wi-Fi Direct cannot start on this device."
+            )
+        }
         // Adopt a group the framework already has us in (paired
         // from Settings before the test, left over from an earlier
         // run whose removeGroup never completed, or formed by a
@@ -764,7 +784,7 @@ class WifiDirectTransport(
             channel?.let { manager?.removeGroup(it, null) }
         } catch (_: Exception) {
         }
-        channel = null
+        synchronized(channelLock) { channel = null }
         // onReceive and the receiver survive stopInternal(): they
         // are what lets a Wi-Fi toggle restart the transport.
         // stop() clears both.
@@ -785,6 +805,19 @@ class WifiDirectTransport(
     override fun broadcast(data: ByteArray): Boolean {
         if (!running) return false
         if (data.size > maxPayloadBytes) return false
+        // A dead channel whose re-initialization failed (see
+        // ensureChannel) gets a fresh attempt here: the beacon
+        // round broadcasts every ~30 s, so recovery needs no
+        // timer of its own and no STOP/START — the same rule the
+        // sockets follow. While grouped, the sockets below still
+        // carry this frame either way; a channel that comes back
+        // is asked for the connection info, so a usable answer
+        // clears the channel-death warning and an unformed one
+        // takes the ordinary group-dropped path instead of this
+        // phone counting itself in a group the framework removed.
+        if (channel == null && ensureChannel() != null && grouped) {
+            requestConnectionInfo()
+        }
         if (!grouped) {
             // No group: this frame cannot ride Wi-Fi Direct. While
             // the reconnect chain is still working that is just its
@@ -964,7 +997,7 @@ class WifiDirectTransport(
     @SuppressLint("MissingPermission")
     private fun discoverPeers() {
         val manager = this.manager ?: return
-        val channel = this.channel ?: return
+        val channel = ensureChannel() ?: return
         if (!running) return
         // Discovery is best-effort: a failed discoverPeers (busy
         // radio, throttled by the system) is reported and retried by
@@ -1004,7 +1037,7 @@ class WifiDirectTransport(
     @SuppressLint("MissingPermission")
     private fun requestPeers() {
         val manager = this.manager ?: return
-        val channel = this.channel ?: return
+        val channel = ensureChannel() ?: return
         if (!running) return
         try {
             // The answer is asynchronous and must belong to the
@@ -1050,7 +1083,7 @@ class WifiDirectTransport(
     @SuppressLint("MissingPermission")
     private fun createGroup() {
         val manager = this.manager
-        val channel = this.channel
+        val channel = ensureChannel()
         // The forming generation this attempt belongs to. The
         // action callback is asynchronous: a failure from an
         // attempt a stop, a Wi-Fi toggle or the forming timeout
@@ -1131,7 +1164,7 @@ class WifiDirectTransport(
     @SuppressLint("MissingPermission")
     private fun connectTo(device: WifiP2pDevice) {
         val manager = this.manager
-        val channel = this.channel
+        val channel = ensureChannel()
         // The forming generation this attempt belongs to (see
         // createGroup): a superseded attempt's late failure must
         // not release the new attempt's forming flag, report over
@@ -1420,7 +1453,7 @@ class WifiDirectTransport(
      */
     private fun adoptExistingGroup() {
         val manager = this.manager ?: return
-        val channel = this.channel ?: return
+        val channel = ensureChannel() ?: return
         try {
             manager.requestConnectionInfo(channel) { info ->
                 // Only the channel that asked may answer (see
@@ -1444,7 +1477,7 @@ class WifiDirectTransport(
 
     private fun requestConnectionInfo() {
         val manager = this.manager
-        val channel = this.channel
+        val channel = ensureChannel()
         if (manager == null || channel == null) {
             scheduleConnectionInfoRetry()
             return
@@ -1700,10 +1733,65 @@ class WifiDirectTransport(
         if (posted != true) reconnectScheduled.set(false)
     }
 
+    /**
+     * The live channel, re-initializing it first when there is
+     * none. The channel listener used to assign initialize()'s
+     * result unchecked: startInternal treats a null channel as
+     * Wi-Fi Direct unavailable, but after a channel death a null
+     * (or a throw, escaping the listener) left [channel] null
+     * for good — discoverPeers and requestPeers returned
+     * silently, createGroup/connectTo reported "no channel" and
+     * burned the reconnect budget, requestConnectionInfo's
+     * retry stood down while grouped, and nothing ever called
+     * initialize() again. While the group stayed formed the
+     * sockets hid it; once the group dropped, formation looped
+     * on the missing channel until STOP/START erased the queued
+     * messages. Every manager call now goes through here, and
+     * broadcast() retries on the beacon round, so a channel that
+     * can come back does. A failed attempt is logged, not
+     * reported: the callers that need the channel report their
+     * own failure, and the channel-death warning already stands
+     * until a usable group report clears it. Inference from the
+     * WifiP2pManager contract, not a phone measurement.
+     */
+    private fun ensureChannel(): WifiP2pManager.Channel? {
+        channel?.let { return it }
+        if (!running) return null
+        val manager = this.manager ?: return null
+        synchronized(channelLock) {
+            channel?.let { return it }
+            // Re-checked under the lock: a stop landing while this
+            // call waited must not leave a fresh channel behind
+            // for a transport that is no longer running.
+            if (!running) return null
+            channel = try {
+                manager.initialize(
+                    appContext, Looper.getMainLooper(), channelListener,
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Wi-Fi Direct channel re-initialization threw.", e)
+                null
+            }
+            if (channel == null) {
+                Log.w(
+                    TAG,
+                    "Wi-Fi Direct channel re-initialization returned " +
+                        "null; retrying on the next broadcast or " +
+                        "discovery attempt.",
+                )
+            }
+            return channel
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun reinitializeChannel() {
-        val manager = this.manager ?: return
-        channel = manager.initialize(appContext, Looper.getMainLooper(), channelListener)
+        // Force a fresh channel: the old one is dead, and keeping
+        // it would make ensureChannel hand it back to every
+        // caller. A failed re-initialization leaves channel null
+        // for ensureChannel's retries instead of wedging here.
+        synchronized(channelLock) { channel = null }
+        ensureChannel()
     }
 
     // ---- Sockets: relay server (group owner) ------------------------------
