@@ -737,7 +737,16 @@ symmetric, so both sides forget at the same time. A source table
 remembers the highest sequence number seen per destination even
 after the route is gone, so a stale re-advertisement cannot
 resurrect a retracted route; the entry expires after 90 s, and a
-live destination is then re-learnable from scratch.
+live destination is then re-learnable from scratch. The source
+table is capped at 1,024 destinations
+(`DEFAULT_MAX_SEEN_DESTINATIONS`): a retraction for a destination
+with no route still stores an entry, so without the cap one
+neighbor advertising retractions for ever-new destinations grew
+it without bound inside the expiry window. Past the cap the
+oldest entry with no live route is evicted — an entry backing a
+live route is never evicted — and a retraction that cannot be
+remembered is simply ignored; an evicted destination can be
+re-learned from a stale advertisement, exactly as after expiry.
 
 **Forwarding.** The route decision lives in the transmit path, so
 origination, relay, and store-and-forward retries all route

@@ -417,4 +417,60 @@ class RoutingTest {
         // ... but an existing route can still improve.
         assertEquals("accepted", table.update("d1", "n", 2, 0))
     }
+
+    @Test
+    fun `source table capped against retraction flood`() {
+        // A retraction for a destination with no route still stored
+        // a source-table entry, so one neighbor advertising
+        // retractions for ever-new destinations grew it without
+        // bound (the route table itself was already capped). Past
+        // the cap the oldest entry with no live route is evicted,
+        // and an entry backing a live route is never evicted —
+        // losing it would let an older generation overwrite that
+        // route.
+        val clock = FakeClock()
+        val table = RouteTable(
+            "self", clock = { clock.nowMs }, maxSeenDestinations = 3,
+        )
+        for (i in 0 until 16) {
+            assertEquals("ignored", table.update("r$i", "n", 1, INFINITY_METRIC))
+        }
+        assertEquals(0, table.size())
+        assertNull(table.seenSeqno("r12"))
+        assertEquals(1, table.seenSeqno("r13"))
+        assertEquals(1, table.seenSeqno("r15"))
+        // The newest retraction still blocks a stale finite
+        // advertisement from its generation; the evicted oldest no
+        // longer does (the documented cost, like expiry).
+        assertEquals("rejected", table.update("r15", "n", 1, 0))
+        assertEquals("accepted", table.update("r0", "n", 1, 0))
+        // "r0" is now a live route: a further flood evicts the
+        // retraction-only entries around it, never its own.
+        for (i in 16 until 24) {
+            assertEquals("ignored", table.update("r$i", "n", 1, INFINITY_METRIC))
+        }
+        assertEquals(1, table.seenSeqno("r0"))
+        assertNotNull(table.lookup("r0"))
+        // With every entry backing a live route, a retraction for
+        // an unknown destination is ignored and not remembered, and
+        // a new finite route is rejected rather than stored
+        // unremembered.
+        val full = RouteTable(
+            "self", maxRoutes = 8, clock = { clock.nowMs },
+            maxSeenDestinations = 2,
+        )
+        assertEquals("accepted", full.update("d1", "n", 1, 0))
+        assertEquals("accepted", full.update("d2", "n", 1, 0))
+        assertEquals("ignored", full.update("dx", "n", 1, INFINITY_METRIC))
+        assertNull(full.seenSeqno("dx"))
+        assertEquals("rejected", full.update("d3", "n", 1, 0))
+        assertNull(full.lookup("d3"))
+        // Retracting a live route still works and keeps its
+        // generation.
+        assertEquals("retracted", full.update("d1", "n", 1, INFINITY_METRIC))
+        assertEquals("rejected", full.update("d1", "n", 1, 0))
+        assertThrows<IllegalArgumentException> {
+            RouteTable("self", maxSeenDestinations = 0)
+        }
+    }
 }

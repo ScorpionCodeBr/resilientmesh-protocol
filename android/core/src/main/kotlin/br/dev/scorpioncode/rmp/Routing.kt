@@ -144,6 +144,22 @@ const val DEFAULT_ROUTE_EXPIRY_MS = 90_000L
 /** Largest route table. When full, new destinations are ignored. */
 const val DEFAULT_MAX_ROUTES = 1024
 
+/**
+ * Largest source table (the highest sequence number remembered per
+ * destination, even after its route is gone). The route table was
+ * capped, but this one was not: a retraction for a destination with
+ * no route still stored an entry, so one neighbor advertising
+ * retractions for ever-new destinations grew it without bound
+ * inside the expiry window (route updates carry no rate limit).
+ * Past the cap the oldest entry with no live route is evicted — an
+ * entry backing a live route is never evicted, or an older
+ * generation could overwrite that route — and a retraction that
+ * cannot be remembered is simply ignored. The only cost of an
+ * eviction is that a stale finite advertisement for the evicted
+ * destination can be learned again, like after its entry expires.
+ */
+const val DEFAULT_MAX_SEEN_DESTINATIONS = 1024
+
 // -- route table ------------------------------------------------------------
 
 /** One route: how to reach `destination`, and how good the path is. */
@@ -178,6 +194,7 @@ class RouteTable(
     val expiryMs: Long = DEFAULT_ROUTE_EXPIRY_MS,
     val maxRoutes: Int = DEFAULT_MAX_ROUTES,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
+    val maxSeenDestinations: Int = DEFAULT_MAX_SEEN_DESTINATIONS,
 ) {
     var ownNodeId: String = ownNodeId
         private set
@@ -189,14 +206,19 @@ class RouteTable(
 
     private val routes = LinkedHashMap<String, Route>()
     // Highest sequence number ever seen per destination, even after
-    // the route is gone (Babel's source table).
-    private val seenSeqno = HashMap<String, Int>()
-    private val seenExpiresAtMs = HashMap<String, Long>()
+    // the route is gone (Babel's source table). Insertion-ordered:
+    // past the cap the oldest entry with no live route is evicted
+    // (see DEFAULT_MAX_SEEN_DESTINATIONS).
+    private val seenSeqno = LinkedHashMap<String, Int>()
+    private val seenExpiresAtMs = LinkedHashMap<String, Long>()
     // Addresses that are this node (the current one plus retired
     // ones after key rotations).
     private val selfIds = HashSet<String>()
 
     init {
+        require(maxSeenDestinations >= 1) {
+            "maxSeenDestinations must be >= 1, got $maxSeenDestinations"
+        }
         selfIds.add(ownNodeId)
     }
 
@@ -304,23 +326,66 @@ class RouteTable(
         return storeLocked(destination, nextHop, seqno, advertisedMetric + linkCost, now, linkCost)
     }
 
+    /**
+     * Remember [destination]'s generation in the source table,
+     * bounded by [maxSeenDestinations] (see
+     * [DEFAULT_MAX_SEEN_DESTINATIONS]). Re-remembering a known
+     * destination refreshes its place. Past the cap the oldest
+     * entry with no live route is evicted; an entry backing a live
+     * route is never evicted. Returns false when every entry backs
+     * a live route and this destination cannot be remembered.
+     */
+    private fun rememberSeenLocked(destination: String, seqno: Int, now: Long): Boolean {
+        if (destination in seenSeqno) {
+            seenSeqno.remove(destination)
+            seenExpiresAtMs.remove(destination)
+        } else if (seenSeqno.size >= maxSeenDestinations) {
+            val oldest = seenSeqno.keys.firstOrNull { it !in routes }
+                ?: return false
+            seenSeqno.remove(oldest)
+            seenExpiresAtMs.remove(oldest)
+        }
+        seenSeqno[destination] = seqno
+        seenExpiresAtMs[destination] = now + expiryMs
+        return true
+    }
+
+    /**
+     * Move a source-table entry to the newest place without
+     * changing its generation or expiry, so a route removed locally
+     * (its retraction is about to be advertised) is not the first
+     * entry a retraction flood evicts.
+     */
+    private fun touchSeenLocked(destination: String) {
+        val seqno = seenSeqno.remove(destination) ?: return
+        val expiresAt = seenExpiresAtMs.remove(destination)
+        seenSeqno[destination] = seqno
+        if (expiresAt != null) seenExpiresAtMs[destination] = expiresAt
+    }
+
     private fun storeLocked(
         destination: String, nextHop: String, seqno: Int, metric: Int, now: Long,
         linkCost: Int = LINK_COST,
     ): String {
+        if (!rememberSeenLocked(destination, seqno, now)) {
+            return "rejected" // source table full of live routes
+        }
         routes[destination] = Route(
             destination = destination, nextHop = nextHop, seqno = seqno,
             metric = metric, expiresAtMs = now + expiryMs, linkCost = linkCost,
         )
-        seenSeqno[destination] = seqno
-        seenExpiresAtMs[destination] = now + expiryMs
         return "accepted"
     }
 
     private fun retractLocked(destination: String, seqno: Int, now: Long): String {
+        // Drop the route and remember the generation so a stale
+        // finite advertisement cannot resurrect it. When the source
+        // table is full of live routes the generation cannot be
+        // remembered and the retraction is only ignored — storing
+        // it anyway is what let retractions for ever-new
+        // destinations grow the table without bound.
         val removed = routes.remove(destination) != null
-        seenSeqno[destination] = seqno
-        seenExpiresAtMs[destination] = now + expiryMs
+        rememberSeenLocked(destination, seqno, now)
         return if (removed) "retracted" else "ignored"
     }
 
@@ -357,14 +422,21 @@ class RouteTable(
 
     /** Remove one route immediately. Returns the removed route, or null. */
     @Synchronized
-    fun remove(destination: String): Route? = routes.remove(destination)
+    fun remove(destination: String): Route? {
+        val removed = routes.remove(destination)
+        if (removed != null) touchSeenLocked(destination)
+        return removed
+    }
 
     /** Remove all routes whose next hop is `nextHop` (a neighbor went
      * away). Returns the removed routes, in destination order. */
     @Synchronized
     fun removeVia(nextHop: String): List<Route> {
         val removed = routes.values.filter { it.nextHop == nextHop }.sortedBy { it.destination }
-        for (route in removed) routes.remove(route.destination)
+        for (route in removed) {
+            routes.remove(route.destination)
+            touchSeenLocked(route.destination)
+        }
         return removed
     }
 

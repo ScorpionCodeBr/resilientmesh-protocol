@@ -221,6 +221,20 @@ DEFAULT_ROUTE_EXPIRY_S = 90.0
 #: (existing routes are never evicted to make room for a stranger).
 DEFAULT_MAX_ROUTES = 1_024
 
+#: Largest source table (the highest sequence number remembered per
+#: destination, even after its route is gone — see ``RouteTable``).
+#: The route table was capped, but this one was not: a retraction
+#: for a destination with no route still stored an entry, so one
+#: neighbor advertising retractions for ever-new destinations grew
+#: it without bound inside the expiry window (route updates carry
+#: no rate limit). Past the cap the oldest entry with no live route
+#: is evicted — an entry backing a live route is never evicted, or
+#: an older generation could overwrite that route — and a retraction
+#: that cannot be remembered is simply ignored. The only cost of an
+#: eviction is that a stale finite advertisement for the evicted
+#: destination can be learned again, like after its entry expires.
+DEFAULT_MAX_SEEN_DESTINATIONS = 1_024
+
 
 # ---------------------------------------------------------------------------
 # Route table
@@ -256,10 +270,17 @@ class RouteTable:
         expiry_s: float = DEFAULT_ROUTE_EXPIRY_S,
         max_routes: int = DEFAULT_MAX_ROUTES,
         clock=None,
+        max_seen_destinations: int = DEFAULT_MAX_SEEN_DESTINATIONS,
     ):
+        if max_seen_destinations < 1:
+            raise ValueError(
+                "max_seen_destinations must be >= 1, "
+                f"got {max_seen_destinations}"
+            )
         self.own_node_id = own_node_id
         self.expiry_s = expiry_s
         self.max_routes = max_routes
+        self.max_seen_destinations = max_seen_destinations
         self._clock = clock if clock is not None else time.monotonic
         self._lock = threading.Lock()
         # Addresses that are this node (the current one plus retired
@@ -444,11 +465,50 @@ class RouteTable:
                 advertised_metric + link_cost, now, link_cost,
             )
 
+    def _remember_seen_locked(
+        self, destination: str, seqno: int, now: float
+    ) -> bool:
+        """Remember `destination`'s generation in the source table,
+        bounded by ``max_seen_destinations`` (see
+        ``DEFAULT_MAX_SEEN_DESTINATIONS``). Re-remembering a known
+        destination refreshes its place. Past the cap the oldest
+        entry with no live route is evicted; an entry backing a
+        live route is never evicted. Returns False when every entry
+        backs a live route and this destination cannot be
+        remembered at all."""
+        if destination in self._seen_seqno:
+            del self._seen_seqno[destination]
+            del self._seen_expires_at[destination]
+        elif len(self._seen_seqno) >= self.max_seen_destinations:
+            for oldest in self._seen_seqno:
+                if oldest not in self._routes:
+                    del self._seen_seqno[oldest]
+                    del self._seen_expires_at[oldest]
+                    break
+            else:
+                return False
+        self._seen_seqno[destination] = seqno
+        self._seen_expires_at[destination] = now + self.expiry_s
+        return True
+
+    def _touch_seen_locked(self, destination: str) -> None:
+        """Move a source-table entry to the newest place without
+        changing its generation or expiry, so a route removed
+        locally (its retraction is about to be advertised) is not
+        the first entry a retraction flood evicts."""
+        if destination in self._seen_seqno:
+            self._seen_seqno[destination] = self._seen_seqno.pop(destination)
+            self._seen_expires_at[destination] = (
+                self._seen_expires_at.pop(destination)
+            )
+
     def _store_locked(
         self, destination: str, next_hop: str, seqno: int, metric: int, now: float,
         link_cost: int = LINK_COST,
     ) -> str:
         """Store a route (caller holds the lock and checked feasibility)."""
+        if not self._remember_seen_locked(destination, seqno, now):
+            return "rejected"  # source table full of live routes
         self._routes[destination] = Route(
             destination=destination,
             next_hop=next_hop,
@@ -457,17 +517,18 @@ class RouteTable:
             expires_at=now + self.expiry_s,
             link_cost=link_cost,
         )
-        self._seen_seqno[destination] = seqno
-        self._seen_expires_at[destination] = now + self.expiry_s
         return "accepted"
 
     def _retract_locked(self, destination: str, seqno: int, now: float) -> str:
         """Apply a retraction (caller holds the lock and checked the
         sequence number): drop the route and remember the generation
-        so a stale finite advertisement cannot resurrect it."""
+        so a stale finite advertisement cannot resurrect it. When
+        the source table is full of live routes the generation
+        cannot be remembered and the retraction is only ignored —
+        storing it anyway is what let retractions for ever-new
+        destinations grow the table without bound."""
         removed = self._routes.pop(destination, None) is not None
-        self._seen_seqno[destination] = seqno
-        self._seen_expires_at[destination] = now + self.expiry_s
+        self._remember_seen_locked(destination, seqno, now)
         return "retracted" if removed else "ignored"
 
     # -- lookups ------------------------------------------------------------
@@ -515,7 +576,10 @@ class RouteTable:
         or None when there was none. (The source-table entry stays:
         a retraction must still be honored for it.)"""
         with self._lock:
-            return self._routes.pop(destination, None)
+            removed = self._routes.pop(destination, None)
+            if removed is not None:
+                self._touch_seen_locked(destination)
+            return removed
 
     def remove_via(self, next_hop: str) -> list[Route]:
         """Remove all routes whose next hop is `next_hop` (a neighbor
@@ -528,6 +592,7 @@ class RouteTable:
             ]
             for route in removed:
                 del self._routes[route.destination]
+                self._touch_seen_locked(route.destination)
             return sorted(removed, key=lambda r: r.destination)
 
     def prune(self, now: float | None = None) -> list[Route]:

@@ -458,6 +458,52 @@ def test_table_full_ignores_new_destinations():
     assert table.update("d1", "n", 2, 0) == "accepted"
 
 
+def test_source_table_capped_against_retraction_flood():
+    # A retraction for a destination with no route still stored a
+    # source-table entry, so one neighbor advertising retractions
+    # for ever-new destinations grew it without bound (the route
+    # table itself was already capped). Past the cap the oldest
+    # entry with no live route is evicted; re-remembering refreshes
+    # an entry's place, and an entry backing a live route is never
+    # evicted — losing it would let an older generation overwrite
+    # that route.
+    clock = FakeClock()
+    table = RouteTable("self", clock=clock, max_seen_destinations=3)
+    for i in range(16):
+        assert table.update(f"r{i}", "n", 1, INFINITY_METRIC) == "ignored"
+    assert len(table) == 0
+    assert list(table._seen_seqno) == ["r13", "r14", "r15"]
+    # The newest retraction still blocks a stale finite
+    # advertisement from its generation; the evicted oldest no
+    # longer does (the documented cost, like expiry).
+    assert table.update("r15", "n", 1, 0) == "rejected"
+    assert table.update("r0", "n", 1, 0) == "accepted"
+    # "r0" is now a live route: a further flood evicts the
+    # retraction-only entries around it, never its own.
+    for i in range(16, 24):
+        assert table.update(f"r{i}", "n", 1, INFINITY_METRIC) == "ignored"
+    assert table.seen_seqno("r0") == 1
+    assert table.lookup("r0") is not None
+    assert len(table._seen_seqno) == 3
+    # With every entry backing a live route, a retraction for an
+    # unknown destination is ignored and not remembered, and a new
+    # finite route is rejected rather than stored unremembered.
+    full = RouteTable(
+        "self", clock=clock, max_routes=8, max_seen_destinations=2
+    )
+    assert full.update("d1", "n", 1, 0) == "accepted"
+    assert full.update("d2", "n", 1, 0) == "accepted"
+    assert full.update("dx", "n", 1, INFINITY_METRIC) == "ignored"
+    assert full.seen_seqno("dx") is None
+    assert full.update("d3", "n", 1, 0) == "rejected"
+    assert full.lookup("d3") is None
+    # Retracting a live route still works and keeps its generation.
+    assert full.update("d1", "n", 1, INFINITY_METRIC) == "retracted"
+    assert full.update("d1", "n", 1, 0) == "rejected"
+    with pytest.raises(ValueError):
+        RouteTable("self", max_seen_destinations=0)
+
+
 # ---------------------------------------------------------------------------
 # Nodes: convergence, routed forwarding, fallback, retraction
 # ---------------------------------------------------------------------------

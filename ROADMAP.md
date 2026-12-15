@@ -837,6 +837,23 @@ limiting against DoS; no PKI/automatic key exchange.
   place); the only cost of an eviction is one repeat partial
   ACK. Still never run on a phone — inference from the code,
   not a phone measurement.
+* **Route source-table cap (Dec/2026):** the route table was
+  capped at 1,024, but Babel's source table beside it — the
+  highest sequence number remembered per destination after its
+  route is gone — was not: a retraction for a destination with
+  no route still stored an entry, so one neighbor advertising
+  retractions for ever-new destinations (route updates carry no
+  rate limit) grew it without bound inside the 90 s expiry
+  window. Both implementations now cap it at 1,024 destinations,
+  evicting the oldest entry with no live route (re-remembering
+  refreshes an entry's place, and a locally removed route's entry
+  is moved to the newest place); an entry backing a live route is
+  never evicted, a retraction that cannot be remembered is simply
+  ignored, and a new route is rejected rather than stored
+  unremembered. The only cost of an eviction is that a stale
+  advertisement for that destination can be learned again, as
+  after expiry. Still never run on a phone — inference from the
+  code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 
