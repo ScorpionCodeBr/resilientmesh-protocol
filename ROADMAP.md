@@ -974,6 +974,22 @@ limiting against DoS; no PKI/automatic key exchange.
   is forgotten at once, at the price of one verification per
   forged copy. Still never run on a phone — inference from the
   code, not a phone measurement.
+* **Forged ACK cannot block the genuine ACK at a relay
+  (Dec/2026):** the originator verified before remembering, but a
+  relay — which does not know the destination — remembered and
+  forwarded under (packet_id, bitmap) alone, so a forged ACK
+  injected mid-path with the genuine bitmap (signed with the
+  attacker's own key, or carrying the destination's public key
+  with a garbage signature) poisoned the relay's seen set and the
+  genuine ACK read as a duplicate and was eaten there: the sender
+  reported failure for a delivered message (reproduced; the SPEC
+  carried this as a known open gap). Relays now verify the
+  signature against the signer key in the frame and deduplicate
+  per signer, in both implementations: the garbage-signature copy
+  is dropped unremembered, the own-key forgery is a different
+  entry from the genuine ACK and still dies at the origin, and
+  genuine copies still deduplicate. Still never run on a phone —
+  inference from the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

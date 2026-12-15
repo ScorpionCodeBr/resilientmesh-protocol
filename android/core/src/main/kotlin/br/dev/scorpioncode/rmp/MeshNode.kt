@@ -254,9 +254,12 @@ class MeshNode(
     // fragments the receiver confirmed.
     private val ackTracker = AckTracker()
 
-    // ACK frames already seen, as (packet_id, bitmap hex) — a node
-    // forwards each distinct ACK once (flood deduplication).
-    private val seenAcks = LinkedHashMap<Pair<String, String>, Unit>()
+    // ACK frames already seen, as (packet_id, bitmap hex, signer
+    // pubkey hex) — a node forwards each distinct ACK once (flood
+    // deduplication). The signer is part of the key, so a forged ACK
+    // signed with an attacker's own key cannot deduplicate-block
+    // the genuine ACK (see handleAck).
+    private val seenAcks = LinkedHashMap<Triple<String, String, String>, Unit>()
 
     // Fragmented packets already completed and delivered, as
     // packet_id -> total fragments. A late duplicate fragment (the
@@ -1352,7 +1355,7 @@ class MeshNode(
         return reached
     }
 
-    private fun rememberAck(key: Pair<String, String>) {
+    private fun rememberAck(key: Triple<String, String, String>) {
         seenAcks[key] = Unit
         while (seenAcks.size > MAX_SEEN_ACKS) {
             seenAcks.remove(seenAcks.keys.first())
@@ -1381,7 +1384,7 @@ class MeshNode(
         // The ACK is signed with this node's identity key (v0.7):
         // only the destination can produce an ACK the sender trusts.
         val signed = ack.sign(identity.signingKeyPair.private, identity.publicKeyBytes)
-        rememberAck(signed.packetId to signed.bitmap().toHex())
+        rememberAck(Triple(signed.packetId, signed.bitmap().toHex(), signed.signerPubkey.toHex()))
         // Routed ACKs (v0.7): when `nextHop` is given — the neighbor
         // that delivered the fragment this ACK answers — the ACK is
         // unicast to that neighbor instead of broadcast, and each
@@ -1407,9 +1410,20 @@ class MeshNode(
         // a forged ACK for a packet this node sent is dropped without
         // touching the flood deduplication, so it cannot block the
         // genuine ACK with the same bitmap from being accepted later.
-        // ACKs for packets this node did not send cannot be verified
-        // here (the destination is unknown to a relay), so they are
-        // forwarded as before — the originator is the trust boundary.
+        // A relay does not know the destination, so it cannot verify
+        // against it — but it verifies the signature against the
+        // signer key in the frame (Ack.verifySigner) and deduplicates
+        // per signer. Remembering first under (packet_id, bitmap)
+        // alone let a forged ACK injected mid-path — signed with the
+        // attacker's own key, or carrying the destination's public
+        // key with a garbage signature — poison the relay's seen
+        // set, so the genuine ACK read as a duplicate and was eaten
+        // here, and the sender reported failure for a delivered
+        // message. Now the garbage-signature copy is dropped
+        // unremembered, the own-key forgery is a different
+        // deduplication entry from the genuine ACK (and still dies
+        // at the origin, the trust boundary), and genuine copies —
+        // same signer, same bitmap — still deduplicate as before.
         if (ack.packetId in ackTracker) {
             // I originated the packet: the ACK ends here, recorded
             // only when genuine (a forgery is dropped silently).
@@ -1423,7 +1437,8 @@ class MeshNode(
             // neighborhood again after it already arrived.
             return
         }
-        val key = ack.packetId to ack.bitmap().toHex()
+        if (!ack.verifySigner()) return // forged signature: neither remembered nor forwarded
+        val key = Triple(ack.packetId, ack.bitmap().toHex(), ack.signerPubkey.toHex())
         if (key in seenAcks) return // already forwarded this exact ACK
         rememberAck(key)
         if (ack.ttl <= 1) return // last hop: no further forwarding

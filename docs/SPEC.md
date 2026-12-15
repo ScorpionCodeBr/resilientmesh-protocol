@@ -1132,15 +1132,20 @@ fits a LoRa frame:
   retransmitting early and report a delivery that never happened.
   Verification happens *before* the ACK is remembered for flood
   deduplication at the originator, so a forgery cannot block the
-  genuine ACK there. (Relays still remember and forward ACKs they
-  cannot verify -- a known open gap: a forged ACK injected mid-path
-  can poison relay deduplication and eat the genuine ACK, causing
-  a false *failure* report; it cannot fake a delivery.) A replayed
+  genuine ACK there. A relay does not know the destination, so it
+  cannot verify against it — but it verifies the signature against
+  the signer key in the frame and deduplicates per signer
+  (`packet_id` + bitmap + signer key): a forged ACK injected
+  mid-path carrying the destination's public key with a garbage
+  signature fails that check and is neither remembered nor
+  forwarded, and one signed with the attacker's own key is a
+  different deduplication entry from the genuine ACK, so neither
+  can poison relay deduplication and eat the genuine ACK (the
+  own-key forgery still dies at the originator, the trust
+  boundary). A replayed
   partial ACK is harmless; replaying an old empty-bitmap reset
   (below) un-confirms fragments and costs a retransmission, never
-  a false delivery. Relays cannot verify ACKs (they
-  do not know the destination), so they forward them as before — the
-  originator is the trust boundary. The *message itself* stays signed
+  a false delivery. The *message itself* stays signed
   end to end: a forged ACK can never forge, alter, or deliver a
   message, and a forged fragment can never pass the CRC plus the
   packet signature -- but it can poison one reassembly, which is
@@ -1196,10 +1201,12 @@ fits a LoRa frame:
    arrives by flood is converted back to a unicast wherever a
    breadcrumb exists, so one failed hop does not make the rest of
    the path flood. Each distinct ACK is still forwarded once
-   (deduplicated by `packet_id` + bitmap, bounded by TTL 5). A relay
-   forwards without verifying (it does not know the destination);
-   the sender verifies before recording, so a forged ACK dies at
-   the sender (v0.7). Measured (`docs/ROUTING_AT_SCALE.md`): a
+   (deduplicated by `packet_id` + bitmap + signer key, bounded by
+   TTL 5). A relay verifies the signature against the signer key
+   in the frame before remembering or forwarding (it does not know
+   the destination, so that is the check it can run); the sender
+   verifies against the destination before recording, so a forged
+   ACK dies at the sender (v0.7). Measured (`docs/ROUTING_AT_SCALE.md`): a
    routed long message now costs one transmission per ACK per hop —
    the same as its fragments (10.2, 13.8 and 16.2 ACK transmissions
    per delivered message at 10, 25 and 50 nodes, against 213–525

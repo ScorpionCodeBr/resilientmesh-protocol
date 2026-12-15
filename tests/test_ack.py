@@ -549,12 +549,58 @@ def test_ack_forjado_nao_bloqueia_ack_genuino():
     assert not a._ack_tracker.is_complete(packet_id)
     # The forgery was not remembered: the genuine ACK with the same
     # bitmap is not treated as a duplicate.
-    assert (packet_id, forged.bitmap()) not in a._seen_acks
+    assert (packet_id, forged.bitmap(), forged.signer_pubkey) not in a._seen_acks
     genuine = Ack(packet_id, 6, frozenset(range(6))).sign(
         b.identity.sign, b.identity.public_key_bytes
     )
     assert a.receive(encode_ack(genuine)) == "ack"
     assert a._ack_tracker.is_complete(packet_id)
+
+
+def test_ack_forjado_no_relay_nao_bloqueia_ack_genuino():
+    """A forged ACK injected mid-path cannot eat the genuine ACK at
+    a relay.
+
+    The relay does not know the destination, so it cannot verify the
+    ACK against it — but remembering under (packet_id, bitmap) alone
+    let a forgery with the genuine bitmap poison the relay's seen
+    set: the genuine ACK then read as a duplicate and was dropped
+    here, and the sender reported failure for a delivered message.
+    The relay now verifies the signature against the signer key in
+    the frame and deduplicates per signer: a copy carrying the
+    destination's public key with a garbage signature is dropped
+    unremembered, an own-key forgery is a different entry from the
+    genuine ACK, and a genuine duplicate still deduplicates.
+    """
+    from rmp.identity import Identity
+
+    relay = make_node("R")
+    dest = Identity.generate("B")
+    attacker = Identity.generate("M")
+    packet_id = "aa" * 16
+    genuine = Ack(packet_id, 6, frozenset(range(6))).sign(
+        dest.sign, dest.public_key_bytes
+    )
+    # Copy of the destination's public key, garbage signature.
+    copied = Ack(
+        packet_id, 6, frozenset(range(6)),
+        signer_pubkey=dest.public_key_bytes, signature=b"\x00" * 64,
+    )
+    assert not copied.verify_signer()
+    assert relay.receive(encode_ack(copied)) == "ack"
+    assert relay._seen_acks == {}
+    # Forgery signed with the attacker's own key, genuine bitmap.
+    forged = Ack(packet_id, 6, frozenset(range(6))).sign(
+        attacker.sign, attacker.public_key_bytes
+    )
+    assert forged.verify_signer()
+    assert relay.receive(encode_ack(forged)) == "ack"
+    # The genuine ACK is not a duplicate of the forgery.
+    assert relay.receive(encode_ack(genuine)) == "ack"
+    assert (packet_id, genuine.bitmap(), dest.public_key_bytes) in relay._seen_acks
+    # A genuine duplicate still deduplicates: no second entry.
+    assert relay.receive(encode_ack(genuine)) == "ack"
+    assert len(relay._seen_acks) == 2
 
 
 # ---------------------------------------------------------------------------

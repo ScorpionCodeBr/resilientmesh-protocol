@@ -24,7 +24,14 @@ Design decisions (read before changing this file):
   the sender stop retransmitting early: the sender only trusts ACKs
   that verify against the destination, and a forged ACK is dropped
   before it is even remembered, so it cannot poison the flood
-  deduplication and block the genuine ACK. A replayed partial ACK
+  deduplication and block the genuine ACK. A relay cannot check the
+  destination, but it can check the signature against the signer key
+  in the frame and deduplicate per signer: a forged ACK signed with
+  the attacker's own key is then a different entry from the genuine
+  one, and a copy carrying the destination's public key with a
+  garbage signature fails the relay's check and is neither
+  remembered nor forwarded — so a forgery injected mid-path cannot
+  eat the genuine ACK at a relay either. A replayed partial ACK
   is harmless: it only re-adds fragments already confirmed. The one
   exception is the empty-bitmap *reset* ACK (see below): replaying
   an old reset un-confirms fragments and costs a retransmission --
@@ -285,6 +292,21 @@ class Ack:
             return True
         except Exception:
             return False
+
+    def verify_signer(self) -> bool:
+        """True when the signature is valid for the signer key in the
+        frame — whoever that signer is. A relay does not know the
+        packet's destination, so it cannot run `verify(destination)`;
+        this is the check it CAN run before remembering or forwarding
+        an ACK. It stops the copy-the-destination's-public-key forgery
+        (garbage signature, genuine-looking signer) at the relay; an
+        ACK signed with the attacker's own key passes here but is
+        deduplicated under that key, so it cannot block the genuine
+        ACK (see `Node._handle_ack`), and the origin still drops it.
+        Never raises."""
+        if len(self.signer_pubkey) != 32 or len(self.signature) != 64:
+            return False
+        return self.verify(crypto.node_id_from_public_key(self.signer_pubkey))
 
 
 def encode_ack(ack: Ack) -> bytes:

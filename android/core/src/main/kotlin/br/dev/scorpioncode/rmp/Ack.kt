@@ -154,6 +154,21 @@ data class Ack(
         return Crypto.verifySignatureQuiet(signerPubkey, signature, signingBytes())
     }
 
+    /** True when the signature is valid for the signer key in the
+     * frame — whoever that signer is. A relay does not know the
+     * packet's destination, so it cannot run [verify] against it;
+     * this is the check it CAN run before remembering or forwarding
+     * an ACK. It stops the copy-the-destination's-public-key forgery
+     * (garbage signature, genuine-looking signer) at the relay; an
+     * ACK signed with the attacker's own key passes here but is
+     * deduplicated under that key, so it cannot block the genuine
+     * ACK (see MeshNode.handleAck), and the origin still drops it.
+     * Never throws. */
+    fun verifySigner(): Boolean {
+        if (signerPubkey.size != 32 || signature.size != 64) return false
+        return verify(Crypto.nodeIdFromPublicKey(signerPubkey))
+    }
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is Ack) return false

@@ -8,8 +8,23 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 05:44 -03 from the
-> current source, including the forged rotation/revocation fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 06:53 -03 from the
+> current source, including the forged-ACK-at-a-relay fix
+> (the originator verified an ACK before remembering it, but a
+> relay -- which does not know the destination -- remembered and
+> forwarded under packet_id + bitmap alone, so a forged ACK
+> injected mid-path with the genuine bitmap poisoned the relay's
+> seen set and the genuine ACK read as a duplicate and was eaten
+> there: the sender would report failure for a delivered message.
+> Relays now verify the signature against the signer key in the
+> frame and deduplicate per signer, so a garbage-signature copy
+> is dropped unremembered and an own-key forgery cannot block the
+> genuine ACK. The 2-phone test sends no fragmented reliable
+> message, so no ACKs flow and this should be invisible -- if a
+> long text ever arrives but the sender side behaves as if it
+> failed, record it: that is this area failing. Inference from
+> the code, not a phone measurement), the forged
+> rotation/revocation fix
 > (both handlers wrote the flood seen-set before verification, so
 > a forged revocation naming the victim -- the revoked node_id is
 > public -- pre-poisoned it and the genuine revocation of a
@@ -1188,13 +1203,14 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 7,553,852 bytes,
-> md5 `b1f736db34f9a79a9fb289d08b961c3e`,
-> sha256 `9cf082dad077e5f18feda7e2c985a0754ba05c28e72588e7624e889bd7ec67c2`.
-> Verified before the rebuild: 304 Python tests and 272 Kotlin
+> 7,554,152 bytes,
+> md5 `90acb1ec3b6b2f5e49bc953d350b6581`,
+> sha256 `a6becf2e5be80622eda64e676e97926930534883ee0ee2ad176dcd375a2aefb7`.
+> Verified before the rebuild: 305 Python tests and 273 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-15 04:59 build predates
+> Do not use an older APK copy (the 2026-12-15 05:44 build predates
+> the forged-ACK-at-a-relay fix; the 2026-12-15 04:59 build predates
 > the forged rotation/revocation fix; the 2026-12-15 04:16 build
 > predates the per-origin packet rate limiter; the 2026-12-14 23:43 build predates
 > the field-test screen push-off, inbox cap, partial-ACK bitmap

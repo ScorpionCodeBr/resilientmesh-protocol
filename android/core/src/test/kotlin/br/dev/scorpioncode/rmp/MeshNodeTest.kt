@@ -1942,6 +1942,55 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `forged ack at a relay does not block the genuine ack`() {
+        // The relay does not know the destination, so it cannot
+        // verify the ACK against it — but remembering under
+        // (packet_id, bitmap) alone let a forgery with the genuine
+        // bitmap poison the relay's seen set: the genuine ACK then
+        // read as a duplicate and was dropped here, and the sender
+        // reported failure for a delivered message. The relay now
+        // verifies the signature against the signer key in the
+        // frame and deduplicates per signer.
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        routedLoraNode("alice", medium, clock, "bob")
+        val bob = routedLoraNode("bob", medium, clock, "alice", "carol")
+        val carol = routedLoraNode("carol", medium, clock, "bob")
+        val mallory = Identity.generate("Mallory")
+        val packetId = "dd".repeat(16)
+        val genuine = Ack(packetId, 6, (0 until 6).toSet()).sign(
+            carol.identity.signingKeyPair.private,
+            carol.identity.publicKeyBytes,
+        )
+        val bobTransport = bob.transports[0] as FakeTransport
+        // Copy of the destination's public key, garbage signature:
+        // dropped unremembered, not forwarded.
+        val copied = Ack(
+            packetId, 6, (0 until 6).toSet(),
+            signerPubkey = carol.identity.publicKeyBytes,
+            signature = ByteArray(64),
+        )
+        assertFalse(copied.verifySigner())
+        assertEquals("ack", bob.receive(encodeAck(copied)))
+        assertEquals(0, bobTransport.ackBroadcastCalls)
+        // Forgery signed with the attacker's own key, genuine
+        // bitmap: forwarded once, but under its own signer entry.
+        val forged = Ack(packetId, 6, (0 until 6).toSet()).sign(
+            mallory.signingKeyPair.private,
+            mallory.publicKeyBytes,
+        )
+        assertTrue(forged.verifySigner())
+        assertEquals("ack", bob.receive(encodeAck(forged)))
+        assertEquals(1, bobTransport.ackBroadcastCalls)
+        // The genuine ACK is not a duplicate of the forgery.
+        assertEquals("ack", bob.receive(encodeAck(genuine)))
+        assertEquals(2, bobTransport.ackBroadcastCalls)
+        // A genuine duplicate still deduplicates.
+        assertEquals("ack", bob.receive(encodeAck(genuine)))
+        assertEquals(2, bobTransport.ackBroadcastCalls)
+    }
+
+    @Test
     fun `origin stops ack of best-effort packet`() {
         val medium = FakeMedium()
         val clock = FakeClockMs()

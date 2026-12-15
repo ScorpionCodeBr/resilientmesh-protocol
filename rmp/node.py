@@ -335,7 +335,10 @@ class Node:
         # distinct frame once (flood deduplication, like ACKs).
         self._seen_rotations: dict[tuple[str, str], None] = {}
         self._seen_revocations: dict[str, None] = {}
-        self._seen_acks: dict[tuple[str, bytes], None] = {}
+        # (packet_id, bitmap, signer_pubkey): the signer is part of
+        # the key, so a forged ACK signed with an attacker's own key
+        # cannot deduplicate-block the genuine ACK (see _handle_ack).
+        self._seen_acks: dict[tuple[str, bytes, bytes], None] = {}
         # Fragment return paths for routed ACKs (v0.7, see
         # `_remember_breadcrumb`): packet_id -> the neighbor that
         # first sent this node a fragment of that packet. The
@@ -1402,7 +1405,7 @@ class Node:
                 )
         return reached
 
-    def _remember_ack(self, key: tuple[str, bytes]) -> None:
+    def _remember_ack(self, key: tuple[str, bytes, bytes]) -> None:
         """Remember a forwarded ACK (bounded flood deduplication)."""
         self._seen_acks[key] = None
         while len(self._seen_acks) > MAX_SEEN_ACKS:
@@ -1440,7 +1443,7 @@ class Node:
         the ACK floods as before.
         """
         ack = ack.sign(self.identity.sign, self.identity.public_key_bytes)
-        self._remember_ack((ack.packet_id, ack.bitmap()))
+        self._remember_ack((ack.packet_id, ack.bitmap(), ack.signer_pubkey))
         raw = encode_ack(ack)
         if next_hop is not None:
             if self._transmit_raw_to(raw, ack.packet_id, next_hop):
@@ -1459,9 +1462,20 @@ class Node:
         forged ACK for a packet this node sent is dropped without
         touching the flood deduplication, so it cannot block the
         genuine ACK with the same bitmap from being accepted later.
-        ACKs for packets this node did not send cannot be verified
-        here (the destination is unknown to a relay), so they are
-        forwarded as before — the originator is the trust boundary.
+        A relay does not know the destination, so it cannot verify
+        against it — but it verifies the signature against the
+        signer key in the frame (`Ack.verify_signer`) and
+        deduplicates per signer. Remembering first under
+        (packet_id, bitmap) alone let a forged ACK injected mid-path
+        — signed with the attacker's own key, or carrying the
+        destination's public key with a garbage signature — poison
+        the relay's seen set, so the genuine ACK read as a duplicate
+        and was eaten here, and the sender reported failure for a
+        delivered message. Now the garbage-signature copy is dropped
+        unremembered, the own-key forgery is a different deduplication
+        entry from the genuine ACK (and still dies at the origin,
+        the trust boundary), and genuine copies — same signer, same
+        bitmap — still deduplicate as before.
 
         Routed ACKs (v0.7): when this node relayed fragments of the
         packet, its breadcrumb says which neighbor sent them, and the
@@ -1488,7 +1502,9 @@ class Node:
             # recipient, so forwarding it would flood the
             # neighborhood again after it already arrived.
             return
-        key = (ack.packet_id, ack.bitmap())
+        if not ack.verify_signer():
+            return  # forged signature: neither remembered nor forwarded
+        key = (ack.packet_id, ack.bitmap(), ack.signer_pubkey)
         if key in self._seen_acks:
             return  # already forwarded this exact ACK
         self._remember_ack(key)
