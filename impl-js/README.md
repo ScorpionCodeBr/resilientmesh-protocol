@@ -1,17 +1,18 @@
-# RMP in JavaScript — third implementation (wire layer)
+# RMP in JavaScript — third implementation (wire layer and node)
 
-An independent implementation of the ResilientMesh Protocol wire
-layer, written from `docs/SPEC.md` and the conformance vectors
+An independent implementation of the ResilientMesh Protocol,
+written from `docs/SPEC.md` and the conformance vectors
 (`docs/INTEROP.md`) rather than by transliterating the Python
 reference or the Kotlin port. It uses **only the Node.js standard
-library** — no dependencies to install — so the vector suite runs
-anywhere Node 18+ runs:
+library** — no dependencies to install — so the suites run anywhere
+Node 18+ runs:
 
 ```sh
-node impl-js/test.mjs
+node impl-js/test.mjs        # conformance vectors (wire layer)
+node impl-js/test-node.mjs   # node behavior, in simulation
 ```
 
-## What it does
+## Wire layer (`rmp.mjs`)
 
 - Canonical CBOR encode (RFC 8949 deterministic encoding: shortest
   forms, map keys sorted by encoded bytes, shortest exact float)
@@ -28,12 +29,58 @@ node impl-js/test.mjs
   (signer-only) — each decodes, verifies and re-encodes
   byte-identically against `vectors.json`.
 
+## Node (`node.mjs`)
+
+`MeshNode` is a node that can join a mesh with the Python reference
+in simulation, mirroring the reference node's core behavior
+(`rmp/node.py`, `rmp/router.py`, `rmp/presence.py`, `rmp/limits.py`):
+
+- Identity: Ed25519 signing + X25519 encryption keypairs from
+  `node:crypto`; `nodeId` is the SHA-256 of the signing public key.
+- Transport is the caller's: set `node.transmit = (frame) => count`
+  to broadcast one frame to the neighbors in range (return how many
+  it reached, or `false`/`0` for nobody) and feed received frames
+  to `node.receive(frame)`, which returns the Python router's
+  status vocabulary (`delivered`, `relayed`, `stored`, `duplicate`,
+  `invalid`, `dropped`, `rate_limited`, plus `beacon`/`fragment`).
+  `linkNodes(a, b)` wires nodes together in-memory for tests.
+- Signed presence beacons with strictly increasing counters:
+  replayed, forged or far-future beacons are rejected, neighbors
+  (with their X25519 keys) expire after 90 s of silence, the table
+  is capped at 256, and beacons are never relayed.
+- `sendText` encrypts end to end (X25519 ephemeral + HKDF-SHA256 +
+  ChaCha20-Poly1305, the Python envelope) when the recipient's key
+  is known from its beacon or passed explicitly, and sends readable
+  signed text otherwise; `sendSos` broadcasts. Received packets are
+  signature-checked, deduplicated by (origin, packet_id) with the
+  better-TTL re-relay rule, rate-limited per origin (30/minute),
+  delivered to a capped inbox (readable text exposed, decrypted
+  when addressed to this node), relayed flooded with TTL-1, and a
+  TTL-0 copy is dropped unremembered so a later live copy still
+  arrives — the Python router's semantics.
+- Minimal store-and-forward: a send or relay that reaches nobody is
+  queued (cap 500) and retried by `retryPending()` and when a new
+  neighbor's beacon arrives. Received fragments are reassembled
+  before routing.
+
+Live exchange with the Python reference is tested by
+`tests/test_js_interop.py`, which drives this node through
+`interop-harness.mjs` (JSON lines, hex frames): beacons exchanged
+and learned both ways, an encrypted text relayed Python → JS →
+Python and decrypted at the far end, a JS-originated encrypted
+text decrypted by Python, and a JS SOS delivered to Python nodes.
+That is simulation — frames handed between processes by the test —
+not a radio or field test.
+
 ## What it does not do
 
-This is the wire layer only, and that limit is deliberate: no node,
-no routing, no store-and-forward, no E2EE, no transports, no radio.
-It proves a third codebase can read, verify and reproduce every
-frame the protocol defines; it does not prove a third node can join
-a mesh. The full-node implementations remain the Python reference
-(`rmp/`) and the Kotlin port (`android/core/`), and the portable
-Rust/Go reference implementation on the v1.0 roadmap is still open.
+Honest limits: no transports and no radio; no sending-side
+fragmentation or reliable/bitmap ACKs (received fragments do
+reassemble, through the wire layer's minimal reassembler without
+partial caps or expiry); no routing tables (controlled flooding
+only); no key rotation or revocation handling — ACK, rotation,
+revocation and route-update frames are dropped, not relayed; no
+persistence (identity, inbox and queue live in memory). The
+full-featured implementations remain the Python reference (`rmp/`)
+and the Kotlin port (`android/core/`), and the portable Rust/Go
+reference implementation on the v1.0 roadmap is still open.

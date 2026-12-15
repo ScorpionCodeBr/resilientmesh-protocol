@@ -1613,10 +1613,10 @@ rmp/
   broadcast.py   authenticated official channel
   presence.py    signed presence beacons + neighbor table + automatic E2EE (v0.5)
   cli.py         command line (keygen, demo, node)
-impl-js/               third implementation, wire layer only (JavaScript, Node stdlib; passes the conformance vectors — docs/INTEROP.md)
+impl-js/               third implementation (JavaScript, Node stdlib): wire layer passing the conformance vectors + an independent node (beacons, E2EE, flooding, store-and-forward) interoperating live with the Python reference in simulation — docs/INTEROP.md
 scripts/demo_mesh.py   mesh demonstration (10 scenarios)
 scripts/scale_sim.py   routing-at-scale simulation (v0.7) — flooding cost vs shortest path, routed mode
-tests/                 214 pytest tests
+tests/                 328 pytest tests
 docs/SPEC.md           this document
 ```
 

@@ -1,0 +1,180 @@
+"""Live cross-implementation exchange: Python nodes <-> JavaScript node.
+
+The conformance vectors (tests/test_vectors.py, impl-js/test.mjs)
+prove the JavaScript implementation reads and writes the same frame
+bytes. This suite proves the next step: a JavaScript node
+(impl-js/node.mjs, driven through impl-js/interop-harness.mjs over
+stdin/stdout JSON lines with hex frames) joins a simulated mesh with
+Python reference nodes — beacons are exchanged and learned, an
+encrypted text crosses Python -> JS relay -> Python and is decrypted
+at the far end, a JS-originated encrypted text is decrypted by
+Python, and a JS SOS is delivered to Python nodes.
+
+Simulation only: frames are handed between processes by this test,
+no radio is involved. Skipped when Node.js is not installed.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+from rmp.identity import Identity
+from rmp.node import Node
+from rmp.packet import Packet, PacketType
+
+HARNESS = (
+    Path(__file__).resolve().parent.parent
+    / "impl-js"
+    / "interop-harness.mjs"
+)
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("node") is None, reason="Node.js is not installed"
+)
+
+
+class JsNode:
+    """The JavaScript node in its harness process, one JSON line
+    per command. Every response carries the node's snapshot and the
+    frames it transmitted while handling the command."""
+
+    def __init__(self, name: str = "B"):
+        self._proc = subprocess.Popen(
+            ["node", str(HARNESS), name],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        info = self.command({"cmd": "info"})
+        self.node_id = info["node_id"]
+        self.encryption_pubkey = bytes.fromhex(info["encryption_pubkey"])
+
+    def command(self, payload: dict) -> dict:
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        self._proc.stdin.write(json.dumps(payload) + "\n")
+        self._proc.stdin.flush()
+        line = self._proc.stdout.readline()
+        if not line:
+            raise AssertionError("JS harness closed stdout unexpectedly")
+        response = json.loads(line)
+        assert "error" not in response, response
+        return response
+
+    def receive(self, frame: bytes) -> dict:
+        return self.command({"cmd": "receive", "frame": frame.hex()})
+
+    def close(self) -> None:
+        try:
+            self.command({"cmd": "quit"})
+            self._proc.wait(timeout=5)
+        except Exception:
+            self._proc.kill()
+            self._proc.wait(timeout=5)
+
+
+@contextmanager
+def js_node(name: str = "B"):
+    node = JsNode(name)
+    try:
+        yield node
+    finally:
+        node.close()
+
+
+def exchange_beacons(js: JsNode, *python_nodes: Node) -> None:
+    """Each Python node beacons to the JS node (which learns it and
+    its X25519 key), and the JS node's beacon is delivered to each
+    Python node (which learns the JS node the same way)."""
+    for node in python_nodes:
+        response = js.receive(node.send_beacon().to_bytes())
+        assert response["status"] == "beacon"
+        assert node.node_id in response["neighbors"]
+    js_beacon = bytes.fromhex(js.command({"cmd": "beacon"})["outbox"][0])
+    for node in python_nodes:
+        assert node.receive(js_beacon) == "beacon"
+        assert node.known_encryption_key(js.node_id) == js.encryption_pubkey
+
+
+def test_js_node_relays_encrypted_text_between_python_nodes():
+    """A (Python) -> B (JavaScript relay) -> C (Python): B floods the
+    packet onward without being able to read it, C decrypts it."""
+    a = Node(Identity.generate("A"))
+    c = Node(Identity.generate("C"))
+    with js_node("B") as b:
+        exchange_beacons(b, a, c)
+
+        # A beacon replayed to the JS node is rejected, not relearned:
+        # the fresh frame (counter advanced) is accepted once, the
+        # identical frame again is a replay.
+        fresh_beacon = a.send_beacon().to_bytes()
+        assert b.receive(fresh_beacon)["status"] == "beacon"
+        assert b.receive(fresh_beacon)["status"] == "invalid"
+        # A and C are not neighbors — B sits between them and beacons
+        # are never relayed — so A cannot have learned C's key from a
+        # beacon. The explicit out-of-band key encrypts the text, as
+        # the Python API allows; B only ever sees the envelope.
+        packet = a.send_text(
+            c.node_id,
+            "secret across implementations",
+            encrypt_to=c.identity.encryption_public_key_bytes,
+        )
+        assert packet.payload["encrypted"] is True
+
+        relayed = b.receive(packet.to_cbor())
+        assert relayed["status"] == "relayed"
+        assert relayed["inbox"] == []  # not for B, and unreadable to B
+        assert len(relayed["outbox"]) == 1
+        relay_frame = bytes.fromhex(relayed["outbox"][0])
+        assert Packet.from_bytes(relay_frame).ttl == packet.ttl - 1
+
+        assert c.receive(relay_frame) == "delivered"
+        received = next(p for p in c.inbox if p.packet_id == packet.packet_id)
+        assert c.decrypt_text(received) == "secret across implementations"
+
+
+def test_js_node_originates_encrypted_text_and_sos_for_python():
+    """B (JavaScript) encrypts to A (Python) with the key from A's
+    beacon — no explicit key — and A decrypts; B's SOS broadcast is
+    delivered to Python nodes; A's auto-encrypted reply is read by B."""
+    a = Node(Identity.generate("A"))
+    c = Node(Identity.generate("C"))
+    with js_node("B") as b:
+        exchange_beacons(b, a, c)
+
+        sent = b.command(
+            {"cmd": "send_text", "destination": a.node_id, "text": "hi from JS"}
+        )
+        assert sent["encrypted"] is True  # learned A's key from its beacon
+        frame = bytes.fromhex(sent["outbox"][0])
+        assert Packet.from_bytes(frame).payload["encrypted"] is True
+        assert a.receive(frame) == "delivered"
+        received = next(
+            p for p in a.inbox if p.packet_id == sent["packet_id"]
+        )
+        assert a.decrypt_text(received) == "hi from JS"
+
+        # Python -> JS direct, auto-encrypted from the JS beacon.
+        reply = a.send_text(b.node_id, "hi from Python")
+        assert reply.payload["encrypted"] is True
+        delivered = b.receive(reply.to_cbor())
+        assert delivered["status"] == "delivered"
+        assert delivered["inbox"][-1]["text"] == "hi from Python"
+
+        # JS SOS broadcast: delivered (and relay attempted) at both
+        # Python nodes, readable text in their inboxes.
+        sos = b.command({"cmd": "send_sos", "text": "SOS from the JS node"})
+        sos_frame = bytes.fromhex(sos["outbox"][0])
+        for node in (a, c):
+            assert node.receive(sos_frame) == "relayed"
+            entry = next(
+                p for p in node.inbox if p.packet_id == sos["packet_id"]
+            )
+            assert entry.type == PacketType.SOS
+            assert entry.payload["text"] == "SOS from the JS node"

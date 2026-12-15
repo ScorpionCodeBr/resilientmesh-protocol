@@ -4,8 +4,8 @@ An independent implementation of RMP proves it speaks the same
 protocol by passing the conformance vectors, not by reading the
 reference code and hoping. This page says what the vectors are, what
 passing means, and how the three implementations in this repository
-(Python reference, Kotlin `:core`, JavaScript wire layer in
-`impl-js/`) are held to them.
+(Python reference, Kotlin `:core`, JavaScript in `impl-js/`) are
+held to them.
 
 ## The vectors
 
@@ -78,9 +78,27 @@ by transliterating the Python or Kotlin code, it decodes, verifies
 and re-encodes every vector byte-identically — 41 checks, including
 the SPEC 2.2 negative cases (repeated keys, trailing bytes,
 indefinite lengths, tags, `undefined`, invalid UTF-8, coerced field
-types, non-canonical base64). Its scope is the wire layer only: no
-node, routing, E2EE or transports, so it proves a third codebase
-speaks the frame formats, not that a third node can join a mesh.
+types, non-canonical base64).
+
+Vectors alone prove a codebase speaks the frame formats, not that a
+node can join a mesh, so the JavaScript implementation also carries
+a node (`impl-js/node.mjs`: beacons and neighbor discovery,
+automatic E2EE, controlled-flooding relay, deduplication, rate
+limiting, fragment reassembly on receive, minimal
+store-and-forward) and is held to live exchange with the Python
+reference: `tests/test_js_interop.py` drives the JS node through
+`impl-js/interop-harness.mjs` (JSON lines, hex frames) in a
+simulated A (Python) — B (JavaScript) — C (Python) line. Beacons are
+exchanged and learned both ways (including each side's X25519 key),
+an encrypted text from A is relayed by B — which cannot read it —
+and decrypted by C, a JS-originated encrypted text (key learned
+from A's beacon) is decrypted by A, A's auto-encrypted reply is
+read by B, and a JS SOS broadcast is delivered to both Python
+nodes. The JS node's own behavior suite is `impl-js/test-node.mjs`
+(14 checks). Its limits are stated in `impl-js/README.md`: no
+transports or radio, no sending-side fragmentation or reliable
+ACKs, flooding only (no routing tables), no rotation/revocation
+handling, no persistence.
 
 The Python suite consuming the vectors matters as much as the Kotlin
 one. The vectors are generated *from* the Python implementation, so
@@ -104,9 +122,10 @@ result of running it on an unchanged tree.
 
 ## Limits
 
-The vectors prove byte-level agreement between implementations.
-They do not prove radio behaviour: no vector has ever crossed a
-real BLE, Wi-Fi Direct or LoRa link, and field behaviour remains
-inference from datasheets and platform contracts (see
-`docs/HARDWARE_EXPECTATIONS.md`), labelled as inference wherever it
-is stated.
+The vectors prove byte-level agreement between implementations,
+and the live JS/Python exchange proves the two nodes interoperate
+in simulation. Neither proves radio behavior: no vector or test
+frame has ever crossed a real BLE, Wi-Fi Direct or LoRa link, and
+field behavior remains inference from datasheets and platform
+contracts (see `docs/HARDWARE_EXPECTATIONS.md`), labeled as
+inference wherever it is stated.

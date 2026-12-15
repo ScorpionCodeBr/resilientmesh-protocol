@@ -1393,11 +1393,22 @@ limiting against DoS; no PKI/automatic key exchange.
   — a JavaScript wire layer written from the SPEC and the vectors
   (Node.js standard library only, no dependencies), decoding,
   verifying and re-encoding every vector byte-identically (41
-  checks, including the SPEC 2.2 negative cases). Scope is the wire
-  layer only — no node, routing, E2EE or transports — so it proves
-  a third codebase speaks the frame formats, not that a third node
-  can join a mesh. Still open: a full independent node, the Rust/Go
-  reference implementation, and peer review of the frozen spec.
+  checks, including the SPEC 2.2 negative cases).
+  **Third node joining a mesh (Dec/2026):** `impl-js/node.mjs` grows
+  the wire layer into an independent node — identity, signed beacons
+  with neighbor/key learning, automatic E2EE, controlled flooding
+  (dedup, TTL, best-TTL re-relay, TTL-0 unremembered), per-origin
+  rate limiting, store-and-forward, fragment reassembly on receive —
+  and `tests/test_js_interop.py` runs it live between two Python
+  nodes in simulation: beacons learned both ways, an encrypted text
+  relayed by the JavaScript node and decrypted by the Python
+  destination, a JavaScript-originated encrypted text and SOS
+  delivered to Python nodes (14 JavaScript node checks, 328 Python
+  tests). Honest limits: no transports/radio, flooding only (no
+  distance-vector routing), no sending fragmentation or reliable
+  ACKs, no rotation/revocation handling, no persistence — and the
+  exchange is simulation, never a radio. Still open: the Rust/Go
+  reference implementation and peer review of the frozen spec.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days.
 * Documentation for adoption by large messaging platforms and banks.
