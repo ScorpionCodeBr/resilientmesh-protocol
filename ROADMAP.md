@@ -1388,9 +1388,16 @@ limiting against DoS; no PKI/automatic key exchange.
   re-encoded differently depending on the encoding it arrived in.
   All wire frames are now canonical CBOR in both implementations
   (decoders still accept the older spelling); only the
-  payment-intent vector's bytes changed, same length. Still open:
-  a third, independent implementation passing the vectors, and
-  peer review of the frozen spec.
+  payment-intent vector's bytes changed, same length.
+  **Third implementation passing the vectors (Dec/2026):** `impl-js/`
+  — a JavaScript wire layer written from the SPEC and the vectors
+  (Node.js standard library only, no dependencies), decoding,
+  verifying and re-encoding every vector byte-identically (41
+  checks, including the SPEC 2.2 negative cases). Scope is the wire
+  layer only — no node, routing, E2EE or transports — so it proves
+  a third codebase speaks the frame formats, not that a third node
+  can join a mesh. Still open: a full independent node, the Rust/Go
+  reference implementation, and peer review of the frozen spec.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days.
 * Documentation for adoption by large messaging platforms and banks.

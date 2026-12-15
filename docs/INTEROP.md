@@ -3,8 +3,9 @@
 An independent implementation of RMP proves it speaks the same
 protocol by passing the conformance vectors, not by reading the
 reference code and hoping. This page says what the vectors are, what
-passing means, and how the two implementations in this repository
-(Python reference, Kotlin `:core`) are held to them.
+passing means, and how the three implementations in this repository
+(Python reference, Kotlin `:core`, JavaScript wire layer in
+`impl-js/`) are held to them.
 
 ## The vectors
 
@@ -64,10 +65,22 @@ the canonical spelling.
 
 ## How this repository is held to them
 
-Both implementations consume the same file in their test suites:
+All three implementations consume the same file in their test suites:
 
 - Kotlin: `android/core/src/test/kotlin/br/dev/scorpioncode/rmp/VectorsTest.kt`
 - Python: `tests/test_vectors.py`
+- JavaScript: `impl-js/test.mjs` (Node.js standard library only,
+  `node impl-js/test.mjs`)
+
+The JavaScript implementation (`impl-js/`, Dec/2026) is the third,
+independent one: written from the SPEC and these vectors rather than
+by transliterating the Python or Kotlin code, it decodes, verifies
+and re-encodes every vector byte-identically — 41 checks, including
+the SPEC 2.2 negative cases (repeated keys, trailing bytes,
+indefinite lengths, tags, `undefined`, invalid UTF-8, coerced field
+types, non-canonical base64). Its scope is the wire layer only: no
+node, routing, E2EE or transports, so it proves a third codebase
+speaks the frame formats, not that a third node can join a mesh.
 
 The Python suite consuming the vectors matters as much as the Kotlin
 one. The vectors are generated *from* the Python implementation, so

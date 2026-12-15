@@ -1,0 +1,1194 @@
+// ResilientMesh Protocol (RMP) — third implementation, wire layer only.
+//
+// Written from docs/SPEC.md and the conformance vectors in
+// android/core/src/test/resources/vectors.json (see docs/INTEROP.md),
+// using only the Node.js standard library: no dependencies, so anyone
+// with Node 18+ can run the vector suite (`node impl-js/test.mjs`).
+//
+// Scope, honestly: this is the wire layer — canonical CBOR, the JSON
+// packet encoding, packet/fragment/ACK/beacon/rotation/revocation/
+// route-update frames, signature verification and byte-identical
+// re-encoding. It is NOT a node: no routing, no store-and-forward, no
+// E2EE, no transports, no radio. Those remain Python/Kotlin only.
+
+import { createHash, createPublicKey, verify as cryptoVerify } from "node:crypto";
+
+// ---------------------------------------------------------------------------
+// Values
+//
+// CBOR distinguishes integers from floats, and the distinction is signed
+// content (a latitude spelled 1 and 1.0 are different packets), so a
+// decoded CBOR/JSON float is wrapped in CborFloat instead of collapsing
+// into a JS number. Plain JS numbers are integers; a non-integer JS
+// number encodes as a float.
+
+export class CborFloat {
+  constructor(value) {
+    this.value = value;
+  }
+}
+
+export class Malformed extends Error {}
+
+function fail(message) {
+  throw new Malformed(message);
+}
+
+// ---------------------------------------------------------------------------
+// Canonical CBOR encoding (RFC 8949 deterministic encoding: shortest
+// integer/length forms, map keys sorted by their encoded bytes,
+// shortest exact float form).
+
+function encodeHead(major, arg, out) {
+  // arg: BigInt >= 0
+  const mt = major << 5;
+  if (arg < 24n) out.push(Buffer.from([mt | Number(arg)]));
+  else if (arg < 256n) out.push(Buffer.from([mt | 24, Number(arg)]));
+  else if (arg < 65536n) {
+    const b = Buffer.alloc(3);
+    b[0] = mt | 25;
+    b.writeUInt16BE(Number(arg), 1);
+    out.push(b);
+  } else if (arg < 4294967296n) {
+    const b = Buffer.alloc(5);
+    b[0] = mt | 26;
+    b.writeUInt32BE(Number(arg), 1);
+    out.push(b);
+  } else {
+    const b = Buffer.alloc(9);
+    b[0] = mt | 27;
+    b.writeBigUInt64BE(arg, 1);
+    out.push(b);
+  }
+}
+
+function float16Bits(value) {
+  // Returns the half-precision bits if `value` is exactly representable,
+  // else null. NaN/Infinity are exact by definition here.
+  if (Number.isNaN(value)) return 0x7e00;
+  if (value === Infinity) return 0x7c00;
+  if (value === -Infinity) return 0xfc00;
+  const buf = Buffer.alloc(8);
+  buf.writeDoubleBE(value);
+  const bits = buf.readBigUInt64BE();
+  const sign = Number(bits >> 63n) << 15;
+  const exp = Number((bits >> 52n) & 0x7ffn);
+  const frac = bits & ((1n << 52n) - 1n);
+  if (exp === 0) {
+    // Zero or double subnormal: only zero survives in half precision.
+    return frac === 0n ? sign : null;
+  }
+  const e = exp - 1023;
+  if (e > 15) return null;
+  if (e >= -14) {
+    if (frac & ((1n << 42n) - 1n)) return null;
+    return sign | ((e + 15) << 10) | Number(frac >> 42n);
+  }
+  // Half subnormal: value = (1.frac) * 2^e, mantissa scaled by 2^(e+24).
+  const mantissa = (1n << 52n) | frac;
+  const shift = BigInt(-(e + 24) + 52);
+  if (shift > 63n) return null;
+  if (mantissa & ((1n << shift) - 1n)) return null;
+  return sign | Number(mantissa >> shift);
+}
+
+function encodeFloat(value, out) {
+  const half = float16Bits(value);
+  if (half !== null) {
+    const b = Buffer.alloc(3);
+    b[0] = 0xf9;
+    b.writeUInt16BE(half, 1);
+    out.push(b);
+    return;
+  }
+  const f32 = Buffer.alloc(4);
+  f32.writeFloatBE(value);
+  if (f32.readFloatBE() === value) {
+    out.push(Buffer.from([0xfa]), f32);
+    return;
+  }
+  const f64 = Buffer.alloc(8);
+  f64.writeDoubleBE(value);
+  out.push(Buffer.from([0xfb]), f64);
+}
+
+function encodeInto(value, out) {
+  if (value === null) {
+    out.push(Buffer.from([0xf6]));
+  } else if (value === true) {
+    out.push(Buffer.from([0xf5]));
+  } else if (value === false) {
+    out.push(Buffer.from([0xf4]));
+  } else if (value instanceof CborFloat) {
+    encodeFloat(value.value, out);
+  } else if (typeof value === "bigint") {
+    if (value >= 0n) encodeHead(0, value, out);
+    else encodeHead(1, -1n - value, out);
+  } else if (typeof value === "number") {
+    if (Number.isInteger(value)) {
+      const v = BigInt(value);
+      if (v >= 0n) encodeHead(0, v, out);
+      else encodeHead(1, -1n - v, out);
+    } else {
+      encodeFloat(value, out);
+    }
+  } else if (typeof value === "string") {
+    const bytes = Buffer.from(value, "utf8");
+    encodeHead(3, BigInt(bytes.length), out);
+    out.push(bytes);
+  } else if (value instanceof Uint8Array) {
+    encodeHead(2, BigInt(value.length), out);
+    out.push(Buffer.from(value));
+  } else if (Array.isArray(value)) {
+    encodeHead(4, BigInt(value.length), out);
+    for (const item of value) encodeInto(item, out);
+  } else if (value instanceof Map || isPlainObject(value)) {
+    const entries =
+      value instanceof Map ? [...value.entries()] : Object.entries(value);
+    const encoded = entries.map(([k, v]) => [encodeCbor(k), v]);
+    encoded.sort((a, b) => Buffer.compare(a[0], b[0]));
+    encodeHead(5, BigInt(encoded.length), out);
+    for (const [keyBytes, v] of encoded) {
+      out.push(keyBytes);
+      encodeInto(v, out);
+    }
+  } else {
+    fail(`cannot CBOR-encode ${typeof value}`);
+  }
+}
+
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null;
+}
+
+export function encodeCbor(value) {
+  const out = [];
+  encodeInto(value, out);
+  return Buffer.concat(out);
+}
+
+// Encode map entries in the given order, without canonical sorting.
+// Only for tests that need the pre-canonical spelling a decoder must
+// still accept; encoders in this file never use it.
+export function encodeCborEntriesUnsorted(entries) {
+  const out = [];
+  encodeHead(5, BigInt(entries.length), out);
+  for (const [k, v] of entries) {
+    encodeInto(k, out);
+    encodeInto(v, out);
+  }
+  return Buffer.concat(out);
+}
+
+// ---------------------------------------------------------------------------
+// Strict CBOR decoding. SPEC section 2.2: a frame is exactly one
+// definite-length value; repeated map keys, trailing bytes,
+// indefinite lengths, tags, `undefined`, invalid UTF-8 and nesting
+// deeper than 64 are malformed. Non-canonical map order and
+// non-shortest float/int forms are accepted on decode (older frames
+// still verify and relay, and come out canonical).
+
+const MAX_DEPTH = 64;
+const utf8Strict = new TextDecoder("utf-8", { fatal: true });
+
+class Reader {
+  constructor(buf) {
+    this.buf = buf;
+    this.pos = 0;
+  }
+  byte() {
+    if (this.pos >= this.buf.length) fail("unexpected end of CBOR frame");
+    return this.buf[this.pos++];
+  }
+  bytes(n) {
+    if (this.pos + n > this.buf.length) fail("unexpected end of CBOR frame");
+    const slice = this.buf.subarray(this.pos, this.pos + n);
+    this.pos += n;
+    return Buffer.from(slice);
+  }
+  argument(info) {
+    if (info < 24) return BigInt(info);
+    if (info === 24) return BigInt(this.byte());
+    if (info === 25) return BigInt(this.bytes(2).readUInt16BE());
+    if (info === 26) return BigInt(this.bytes(4).readUInt32BE());
+    if (info === 27) return this.bytes(8).readBigUInt64BE();
+    fail("indefinite or reserved CBOR length");
+  }
+}
+
+function decodeHalf(bits) {
+  const sign = bits & 0x8000 ? -1 : 1;
+  const exp = (bits >> 10) & 0x1f;
+  const frac = bits & 0x3ff;
+  if (exp === 0) return sign * (frac / 1024) * 2 ** -14;
+  if (exp === 31) return frac === 0 ? sign * Infinity : NaN;
+  return sign * (1 + frac / 1024) * 2 ** (exp - 15);
+}
+
+function decodeValue(reader, depth) {
+  if (depth > MAX_DEPTH) fail("CBOR nesting deeper than 64");
+  const initial = reader.byte();
+  const major = initial >> 5;
+  const info = initial & 0x1f;
+  switch (major) {
+    case 0:
+    case 1: {
+      const arg = reader.argument(info);
+      const value = major === 0 ? arg : -1n - arg;
+      return value >= BigInt(Number.MIN_SAFE_INTEGER) &&
+        value <= BigInt(Number.MAX_SAFE_INTEGER)
+        ? Number(value)
+        : value;
+    }
+    case 2: {
+      const len = reader.argument(info);
+      if (len > BigInt(reader.buf.length)) fail("byte string overruns frame");
+      return reader.bytes(Number(len));
+    }
+    case 3: {
+      const len = reader.argument(info);
+      if (len > BigInt(reader.buf.length)) fail("text string overruns frame");
+      const raw = reader.bytes(Number(len));
+      try {
+        return utf8Strict.decode(raw);
+      } catch {
+        fail("text string is not valid UTF-8");
+      }
+      break;
+    }
+    case 4: {
+      const len = reader.argument(info);
+      if (len > BigInt(reader.buf.length)) fail("array overruns frame");
+      const items = [];
+      for (let i = 0n; i < len; i++) items.push(decodeValue(reader, depth + 1));
+      return items;
+    }
+    case 5: {
+      const len = reader.argument(info);
+      if (len > BigInt(reader.buf.length)) fail("map overruns frame");
+      const map = new Map();
+      const seen = new Set();
+      for (let i = 0n; i < len; i++) {
+        const key = decodeValue(reader, depth + 1);
+        const keyId = encodeCbor(key).toString("hex");
+        if (seen.has(keyId)) fail("repeated CBOR map key");
+        seen.add(keyId);
+        map.set(key, decodeValue(reader, depth + 1));
+      }
+      return map;
+    }
+    case 6:
+      fail("CBOR tags are malformed in RMP frames");
+      break;
+    case 7: {
+      if (info === 20) return false;
+      if (info === 21) return true;
+      if (info === 22) return null;
+      if (info === 25) return new CborFloat(decodeHalf(reader.bytes(2).readUInt16BE()));
+      if (info === 26) return new CborFloat(reader.bytes(4).readFloatBE());
+      if (info === 27) return new CborFloat(reader.bytes(8).readDoubleBE());
+      fail("CBOR simple value is malformed in RMP frames");
+      break;
+    }
+    default:
+      fail("invalid CBOR major type");
+  }
+}
+
+export function decodeCbor(buf) {
+  const reader = new Reader(Buffer.from(buf));
+  const value = decodeValue(reader, 0);
+  if (reader.pos !== reader.buf.length) fail("trailing bytes after CBOR frame");
+  return value;
+}
+
+// ---------------------------------------------------------------------------
+// Canonical JSON (the packet signing form, SPEC section 2): sorted
+// keys, no spaces, ASCII-escaped strings, Python-style float spelling.
+// The spaced form (", " / ": ") is the JSON wire encoding.
+
+function escapeJsonString(s) {
+  let out = '"';
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    const ch = s[i];
+    if (ch === '"') out += '\\"';
+    else if (ch === "\\") out += "\\\\";
+    else if (ch === "\b") out += "\\b";
+    else if (ch === "\f") out += "\\f";
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\t") out += "\\t";
+    else if (code < 0x20 || code > 0x7e)
+      out += "\\u" + code.toString(16).padStart(4, "0");
+    else out += ch;
+  }
+  return out + '"';
+}
+
+function formatJsonFloat(value) {
+  if (!Number.isFinite(value)) {
+    // No JSON spelling exists; the canonical signing form spells it
+    // the way the reference does, and such a packet simply cannot
+    // cross the JSON encoding (SPEC section 2.2).
+    return value > 0 ? "Infinity" : value < 0 ? "-Infinity" : "NaN";
+  }
+  let s = String(value);
+  if (s.includes("e") || s.includes("E")) {
+    const [mantissa, exp] = s.split(/[eE]/);
+    const e = parseInt(exp, 10);
+    const sign = e < 0 ? "-" : "+";
+    s = `${mantissa}e${sign}${String(Math.abs(e)).padStart(2, "0")}`;
+  } else if (!s.includes(".")) {
+    s += ".0";
+  }
+  return s;
+}
+
+export function canonicalJson(value, spaced = false) {
+  const itemSep = spaced ? ", " : ",";
+  const keySep = spaced ? ": " : ":";
+  if (value === null) return "null";
+  if (value === true) return "true";
+  if (value === false) return "false";
+  if (value instanceof CborFloat) return formatJsonFloat(value.value);
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "number")
+    return Number.isInteger(value) ? String(value) : formatJsonFloat(value);
+  if (typeof value === "string") return escapeJsonString(value);
+  if (Array.isArray(value))
+    return "[" + value.map((v) => canonicalJson(v, spaced)).join(itemSep) + "]";
+  if (isPlainObject(value) && !(value instanceof Uint8Array) && !(value instanceof Map)) {
+    const keys = Object.keys(value).sort();
+    return (
+      "{" +
+      keys
+        .map((k) => escapeJsonString(k) + keySep + canonicalJson(value[k], spaced))
+        .join(itemSep) +
+      "}"
+    );
+  }
+  fail(`cannot JSON-encode ${typeof value}`);
+}
+
+// Strict JSON parsing for the packet encoding: repeated keys (at any
+// level) and the NaN/Infinity literals are malformed (SPEC 2.2), and
+// a float spelling (5.0, 5e0) stays a float so exact-type checks can
+// reject it where an integer is required.
+export function parseJsonStrict(text) {
+  let pos = 0;
+  const err = (m) => fail(`malformed JSON: ${m} at ${pos}`);
+  function skipWs() {
+    while (pos < text.length && " \t\n\r".includes(text[pos])) pos++;
+  }
+  function parseValue(depth) {
+    if (depth > MAX_DEPTH) err("nesting deeper than 64");
+    skipWs();
+    const ch = text[pos];
+    if (ch === "{") return parseObject(depth);
+    if (ch === "[") return parseArray(depth);
+    if (ch === '"') return parseString();
+    if (text.startsWith("true", pos)) { pos += 4; return true; }
+    if (text.startsWith("false", pos)) { pos += 5; return false; }
+    if (text.startsWith("null", pos)) { pos += 4; return null; }
+    return parseNumber();
+  }
+  function parseObject(depth) {
+    pos++; // {
+    const obj = {};
+    const seen = new Set();
+    skipWs();
+    if (text[pos] === "}") { pos++; return obj; }
+    for (;;) {
+      skipWs();
+      if (text[pos] !== '"') err("object key is not a string");
+      const key = parseString();
+      if (seen.has(key)) err("repeated JSON object key");
+      seen.add(key);
+      skipWs();
+      if (text[pos] !== ":") err("expected ':'");
+      pos++;
+      obj[key] = parseValue(depth + 1);
+      skipWs();
+      if (text[pos] === ",") { pos++; continue; }
+      if (text[pos] === "}") { pos++; return obj; }
+      err("expected ',' or '}'");
+    }
+  }
+  function parseArray(depth) {
+    pos++; // [
+    const items = [];
+    skipWs();
+    if (text[pos] === "]") { pos++; return items; }
+    for (;;) {
+      items.push(parseValue(depth + 1));
+      skipWs();
+      if (text[pos] === ",") { pos++; continue; }
+      if (text[pos] === "]") { pos++; return items; }
+      err("expected ',' or ']'");
+    }
+  }
+  function parseString() {
+    pos++; // opening quote
+    let out = "";
+    for (;;) {
+      if (pos >= text.length) err("unterminated string");
+      const ch = text[pos++];
+      if (ch === '"') return out;
+      if (ch === "\\") {
+        const esc = text[pos++];
+        const simple = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+        if (esc in simple) out += simple[esc];
+        else if (esc === "u") {
+          const hex = text.slice(pos, pos + 4);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) err("bad \\u escape");
+          out += String.fromCharCode(parseInt(hex, 16));
+          pos += 4;
+        } else err("bad escape");
+      } else if (ch.charCodeAt(0) < 0x20) {
+        err("raw control character in string");
+      } else {
+        out += ch;
+      }
+    }
+  }
+  function parseNumber() {
+    const match = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(pos));
+    if (!match) err("not a JSON value");
+    pos += match[0].length;
+    if (match[2] || match[3]) return new CborFloat(Number(match[0]));
+    const value = Number(match[0]);
+    return Number.isSafeInteger(value) ? value : BigInt(match[0]);
+  }
+  const value = parseValue(0);
+  skipWs();
+  if (pos !== text.length) err("trailing characters");
+  return value;
+}
+
+// ---------------------------------------------------------------------------
+// Identity and signatures (SPEC sections 3 and 5.1)
+
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+export function nodeIdFromPublicKey(pubkey) {
+  return createHash("sha256").update(pubkey).digest("hex");
+}
+
+export function verifySignature(pubkey, message, signature) {
+  if (pubkey.length !== 32 || signature.length !== 64) return false;
+  try {
+    const key = createPublicKey({
+      key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(pubkey)]),
+      format: "der",
+      type: "spki",
+    });
+    return cryptoVerify(null, message, key, signature);
+  } catch {
+    return false;
+  }
+}
+
+// Canonical base64 only (SPEC 2.2): the exact spelling the encoder
+// produces. Junk, excess padding and non-zero trailing bits reject.
+export function decodeBase64Canonical(text, what = "base64 field") {
+  if (typeof text !== "string" || text.length % 4 !== 0)
+    fail(`${what} is not canonical base64`);
+  const bytes = Buffer.from(text, "base64");
+  if (bytes.toString("base64") !== text)
+    fail(`${what} is not canonical base64`);
+  return bytes;
+}
+
+// ---------------------------------------------------------------------------
+// Field-type helpers: exact types, never coerced (SPEC 2.2).
+
+function isInt(value) {
+  return typeof value === "number" && Number.isInteger(value);
+}
+function requireInt(value, what) {
+  if (!isInt(value) && typeof value !== "bigint") fail(`${what} is not an integer`);
+  return value;
+}
+function requireInt32(value, what) {
+  requireInt(value, what);
+  const v = Number(value);
+  if (v < -2147483648 || v > 2147483647) fail(`${what} does not fit int32`);
+  return v;
+}
+function requireBytes(value, length, what) {
+  if (!(value instanceof Uint8Array)) fail(`${what} is not a byte string`);
+  if (length !== null && value.length !== length)
+    fail(`${what} is not ${length} bytes`);
+  return Buffer.from(value);
+}
+function requireText(value, what) {
+  if (typeof value !== "string") fail(`${what} is not text`);
+  return value;
+}
+function requireMap(value, what) {
+  if (!(value instanceof Map)) fail(`${what} is not a CBOR map`);
+  return value;
+}
+function mapField(map, key, what) {
+  if (!map.has(key)) fail(`${what} is missing key ${key}`);
+  return map.get(key);
+}
+function requireOnlyKeys(map, allowed, what) {
+  for (const key of map.keys())
+    if (!allowed.includes(key)) fail(`${what} carries unknown key ${key}`);
+}
+
+// Timestamps: ISO 8601 UTC in JSON/signing form, integer microseconds
+// since the Unix epoch in CBOR (SPEC 2.2 key 7).
+export function microsToIso(micros) {
+  const ms = Math.floor(micros / 1000);
+  const rem = micros - ms * 1000;
+  const date = new Date(ms);
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+  let out =
+    `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}` +
+    `T${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
+  if (rem !== 0 || ms % 1000 !== 0)
+    out += "." + pad((ms % 1000) * 1000 + rem, 6);
+  return out + "+00:00";
+}
+
+export function isoToMicros(iso) {
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,6})?(\+00:00|Z)$/.exec(iso);
+  if (!match) fail(`timestamp is not ISO 8601 UTC: ${iso}`);
+  const [, y, mo, d, h, mi, s, frac] = match;
+  const ms = Date.UTC(+y, +mo - 1, +d, +h, +mi, +s);
+  const micros = frac ? Number(frac.slice(1).padEnd(6, "0")) : 0;
+  return ms * 1000 + micros;
+}
+
+// ---------------------------------------------------------------------------
+// Packets (SPEC section 2)
+
+export const PACKET_TYPES = [
+  "TEXT",
+  "LOCATION",
+  "SOS",
+  "BROADCAST",
+  "PAYMENT_INTENT",
+  "ACK",
+];
+
+function payloadFromCbor(type, raw) {
+  switch (type) {
+    case "TEXT": {
+      if (typeof raw === "string") return { encrypted: false, text: raw };
+      if (Array.isArray(raw) && raw.length === 3) {
+        const [eph, nonce, ciphertext] = raw.map((v, i) =>
+          requireBytes(v, null, `encrypted TEXT envelope[${i}]`),
+        );
+        return {
+          encrypted: true,
+          ephemeral_pubkey: eph.toString("base64"),
+          nonce: nonce.toString("base64"),
+          ciphertext: ciphertext.toString("base64"),
+        };
+      }
+      fail("TEXT payload is neither text nor a 3-part envelope");
+      break;
+    }
+    case "LOCATION": {
+      const map = requireMap(raw, "LOCATION payload");
+      requireOnlyKeys(map, [1, 2, 3], "LOCATION payload");
+      const payload = {
+        latitude: requireNumber(mapField(map, 1, "LOCATION payload"), "latitude"),
+        longitude: requireNumber(mapField(map, 2, "LOCATION payload"), "longitude"),
+      };
+      if (map.has(3)) payload.note = requireText(map.get(3), "LOCATION note");
+      return payload;
+    }
+    case "SOS": {
+      if (typeof raw === "string") return { text: raw };
+      const map = requireMap(raw, "SOS payload");
+      requireOnlyKeys(map, [1, 2, 3], "SOS payload");
+      return {
+        text: requireText(mapField(map, 1, "SOS payload"), "SOS text"),
+        latitude: requireNumber(mapField(map, 2, "SOS payload"), "latitude"),
+        longitude: requireNumber(mapField(map, 3, "SOS payload"), "longitude"),
+      };
+    }
+    case "BROADCAST": {
+      const map = requireMap(raw, "BROADCAST payload");
+      requireOnlyKeys(map, [1, 2, 3], "BROADCAST payload");
+      const official = mapField(map, 3, "BROADCAST payload");
+      if (typeof official !== "boolean") fail("BROADCAST official is not a boolean");
+      return {
+        text: requireText(mapField(map, 1, "BROADCAST payload"), "BROADCAST text"),
+        category: requireText(mapField(map, 2, "BROADCAST payload"), "BROADCAST category"),
+        official,
+      };
+    }
+    default: {
+      // PAYMENT_INTENT / ACK: the dict as-is, JSON-shaped.
+      return dictPayloadFromCbor(raw);
+    }
+  }
+}
+
+function requireNumber(value, what) {
+  if (value instanceof CborFloat || isInt(value) || typeof value === "bigint")
+    return value;
+  fail(`${what} is not a number`);
+}
+
+function dictPayloadFromCbor(raw) {
+  if (raw instanceof Map) {
+    const obj = {};
+    for (const [k, v] of raw) {
+      if (typeof k !== "string") fail("dict payload key is not text");
+      obj[k] = dictPayloadFromCbor(v);
+    }
+    return obj;
+  }
+  if (Array.isArray(raw)) return raw.map(dictPayloadFromCbor);
+  if (raw instanceof Uint8Array) fail("dict payload carries a byte string");
+  return raw;
+}
+
+function payloadToCbor(type, payload) {
+  switch (type) {
+    case "TEXT":
+      if (payload.encrypted)
+        return [
+          decodeBase64Canonical(payload.ephemeral_pubkey, "ephemeral_pubkey"),
+          decodeBase64Canonical(payload.nonce, "nonce"),
+          decodeBase64Canonical(payload.ciphertext, "ciphertext"),
+        ];
+      return requireText(payload.text, "TEXT text");
+    case "LOCATION": {
+      const map = new Map([
+        [1, payload.latitude],
+        [2, payload.longitude],
+      ]);
+      if ("note" in payload) map.set(3, payload.note);
+      return map;
+    }
+    case "SOS":
+      if (!("latitude" in payload) && !("longitude" in payload))
+        return requireText(payload.text, "SOS text");
+      return new Map([
+        [1, payload.text],
+        [2, payload.latitude],
+        [3, payload.longitude],
+      ]);
+    case "BROADCAST":
+      return new Map([
+        [1, payload.text],
+        [2, payload.category],
+        [3, payload.official],
+      ]);
+    default:
+      return payload;
+  }
+}
+
+export class Packet {
+  constructor(fields) {
+    Object.assign(this, fields);
+  }
+
+  static fromBytes(buf) {
+    buf = Buffer.from(buf);
+    return buf[0] === 0x7b ? Packet.fromJsonBytes(buf) : Packet.fromCborBytes(buf);
+  }
+
+  static fromCborBytes(buf) {
+    const map = requireMap(decodeCbor(buf), "packet");
+    requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7, 8, 9], "packet");
+    const version = requireInt(mapField(map, 1, "packet"), "packet version");
+    if (version !== 2) fail(`unsupported CBOR packet version ${version}`);
+    const typeCode = requireInt(mapField(map, 2, "packet"), "packet type code");
+    if (typeCode < 0 || typeCode >= PACKET_TYPES.length)
+      fail(`unknown packet type code ${typeCode}`);
+    const type = PACKET_TYPES[typeCode];
+    const packetIdRaw = mapField(map, 3, "packet");
+    const packet_id =
+      packetIdRaw instanceof Uint8Array
+        ? requireBytes(packetIdRaw, 16, "packet_id").toString("hex")
+        : requireText(packetIdRaw, "packet_id");
+    const origin_pubkey = requireBytes(
+      mapField(map, 4, "packet"),
+      32,
+      "origin_pubkey",
+    );
+    const destinationRaw = mapField(map, 5, "packet");
+    const destination =
+      destinationRaw instanceof Uint8Array
+        ? requireBytes(destinationRaw, 32, "destination").toString("hex")
+        : requireText(destinationRaw, "destination");
+    const ttl = requireInt32(mapField(map, 6, "packet"), "ttl");
+    const timestampUs = requireInt(mapField(map, 7, "packet"), "timestamp");
+    const payload = payloadFromCbor(type, mapField(map, 8, "packet"));
+    const signatureRaw = mapField(map, 9, "packet"); // always present
+    const signature =
+      signatureRaw === null
+        ? null
+        : requireBytes(signatureRaw, 64, "signature");
+    return new Packet({
+      type,
+      packet_id,
+      origin: nodeIdFromPublicKey(origin_pubkey),
+      origin_pubkey,
+      destination,
+      ttl,
+      timestamp: microsToIso(Number(timestampUs)),
+      payload,
+      signature,
+    });
+  }
+
+  static fromJsonBytes(buf) {
+    let text;
+    try {
+      text = utf8Strict.decode(buf);
+    } catch {
+      fail("JSON packet is not valid UTF-8");
+    }
+    const obj = parseJsonStrict(text);
+    if (!isPlainObject(obj) || Array.isArray(obj)) fail("JSON packet is not an object");
+    const allowed = [
+      "version", "type", "packet_id", "origin", "origin_pubkey",
+      "destination", "ttl", "timestamp", "payload", "signature",
+    ];
+    for (const key of Object.keys(obj))
+      if (!allowed.includes(key)) fail(`JSON packet carries unknown field ${key}`);
+    for (const key of allowed)
+      if (!(key in obj)) fail(`JSON packet is missing field ${key}`);
+    if (obj.version !== 1) fail(`unsupported JSON packet version ${obj.version}`);
+    if (!PACKET_TYPES.includes(obj.type)) fail(`unknown packet type ${obj.type}`);
+    const origin_pubkey = decodeBase64Canonical(obj.origin_pubkey, "origin_pubkey");
+    if (origin_pubkey.length !== 32) fail("origin_pubkey is not 32 bytes");
+    const signature =
+      obj.signature === null
+        ? null
+        : decodeBase64Canonical(obj.signature, "signature");
+    if (signature !== null && signature.length !== 64)
+      fail("signature is not 64 bytes");
+    if (!isPlainObject(obj.payload) || Array.isArray(obj.payload))
+      fail("payload is not an object");
+    return new Packet({
+      type: obj.type,
+      packet_id: requireText(obj.packet_id, "packet_id"),
+      origin: requireText(obj.origin, "origin"),
+      origin_pubkey,
+      destination: requireText(obj.destination, "destination"),
+      ttl: requireInt32(obj.ttl, "ttl"),
+      timestamp: requireText(obj.timestamp, "timestamp"),
+      payload: obj.payload,
+      signature,
+    });
+  }
+
+  fieldsForSigning() {
+    return {
+      destination: this.destination,
+      origin: this.origin,
+      origin_pubkey: this.origin_pubkey.toString("base64"),
+      packet_id: this.packet_id,
+      payload: this.payload,
+      timestamp: this.timestamp,
+      type: this.type,
+    };
+  }
+
+  signingBytes() {
+    return Buffer.from(canonicalJson(this.fieldsForSigning()), "utf8");
+  }
+
+  verify() {
+    if (this.signature === null) return false;
+    if (nodeIdFromPublicKey(this.origin_pubkey) !== this.origin) return false;
+    return verifySignature(this.origin_pubkey, this.signingBytes(), this.signature);
+  }
+
+  toCbor() {
+    const map = new Map([
+      [1, 2],
+      [2, PACKET_TYPES.indexOf(this.type)],
+      [3, Buffer.from(this.packet_id, "hex")],
+      [4, this.origin_pubkey],
+      [
+        5,
+        this.destination === "*"
+          ? "*"
+          : Buffer.from(this.destination, "hex"),
+      ],
+      [6, this.ttl],
+      [7, isoToMicros(this.timestamp)],
+      [8, payloadToCbor(this.type, this.payload)],
+      [9, this.signature],
+    ]);
+    return encodeCbor(map);
+  }
+
+  toJson() {
+    return canonicalJson(
+      {
+        version: 1,
+        type: this.type,
+        packet_id: this.packet_id,
+        origin: this.origin,
+        origin_pubkey: this.origin_pubkey.toString("base64"),
+        destination: this.destination,
+        ttl: this.ttl,
+        timestamp: this.timestamp,
+        payload: this.payload,
+        signature:
+          this.signature === null ? null : this.signature.toString("base64"),
+      },
+      true,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fragments (SPEC 6.5): {1:"RMP-FRAG", 2:packet_id, 3:index, 4:total,
+// 5:chunk, 6:crc32(chunk), 7:destination?, 8:ttl?}. Keys 7/8 are
+// optional for older implementations; when present they carry their
+// exact type — a null is not a second spelling of absent.
+
+const CRC_TABLE = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  return table;
+})();
+
+export function crc32(buf) {
+  let c = 0xffffffff;
+  for (const byte of buf) c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+export function decodeFragment(buf) {
+  const map = requireMap(decodeCbor(buf), "fragment");
+  requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7, 8], "fragment");
+  if (mapField(map, 1, "fragment") !== "RMP-FRAG") fail("not a fragment frame");
+  const packet_id = requireBytes(
+    mapField(map, 2, "fragment"),
+    16,
+    "fragment packet_id",
+  ).toString("hex");
+  const index = requireInt(mapField(map, 3, "fragment"), "fragment index");
+  const total = requireInt(mapField(map, 4, "fragment"), "fragment total");
+  const chunk = requireBytes(mapField(map, 5, "fragment"), null, "fragment chunk");
+  const crc = requireInt(mapField(map, 6, "fragment"), "fragment crc");
+  if (Number(crc) !== crc32(chunk)) fail("fragment CRC mismatch");
+  const destination = map.has(7)
+    ? requireBytes(map.get(7), 32, "fragment destination").toString("hex")
+    : null;
+  const ttl = map.has(8) ? requireInt32(map.get(8), "fragment ttl") : null;
+  return { packet_id, index: Number(index), total: Number(total), chunk, destination, ttl };
+}
+
+export function encodeFragment(fragment) {
+  const map = new Map([
+    [1, "RMP-FRAG"],
+    [2, Buffer.from(fragment.packet_id, "hex")],
+    [3, fragment.index],
+    [4, fragment.total],
+    [5, fragment.chunk],
+    [6, crc32(fragment.chunk)],
+  ]);
+  if (fragment.destination !== null && fragment.destination !== undefined)
+    map.set(7, Buffer.from(fragment.destination, "hex"));
+  if (fragment.ttl !== null && fragment.ttl !== undefined)
+    map.set(8, fragment.ttl);
+  return encodeCbor(map);
+}
+
+// Minimal reassembly: chunks of one (packet_id, total, destination,
+// ttl) version, duplicates ignored, out-of-order fine. Caps, expiry
+// and ACK policy are node behaviour and out of this layer's scope.
+export class FragmentReassembler {
+  constructor() {
+    this.partials = new Map();
+  }
+  add(buf) {
+    const fragment = decodeFragment(buf);
+    const key = [
+      fragment.packet_id,
+      fragment.total,
+      fragment.destination ?? "",
+      fragment.ttl ?? "",
+    ].join(":");
+    let partial = this.partials.get(key);
+    if (!partial) {
+      partial = { total: fragment.total, chunks: new Map() };
+      this.partials.set(key, partial);
+    }
+    if (!partial.chunks.has(fragment.index))
+      partial.chunks.set(fragment.index, fragment.chunk);
+    if (partial.chunks.size !== partial.total) return null;
+    const ordered = [];
+    for (let i = 0; i < partial.total; i++) {
+      if (!partial.chunks.has(i)) return null;
+      ordered.push(partial.chunks.get(i));
+    }
+    this.partials.delete(key);
+    return Buffer.concat(ordered);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Signed link-layer frames. Each is a CBOR map whose key 1 is a marker
+// string; the signature covers a prefix of the keys as canonical CBOR
+// (the ttl, where present, is unsigned so relays can decrement it).
+
+function signedFrame(buf, marker, what) {
+  const map = requireMap(decodeCbor(buf), what);
+  if (mapField(map, 1, what) !== marker) fail(`not a ${what} frame`);
+  return map;
+}
+
+function prefixSigningBytes(map, lastKey) {
+  const prefix = new Map();
+  for (const [k, v] of map) if (k <= lastKey) prefix.set(k, v);
+  return encodeCbor(prefix);
+}
+
+// ACK (SPEC 6.6): {1:"RMP-ACK", 2:packet_id, 3:total, 4:bitmap,
+// 5:ttl, 6:signer_pubkey, 7:signature over keys 1-4}. Only the
+// packet's destination may ACK it.
+export function decodeAck(buf) {
+  const map = signedFrame(buf, "RMP-ACK", "ACK");
+  requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7], "ACK");
+  const packet_id = requireBytes(mapField(map, 2, "ACK"), 16, "ACK packet_id").toString("hex");
+  const total = Number(requireInt(mapField(map, 3, "ACK"), "ACK total"));
+  const bitmap = requireBytes(mapField(map, 4, "ACK"), null, "ACK bitmap");
+  const ttl = requireInt32(mapField(map, 5, "ACK"), "ACK ttl");
+  const signer_pubkey = requireBytes(mapField(map, 6, "ACK"), 32, "ACK signer_pubkey");
+  const signature = requireBytes(mapField(map, 7, "ACK"), 64, "ACK signature");
+  const received = [];
+  for (let i = 0; i < total; i++)
+    if (bitmap[i >> 3] & (1 << (i & 7))) received.push(i);
+  return {
+    packet_id,
+    total,
+    bitmap,
+    received,
+    ttl,
+    signer_pubkey,
+    signature,
+    signingBytes: () => prefixSigningBytes(map, 4),
+    verify(destinationNodeId) {
+      return (
+        nodeIdFromPublicKey(signer_pubkey) === destinationNodeId &&
+        verifySignature(signer_pubkey, prefixSigningBytes(map, 4), signature)
+      );
+    },
+  };
+}
+
+export function encodeAck(ack) {
+  const bitmap = Buffer.alloc(Math.ceil(ack.total / 8));
+  for (const i of ack.received) bitmap[i >> 3] |= 1 << (i & 7);
+  return encodeCbor(
+    new Map([
+      [1, "RMP-ACK"],
+      [2, Buffer.from(ack.packet_id, "hex")],
+      [3, ack.total],
+      [4, bitmap],
+      [5, ack.ttl],
+      [6, ack.signer_pubkey],
+      [7, ack.signature],
+    ]),
+  );
+}
+
+// Presence beacon (SPEC 4.4): {1:"RMP-BEACON", 2:signing_pubkey,
+// 3:encryption_pubkey, 4:counter, 5:timestamp_us, 6:name,
+// 7:signature over keys 1-6}.
+export function decodeBeacon(buf) {
+  const map = signedFrame(buf, "RMP-BEACON", "beacon");
+  requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7], "beacon");
+  const signing_pubkey = requireBytes(mapField(map, 2, "beacon"), 32, "beacon signing_pubkey");
+  const encryption_pubkey = requireBytes(mapField(map, 3, "beacon"), 32, "beacon encryption_pubkey");
+  const counter = Number(requireInt(mapField(map, 4, "beacon"), "beacon counter"));
+  const timestamp_us = Number(requireInt(mapField(map, 5, "beacon"), "beacon timestamp_us"));
+  const name = requireText(mapField(map, 6, "beacon"), "beacon name");
+  const signature = requireBytes(mapField(map, 7, "beacon"), 64, "beacon signature");
+  return {
+    node_id: nodeIdFromPublicKey(signing_pubkey),
+    signing_pubkey,
+    encryption_pubkey,
+    counter,
+    timestamp_us,
+    name,
+    signature,
+    signingBytes: () => prefixSigningBytes(map, 6),
+    verify() {
+      return verifySignature(signing_pubkey, prefixSigningBytes(map, 6), signature);
+    },
+  };
+}
+
+export function encodeBeacon(beacon) {
+  return encodeCbor(
+    new Map([
+      [1, "RMP-BEACON"],
+      [2, beacon.signing_pubkey],
+      [3, beacon.encryption_pubkey],
+      [4, beacon.counter],
+      [5, beacon.timestamp_us],
+      [6, beacon.name],
+      [7, beacon.signature],
+    ]),
+  );
+}
+
+// Key rotation (SPEC 4.6): {1:"RMP-ROTATE", 2:old_pubkey,
+// 3:new_pubkey, 4:new_enc_pubkey, 5:timestamp_us, 6:ttl,
+// 7:signature by the old key over keys 1-5}.
+export function decodeRotation(buf) {
+  const map = signedFrame(buf, "RMP-ROTATE", "rotation");
+  requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7], "rotation");
+  const old_pubkey = requireBytes(mapField(map, 2, "rotation"), 32, "rotation old_pubkey");
+  const new_pubkey = requireBytes(mapField(map, 3, "rotation"), 32, "rotation new_pubkey");
+  const new_enc_pubkey = requireBytes(mapField(map, 4, "rotation"), 32, "rotation new_enc_pubkey");
+  const timestamp_us = Number(requireInt(mapField(map, 5, "rotation"), "rotation timestamp_us"));
+  const ttl = requireInt32(mapField(map, 6, "rotation"), "rotation ttl");
+  const signature = requireBytes(mapField(map, 7, "rotation"), 64, "rotation signature");
+  return {
+    old_node_id: nodeIdFromPublicKey(old_pubkey),
+    new_node_id: nodeIdFromPublicKey(new_pubkey),
+    old_pubkey,
+    new_pubkey,
+    new_enc_pubkey,
+    timestamp_us,
+    ttl,
+    signature,
+    signingBytes: () => prefixSigningBytes(map, 5),
+    verify() {
+      return verifySignature(old_pubkey, prefixSigningBytes(map, 5), signature);
+    },
+  };
+}
+
+export function encodeRotation(rotation) {
+  return encodeCbor(
+    new Map([
+      [1, "RMP-ROTATE"],
+      [2, rotation.old_pubkey],
+      [3, rotation.new_pubkey],
+      [4, rotation.new_enc_pubkey],
+      [5, rotation.timestamp_us],
+      [6, rotation.ttl],
+      [7, rotation.signature],
+    ]),
+  );
+}
+
+// Revocation (SPEC 4.6): {1:"RMP-REVOKE", 2:pubkey, 3:revoker_pubkey,
+// 4:reason, 5:timestamp_us, 6:ttl, 7:signature by the revoker over
+// keys 1-5}. Counts only when the revoker is the key itself or a
+// trusted official key.
+export function decodeRevocation(buf) {
+  const map = signedFrame(buf, "RMP-REVOKE", "revocation");
+  requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7], "revocation");
+  const pubkey = requireBytes(mapField(map, 2, "revocation"), 32, "revocation pubkey");
+  const revoker_pubkey = requireBytes(mapField(map, 3, "revocation"), 32, "revocation revoker_pubkey");
+  const reason = requireText(mapField(map, 4, "revocation"), "revocation reason");
+  const timestamp_us = Number(requireInt(mapField(map, 5, "revocation"), "revocation timestamp_us"));
+  const ttl = requireInt32(mapField(map, 6, "revocation"), "revocation ttl");
+  const signature = requireBytes(mapField(map, 7, "revocation"), 64, "revocation signature");
+  return {
+    node_id: nodeIdFromPublicKey(pubkey),
+    pubkey,
+    revoker_pubkey,
+    reason,
+    timestamp_us,
+    ttl,
+    signature,
+    signingBytes: () => prefixSigningBytes(map, 5),
+    verify(trustedOfficials = new Set()) {
+      const trusted = new Set(
+        [...trustedOfficials].map((k) =>
+          Buffer.isBuffer(k) || k instanceof Uint8Array
+            ? Buffer.from(k).toString("hex")
+            : k,
+        ),
+      );
+      const authorized =
+        revoker_pubkey.equals(pubkey) || trusted.has(revoker_pubkey.toString("hex"));
+      return (
+        authorized &&
+        verifySignature(revoker_pubkey, prefixSigningBytes(map, 5), signature)
+      );
+    },
+  };
+}
+
+export function encodeRevocation(revocation) {
+  return encodeCbor(
+    new Map([
+      [1, "RMP-REVOKE"],
+      [2, revocation.pubkey],
+      [3, revocation.revoker_pubkey],
+      [4, revocation.reason],
+      [5, revocation.timestamp_us],
+      [6, revocation.ttl],
+      [7, revocation.signature],
+    ]),
+  );
+}
+
+// Route update (SPEC 4.7): {1:"RMP-ROUTE", 2:signer_pubkey,
+// 3:[[destination, metric, seqno], ...], 4:signature over keys 1-3}.
+export function decodeRouteUpdate(buf) {
+  const map = signedFrame(buf, "RMP-ROUTE", "route update");
+  requireOnlyKeys(map, [1, 2, 3, 4], "route update");
+  const signer_pubkey = requireBytes(mapField(map, 2, "route update"), 32, "route signer_pubkey");
+  const rawEntries = mapField(map, 3, "route update");
+  if (!Array.isArray(rawEntries)) fail("route entries are not an array");
+  const entries = rawEntries.map((entry) => {
+    if (!Array.isArray(entry) || entry.length !== 3)
+      fail("route entry is not a 3-element array");
+    return {
+      destination: requireBytes(entry[0], 32, "route destination").toString("hex"),
+      metric: Number(requireInt(entry[1], "route metric")),
+      seqno: Number(requireInt(entry[2], "route seqno")),
+    };
+  });
+  const signature = requireBytes(mapField(map, 4, "route update"), 64, "route signature");
+  return {
+    signer_pubkey,
+    entries,
+    signature,
+    signingBytes: () => prefixSigningBytes(map, 3),
+    verify(signerNodeId) {
+      return (
+        nodeIdFromPublicKey(signer_pubkey) === signerNodeId &&
+        verifySignature(signer_pubkey, prefixSigningBytes(map, 3), signature)
+      );
+    },
+  };
+}
+
+export function encodeRouteUpdate(update) {
+  return encodeCbor(
+    new Map([
+      [1, "RMP-ROUTE"],
+      [2, update.signer_pubkey],
+      [
+        3,
+        update.entries.map((e) => [
+          Buffer.from(e.destination, "hex"),
+          e.metric,
+          e.seqno,
+        ]),
+      ],
+      [4, update.signature],
+    ]),
+  );
+}
