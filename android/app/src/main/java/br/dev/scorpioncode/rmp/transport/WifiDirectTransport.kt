@@ -405,9 +405,17 @@ class WifiDirectTransport(
     }
 
     // True while the dead-relay-client warning stands (see
-    // serveClient): the next client the relay accepts clears it.
+    // serveClient): the next client the relay registers clears it.
     @Volatile
     private var relayClientWarningStanding = false
+
+    // True once the relay-full refusal (see MAX_RELAY_CLIENTS) has
+    // been reported for the current full episode, so a flood of
+    // refused connections reports once instead of rewriting the
+    // status line per connection. Cleared with the relay-client
+    // warning: the next client that registers, a group drop, a
+    // role flip or STOP ends the episode.
+    private val relayClientFullReported = AtomicBoolean(false)
 
     // True while a relay-server / uplink warning stands. Each
     // socket subsystem's recovery used to be reachable only from
@@ -484,9 +492,28 @@ class WifiDirectTransport(
 
     /** Clear a standing relay-client warning, if any. */
     private fun clearRelayClientWarning(message: String) {
+        relayClientFullReported.set(false)
         if (!relayClientWarningStanding) return
         relayClientWarningStanding = false
         onStatus("relay-client", message)
+    }
+
+    /**
+     * Report that the relay refused a client at the
+     * [MAX_RELAY_CLIENTS] cap, once per full episode (see
+     * [relayClientFullReported]). Dropped while not running, like
+     * [reportRelayError]: a refusal racing STOP must not write a
+     * warning beside the whole-radio one stopInternal just left.
+     */
+    private fun reportRelayClientFull() {
+        if (!running) return
+        if (!relayClientFullReported.compareAndSet(false, true)) return
+        relayClientWarningStanding = true
+        onError(
+            "relay-client",
+            "Wi-Fi Direct relay already has $MAX_RELAY_CLIENTS " +
+                "clients; refusing new ones until one leaves."
+        )
     }
 
     /** Clear a standing uplink warning, if any, with [message]. */
@@ -955,6 +982,7 @@ class WifiDirectTransport(
         groupWarningStanding = false
         relayWarningStanding = false
         relayClientWarningStanding = false
+        relayClientFullReported.set(false)
         uplinkWarningStanding = false
         frameWarningStanding = false
         worker?.removeCallbacksAndMessages(null)
@@ -2069,16 +2097,34 @@ class WifiDirectTransport(
                     while (isCurrentServer(generation) && !server.isClosed) {
                         val socket = server.accept()
                         failures = 0
-                        // A client connecting again proves the
-                        // relay path recovered; clear the
-                        // dead-socket warning instead of letting
-                        // it stand for the rest of the test now
-                        // that recoveries clear only their own
-                        // subsystem.
-                        clearRelayClientWarning(
-                            "Wi-Fi Direct relay is accepting " +
-                                "clients again."
-                        )
+                        // Refuse past the relay-client cap before
+                        // spawning the reader thread (see
+                        // MAX_RELAY_CLIENTS): the socket listens
+                        // on every interface, so anything that can
+                        // reach this phone — a group member, or a
+                        // device on the same LAN while this phone
+                        // is also on home Wi-Fi — could otherwise
+                        // open connections without bound, each
+                        // holding a reader thread, a writer thread
+                        // and a slot in every broadcast and relay
+                        // fan-out. A reconnect under a key already
+                        // registered replaces its entry and is
+                        // never refused by the cap. This pre-check
+                        // is approximate (registrations in flight
+                        // are not counted yet); serveClient
+                        // re-checks under clientSocketsLock, which
+                        // is the authoritative count. Inference
+                        // from the socket contract, not a phone
+                        // measurement.
+                        val key = socket.remoteSocketAddress?.toString()
+                            ?: socket.hashCode().toString()
+                        if (clientSockets.size >= MAX_RELAY_CLIENTS &&
+                            !clientSockets.containsKey(key)
+                        ) {
+                            closeQuietly(socket)
+                            reportRelayClientFull()
+                            continue
+                        }
                         // One thread per client: a slow or dead client must
                         // never block the relay for everyone else.
                         Thread(
@@ -2162,17 +2208,49 @@ class WifiDirectTransport(
         // entry; close the replaced socket so its reader exits
         // instead of relaying alongside its replacement. Its
         // cleanup removes by (key, socket), so it cannot evict
-        // this registration on the way out. Inference from the
-        // socket contract, not a phone measurement.
-        val replaced: Socket?
+        // this registration on the way out. The relay-client cap
+        // is re-checked here, under the same lock, because the
+        // accept loop's pre-check cannot count registrations
+        // still in flight on their reader threads — a burst of
+        // simultaneous connections could each pass it and land
+        // here together. A key already registered replaces its
+        // entry and is never refused. Inference from the socket
+        // contract, not a phone measurement.
+        var replaced: Socket? = null
+        var refusedFull = false
         synchronized(clientSocketsLock) {
             if (!isCurrentServer(generation)) {
                 closeQuietly(socket)
                 return
             }
-            replaced = clientSockets.put(key, socket)
+            if (clientSockets.size >= MAX_RELAY_CLIENTS &&
+                !clientSockets.containsKey(key)
+            ) {
+                closeQuietly(socket)
+                refusedFull = true
+            } else {
+                replaced = clientSockets.put(key, socket)
+            }
+        }
+        // Reported outside the lock: onError reaches the service's
+        // status composition, which must never run under
+        // clientSocketsLock.
+        if (refusedFull) {
+            reportRelayClientFull()
+            return
         }
         if (replaced != null && replaced !== socket) closeQuietly(replaced)
+        // A client actually registering proves the relay path
+        // recovered; clear the dead-socket (or relay-full)
+        // warning instead of letting it stand for the rest of
+        // the test now that recoveries clear only their own
+        // subsystem. This used to run in the accept loop, where
+        // a connection the relay then refused — a ghost from a
+        // dead generation, or one past the cap — cleared the
+        // warning beside a relay that had taken nobody new.
+        clearRelayClientWarning(
+            "Wi-Fi Direct relay is accepting clients again."
+        )
         armSocketTimeout(socket)
         try {
             val input = DataInputStream(socket.getInputStream())
@@ -2646,6 +2724,23 @@ class WifiDirectTransport(
          * or blocking the beacon thread on its send buffer.
          */
         const val MAX_SOCKET_WRITE_QUEUE: Int = 32
+
+        /**
+         * Relay clients the group owner serves at once. Each
+         * registered client holds a reader thread, a writer
+         * thread with its own bounded queue, and a slot in every
+         * broadcast and relay fan-out, and the relay socket
+         * listens on every interface — without a cap, anything
+         * that can reach this phone could grow all of that
+         * without bound (the BLE side already caps its GATT
+         * client links). 32 is far above a Wi-Fi Direct group's
+         * realistic client count and the two-phone field test,
+         * with headroom for stale reconnect entries waiting out
+         * the 90 s read timeout; a reconnect under an already
+         * registered key replaces its entry and is never refused.
+         * Refusals are reported once per full episode.
+         */
+        const val MAX_RELAY_CLIENTS: Int = 32
 
         /** How long to discover peers before creating our own group. */
         const val DISCOVERY_WINDOW_MS: Long = 8_000L

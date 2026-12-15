@@ -890,6 +890,24 @@ limiting against DoS; no PKI/automatic key exchange.
   its next message to plaintext, and a rotation flood must not be
   able to do that. Still never run on a phone — inference from the
   code, not a phone measurement.
+* **Wi-Fi Direct relay-client cap (Dec/2026):** the BLE side caps
+  its GATT client links, but the group owner's relay server
+  accepted clients without bound — and its socket listens on
+  every interface, so anything that can reach the phone (a group
+  member, or a device on the same LAN while the phone is also on
+  home Wi-Fi) could open connections indefinitely, each holding
+  a reader thread, a writer thread and a slot in every broadcast
+  and relay fan-out. The relay now serves at most 32 clients
+  (far above a group's realistic client count and the two-phone
+  field test, with headroom for stale reconnect entries waiting
+  out the read timeout); a reconnect under an already registered
+  key replaces its entry and is never refused, the cap is
+  checked before spawning the reader thread and again under the
+  registration lock, and refusals are reported once per full
+  episode. The relay-client warning now also clears only when a
+  client actually registers, not when a connection the relay
+  then refuses is accepted. Still never run on a phone —
+  inference from the socket contract, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 
