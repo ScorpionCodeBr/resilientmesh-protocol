@@ -94,11 +94,16 @@ MAX_SEEN_REVOCATIONS = 256
 
 #: How many fragment return paths a node remembers for routed ACKs
 #: (see `_remember_breadcrumb`): (packet_id, destination) -> the
-#: neighbor that first sent this node a fragment of that packet.
-#: The destination is part of the key: a packet_id is only unique
-#: per origin, so the same id addressed elsewhere is a different
-#: packet with a different return path. A stale entry is harmless
-#: — the ACK falls back to flooding when the unicast fails.
+#: neighbor that delivered the completing fragment of the first
+#: verified reassembly of that packet. The destination is part of
+#: the key: a packet_id is only unique per origin, so the same id
+#: addressed elsewhere is a different packet with a different
+#: return path. Recording only a verified completion matters:
+#: fragments are unauthenticated, so recording the first fragment
+#: let one forged fragment naming a learned packet_id plant the
+#: return path at the attacker, and every genuine ACK was then
+#: unicast to a reachable wrong neighbor — the flood fallback
+#: never fired and the ACK died there.
 MAX_ACK_BREADCRUMBS = 256
 
 #: How many packets this node remembers originating (see
@@ -350,11 +355,12 @@ class Node:
         self._seen_acks: dict[tuple[str, bytes, bytes], None] = {}
         # Fragment return paths for routed ACKs (v0.7, see
         # `_remember_breadcrumb`): (packet_id, destination) -> the
-        # neighbor that first sent this node a fragment of that
-        # packet. The destination sends each ACK to the neighbor
-        # that delivered the triggering fragment, and each relay
-        # forwards it to its breadcrumb neighbor, so an ACK travels
-        # back along the fragments' actual path instead of flooding.
+        # neighbor that delivered the completing fragment of the
+        # first verified reassembly of that packet. The destination
+        # sends each ACK to the neighbor that delivered the
+        # triggering fragment, and each relay forwards it to its
+        # breadcrumb neighbor, so an ACK travels back along the
+        # fragments' actual path instead of flooding.
         self._ack_breadcrumbs: dict[tuple[str, str], str] = {}
         # Packets this node originated (see `_note_sent`), as
         # packet_id -> the destinations they were sent to: an ACK
@@ -1438,20 +1444,21 @@ class Node:
     ) -> None:
         """Remember the return path for one fragmented packet (v0.7,
         routed ACKs — see ``rmp/ack.py``): `from_node` is the neighbor
-        that first sent this node a fragment of `packet_id`
-        addressed to `destination`, so an ACK for that packet can be
-        unicast back toward the origin instead of flooded. The
-        destination is part of the key — an id is only unique per
-        origin, and the ACK's signer names its destination, so the
-        same id addressed elsewhere keeps its own return path
-        instead of inheriting this one's neighbor (a unicast to the
-        wrong neighbor that happens to be reachable never falls
-        back to flooding, and the ACK dies there). First receipt
-        wins: later copies of the same fragment arrive from other
-        neighbors, but the first one is already on a path back to
-        the origin, so it is kept. The table is bounded (oldest
-        entries evicted first); a missing or stale entry is harmless
-        — the ACK falls back to flooding.
+        that delivered the completing fragment of the first verified
+        reassembly of `packet_id` addressed to `destination`, so an
+        ACK for that packet can be unicast back toward the origin
+        instead of flooded. The destination is part of the key — an
+        id is only unique per origin, and the ACK's signer names its
+        destination, so the same id addressed elsewhere keeps its
+        own return path instead of inheriting this one's neighbor
+        (a unicast to the wrong neighbor that happens to be
+        reachable never falls back to flooding, and the ACK dies
+        there). First verified completion wins: later copies of the
+        packet arrive from other neighbors (including downstream
+        relays), but the first verified path back to the origin is
+        kept. The table is bounded (oldest entries evicted first);
+        a missing entry is harmless — the ACK falls back to
+        flooding.
         """
         key = (packet_id, destination)
         if key not in self._ack_breadcrumbs:
@@ -1606,29 +1613,16 @@ class Node:
             fragment = decode_fragment(raw)
         except ValueError:
             return "fragment"  # corrupt fragment: silently ignored
-        # Routed ACKs (v0.7): remember the return path. A fragment
-        # for another node passed through this node on its way to the
-        # destination — the neighbor that sent it is the first step
-        # back toward the origin, so an ACK for this packet is
-        # unicast to that neighbor instead of flooded (see
-        # `_remember_breadcrumb`). The destination itself needs no
-        # breadcrumb: it answers each ACK straight to the neighbor
-        # that delivered the fragment (see below). A packet this node
-        # originated to that destination needs none either: its ACKs
-        # end in the tracker, so recording one would only evict a
-        # useful entry. Tracking the same id to a different
-        # destination is a different packet, though — its return
-        # path is recorded like any other relayed packet's.
-        if (
-            fragment.destination is not None
-            and fragment.destination != self.node_id
-            and from_node is not None
-            and self._ack_tracker.destination(fragment.packet_id)
-            != fragment.destination
-        ):
-            self._remember_breadcrumb(
-                fragment.packet_id, fragment.destination, from_node
-            )
+        # No breadcrumb is recorded here: a fragment is
+        # unauthenticated (CRC32 only) and its packet_id and
+        # destination travel in cleartext, so recording the return
+        # path from the first fragment let one forged fragment
+        # naming a learned id plant that path at the attacker —
+        # every genuine ACK was then unicast to a reachable wrong
+        # neighbor, the flood fallback never fired, and the sender
+        # reported failure for a delivered message. The breadcrumb
+        # is recorded below, only once a reassembly completes and
+        # verifies (see `_remember_breadcrumb`).
         # This node already has this packet: the fragment is a
         # resend whose "complete" ACK was lost. Answer with a full
         # ACK instead of starting a new reassembly — but only when
@@ -1701,6 +1695,41 @@ class Node:
             if fragment.destination == self.node_id:
                 self._send_reset_ack(fragment, from_node)
             return "invalid"
+        # Routed ACKs (v0.7): remember the return path, but only
+        # now — the reassembly completed, so the packet itself can
+        # be verified. `from_node` delivered the completing
+        # fragment of a packet that proves its origin, so it is on
+        # a real path back toward that origin; a forged fragment
+        # (or a poisoned reassembly) records nothing, however early
+        # it arrived. The key is the packet's own destination, not
+        # the fragment header's claim. Recorded BEFORE routing:
+        # relaying is synchronous on the simulated medium, so the
+        # destination's first ACK can arrive back here while this
+        # node is still relaying the fragments onward. The
+        # destination itself needs no breadcrumb (it answers each
+        # ACK straight to the delivering neighbor), a broadcast has
+        # no ACK to route, and a packet this node originated needs
+        # none either — its ACKs end in the tracker.
+        if (
+            from_node is not None
+            and from_node != self.node_id
+            and from_node not in self._old_node_ids
+            and packet.destination != self.node_id
+            and packet.destination != BROADCAST_DESTINATION
+            and packet.destination not in self._old_node_ids
+            and packet.origin != self.node_id
+            and packet.origin not in self._old_node_ids
+            and not self.key_registry.is_revoked(packet.origin)
+            and 0 < packet.ttl <= DEFAULT_TTL
+            and crypto.node_id_from_public_key(packet.origin_pubkey)
+            == packet.origin
+            and packet.verify(crypto.verify_signature)
+            and self._ack_tracker.destination(packet.packet_id)
+            != packet.destination
+        ):
+            self._remember_breadcrumb(
+                packet.packet_id, packet.destination, from_node
+            )
         if packet.destination == self.node_id and not (
             0 < packet.ttl <= DEFAULT_TTL
             and crypto.node_id_from_public_key(packet.origin_pubkey)

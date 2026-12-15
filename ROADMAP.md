@@ -1058,6 +1058,20 @@ limiting against DoS; no PKI/automatic key exchange.
   last-partial-ACK bitmap by (`packet_id`, total). Still never
   run on a phone — inference from the code, not a phone
   measurement.
+* **Forged fragment cannot poison the ACK breadcrumb (Dec/2026):**
+  a relay recorded its ACK return path from the first fragment it
+  heard for a packet — first receipt wins — but fragments are
+  unauthenticated (CRC32 only) and the `packet_id` travels in
+  cleartext, so one forged fragment naming a learned id, raced to
+  the relay before the genuine fragments, planted that path at
+  the attacker. Every genuine ACK was then unicast to that
+  reachable wrong neighbor, the flood fallback never fired, and
+  the sender reported failure for a message the destination had
+  delivered (reproduced). Both implementations now record the
+  breadcrumb only when a reassembly completes and verifies, from
+  the neighbor that delivered the completing fragment, keyed by
+  the packet's own destination. Still never run on a phone —
+  inference from the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

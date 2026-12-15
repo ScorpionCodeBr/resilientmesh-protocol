@@ -759,6 +759,59 @@ def test_ack_breadcrumb_table_is_bounded():
     assert a._ack_breadcrumbs[(f"{200:032x}", "dd" * 16)] == "aa" * 16
 
 
+def test_forged_fragment_cannot_poison_ack_breadcrumb():
+    """A breadcrumb is recorded only for a verified packet.
+
+    Fragments are unauthenticated (CRC32 only) and the packet_id
+    travels in cleartext, so an attacker who learned the id could
+    race one forged fragment naming it to a relay before the
+    genuine fragments arrived. The relay recorded its ACK return
+    path from that first fragment — first receipt wins — so every
+    genuine ACK was unicast to the attacker, who was reachable, so
+    the flood fallback never fired and the ACK died there. The
+    message was delivered and the sender still reported failure
+    after every retransmission drew the same misrouted ACK. Now
+    the breadcrumb is recorded only when a reassembled packet
+    verifies, from the neighbor that delivered the completing
+    fragment; a forged fragment records nothing.
+    """
+    from rmp.fragment import Fragment, encode_fragment
+
+    medium = SimulatedMedium(seed=11)
+    a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+    b = make_node("B", medium=medium, profiles=[LORA_LOSSLESS])
+    c = make_node("C", medium=medium, profiles=[LORA_LOSSLESS])
+    d = make_node("D", medium=medium, profiles=[LORA_LOSSLESS])
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 120, 0)
+    # D is in range of the relay B only, so an ACK unicast to D
+    # reaches it and never falls back to flooding.
+    medium.set_position(d.node_id, 60, 90)
+    packet = a._create_packet(
+        PacketType.TEXT, c.node_id, {"encrypted": False, "text": TEXT_500}
+    )
+    forged = encode_fragment(
+        Fragment(
+            packet.packet_id, 0, 6, b"x" * 10,
+            destination=c.node_id, ttl=5,
+        )
+    )
+    assert b.receive(forged, from_node=d.node_id) == "fragment"
+    # The forged fragment taught B no return path.
+    assert (packet.packet_id, c.node_id) not in b._ack_breadcrumbs
+    result = a.send_reliable(packet, ack_wait_s=0.01)
+    # The forged fragment still poisons B's first reassembly (the
+    # reset/retransmission machinery answers that), so delivery
+    # takes a second round — but the ACKs now return via A, the
+    # neighbor that delivered the verified packet's fragments.
+    assert result.delivered
+    assert result.attempts == 2
+    received = [p for p in c.inbox if p.packet_id == packet.packet_id]
+    assert len(received) == 1
+    assert b._ack_breadcrumbs.get((packet.packet_id, c.node_id)) == a.node_id
+
+
 def test_origin_stops_ack_of_best_effort_packet():
     """The origin stops ACKs for its own best-effort packets too.
 

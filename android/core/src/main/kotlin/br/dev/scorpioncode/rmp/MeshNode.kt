@@ -40,11 +40,16 @@ const val MAX_SEEN_REVOCATIONS = 256
 
 /** How many fragment return paths a node remembers for routed ACKs
  * (see `rememberBreadcrumb`): (packet_id, destination) -> the
- * neighbor that first sent this node a fragment of that packet.
- * The destination is part of the key: a packet_id is only unique
- * per origin, so the same id addressed elsewhere is a different
- * packet with a different return path. A stale entry is harmless
- * — the ACK falls back to flooding when the unicast fails. */
+ * neighbor that delivered the completing fragment of the first
+ * verified reassembly of that packet. The destination is part of
+ * the key: a packet_id is only unique per origin, so the same id
+ * addressed elsewhere is a different packet with a different
+ * return path. Recording only a verified completion matters:
+ * fragments are unauthenticated, so recording the first fragment
+ * let one forged fragment naming a learned packet_id plant the
+ * return path at the attacker, and every genuine ACK was then
+ * unicast to a reachable wrong neighbor — the flood fallback
+ * never fired and the ACK died there. */
 const val MAX_ACK_BREADCRUMBS = 256
 
 /** How many packets this node remembers originating (see `noteSent`):
@@ -293,11 +298,12 @@ class MeshNode(
 
     // Fragment return paths for routed ACKs (v0.7, see
     // `rememberBreadcrumb`): (packet_id, destination) -> the
-    // neighbor that first sent this node a fragment of that packet.
-    // The destination sends each ACK to the neighbor that delivered
-    // the triggering fragment, and each relay forwards it to its
-    // breadcrumb neighbor, so an ACK travels back along the
-    // fragments' actual path instead of flooding.
+    // neighbor that delivered the completing fragment of the first
+    // verified reassembly of that packet. The destination sends
+    // each ACK to the neighbor that delivered the triggering
+    // fragment, and each relay forwards it to its breadcrumb
+    // neighbor, so an ACK travels back along the fragments' actual
+    // path instead of flooding.
     private val ackBreadcrumbs = LinkedHashMap<Pair<String, String>, String>()
 
     // Packets this node originated (see `noteSent`), as packet_id
@@ -1387,19 +1393,20 @@ class MeshNode(
 
     /** Remember the return path for one fragmented packet (v0.7,
      * routed ACKs — see `Ack.kt`): `fromNode` is the neighbor that
-     * first sent this node a fragment of `packetId` addressed to
-     * `destination`, so an ACK for that packet can be unicast back
-     * toward the origin instead of flooded. The destination is part
-     * of the key — an id is only unique per origin, and the ACK's
-     * signer names its destination, so the same id addressed
-     * elsewhere keeps its own return path instead of inheriting
-     * this one's neighbor (a unicast to the wrong neighbor that
-     * happens to be reachable never falls back to flooding, and the
-     * ACK dies there). First receipt wins: later copies of the same
-     * fragment arrive from other neighbors, but the first one is
-     * already on a path back to the origin, so it is kept. The
-     * table is bounded (oldest entries evicted first); a missing or
-     * stale entry is harmless — the ACK falls back to flooding. */
+     * delivered the completing fragment of the first verified
+     * reassembly of `packetId` addressed to `destination`, so an
+     * ACK for that packet can be unicast back toward the origin
+     * instead of flooded. The destination is part of the key — an
+     * id is only unique per origin, and the ACK's signer names its
+     * destination, so the same id addressed elsewhere keeps its own
+     * return path instead of inheriting this one's neighbor (a
+     * unicast to the wrong neighbor that happens to be reachable
+     * never falls back to flooding, and the ACK dies there). First
+     * verified completion wins: later copies of the packet arrive
+     * from other neighbors (including downstream relays), but the
+     * first verified path back to the origin is kept. The table is
+     * bounded (oldest entries evicted first); a missing entry is
+     * harmless — the ACK falls back to flooding. */
     private fun rememberBreadcrumb(packetId: String, destination: String, fromNode: String) {
         val key = packetId to destination
         if (key !in ackBreadcrumbs) {
@@ -1543,24 +1550,16 @@ class MeshNode(
         } catch (e: IllegalArgumentException) {
             return "fragment" // corrupt fragment: silently ignored
         }
-        // Routed ACKs (v0.7): remember the return path. A fragment
-        // for another node passed through this node on its way to the
-        // destination — the neighbor that sent it is the first step
-        // back toward the origin, so an ACK for this packet is
-        // unicast to that neighbor instead of flooded (see
-        // `rememberBreadcrumb`). The destination itself needs no
-        // breadcrumb: it answers each ACK straight to the neighbor
-        // that delivered the fragment (see below). A packet this node
-        // originated to that destination needs none either: its ACKs
-        // end in the tracker, so recording one would only evict a
-        // useful entry. Tracking the same id to a different
-        // destination is a different packet, though — its return
-        // path is recorded like any other relayed packet's.
-        if (fragment.destination != null && fragment.destination != nodeId && fromNode != null &&
-            ackTracker.destination(fragment.packetId) != fragment.destination
-        ) {
-            rememberBreadcrumb(fragment.packetId, fragment.destination, fromNode)
-        }
+        // No breadcrumb is recorded here: a fragment is
+        // unauthenticated (CRC32 only) and its packet_id and
+        // destination travel in cleartext, so recording the return
+        // path from the first fragment let one forged fragment
+        // naming a learned id plant that path at the attacker —
+        // every genuine ACK was then unicast to a reachable wrong
+        // neighbor, the flood fallback never fired, and the sender
+        // reported failure for a delivered message. The breadcrumb
+        // is recorded below, only once a reassembly completes and
+        // verifies (see `rememberBreadcrumb`).
         // This node already has this packet: the fragment is a
         // resend whose "complete" ACK was lost. Answer with a full
         // ACK instead of starting a new reassembly — but only when
@@ -1615,6 +1614,36 @@ class MeshNode(
             // sender believing its partial bitmaps.
             if (fragment.destination == nodeId) sendResetAck(fragment, fromNode)
             return "invalid"
+        }
+        // Routed ACKs (v0.7): remember the return path, but only
+        // now — the reassembly completed, so the packet itself can
+        // be verified. `fromNode` delivered the completing fragment
+        // of a packet that proves its origin, so it is on a real
+        // path back toward that origin; a forged fragment (or a
+        // poisoned reassembly) records nothing, however early it
+        // arrived. The key is the packet's own destination, not the
+        // fragment header's claim. Recorded BEFORE routing: relaying
+        // can deliver synchronously, so the destination's first ACK
+        // can arrive back here while this node is still relaying
+        // the fragments onward. The destination itself needs no
+        // breadcrumb (it answers each ACK straight to the delivering
+        // neighbor), a broadcast has no ACK to route, and a packet
+        // this node originated needs none either — its ACKs end in
+        // the tracker.
+        if (fromNode != null && fromNode != nodeId &&
+            synchronized(lock) { fromNode !in oldNodeIds } &&
+            packet.destination != nodeId &&
+            packet.destination != BROADCAST_DESTINATION &&
+            synchronized(lock) { packet.destination !in oldNodeIds } &&
+            packet.origin != nodeId &&
+            synchronized(lock) { packet.origin !in oldNodeIds } &&
+            !keyRegistry.isRevoked(packet.origin) &&
+            packet.ttl in 1..DEFAULT_TTL &&
+            Crypto.nodeIdFromPublicKey(packet.originPubkey) == packet.origin &&
+            packet.verify() &&
+            ackTracker.destination(packet.packetId) != packet.destination
+        ) {
+            rememberBreadcrumb(packet.packetId, packet.destination, fromNode)
         }
         if (packet.destination == nodeId &&
             !(packet.ttl in 1..DEFAULT_TTL &&

@@ -2017,6 +2017,52 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `forged fragment cannot poison the ack breadcrumb`() {
+        // Fragments are unauthenticated (CRC32 only) and the
+        // packet_id travels in cleartext, so an attacker who learned
+        // the id could race one forged fragment naming it to a relay
+        // before the genuine fragments arrived. The relay recorded
+        // its ACK return path from that first fragment — first
+        // receipt wins — so every genuine ACK was unicast to the
+        // attacker, who was reachable, so the flood fallback never
+        // fired and the ACK died there: the message was delivered
+        // and the sender still reported failure. The breadcrumb is
+        // now recorded only when a reassembled packet verifies,
+        // from the neighbor that delivered the completing fragment.
+        // Mirrors test_forged_fragment_cannot_poison_ack_breadcrumb
+        // in the Python reference.
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedLoraNode("alice", medium, clock, "bob")
+        val bob = routedLoraNode("bob", medium, clock, "alice", "carol", "mallory")
+        val carol = routedLoraNode("carol", medium, clock, "bob")
+        // Mallory is linked to the relay Bob only, so an ACK unicast
+        // to her reaches her and never falls back to flooding.
+        val mallory = routedLoraNode("mallory", medium, clock, "bob")
+        val text = "abcdefghij".repeat(50) // 500 chars, 6 fragments
+        val packet = RmpPacket(
+            PacketType.TEXT, alice.nodeId, alice.identity.publicKeyBytes,
+            carol.nodeId,
+            linkedMapOf<String, JsonValue>("encrypted" to false, "text" to text),
+        ).sign { alice.identity.sign(it) }
+        val forged = encodeFragment(
+            Fragment(
+                packet.packetId, 0, 6, ByteArray(10) { 'x'.code.toByte() },
+                destination = carol.nodeId, ttl = DEFAULT_TTL,
+            ),
+        )
+        assertEquals("fragment", bob.receive(forged, mallory.nodeId))
+        val result = alice.sendReliable(packet, ackWaitS = 0.01)
+        // The forged fragment still poisons Bob's first reassembly
+        // (retransmission answers that), so delivery takes a second
+        // round — but the ACKs now return via Alice.
+        assertTrue(result.delivered)
+        assertEquals(2, result.attempts)
+        assertEquals(1, carol.inbox.count { it.packetId == packet.packetId })
+        assertEquals(text, carol.inbox.first { it.packetId == packet.packetId }.payload["text"])
+    }
+
+    @Test
     fun `forged ack at a relay does not block the genuine ack`() {
         // The relay does not know the destination, so it cannot
         // verify the ACK against it — but remembering under

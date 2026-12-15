@@ -1218,12 +1218,19 @@ fits a LoRa frame:
 3. **ACKs route back along the fragments' return path (v0.7).** An
    ACK is not a packet and carries no route to consult — a relay
    does not know the packet's origin. Instead, every node remembers,
-   for each fragmented packet it relayed, which neighbor first sent
-   it a fragment of that packet — a *breadcrumb*, keyed by
-   (`packet_id`, destination): the fragment names its destination
-   and the ACK's signer names it too, so the same id addressed
-   elsewhere keeps its own return path instead of inheriting
-   another packet's neighbor. The destination
+   for each fragmented packet it relayed, which neighbor delivered
+   the completing fragment of its first verified reassembly — a
+   *breadcrumb*, keyed by (`packet_id`, destination): the packet
+   names its destination and the ACK's signer names it too, so the
+   same id addressed elsewhere keeps its own return path instead of
+   inheriting another packet's neighbor. A breadcrumb is recorded
+   only from a verified reassembly, never from a fragment's
+   arrival: fragments are unauthenticated and the id travels in
+   cleartext, so recording the first fragment let one forged
+   fragment plant the return path at the attacker, and every
+   genuine ACK was unicast to that reachable wrong neighbor — the
+   flood fallback never fired and the ACK died there, so the
+   sender reported failure for a delivered message. The destination
    sends each ACK directly to the neighbor that delivered the
    fragment that triggered it, and each relay forwards the ACK to
    its breadcrumb neighbor. The chain ends at the origin, which
@@ -1236,14 +1243,13 @@ fits a LoRa frame:
    it is relayed onward, never eaten at a node that merely sent
    the same id elsewhere — eating it left that sender reporting
    failure for a delivered message. A
-   breadcrumb is a fact about the fragment's actual path, so it
-   works for routed fragments (the chain is the route) and for
+   breadcrumb is a fact about the verified packet's actual path, so
+   it works for routed fragments (the chain is the route) and for
    flooded ones (the chain is the reverse flood tree — still one
    transmission per hop, not one broadcast per node in range).
    Whenever a unicast fails — the next hop is out of range, offline,
    or the frame was lost — or no breadcrumb exists, the ACK falls
-   back to flooding, exactly as before, so a missing or stale
-   breadcrumb can only cost airtime, never delivery. An ACK that
+   back to flooding, exactly as before. An ACK that
    arrives by flood is converted back to a unicast wherever a
    breadcrumb exists, so one failed hop does not make the rest of
    the path flood. Each distinct ACK is still forwarded once

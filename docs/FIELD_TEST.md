@@ -8,8 +8,23 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 08:28 -03 from the
-> current source, including the destination-aware ACK/fragment
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 08:57 -03 from the
+> current source, including the forged-fragment breadcrumb fix
+> (a relay recorded its ACK return path from the first fragment
+> it heard for a packet, but fragments are unauthenticated and
+> the packet_id travels in cleartext, so one forged fragment
+> naming a learned id, raced to the relay before the genuine
+> fragments, planted that path at the attacker: every genuine
+> ACK was unicast to that reachable wrong neighbor, the flood
+> fallback never fired, and the sender reported failure for a
+> delivered message. The breadcrumb is now recorded only when a
+> reassembly completes and verifies, from the neighbor that
+> delivered the completing fragment. The 2-phone test sends no
+> fragmented reliable message and no forged fragments, so this
+> should be invisible -- if a long message ever arrives while
+> the sender side reports failure, record it: that is this area
+> failing. Inference from the code, not a phone measurement),
+> the destination-aware ACK/fragment
 > tables fix (an id is only unique per origin, but the ACK and
 > fragment tables still keyed on packet_id alone: a phone that had
 > sent or was tracking a packet with id X ate the genuine ACK,

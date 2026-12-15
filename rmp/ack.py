@@ -52,25 +52,31 @@ Design decisions (read before changing this file):
   relay that forwards it does not know the packet's origin (the ACK
   carries the destination's key, not the origin's address). Instead,
   every node remembers, for each fragmented packet it relayed, which
-  neighbor first sent it a fragment of that packet — a *breadcrumb*
-  (``Node._ack_breadcrumbs``). The destination sends each ACK
-  directly to the neighbor that delivered the fragment that
-  triggered it, and each relay forwards the ACK to its breadcrumb
-  neighbor. The chain ends at the origin, which records the ACK and
-  stops it. Breadcrumbs are keyed by (packet_id, destination) —
-  the fragment names its destination and the ACK's signer names
-  it too — because an id is only unique per origin and the same
-  id addressed elsewhere is a different packet with a different
-  return path. A breadcrumb is a fact about the fragment's actual path,
-  so it works for routed fragments (the chain is the route) and for
-  flooded ones (the chain is the reverse flood tree — still one hop
-  per hop, not one broadcast per node in range). Whenever a unicast
-  fails — the next hop is out of range, offline, or the frame was
-  lost — or no breadcrumb exists, the ACK falls back to flooding,
-  exactly as before, so a missing or stale breadcrumb can only cost
-  airtime, never delivery. The table is bounded (256 entries, first
-  receipt wins) and a stale entry is harmless: the flood fallback
-  covers a wrong neighbor. An ACK naming an id this node sent or
+  neighbor delivered the completing fragment of its first verified
+  reassembly — a *breadcrumb* (``Node._ack_breadcrumbs``). The
+  destination sends each ACK directly to the neighbor that
+  delivered the fragment that triggered it, and each relay forwards
+  the ACK to its breadcrumb neighbor. The chain ends at the origin,
+  which records the ACK and stops it. Breadcrumbs are keyed by
+  (packet_id, destination) — the packet names its destination and
+  the ACK's signer names it too — because an id is only unique per
+  origin and the same id addressed elsewhere is a different packet
+  with a different return path. A breadcrumb is recorded only from
+  a verified reassembly, never from a fragment's arrival:
+  fragments are unauthenticated and the id travels in cleartext, so
+  recording the first fragment let one forged fragment plant the
+  return path at the attacker, and every genuine ACK was unicast
+  to that reachable wrong neighbor — the flood fallback never
+  fired and the ACK died there, so the sender reported failure for
+  a delivered message. A breadcrumb is a fact about the verified
+  packet's actual path, so it works for routed fragments (the
+  chain is the route) and for flooded ones (the chain is the
+  reverse flood tree — still one hop per hop, not one broadcast
+  per node in range). Whenever a unicast fails — the next hop is
+  out of range, offline, or the frame was lost — or no breadcrumb
+  exists, the ACK falls back to flooding, exactly as before. The
+  table is bounded (256 entries, first verified completion wins).
+  An ACK naming an id this node sent or
   tracks, but signed by a different destination than the one it
   sent that id to, answers another origin's packet reusing the
   id — it is relayed onward, never eaten here. This cut ACK
