@@ -846,3 +846,35 @@ def test_ack_coerced_field_types_rejected():
         forged[key] = bad
         with pytest.raises(ValueError):
             decode_ack(cbor2.dumps(forged))
+
+
+def test_last_ack_sent_capped_and_cleared_on_completion():
+    """The partial-ACK bitmap table was unbounded: an entry was
+    dropped only on a reset ACK, so every fragmented packet
+    addressed here — completed or never completed (its reassembly
+    expires after 60 s, the bitmap entry did not) — left one entry
+    behind for the whole run. Now completion drops the entry and
+    incomplete packets are capped oldest-first."""
+    from rmp.fragment import Fragment, encode_fragment
+    from rmp.node import MAX_LAST_ACK_SENT
+
+    assert MAX_LAST_ACK_SENT == 256
+    _medium, a, b = _lora_nodes()
+    # A completed fragmented packet leaves no entry behind.
+    _pkt, result = a.send_text_reliable(b.node_id, TEXT_500, ack_wait_s=0.01)
+    assert result.delivered
+    assert b._last_ack_sent == {}
+    # Incomplete packets are capped: oldest evicted, newest kept.
+    capped = make_node("C", max_last_ack_sent=3)
+    for i in range(5):
+        capped.receive(
+            encode_fragment(
+                Fragment(
+                    f"{i:032x}", 0, 2, b"data",
+                    destination=capped.node_id,
+                )
+            )
+        )
+    assert list(capped._last_ack_sent) == [f"{i:032x}" for i in (2, 3, 4)]
+    with pytest.raises(ValueError):
+        make_node("D", max_last_ack_sent=0)

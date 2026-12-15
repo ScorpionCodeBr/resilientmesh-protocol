@@ -826,6 +826,17 @@ limiting against DoS; no PKI/automatic key exchange.
   whole record, and `on_message` still fires for every delivery.
   Still never run on a phone — inference from the code, not a
   phone measurement.
+* **Partial-ACK bitmap cap (Dec/2026):** the last-ACKed bitmap
+  table was the next unbounded one — an entry was dropped only
+  on a reset ACK, so every fragmented packet addressed to this
+  node left one entry behind for the whole run, completed or
+  not (an incomplete packet's reassembly expires after 60 s;
+  its bitmap entry did not). Both implementations now drop the
+  entry when the packet completes and cap the table at 256
+  entries, oldest evicted first (re-ACKing refreshes a packet's
+  place); the only cost of an eviction is one repeat partial
+  ACK. Still never run on a phone — inference from the code,
+  not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

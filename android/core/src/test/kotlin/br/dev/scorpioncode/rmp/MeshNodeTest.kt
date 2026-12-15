@@ -2075,4 +2075,46 @@ class MeshNodeTest {
         alice.stop()
         bob.stop()
     }
+
+    @Test
+    fun `last ack sent is capped and cleared on completion`() {
+        // The partial-ACK bitmap table was unbounded: an entry was
+        // dropped only on a reset ACK, so every fragmented packet
+        // addressed here — completed or never completed (its
+        // reassembly expires after 60 s, the bitmap entry did not)
+        // — left one entry behind for the whole run. Now completion
+        // drops the entry and incomplete packets are capped
+        // oldest-first.
+        assertEquals(256, MAX_LAST_ACK_SENT)
+        val medium = FakeMedium()
+        val alice = loraNode("alice", medium, "bob")
+        val bob = loraNode("bob", medium, "alice")
+        val (_, result) = alice.sendTextReliable(bob.nodeId, "abcdefghij".repeat(50))
+        assertTrue(result.delivered)
+        assertEquals(0, bob.lastAckSentCount)
+        val capped = MeshNode(
+            identity = Identity.generate("carol"),
+            maxLastAckSent = 3,
+        )
+        for (i in 0 until 5) {
+            capped.receive(
+                encodeFragment(
+                    Fragment(
+                        packetId = "%032x".format(i),
+                        index = 0,
+                        total = 2,
+                        data = "data".toByteArray(),
+                        destination = capped.nodeId,
+                    ),
+                ),
+            )
+        }
+        assertEquals(3, capped.lastAckSentCount)
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("dave"), maxLastAckSent = 0)
+        }
+        alice.stop()
+        bob.stop()
+        capped.stop()
+    }
 }

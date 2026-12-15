@@ -52,8 +52,19 @@ const val MAX_ACK_BREADCRUMBS = 256
  * means a very late ACK is forwarded once, like any relayed ACK. */
 const val MAX_SENT_PACKETS = 1000
 
+/** How many partial-ACK bitmaps a node remembers (see
+ * `rememberLastAck`): packet_id -> the fragment indices last ACKed,
+ * so a duplicate fragment does not trigger a repeat ACK. The entry
+ * is dropped when the packet completes, but a packet that never
+ * completes (its reassembly expires after 60 s) left its entry
+ * behind forever, so incomplete packets accumulated one entry each
+ * for the whole run. Past the cap the oldest entry is evicted; the
+ * only cost is one repeat partial ACK if that packet's fragments
+ * ever arrive again. */
+const val MAX_LAST_ACK_SENT = 256
+
 /** How many delivered messages the inbox keeps (see `deliver`).
- * Every other table in the node is capped — neighbors, routes, seen
+ * The other tables in the node are capped — neighbors, routes, seen
  * ids, sent ids — but the inbox was not: a long field test, or many
  * fake identities each staying under the per-origin rate limit
  * (30/min), grew it without bound, and the field-test screen copies
@@ -78,10 +89,14 @@ class MeshNode(
     // Python reference has the same parameter.
     routeTable: RouteTable? = null,
     val maxInboxMessages: Int = MAX_INBOX_MESSAGES,
+    val maxLastAckSent: Int = MAX_LAST_ACK_SENT,
 ) {
     init {
         require(maxInboxMessages >= 1) {
             "maxInboxMessages must be >= 1, got $maxInboxMessages"
+        }
+        require(maxLastAckSent >= 1) {
+            "maxLastAckSent must be >= 1, got $maxLastAckSent"
         }
     }
 
@@ -188,8 +203,15 @@ class MeshNode(
     private val completedFragments = LinkedHashMap<String, Int>()
 
     // Last bitmap ACKed per packet, so a duplicate fragment does not
-    // trigger a repeat ACK with the same information.
-    private val lastAckSent = HashMap<String, Set<Int>>()
+    // trigger a repeat ACK with the same information. Bounded (see
+    // MAX_LAST_ACK_SENT) and dropped on completion: an incomplete
+    // packet's reassembly expires, but this entry used to stay for
+    // the whole run. Insertion-ordered for oldest-first eviction.
+    private val lastAckSent = LinkedHashMap<String, Set<Int>>()
+
+    /** Partial-ACK bitmaps currently remembered (diagnostics/tests). */
+    internal val lastAckSentCount: Int
+        get() = synchronized(lock) { lastAckSent.size }
 
     // Fragment return paths for routed ACKs (v0.7, see
     // `rememberBreadcrumb`): packet_id -> the neighbor that first
@@ -1273,6 +1295,21 @@ class MeshNode(
         }
     }
 
+    /** Remember the partial bitmap just ACKed (bounded, oldest
+     * evicted first — see MAX_LAST_ACK_SENT). Re-ACKing a packet
+     * refreshes its place, so an actively arriving packet is not
+     * evicted by newer incomplete ones. Caller holds the node lock
+     * (receive does). */
+    private fun rememberLastAck(packetId: String, received: Set<Int>) {
+        synchronized(lock) {
+            lastAckSent.remove(packetId)
+            lastAckSent[packetId] = received
+            while (lastAckSent.size > maxLastAckSent) {
+                lastAckSent.remove(lastAckSent.keys.first())
+            }
+        }
+    }
+
     /** Empty-bitmap ACK: reassembly failed verification and was
      * discarded -- retransmit everything (see AckTracker). */
     private fun sendResetAck(fragment: Fragment, fromNode: String?) {
@@ -1321,11 +1358,19 @@ class MeshNode(
                     val alreadySent = synchronized(lock) { lastAckSent[fragment.packetId] }
                     if (alreadySent != received) {
                         sendAck(Ack(fragment.packetId, total, received), nextHop = fromNode)
-                        synchronized(lock) { lastAckSent[fragment.packetId] = received }
+                        rememberLastAck(fragment.packetId, received)
                     }
                 }
             }
             return "fragment"
+        }
+        // The packet completed (or failed verification below): the
+        // partial-ACK bitmap has done its job either way. Dropping
+        // it here is what keeps completed packets from accumulating
+        // one entry each; a late duplicate fragment is answered
+        // from completedFragments, not from this table.
+        if (fragment.destination == nodeId) {
+            synchronized(lock) { lastAckSent.remove(fragment.packetId) }
         }
         val packet = try {
             RmpPacket.fromBytes(completed)

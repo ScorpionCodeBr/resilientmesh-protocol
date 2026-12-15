@@ -107,8 +107,19 @@ MAX_ACK_BREADCRUMBS = 256
 #: like any relayed ACK.
 MAX_SENT_PACKETS = 1_000
 
+#: How many partial-ACK bitmaps a node remembers (see
+#: `_remember_last_ack`): packet_id -> the fragment indices last
+#: ACKed, so a duplicate fragment does not trigger a repeat ACK.
+#: The entry is dropped when the packet completes, but a packet
+#: that never completes (its reassembly expires after 60 s) left
+#: its entry behind forever, so incomplete packets accumulated
+#: one entry each for the whole run. Past the cap the oldest
+#: entry is evicted; the only cost is one repeat partial ACK if
+#: that packet's fragments ever arrive again.
+MAX_LAST_ACK_SENT = 256
+
 #: How many delivered messages the inbox keeps (see `_deliver`).
-#: Every other table in the node is capped — neighbors, routes,
+#: The other tables in the node are capped — neighbors, routes,
 #: seen ids, sent ids — but the inbox was not: a long field test, or
 #: many fake identities each staying under the per-origin rate limit
 #: (30/min), grew it without bound, and the field-test screen copies
@@ -155,10 +166,15 @@ class Node:
         key_registry: KeyRegistry | None = None,
         route_table: RouteTable | None = None,
         max_inbox_messages: int = MAX_INBOX_MESSAGES,
+        max_last_ack_sent: int = MAX_LAST_ACK_SENT,
     ):
         if max_inbox_messages < 1:
             raise ValueError(
                 f"max_inbox_messages must be >= 1, got {max_inbox_messages}"
+            )
+        if max_last_ack_sent < 1:
+            raise ValueError(
+                f"max_last_ack_sent must be >= 1, got {max_last_ack_sent}"
             )
         self.identity = identity
         self.medium = medium
@@ -168,6 +184,7 @@ class Node:
         self.on_message = on_message
         self.inbox: list[Packet] = []  # messages delivered to this node
         self.max_inbox_messages = max_inbox_messages
+        self.max_last_ack_sent = max_last_ack_sent
         # Delivered messages dropped because the inbox was full
         # (oldest first — see MAX_INBOX_MESSAGES).
         self.inbox_dropped = 0
@@ -264,6 +281,9 @@ class Node:
         self._completed_fragments: dict[str, int] = {}
         # Last bitmap ACKed per packet, so a duplicate fragment does
         # not trigger a repeat ACK with the same information.
+        # Bounded (see MAX_LAST_ACK_SENT) and dropped on completion:
+        # an incomplete packet's reassembly expires, but this entry
+        # used to stay for the whole run.
         self._last_ack_sent: dict[str, frozenset[int]] = {}
         # RLock (not a plain Lock): transmission is synchronous and a packet
         # can come back to this same node during its own send (A→B→A); with
@@ -1306,6 +1326,18 @@ class Node:
         while len(self._completed_fragments) > MAX_COMPLETED_FRAGMENTS:
             self._completed_fragments.pop(next(iter(self._completed_fragments)))
 
+    def _remember_last_ack(
+        self, packet_id: str, received: frozenset[int]
+    ) -> None:
+        """Remember the partial bitmap just ACKed (bounded, oldest
+        evicted first — see MAX_LAST_ACK_SENT). Re-ACKing a packet
+        refreshes its place, so an actively arriving packet is not
+        evicted by newer incomplete ones."""
+        self._last_ack_sent.pop(packet_id, None)
+        self._last_ack_sent[packet_id] = received
+        while len(self._last_ack_sent) > self.max_last_ack_sent:
+            self._last_ack_sent.pop(next(iter(self._last_ack_sent)))
+
     def _send_reset_ack(self, fragment, from_node: str | None) -> None:
         """Empty-bitmap ACK: "my reassembly of this packet failed
         verification and was discarded -- retransmit everything"
@@ -1372,8 +1404,15 @@ class Node:
                             Ack(fragment.packet_id, total, received),
                             next_hop=from_node,
                         )
-                        self._last_ack_sent[fragment.packet_id] = received
+                        self._remember_last_ack(fragment.packet_id, received)
             return "fragment"
+        # The packet completed (or failed verification below): the
+        # partial-ACK bitmap has done its job either way. Dropping
+        # it here is what keeps completed packets from accumulating
+        # one entry each; a late duplicate fragment is answered
+        # from _completed_fragments, not from this table.
+        if fragment.destination == self.node_id:
+            self._last_ack_sent.pop(fragment.packet_id, None)
         try:
             packet = Packet.from_bytes(completed)
         except ValueError:
