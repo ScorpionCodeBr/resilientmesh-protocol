@@ -1997,7 +1997,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`
-states what passing means. Simulation and emulation results are
+states what passing means, and `scripts/conformance_audit.py` runs
+all four suites against them in one command (recorded run:
+`docs/CONFORMANCE_AUDIT.md`). Simulation and emulation results are
 labeled as such wherever they appear; none of them is a radio or
 field result.
 

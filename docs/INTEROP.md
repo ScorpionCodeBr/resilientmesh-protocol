@@ -92,8 +92,8 @@ ACKs reliably, and rotates and revokes keys, depending on
 `sha2` and `getrandom` — 115 tests (44 vector and negative-case
 checks mirroring the JavaScript suite, 11 codec unit tests, 54
 node unit tests, 6 transport tests), all passing against the
-same vectors. It is the portable Rust/Go reference
-portable reference implementation for the v1.0 freeze candidate
+same vectors. It is the portable reference implementation
+for the v1.0 freeze candidate
 (SPEC section 14): external peer review of the spec is a
 post-v1.0 limit, recorded there, not a claim made here.
 
@@ -197,6 +197,15 @@ Only regenerate when a wire format changes **on purpose**, and say
 so in the commit: the diff in `vectors.json` is the format change,
 spelled out in bytes. A regeneration with no diff is the expected
 result of running it on an unchanged tree.
+
+## Running the whole audit
+
+`.venv/bin/python scripts/conformance_audit.py` runs all four
+suites above together, checks that regenerating the vectors is a
+byte-identical no-op, and checks the freeze claims in the documents
+against the tree; a missing toolchain makes the audit incomplete
+rather than passed. The recorded final run is
+`docs/CONFORMANCE_AUDIT.md`.
 
 ## Limits
 

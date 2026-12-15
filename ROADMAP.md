@@ -1553,6 +1553,18 @@ limiting against DoS; no PKI/automatic key exchange.
   platforms and banks. No wire format changed; vectors untouched.
   A spec-consistency test pins the freeze claims so they cannot rot
   silently.
+* **Final conformance audit (Dec/2026):** `scripts/
+  conformance_audit.py` runs all four implementations against the
+  vectors in one command — Python vectors/spec/live JS+Rust interop
+  (32 tests), JavaScript wire and node checks (44 + 14), the Rust
+  suite (115 tests) and the Kotlin `:core` suite (287 tests) — plus
+  a vectors-regeneration no-op check and document/tree consistency
+  checks; a missing toolchain is an incomplete audit, never a pass.
+  The 2026-12-15 run passed every check (`docs/
+  CONFORMANCE_AUDIT.md`); it also caught and fixed a duplicated
+  phrase in `docs/INTEROP.md` and stale toolchain paths in
+  `android/BUILD.md`. Software evidence only — simulation, emulation
+  and loopback TCP; no radio or field result is claimed.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

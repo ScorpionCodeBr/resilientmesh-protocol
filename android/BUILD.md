@@ -4,8 +4,8 @@
 > `:app:assembleDebug` succeeded and produced a signed debug APK
 > (see below). It has still never run on a phone.** An Android SDK
 > was installed on this machine (platform 34, build-tools 34.0.0,
-> platform-tools, cmdline-tools under `~/.toolchain/android-sdk/`;
-> Gradle 8.5 under `~/.toolchain/gradle-8.5/`). What *was* compiled
+> platform-tools, cmdline-tools under `~/workspace/.toolchain/android-sdk/`;
+> Gradle 8.5 under `~/workspace/.toolchain/gradle-8.5/`). What *was* compiled
 > and tested here is the `:core` module (pure Kotlin/JVM, 287 tests
 > — see below) plus the full `:app` module (BLE + Wi-Fi Direct + UI).
 > The `:app` module is written against the Android SDK 34 APIs and
