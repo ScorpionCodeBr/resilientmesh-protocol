@@ -739,6 +739,25 @@ limiting against DoS; no PKI/automatic key exchange.
   and on a failed service addition; only the current generation
   acts. Still never run on a phone — inference from the GATT
   server contract, not a phone measurement.
+* **Stale Wi-Fi Direct channel disconnect (Dec/2026):**
+  `onChannelDisconnected` names no channel, and one shared
+  listener served every channel generation, so a disconnect for
+  a channel a Wi-Fi toggle or STOP already replaced was
+  indistinguishable from the new channel's own once the restart
+  made `running` true again: the stale report
+  force-reinitialized the healthy replacement (discarding it, so
+  every query and action already issued on it was dropped as
+  stale), wrote a group warning beside the recovered radio, and
+  scheduled a reconnect the formed group did not need; a
+  duplicate disconnect for the same dead channel, delivered
+  after its replacement was up, did the same. Each initialized
+  channel now gets its own listener carrying its generation,
+  current only once initialization returns a channel and
+  invalidated on stop, on forced re-initialization and on a
+  failed initialization; the death claim and re-initialization
+  are atomic under the channel lock, and only the current
+  generation acts. Still never run on a phone — inference from
+  the WifiP2pManager contract, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

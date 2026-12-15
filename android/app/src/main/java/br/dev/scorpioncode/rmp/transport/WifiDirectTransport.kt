@@ -116,6 +116,26 @@ class WifiDirectTransport(
     // then dropped as stale-channel reports.
     private val channelLock = Any()
 
+    // Which channel generation may act through the channel
+    // listener. onChannelDisconnected names no channel, so with
+    // one shared listener a disconnect for a channel a Wi-Fi
+    // toggle or STOP already replaced was indistinguishable from
+    // the new channel's own once the restart made `running` true
+    // again — the stale report force-reinitialized the healthy
+    // new channel (discarding it, so every query and action
+    // already issued on it was dropped as stale), wrote a group
+    // warning beside the recovered radio, and scheduled a
+    // reconnect the formed group did not need; a duplicate
+    // disconnect for the same dead channel, delivered after its
+    // replacement was already up, did the same. Each initialized
+    // channel therefore gets its own listener carrying its
+    // generation, and only the current generation acts. Guarded
+    // by synchronized(channelLock), like the channel it
+    // identifies. Inference from the WifiP2pManager contract,
+    // not a phone measurement.
+    private var nextChannelGeneration = 0
+    private var currentChannelGeneration = 0
+
     @Volatile
     private var onReceive: ((ByteArray) -> Unit)? = null
 
@@ -660,7 +680,13 @@ class WifiDirectTransport(
         report?.invoke()
     }
 
-    private val channelListener = WifiP2pManager.ChannelListener {
+    // One listener per initialized channel, carrying that
+    // channel's generation (see currentChannelGeneration): only
+    // the current generation's disconnect may act.
+    private fun channelListener(
+        generation: Int,
+    ): WifiP2pManager.ChannelListener =
+        WifiP2pManager.ChannelListener {
         // The framework killed our channel (Wi-Fi restarted, system
         // reclaimed it). Re-initializing is the only recovery; the
         // reconnect logic below re-forms the group. A disconnect
@@ -668,7 +694,10 @@ class WifiDirectTransport(
         // the whole-radio warning already superseded this radio's
         // warnings) must not write a fresh group warning beside
         // it: nothing would clear that warning until a group
-        // formed, and the radio is off. And when the group
+        // formed, and the radio is off. Nor may a dead channel's
+        // disconnect, delivered after a restart already replaced
+        // it, force-reinitialize the healthy replacement (see
+        // currentChannelGeneration). And when the group
         // survives the channel death — sockets still up, grouped
         // still true — the reconnect timer returns early and no
         // formation edge ever follows, so ask the new channel for
@@ -677,10 +706,51 @@ class WifiDirectTransport(
         // ordinary group-dropped path. Inference from the
         // WifiP2pManager contract, not a phone measurement.
         if (!running) return@ChannelListener
+        // Claim this channel's death and re-initialize atomically:
+        // a duplicate disconnect for the same channel then finds
+        // its generation superseded and drops, and no broadcast
+        // can slip a fresh channel in between the claim and the
+        // re-initialization for reinitializeChannel to discard.
+        synchronized(channelLock) {
+            if (generation == 0 ||
+                generation != currentChannelGeneration ||
+                channel == null
+            ) {
+                return@ChannelListener
+            }
+            currentChannelGeneration = 0
+            reinitializeChannel()
+        }
         reportGroupError("Wi-Fi Direct channel disconnected; re-initializing.")
-        reinitializeChannel()
         requestConnectionInfo()
         scheduleReconnect(RECONNECT_INITIAL_DELAY_MS)
+    }
+
+    /**
+     * Initialize a fresh channel and make its generation current.
+     * The caller holds [channelLock]. A null return or a throw
+     * leaves no current generation, so the failed attempt's
+     * listener can never act; a throw still propagates to the
+     * caller (startInternal fails the start with it,
+     * ensureChannel logs and retries it).
+     */
+    private fun initializeChannel(
+        manager: WifiP2pManager,
+    ): WifiP2pManager.Channel? {
+        val generation = ++nextChannelGeneration
+        val created = try {
+            manager.initialize(
+                appContext, Looper.getMainLooper(),
+                channelListener(generation),
+            )
+        } catch (e: Exception) {
+            channel = null
+            currentChannelGeneration = 0
+            throw e
+        }
+        channel = created
+        currentChannelGeneration = if (created != null) generation else 0
+        return created
     }
 
     /**
@@ -810,11 +880,7 @@ class WifiDirectTransport(
         // Under channelLock, like ensureChannel: a peers-changed
         // broadcast landing during this start must not initialize
         // a rival channel that this assignment then overwrites.
-        synchronized(channelLock) {
-            channel = manager.initialize(
-                appContext, Looper.getMainLooper(), channelListener,
-            )
-        }
+        synchronized(channelLock) { initializeChannel(manager) }
         if (channel == null) {
             running = false
             throw IllegalStateException(
@@ -913,7 +979,13 @@ class WifiDirectTransport(
             channel?.let { manager?.removeGroup(it, null) }
         } catch (_: Exception) {
         }
-        synchronized(channelLock) { channel = null }
+        synchronized(channelLock) {
+            channel = null
+            // This channel's disconnect, delivered after a restart
+            // replaced it, must not act on the replacement (see
+            // currentChannelGeneration).
+            currentChannelGeneration = 0
+        }
         // onReceive and the receiver survive stopInternal(): they
         // are what lets a Wi-Fi toggle restart the transport.
         // stop() clears both.
@@ -1901,13 +1973,10 @@ class WifiDirectTransport(
             // call waited must not leave a fresh channel behind
             // for a transport that is no longer running.
             if (!running) return null
-            channel = try {
-                manager.initialize(
-                    appContext, Looper.getMainLooper(), channelListener,
-                )
+            try {
+                initializeChannel(manager)
             } catch (e: Exception) {
                 Log.w(TAG, "Wi-Fi Direct channel re-initialization threw.", e)
-                null
             }
             if (channel == null) {
                 Log.w(
@@ -1927,7 +1996,13 @@ class WifiDirectTransport(
         // it would make ensureChannel hand it back to every
         // caller. A failed re-initialization leaves channel null
         // for ensureChannel's retries instead of wedging here.
-        synchronized(channelLock) { channel = null }
+        // The dead channel's generation is invalidated with it,
+        // so a duplicate disconnect cannot discard the fresh
+        // channel (see currentChannelGeneration).
+        synchronized(channelLock) {
+            channel = null
+            currentChannelGeneration = 0
+        }
         ensureChannel()
     }
 
