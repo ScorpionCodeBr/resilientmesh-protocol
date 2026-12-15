@@ -120,6 +120,29 @@ class BleTransport(
     @Volatile
     private var desiredRunning = false
 
+    // A restart after Bluetooth came back that FAILED (permission
+    // revoked while it was off, stack not ready): the STATE_ON
+    // broadcast is an edge, not a level, so it never fires again
+    // while Bluetooth stays on, and nothing else called
+    // startInternal — one failed restart left BLE dead for the
+    // rest of the test even after the tester fixed the cause,
+    // with STOP/START (which erases queued messages) the only
+    // way back. broadcast() now retries a failed restart, spaced
+    // [RESTART_RETRY_MS] like the other beacon-round retries;
+    // the flag is set only by a failed restart attempt, so a
+    // radio that is simply off is never hammered, and switching
+    // Bluetooth off again clears it (the next STATE_ON owns the
+    // restart). Guarded by synchronized(restartLock): the
+    // receiver runs on the main thread, broadcast() on the
+    // beacon/send/relay threads, and two rival startInternal
+    // calls would leave one worker/advertiser overwritten.
+    // Inference from the code, not a phone measurement.
+    private val restartLock = Any()
+    @Volatile
+    private var restartFailed = false
+    private var lastRestartAttemptMs = 0L
+    private var lastRestartError: String? = null
+
     @Volatile
     private var receiverRegistered = false
 
@@ -269,29 +292,95 @@ class BleTransport(
             val state = intent.getIntExtra(
                 BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR
             )
-            if (state == BluetoothAdapter.STATE_OFF && running) {
+            if (state == BluetoothAdapter.STATE_OFF &&
+                (running || restartFailed)
+            ) {
                 // The radio vanished under us. Stop the radio work
                 // cleanly instead of spinning on dead APIs, but stay
                 // desired (receiver kept registered): STATE_ON below
                 // restarts BLE without the user touching the app.
-                onError(
-                    "bluetooth",
-                    "Bluetooth was turned off; BLE transport paused " +
-                        "until Bluetooth is turned back on."
-                )
-                stopInternal()
+                // Also when a restart had already failed and
+                // Bluetooth goes off again before the broadcast
+                // retry succeeds: the retry pauses with the radio
+                // (clearing restartFailed) instead of attempting
+                // starts against a radio that is off, and the
+                // paused warning supersedes the restart error.
+                synchronized(restartLock) {
+                    restartFailed = false
+                    lastRestartError = null
+                    onError(
+                        "bluetooth",
+                        "Bluetooth was turned off; BLE transport paused " +
+                            "until Bluetooth is turned back on."
+                    )
+                    stopInternal()
+                }
             } else if (state == BluetoothAdapter.STATE_ON &&
                 desiredRunning && !running
             ) {
-                try {
-                    startInternal()
-                    onStatus("bluetooth", "Bluetooth is back on; BLE transport restarted.")
-                } catch (e: Exception) {
+                attemptRestart(retry = false)
+            }
+        }
+    }
+
+    /**
+     * Restart BLE after Bluetooth came back, or retry a restart
+     * that already failed once (see [restartFailed]). The retry
+     * path is driven by broadcast() — the beacon round guarantees
+     * one every ~30 s even while this radio is down, because the
+     * node broadcasts on every transport — and is spaced
+     * [RESTART_RETRY_MS] so send bursts do not hammer a refusing
+     * stack. A repeated failure with the same message is not
+     * re-reported: the whole-radio warning already stands, and
+     * re-reporting it every round would supersede subsystem
+     * warnings a partial restart just raised. A STOP landing
+     * mid-start wins: desiredRunning is re-checked after
+     * startInternal, and a start nobody wants anymore is stopped
+     * again instead of resurrecting a stopped mesh. Reports go
+     * out after the lock, like the other error paths.
+     */
+    private fun attemptRestart(retry: Boolean) {
+        var report: (() -> Unit)? = null
+        synchronized(restartLock) {
+            if (running || !desiredRunning) return
+            val now = SystemClock.elapsedRealtime()
+            if (retry &&
+                (!restartFailed ||
+                    now - lastRestartAttemptMs < RESTART_RETRY_MS)
+            ) {
+                return
+            }
+            lastRestartAttemptMs = now
+            try {
+                startInternal()
+                if (!desiredRunning) {
                     stopInternal()
-                    onError("bluetooth", "BLE transport could not restart: ${e.message}")
+                    return
+                }
+                restartFailed = false
+                lastRestartError = null
+                report = {
+                    onStatus(
+                        "bluetooth",
+                        "Bluetooth is back on; BLE transport restarted.",
+                    )
+                }
+            } catch (e: Exception) {
+                stopInternal()
+                if (!desiredRunning) return
+                restartFailed = true
+                val message = "BLE transport could not restart: " +
+                    "${e.message}; retrying every " +
+                    "${RESTART_RETRY_MS / 1000} s while the mesh " +
+                    "runs — fix the cause and BLE recovers " +
+                    "without STOP/START."
+                if (message != lastRestartError) {
+                    lastRestartError = message
+                    report = { onError("bluetooth", message) }
                 }
             }
         }
+        report?.invoke()
     }
 
     private val advertiseCallback = object : AdvertiseCallback() {
@@ -1277,23 +1366,31 @@ class BleTransport(
      */
     @SuppressLint("MissingPermission")
     override fun start(onReceive: (ByteArray) -> Unit) {
-        if (running) return
-        this.onReceive = onReceive
-        desiredRunning = true
-        registerStateReceiver()
-        try {
-            startInternal()
-        } catch (e: Exception) {
-            // A failed FIRST start must not auto-restart later: the
-            // caller (MeshService) reports the failure and owns the
-            // retry, and the node this callback feeds may not exist.
-            // Auto-restart is only for a radio toggled off after a
-            // successful start.
-            desiredRunning = false
-            stopInternal()
-            unregisterStateReceiver()
-            this.onReceive = null
-            throw e
+        // Under restartLock, like attemptRestart and stop(): a
+        // broadcast-driven restart retry from before a STOP must
+        // not race this start into two rival workers.
+        synchronized(restartLock) {
+            if (running) return
+            this.onReceive = onReceive
+            desiredRunning = true
+            restartFailed = false
+            lastRestartError = null
+            registerStateReceiver()
+            try {
+                startInternal()
+            } catch (e: Exception) {
+                // A failed FIRST start must not auto-restart later: the
+                // caller (MeshService) reports the failure and owns the
+                // retry, and the node this callback feeds may not exist.
+                // Auto-restart is only for a radio toggled off after a
+                // successful start.
+                desiredRunning = false
+                restartFailed = false
+                stopInternal()
+                unregisterStateReceiver()
+                this.onReceive = null
+                throw e
+            }
         }
     }
 
@@ -1424,10 +1521,17 @@ class BleTransport(
      */
     @SuppressLint("MissingPermission")
     override fun stop() {
-        desiredRunning = false
-        stopInternal()
-        unregisterStateReceiver()
-        onReceive = null
+        // Under restartLock: a restart retry in flight finishes
+        // first, then this stop owns the final state — never a
+        // stopInternal interleaved with a startInternal.
+        synchronized(restartLock) {
+            desiredRunning = false
+            restartFailed = false
+            lastRestartError = null
+            stopInternal()
+            unregisterStateReceiver()
+            onReceive = null
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -1522,7 +1626,14 @@ class BleTransport(
      */
     @SuppressLint("MissingPermission")
     override fun broadcast(data: ByteArray): Boolean {
-        if (!running) return false
+        if (!running) {
+            // A restart that failed once gets a spaced retry
+            // here (see restartFailed): this frame is still
+            // refused, and the queued-packet retry on a later
+            // beacon round resends what matters once BLE is back.
+            attemptRestart(retry = true)
+            return false
+        }
         if (data.size > maxPayloadBytes) return false
         var handedOff = false
         if (data.size <= MAX_BEACON_BYTES) {
@@ -2600,6 +2711,9 @@ class BleTransport(
 
         /** Spacing between GATT server reopen attempts (one beacon round). */
         const val GATT_SERVER_RETRY_MS: Long = 30_000L
+
+        /** Spacing between failed-restart retries (one beacon round). */
+        const val RESTART_RETRY_MS: Long = 30_000L
 
         /** How often each GATT client link's watchdog checks it. */
         const val GATT_LINK_CHECK_MS: Long = 10_000L

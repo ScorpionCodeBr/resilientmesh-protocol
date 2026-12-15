@@ -662,6 +662,25 @@ limiting against DoS; no PKI/automatic key exchange.
   same lock that registers it. Still never run on a phone —
   inference from the GATT server contract, not a phone
   measurement.
+* **Failed radio restart retries (Dec/2026):** switching
+  Bluetooth or Wi-Fi off and back on restarted that transport
+  from the state broadcast — an edge, not a level — so a
+  restart that failed once (permission revoked while the radio
+  was off, Wi-Fi Direct `initialize()` returning a null channel)
+  was never attempted again while the radio stayed on: the
+  tester could fix the cause and wait, and the radio stayed
+  dead for the rest of the test, with STOP/START (which erases
+  queued messages) the only way back. A failed restart is now
+  retried from `broadcast()` — the beacon round guarantees one
+  every ~30 s on every transport, down radio included — spaced
+  30 s, in both transports; the retry is armed only by a failed
+  restart attempt (a radio that is simply off is never
+  hammered, and switching it off again pauses the retry until
+  the next on-edge), a repeated failure with the same message
+  is not re-reported over subsystem warnings, and start/stop
+  take the same lock so a retry cannot race them into rival
+  workers or resurrect a stopped mesh. Still never run on a
+  phone — inference from the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

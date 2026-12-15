@@ -8,8 +8,23 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 20:24 -03 from the
-> current source, including the stale-GATT-service-added fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 21:04 -03 from the
+> current source, including the failed-radio-restart retry fix
+> (switching Bluetooth or Wi-Fi off and back on restarted that
+> transport from the state broadcast — an edge that never fires
+> again while the radio stays on — so a restart that failed once,
+> e.g. a permission revoked while the radio was off, was never
+> attempted again: fixing the cause and waiting changed nothing,
+> and only STOP/START, which erases queued messages, brought the
+> radio back. A failed restart now retries every ~30 s from the
+> beacon-round broadcast in both transports, armed only by a
+> failed attempt, so a radio that is simply off is never
+> hammered. If you toggle a radio during the test, see "could
+> not restart … retrying every 30 s", fix the cause it names,
+> and the radio still has not recovered after a couple of
+> minutes — record the message and timing: that is this fix
+> failing. Inference from the code, not a phone measurement),
+> the stale-GATT-service-added fix
 > (the asynchronous onServiceAdded answer acted on whichever
 > GATT server was current when it arrived, so a failure answer
 > for a server a Bluetooth toggle or STOP had already closed
@@ -1274,7 +1289,14 @@ not a phone measurement.)
 **If Bluetooth or Wi-Fi is switched off and back on mid-test,**
 give that radio a minute to restart itself and re-form its links
 before recording a failure, and note the toggle in the log —
-recovery timing after a radio toggle is field data too.
+recovery timing after a radio toggle is field data too. If the
+status line instead says the transport "could not restart" and
+that it is "retrying every 30 s", the restart failed once (for
+example a permission revoked while the radio was off): fix the
+cause it names — re-grant the permission in Settings if that is
+the cause — and give it a minute; this build retries the restart
+by itself, so do not STOP/START (that erases queued messages).
+Record the message and whether the retry recovered the radio.
 (Inference from the code, not a phone measurement.)
 
 **About ACKs:** there is no ACK for messages sent from this

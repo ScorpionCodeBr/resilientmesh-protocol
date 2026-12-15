@@ -37,6 +37,7 @@ import android.net.wifi.p2p.WifiP2pManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import br.dev.scorpioncode.rmp.RmpTransport
@@ -125,6 +126,30 @@ class WifiDirectTransport(
     // the node and UI still claimed the mesh was running.
     @Volatile
     private var desiredRunning = false
+
+    // A restart after Wi-Fi came back that FAILED (permission
+    // revoked while it was off, initialize() returning a null
+    // channel): the ENABLED broadcast is an edge, not a level,
+    // so it never fires again while Wi-Fi stays on, and nothing
+    // else called startInternal — one failed restart left Wi-Fi
+    // Direct dead for the rest of the test even after the tester
+    // fixed the cause, with STOP/START (which erases queued
+    // messages) the only way back. broadcast() now retries a
+    // failed restart, spaced [RESTART_RETRY_MS] like the other
+    // beacon-round retries; the flag is set only by a failed
+    // restart attempt, so a radio that is simply off is never
+    // hammered, and switching Wi-Fi off again clears it (the
+    // next ENABLED owns the restart). Guarded by
+    // synchronized(restartLock): the receiver runs on the main
+    // thread, broadcast() on the beacon/send/relay threads, and
+    // two rival startInternal calls would leave one worker/
+    // channel overwritten. Inference from the code, not a phone
+    // measurement.
+    private val restartLock = Any()
+    @Volatile
+    private var restartFailed = false
+    private var lastRestartAttemptMs = 0L
+    private var lastRestartError: String? = null
 
     @Volatile
     private var receiverRegistered = false
@@ -512,34 +537,35 @@ class WifiDirectTransport(
                         WifiP2pManager.EXTRA_WIFI_STATE,
                         WifiP2pManager.WIFI_P2P_STATE_DISABLED,
                     )
-                    if (state != WifiP2pManager.WIFI_P2P_STATE_ENABLED && running) {
+                    if (state != WifiP2pManager.WIFI_P2P_STATE_ENABLED &&
+                        (running || restartFailed)
+                    ) {
                         // Wi-Fi was turned off under us. Stop the
                         // group/socket work instead of calling a dead
                         // manager, but stay desired (receiver kept
                         // registered): the ENABLED broadcast below
-                        // restarts Wi-Fi Direct by itself.
-                        onError(
-                            "wifi",
-                            "Wi-Fi was turned off; Wi-Fi Direct transport " +
-                                "paused until Wi-Fi is turned back on."
-                        )
-                        stopInternal()
+                        // restarts Wi-Fi Direct by itself. Also when
+                        // a restart had already failed and Wi-Fi goes
+                        // off again before the broadcast retry
+                        // succeeds: the retry pauses with the radio
+                        // (clearing restartFailed) instead of
+                        // attempting starts against a radio that is
+                        // off, and the paused warning supersedes the
+                        // restart error.
+                        synchronized(restartLock) {
+                            restartFailed = false
+                            lastRestartError = null
+                            onError(
+                                "wifi",
+                                "Wi-Fi was turned off; Wi-Fi Direct transport " +
+                                    "paused until Wi-Fi is turned back on."
+                            )
+                            stopInternal()
+                        }
                     } else if (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED &&
                         desiredRunning && !running
                     ) {
-                        try {
-                            startInternal()
-                            onStatus(
-                                "wifi",
-                                "Wi-Fi is back on; Wi-Fi Direct transport restarted."
-                            )
-                        } catch (e: Exception) {
-                            stopInternal()
-                            onError(
-                                "wifi",
-                                "Wi-Fi Direct transport could not restart: ${e.message}"
-                            )
-                        }
+                        attemptRestart(retry = false)
                     }
                 }
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
@@ -567,6 +593,66 @@ class WifiDirectTransport(
                 }
             }
         }
+    }
+
+    /**
+     * Restart Wi-Fi Direct after Wi-Fi came back, or retry a
+     * restart that already failed once (see [restartFailed]).
+     * The retry path is driven by broadcast() — the beacon round
+     * guarantees one every ~30 s even while this radio is down,
+     * because the node broadcasts on every transport — and is
+     * spaced [RESTART_RETRY_MS] so send bursts do not hammer a
+     * refusing stack. A repeated failure with the same message
+     * is not re-reported: the whole-radio warning already
+     * stands, and re-reporting it every round would supersede
+     * subsystem warnings a partial restart just raised. A STOP
+     * landing mid-start wins: desiredRunning is re-checked after
+     * startInternal, and a start nobody wants anymore is stopped
+     * again instead of resurrecting a stopped mesh. Reports go
+     * out after the lock, like the other error paths.
+     */
+    private fun attemptRestart(retry: Boolean) {
+        var report: (() -> Unit)? = null
+        synchronized(restartLock) {
+            if (running || !desiredRunning) return
+            val now = SystemClock.elapsedRealtime()
+            if (retry &&
+                (!restartFailed ||
+                    now - lastRestartAttemptMs < RESTART_RETRY_MS)
+            ) {
+                return
+            }
+            lastRestartAttemptMs = now
+            try {
+                startInternal()
+                if (!desiredRunning) {
+                    stopInternal()
+                    return
+                }
+                restartFailed = false
+                lastRestartError = null
+                report = {
+                    onStatus(
+                        "wifi",
+                        "Wi-Fi is back on; Wi-Fi Direct transport restarted.",
+                    )
+                }
+            } catch (e: Exception) {
+                stopInternal()
+                if (!desiredRunning) return
+                restartFailed = true
+                val message = "Wi-Fi Direct transport could not " +
+                    "restart: ${e.message}; retrying every " +
+                    "${RESTART_RETRY_MS / 1000} s while the mesh " +
+                    "runs — fix the cause and Wi-Fi Direct " +
+                    "recovers without STOP/START."
+                if (message != lastRestartError) {
+                    lastRestartError = message
+                    report = { onError("wifi", message) }
+                }
+            }
+        }
+        report?.invoke()
     }
 
     private val channelListener = WifiP2pManager.ChannelListener {
@@ -629,23 +715,31 @@ class WifiDirectTransport(
      */
     @SuppressLint("MissingPermission")
     override fun start(onReceive: (ByteArray) -> Unit) {
-        if (running) return
-        this.onReceive = onReceive
-        desiredRunning = true
-        registerReceiver()
-        try {
-            startInternal()
-        } catch (e: Exception) {
-            // A failed FIRST start must not auto-restart later: the
-            // caller (MeshService) reports the failure and owns the
-            // retry, and the node this callback feeds may not exist.
-            // Auto-restart is only for Wi-Fi toggled off after a
-            // successful start.
-            desiredRunning = false
-            stopInternal()
-            unregisterReceiver()
-            this.onReceive = null
-            throw e
+        // Under restartLock, like attemptRestart and stop(): a
+        // broadcast-driven restart retry from before a STOP must
+        // not race this start into two rival workers.
+        synchronized(restartLock) {
+            if (running) return
+            this.onReceive = onReceive
+            desiredRunning = true
+            restartFailed = false
+            lastRestartError = null
+            registerReceiver()
+            try {
+                startInternal()
+            } catch (e: Exception) {
+                // A failed FIRST start must not auto-restart later: the
+                // caller (MeshService) reports the failure and owns the
+                // retry, and the node this callback feeds may not exist.
+                // Auto-restart is only for Wi-Fi toggled off after a
+                // successful start.
+                desiredRunning = false
+                restartFailed = false
+                stopInternal()
+                unregisterReceiver()
+                this.onReceive = null
+                throw e
+            }
         }
     }
 
@@ -739,10 +833,17 @@ class WifiDirectTransport(
      * when never started.
      */
     override fun stop() {
-        desiredRunning = false
-        stopInternal()
-        unregisterReceiver()
-        onReceive = null
+        // Under restartLock: a restart retry in flight finishes
+        // first, then this stop owns the final state — never a
+        // stopInternal interleaved with a startInternal.
+        synchronized(restartLock) {
+            desiredRunning = false
+            restartFailed = false
+            lastRestartError = null
+            stopInternal()
+            unregisterReceiver()
+            onReceive = null
+        }
     }
 
     private fun stopInternal() {
@@ -810,7 +911,15 @@ class WifiDirectTransport(
      * only the GO's address is routable.
      */
     override fun broadcast(data: ByteArray): Boolean {
-        if (!running) return false
+        if (!running) {
+            // A restart that failed once gets a spaced retry
+            // here (see restartFailed): this frame is still
+            // refused, and the queued-packet retry on a later
+            // beacon round resends what matters once Wi-Fi
+            // Direct is back.
+            attemptRestart(retry = true)
+            return false
+        }
         if (data.size > maxPayloadBytes) return false
         // A dead channel whose re-initialization failed (see
         // ensureChannel) gets a fresh attempt here: the beacon
@@ -2419,6 +2528,9 @@ class WifiDirectTransport(
 
         /** TCP port the group owner listens on (Wi-Fi Direct convention). */
         const val PORT: Int = 8888
+
+        /** Spacing between failed-restart retries (one beacon round). */
+        const val RESTART_RETRY_MS: Long = 30_000L
 
         /** Connect timeout for the client uplink socket. */
         const val CONNECT_TIMEOUT_MS: Int = 5_000
