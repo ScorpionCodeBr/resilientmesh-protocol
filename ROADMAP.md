@@ -1583,6 +1583,23 @@ limiting against DoS; no PKI/automatic key exchange.
   origin (18 JS node checks). Honest limits: no routing tables,
   no sending fragmentation/reliable ACKs, no transports/radio,
   no persistence — and the exchange is simulation, never a radio.
+* **Fragmentation and reliable ACKs in the JavaScript node
+  (Dec/2026):** the JS node now fragments and ACKs like the Python
+  reference (SPEC sections 6.5-6.6) — with `maxFrameBytes` set
+  (200 for LoRa) an oversized packet fragments on send and relay,
+  the destination answers signed bitmap ACKs (partial only when
+  the bitmap changes, complete only after verification *and*
+  delivery, empty-bitmap reset on a poisoned or dropped
+  reassembly, full ACK for a late duplicate whose chunk hashes
+  match), and `sendTextReliable` resends only unconfirmed
+  fragments for up to 3 attempts before giving up stored.
+  Completion needs one complete ACK from the destination's key —
+  never a union of partials — and forged ACKs neither fake
+  delivery nor poison a relay's per-signer flood deduplication.
+  Live interop in simulation both ways with Python (25 JS node
+  checks). Honest limits: ACKs flood back (no routed breadcrumbs;
+  the JS transport is broadcast-only), no routing tables, no
+  transports/radio, no persistence.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

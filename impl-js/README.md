@@ -62,6 +62,20 @@ in simulation, mirroring the reference node's core behavior
   queued (cap 500) and retried by `retryPending()` and when a new
   neighbor's beacon arrives. Received fragments are reassembled
   before routing.
+- Fragmentation and reliable delivery (SPEC sections 6.5-6.6):
+  with `maxFrameBytes` set (200 for a LoRa-sized frame) an oversized
+  packet fragments on send and on relay; the destination answers
+  fragments addressed to it with signed bitmap ACKs — partial while
+  incomplete (only when the bitmap changes), complete only after
+  the reassembled packet verifies and is delivered, an
+  empty-bitmap reset when verification or delivery fails, and a
+  full ACK for a late duplicate fragment whose chunk hashes match
+  the completed packet. `sendTextReliable` (async) resends only the
+  unconfirmed fragments for up to 3 attempts, then gives up with a
+  result and stores the packet; completion needs a single complete
+  ACK from the destination's key, never a union of partials, and a
+  forged ACK cannot fake delivery or poison a relay's flood
+  deduplication (per-signer dedup, signature checked first).
 - Key rotation and revocation (SPEC section 4.6), mirroring the
   Python reference: `rotateIdentity()` retires the key with a
   signed announcement carrying the new X25519 key (peers follow to
@@ -82,18 +96,21 @@ and learned both ways, an encrypted text relayed Python → JS →
 Python and decrypted at the far end, a JS-originated encrypted
 text decrypted by Python, a JS SOS delivered to Python nodes, and
 each side following the other's key rotation and dropping the
-other's revoked origin.
+other's revoked origin, and fragmentation/ACKs both ways (Python
+fragments a long text to the JS node, whose signed partial and
+complete ACKs Python verifies; the frame-capped JS node fragments
+a long text back for Python to reassemble).
 That is simulation — frames handed between processes by the test —
 not a radio or field test.
 
 ## What it does not do
 
-Honest limits: no transports and no radio; no sending-side
-fragmentation or reliable/bitmap ACKs (received fragments do
-reassemble, through the wire layer's minimal reassembler without
-partial caps or expiry); no routing tables (controlled flooding
-only) — ACK and route-update frames are dropped, not relayed; no
-persistence (identity, inbox, queue and key registry live in
+Honest limits: no transports and no radio; fragment reassembly
+uses the wire layer's minimal reassembler (no partial caps or
+expiry); no routing tables (controlled flooding only) — ACKs
+flood back with per-signer deduplication instead of routed
+breadcrumbs, and route-update frames are dropped, not relayed;
+no persistence (identity, inbox, queue and key registry live in
 memory). The
 full-featured implementations remain the Python reference (`rmp/`)
 and the Kotlin port (`android/core/`), and the portable Rust reference implementation is `impl-rs/`

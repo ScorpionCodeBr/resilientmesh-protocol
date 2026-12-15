@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from rmp.ack import decode_ack
+from rmp.fragment import fragment_bytes
 from rmp.identity import Identity
 from rmp.node import Node
 from rmp.packet import Packet, PacketType
@@ -241,3 +243,52 @@ def test_js_and_python_follow_each_others_rotation_and_revocation():
         revocation = a.revoke_self()
         assert b.receive(revocation.to_bytes())["status"] == "revocation"
         assert b.receive(last_packet.to_cbor())["status"] == "revoked"
+
+
+def test_js_node_fragments_and_acks_with_python():
+    """Fragmentation + bitmap ACKs (SPEC 6.5-6.6) across
+    implementations, in simulation: Python fragments a long text to
+    the JS node, which reassembles, delivers, and answers signed
+    partial/complete ACKs Python verifies against the JS node's id;
+    then the JS node, capped at LoRa-sized frames, fragments a long
+    text back and Python reassembles and delivers it."""
+    a = Node(Identity.generate("A"))
+    long_text = "resilient mesh " * 40
+    with js_node("B") as b:
+        exchange_beacons(b, a)
+        packet = a.send_text(b.node_id, long_text)
+        fragments = fragment_bytes(
+            packet.to_cbor(),
+            packet.packet_id,
+            destination=b.node_id,
+            ttl=packet.ttl,
+        )
+        assert len(fragments) > 2
+        assert all(len(fragment) <= 200 for fragment in fragments)
+        acks = []
+        for fragment in fragments:
+            response = b.receive(fragment)
+            acks.extend(bytes.fromhex(frame) for frame in response["outbox"])
+        assert response["status"] == "delivered"
+        assert response["inbox"][-1]["text"] == long_text
+        decoded = [decode_ack(frame) for frame in acks]
+        assert decoded, "JS destination sent no ACKs"
+        assert all(ack.verify(b.node_id) for ack in decoded)
+        assert decoded[0].received == frozenset({0})  # partial first
+        assert decoded[-1].is_complete()  # complete only after delivery
+        # The genuine complete ACK ends at the Python origin.
+        assert a.receive(acks[-1]) == "ack"
+
+        # JS -> Python: cap the JS node's frames at 200 bytes, so its
+        # long text crosses as fragments Python reassembles.
+        b.command({"cmd": "set_max_frame", "bytes": 200})
+        sent = b.command(
+            {"cmd": "send_text", "destination": a.node_id, "text": long_text}
+        )
+        frames = [bytes.fromhex(frame) for frame in sent["outbox"]]
+        assert len(frames) > 2
+        assert all(len(frame) <= 200 for frame in frames)
+        statuses = [a.receive(frame) for frame in frames]
+        assert statuses[-1] == "delivered"
+        received = next(p for p in a.inbox if p.packet_id == sent["packet_id"])
+        assert a.decrypt_text(received) == long_text

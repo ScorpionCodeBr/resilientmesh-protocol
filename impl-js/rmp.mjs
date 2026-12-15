@@ -895,6 +895,13 @@ export function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+// Fragment bounds (SPEC section 6.5, rmp/fragment.py): a fragment
+// fits one 200-byte LoRa frame, carries at most 118 bytes of packet,
+// and a packet is at most 128 fragments.
+export const MAX_FRAGMENT_BYTES = 200;
+export const FRAGMENT_PAYLOAD_BYTES = 118;
+export const MAX_FRAGMENTS_PER_PACKET = 128;
+
 export function decodeFragment(buf) {
   const map = requireMap(decodeCbor(buf), "fragment");
   requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7, 8], "fragment");
@@ -904,8 +911,8 @@ export function decodeFragment(buf) {
     16,
     "fragment packet_id",
   ).toString("hex");
-  const index = requireInt(mapField(map, 3, "fragment"), "fragment index");
-  const total = requireInt(mapField(map, 4, "fragment"), "fragment total");
+  const index = Number(requireInt(mapField(map, 3, "fragment"), "fragment index"));
+  const total = Number(requireInt(mapField(map, 4, "fragment"), "fragment total"));
   const chunk = requireBytes(mapField(map, 5, "fragment"), null, "fragment chunk");
   const crc = requireInt(mapField(map, 6, "fragment"), "fragment crc");
   if (Number(crc) !== crc32(chunk)) fail("fragment CRC mismatch");
@@ -913,7 +920,15 @@ export function decodeFragment(buf) {
     ? requireBytes(map.get(7), 32, "fragment destination").toString("hex")
     : null;
   const ttl = map.has(8) ? requireInt32(map.get(8), "fragment ttl") : null;
-  return { packet_id, index: Number(index), total: Number(total), chunk, destination, ttl };
+  // The same range checks as rmp/fragment.py decode_fragment: an
+  // out-of-range total/index/chunk/TTL is malformed, never a partial
+  // reassembly waiting to happen.
+  if (total < 1 || total > MAX_FRAGMENTS_PER_PACKET)
+    fail("fragment total out of range");
+  if (index < 0 || index >= total) fail("fragment index out of range");
+  if (chunk.length > FRAGMENT_PAYLOAD_BYTES) fail("fragment chunk too large");
+  if (ttl !== null && (ttl < 0 || ttl > 5)) fail("fragment ttl out of range");
+  return { packet_id, index, total, chunk, destination, ttl };
 }
 
 export function encodeFragment(fragment) {
@@ -932,21 +947,71 @@ export function encodeFragment(fragment) {
   return encodeCbor(map);
 }
 
+// Split an encoded packet into fragment frames of at most maxBytes
+// (rmp/fragment.py fragment_bytes): 118-byte chunks, shrinking if a
+// fragment ever comes out too large, so the size guarantee holds.
+// `destination` is the unicast destination node_id written into every
+// fragment so the destination can ACK a partial reassembly; omit it
+// (or pass "*") for broadcasts. `ttl` is the packet version's TTL.
+export function fragmentBytes(data, packetId, options = {}) {
+  const {
+    maxBytes = MAX_FRAGMENT_BYTES,
+    destination = null,
+    ttl = null,
+  } = options;
+  if (!(data instanceof Uint8Array) || data.length === 0)
+    fail("cannot fragment empty data");
+  data = Buffer.from(data);
+  let chunkSize = FRAGMENT_PAYLOAD_BYTES;
+  for (;;) {
+    const chunks = [];
+    for (let i = 0; i < data.length; i += chunkSize)
+      chunks.push(data.subarray(i, i + chunkSize));
+    const total = chunks.length;
+    if (total > MAX_FRAGMENTS_PER_PACKET)
+      fail(`packet needs ${total} fragments, over the limit of ${MAX_FRAGMENTS_PER_PACKET}`);
+    const encoded = chunks.map((chunk, index) =>
+      encodeFragment({
+        packet_id: packetId,
+        index,
+        total,
+        chunk,
+        destination:
+          destination !== null && destination !== "*" ? destination : null,
+        ttl,
+      }),
+    );
+    if (encoded.every((frag) => frag.length <= maxBytes) || chunkSize <= 16)
+      return encoded;
+    chunkSize -= 16; // header grew (large index/total); retry smaller
+  }
+}
+
 // Minimal reassembly: chunks of one (packet_id, total, destination,
-// ttl) version, duplicates ignored, out-of-order fine. Caps, expiry
-// and ACK policy are node behaviour and out of this layer's scope.
+// ttl) version, duplicates ignored, out-of-order fine. Caps and
+// expiry are node behaviour and out of this layer's scope; the
+// snapshot/chunks views exist so the node can ACK what it holds and
+// remember a completed packet's chunk hashes (SPEC section 6.6).
 export class FragmentReassembler {
   constructor() {
     this.partials = new Map();
   }
+  _key(packetId, total, destination, ttl) {
+    return [packetId, total, destination ?? "", ttl ?? ""].join(":");
+  }
   add(buf) {
+    const completed = this.addWithChunks(buf);
+    return completed === null ? null : completed.packet;
+  }
+  // Like add(), but a completion also returns the ordered chunks.
+  addWithChunks(buf) {
     const fragment = decodeFragment(buf);
-    const key = [
+    const key = this._key(
       fragment.packet_id,
       fragment.total,
-      fragment.destination ?? "",
-      fragment.ttl ?? "",
-    ].join(":");
+      fragment.destination,
+      fragment.ttl,
+    );
     let partial = this.partials.get(key);
     if (!partial) {
       partial = { total: fragment.total, chunks: new Map() };
@@ -961,7 +1026,19 @@ export class FragmentReassembler {
       ordered.push(partial.chunks.get(i));
     }
     this.partials.delete(key);
-    return Buffer.concat(ordered);
+    return { packet: Buffer.concat(ordered), chunks: ordered };
+  }
+  // What one partial version holds: {total, received: [indices]} or
+  // null when that version is unknown (never seen, or completed).
+  snapshot(packetId, { total, destination = null, ttl = null } = {}) {
+    const partial = this.partials.get(
+      this._key(packetId, total, destination, ttl),
+    );
+    if (!partial) return null;
+    return {
+      total: partial.total,
+      received: [...partial.chunks.keys()].sort((a, b) => a - b),
+    };
   }
 }
 
@@ -994,9 +1071,20 @@ export function decodeAck(buf) {
   const ttl = requireInt32(mapField(map, 5, "ACK"), "ACK ttl");
   const signer_pubkey = requireBytes(mapField(map, 6, "ACK"), 32, "ACK signer_pubkey");
   const signature = requireBytes(mapField(map, 7, "ACK"), 64, "ACK signature");
+  // The same structural checks as rmp/ack.py decode_ack: total in
+  // range, bitmap exactly ceil(total/8) bytes with no bits past
+  // total, TTL within bounds. Signature genuineness is verify()'s.
+  if (total < 1 || total > MAX_FRAGMENTS_PER_PACKET)
+    fail("ACK total out of range");
+  if (bitmap.length !== Math.ceil(total / 8))
+    fail("ACK bitmap has the wrong length");
+  if (ttl < 0 || ttl > 5) fail("ACK ttl out of range");
   const received = [];
   for (let i = 0; i < total; i++)
     if (bitmap[i >> 3] & (1 << (i & 7))) received.push(i);
+  const excessBits = bitmap.length * 8 - total;
+  if (excessBits && bitmap[bitmap.length - 1] >> (8 - excessBits))
+    fail("ACK bitmap has bits set past the fragment count");
   return {
     packet_id,
     total,
@@ -1012,10 +1100,34 @@ export function decodeAck(buf) {
         verifySignature(signer_pubkey, prefixSigningBytes(map, 4), signature)
       );
     },
+    // Signature valid for the signer key in the frame, whoever that
+    // is — the check a relay can run before remembering/forwarding.
+    verifySigner() {
+      return this.verify(nodeIdFromPublicKey(signer_pubkey));
+    },
   };
 }
 
+// The bytes an ACK signature covers (keys 1-4; the TTL is unsigned so
+// relays can decrement it), for a node signing its own ACK.
+export function ackSigningBytes({ packet_id, total, received }) {
+  const bitmap = Buffer.alloc(Math.ceil(total / 8));
+  for (const i of received) bitmap[i >> 3] |= 1 << (i & 7);
+  return encodeCbor(
+    new Map([
+      [1, "RMP-ACK"],
+      [2, Buffer.from(packet_id, "hex")],
+      [3, total],
+      [4, bitmap],
+    ]),
+  );
+}
+
 export function encodeAck(ack) {
+  // Since v0.7 an ACK is always signed; an unsigned one never goes
+  // on the wire (rmp/ack.py encode_ack).
+  if (ack.signer_pubkey?.length !== 32 || ack.signature?.length !== 64)
+    fail("ACK must be signed before encoding");
   const bitmap = Buffer.alloc(Math.ceil(ack.total / 8));
   for (const i of ack.received) bitmap[i >> 3] |= 1 << (i & 7);
   return encodeCbor(

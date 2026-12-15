@@ -14,6 +14,8 @@ import assert from "node:assert/strict";
 import { MeshNode, linkNodes } from "./node.mjs";
 import {
   Packet,
+  decodeAck,
+  decodeFragment,
   decodeRevocation,
   decodeRotation,
   encodeCbor,
@@ -139,9 +141,12 @@ check("forged, tampered and malformed frames are dropped silently", () => {
   );
   assert.equal(b.receive(Buffer.from("not a frame")), "invalid");
   assert.equal(b.receive(Buffer.alloc(0)), "invalid");
-  // A signed frame type this node does not handle is dropped, not relayed.
+  // A malformed ACK is invalid; a signed frame type this node does
+  // not handle is dropped, not relayed.
   const ackFrame = encodeCbor(new Map([[1, "RMP-ACK"]]));
-  assert.equal(b.receive(ackFrame), "dropped");
+  assert.equal(b.receive(ackFrame), "invalid");
+  const routeFrame = encodeCbor(new Map([[1, "RMP-ROUTE"]]));
+  assert.equal(b.receive(routeFrame), "dropped");
   assert.equal(b.inbox.length, 0);
   assert.equal(out.length, 0); // no reply to any of it
 });
@@ -413,6 +418,178 @@ check("official revocation counts only from a trusted official key", () => {
   stranger.transmit = (frame) => frames2.push(Buffer.from(frame));
   stranger.sendText(a.nodeId, "blocked now");
   assert.equal(a.receive(frames2[0]), "revoked");
+});
+
+// -- fragmentation + reliable delivery (SPEC sections 6.5-6.6) -------
+
+async function checkAsync(name, fn) {
+  await fn();
+  checks++;
+  console.log(`ok ${checks} - ${name}`);
+}
+
+const LONG_TEXT = "resilient mesh ".repeat(40); // ~600 chars: fragments
+
+await checkAsync("reliable long text resends only the lost fragment", async () => {
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  let droppedOnce = false;
+  a.transmit = (frame) => {
+    const fragment = decodeFragment(frame);
+    if (fragment.index === 2 && !droppedOnce) {
+      droppedOnce = true; // one fragment lost on the simulated medium
+      return 1;
+    }
+    b.receive(frame);
+    return 1;
+  };
+  b.transmit = (frame) => {
+    a.receive(frame);
+    return 1;
+  };
+  const { packet, result } = await a.sendTextReliable(b.nodeId, LONG_TEXT, {
+    ackWaitMs: 0,
+  });
+  assert.equal(result.delivered, true);
+  assert.equal(result.attempts, 2);
+  const total = Math.ceil(packet.toCbor().length / 118);
+  assert.equal(result.fragmentsSent, total + 1); // only the lost one resent
+  assert.equal(b.inbox.length, 1);
+  assert.equal(b.inbox[0].text, LONG_TEXT);
+});
+
+await checkAsync("destination ACKs partial, complete, and late duplicates", async () => {
+  const { node: a, frames } = capturingNode({ name: "A", maxFrameBytes: 200 });
+  const { node: b, frames: bOut } = capturingNode({ name: "B" });
+  const packet = a.sendText(b.nodeId, LONG_TEXT);
+  assert.ok(frames.length > 2);
+  assert.ok(frames.every((frame) => frame.length <= 200));
+  assert.equal(b.receive(frames[0]), "fragment");
+  assert.equal(bOut.length, 1);
+  let ack = decodeAck(bOut[0]);
+  assert.deepEqual(ack.received, [0]);
+  assert.equal(ack.verify(b.nodeId), true);
+  // A duplicate fragment draws no repeat ACK (bitmap unchanged).
+  assert.equal(b.receive(frames[0]), "fragment");
+  assert.equal(bOut.length, 1);
+  for (const frame of frames.slice(1, -1)) b.receive(frame);
+  assert.equal(b.receive(frames.at(-1)), "delivered");
+  ack = decodeAck(bOut.at(-1));
+  assert.equal(ack.received.length, ack.total); // complete ACK
+  assert.equal(b.inbox[0].text, LONG_TEXT);
+  // A late duplicate fragment (complete ACK lost) gets a full ACK,
+  // not a new reassembly or a second delivery.
+  const before = bOut.length;
+  assert.equal(b.receive(frames[1]), "fragment");
+  assert.equal(bOut.length, before + 1);
+  assert.equal(decodeAck(bOut.at(-1)).received.length, ack.total);
+  assert.equal(b.inbox.length, 1);
+  void packet;
+});
+
+await checkAsync("forged complete ACK never fakes delivery; sender gives up stored", async () => {
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" }); // never receives anything
+  const attacker = new MeshNode({ name: "attacker" });
+  const sent = [];
+  a.transmit = (frame) => {
+    sent.push(Buffer.from(frame));
+    return 1;
+  };
+  const promise = a.sendTextReliable(b.nodeId, LONG_TEXT, {
+    ackWaitMs: 20,
+    maxAttempts: 2,
+  });
+  // The attacker signs a complete ACK with its own key mid-send.
+  const total = decodeFragment(sent[0]).total;
+  attacker.transmit = (frame) => a.receive(frame);
+  attacker._sendAck(decodeFragment(sent[0]).packet_id, total, [
+    ...Array(total).keys(),
+  ]);
+  const { result } = await promise;
+  assert.equal(result.delivered, false);
+  assert.equal(result.missing.length, total);
+  assert.equal(result.stored, true);
+  assert.equal(a.pending.length, 1);
+});
+
+check("ACK relay: garbage signature unremembered, genuine floods once", () => {
+  const b = new MeshNode({ name: "B" });
+  const { node: relay, frames: relayOut } = capturingNode({ name: "R" });
+  const packetId = "ab".repeat(16);
+  // Genuine ACK signed by B, captured from B's own send path.
+  const { frames: bOut } = capturingNode();
+  b.transmit = (frame) => bOut.push(Buffer.from(frame));
+  b._sendAck(packetId, 4, [0, 1]);
+  const genuine = bOut[0];
+  // Forgery carrying B's public key with a garbage signature.
+  const forged = Buffer.from(genuine);
+  forged[forged.length - 1] ^= 0xff;
+  assert.equal(relay.receive(forged), "dropped");
+  assert.equal(relayOut.length, 0);
+  // The genuine ACK is not blocked by the forgery, floods once with
+  // TTL decremented, and its duplicate is dropped.
+  assert.equal(relay.receive(genuine), "ack");
+  assert.equal(relayOut.length, 1);
+  assert.equal(decodeAck(relayOut[0]).ttl, decodeAck(genuine).ttl - 1);
+  assert.equal(relay.receive(genuine), "dropped");
+  assert.equal(relayOut.length, 1);
+});
+
+check("poisoned reassembly draws a reset ACK, then genuine fragments deliver", () => {
+  const { node: a, frames } = capturingNode({ name: "A", maxFrameBytes: 200 });
+  const { node: b, frames: bOut } = capturingNode({ name: "B" });
+  a.sendText(b.nodeId, LONG_TEXT);
+  const genuine = decodeFragment(frames[0]);
+  const poisoned = encodeFragment({
+    ...genuine,
+    chunk: Buffer.alloc(genuine.chunk.length, 0x5a),
+  });
+  b.receive(poisoned); // forged chunk wins the slot (CRC is not a MAC)
+  for (const frame of frames) b.receive(frame);
+  assert.equal(b.inbox.length, 0); // never delivered, never confirmed
+  const reset = decodeAck(bOut.at(-1));
+  assert.deepEqual(reset.received, []); // empty bitmap: retransmit all
+  assert.equal(reset.verify(b.nodeId), true);
+  for (const frame of frames) b.receive(frame);
+  assert.equal(b.inbox.length, 1);
+  assert.equal(b.inbox[0].text, LONG_TEXT);
+  const complete = decodeAck(bOut.at(-1));
+  assert.equal(complete.received.length, complete.total);
+});
+
+check("maxFrameBytes fragments on send and relay; every frame fits", () => {
+  const a = new MeshNode({ name: "A", maxFrameBytes: 200 });
+  const b = new MeshNode({ name: "B", maxFrameBytes: 200 });
+  const c = new MeshNode({ name: "C", maxFrameBytes: 200 });
+  const seen = [];
+  for (const [node, peers] of [
+    [a, [b]],
+    [b, [a, c]],
+    [c, [b]],
+  ])
+    node.transmit = (frame) => {
+      seen.push(frame.length);
+      for (const peer of peers) peer.receive(frame);
+      return peers.length;
+    };
+  a.sendText(c.nodeId, LONG_TEXT);
+  assert.ok(seen.length > 3);
+  assert.ok(seen.every((length) => length <= 200));
+  assert.equal(c.inbox.length, 1);
+  assert.equal(c.inbox[0].text, LONG_TEXT);
+});
+
+await checkAsync("reliable short text is best-effort and says so", async () => {
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  linkNodes(a, b);
+  const { result } = await a.sendTextReliable(b.nodeId, "hi", {
+    ackWaitMs: 0,
+  });
+  assert.equal(result.delivered, false);
+  assert.match(result.note, /fits one frame/);
+  assert.equal(b.inbox[0].text, "hi");
 });
 
 console.log(`\n${checks} checks passed`);

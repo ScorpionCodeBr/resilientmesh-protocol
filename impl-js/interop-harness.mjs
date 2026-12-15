@@ -13,6 +13,7 @@
 //   {"cmd":"send_text","destination":"<node_id>","text":"...",
 //    "recipient_enc_key":"<hex, optional>"}
 //   {"cmd":"send_sos","text":"..."}
+//   {"cmd":"set_max_frame","bytes":200}  (fragment oversized packets)
 //   {"cmd":"rotate"} / {"cmd":"revoke_self"} / {"cmd":"revoke_local","node_id":"..."}
 //   {"cmd":"trust_official","signing_pubkey":"<hex>"}
 //   {"cmd":"quit"}
@@ -83,6 +84,10 @@ for await (const line of lines) {
         });
         break;
       }
+      case "set_max_frame":
+        node.maxFrameBytes = command.bytes;
+        response = snapshot({ status: "set" });
+        break;
       case "send_sos": {
         const packet = node.sendSos(command.text);
         response = snapshot({ status: "sent", packet_id: packet.packet_id });

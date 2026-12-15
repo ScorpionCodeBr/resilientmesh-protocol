@@ -27,17 +27,27 @@
 // the flood deduplication: a frame is remembered only once the
 // registry accepts it.
 //
-// Honest limits of this round: no sending-side fragmentation and no
-// reliable/bitmap ACKs, no routing tables (flooding only), no
-// persistence (identity, inbox, queue and key registry live in
+// Fragmentation and reliable delivery (SPEC sections 6.5-6.6) work
+// like the Python reference: with `maxFrameBytes` set (200 for a
+// LoRa-sized frame), an oversized packet is fragmented on send and
+// on relay; the destination answers fragments addressed to it with
+// signed bitmap ACKs — partial while incomplete, complete only
+// after the reassembled packet verifies AND is delivered, an
+// empty-bitmap reset when verification or delivery fails — and
+// `sendTextReliable` resends only the unconfirmed fragments.
+// ACKs flood back with per-signer deduplication (this node's
+// transport is broadcast-only, so there are no routed-ACK
+// breadcrumbs). Honest limits: no routing tables (flooding only),
+// no persistence (identity, inbox, queue and key registry live in
 // memory), and fragment reassembly inherits the wire layer's minimal
-// reassembler (no partial caps or expiry). Unsupported signed frames
-// (ACK, route update) are dropped, not relayed.
+// reassembler (no partial caps or expiry). Route-update frames are
+// dropped, not relayed.
 //
 // Node.js standard library only, like the wire layer.
 
 import {
   createCipheriv,
+  createHash,
   createDecipheriv,
   createPublicKey,
   diffieHellman,
@@ -49,15 +59,21 @@ import {
 
 import {
   FragmentReassembler,
+  MAX_FRAGMENT_BYTES,
   Packet,
+  ackSigningBytes,
+  decodeAck,
   decodeBeacon,
   decodeCbor,
+  decodeFragment,
   decodeRevocation,
   decodeRotation,
+  encodeAck,
   encodeBeacon,
   encodeCbor,
   encodeRevocation,
   encodeRotation,
+  fragmentBytes,
   microsToIso,
   nodeIdFromPublicKey,
 } from "./rmp.mjs";
@@ -82,6 +98,13 @@ export const MAX_ROTATIONS = 1_024;
 export const MAX_REVOCATIONS = 1_024;
 export const MAX_CONTACT_KEYS = 1_024;
 const MAX_SEEN_ROTATIONS = 256;
+// Fragment ACK bounds (SPEC section 6.6, rmp/ack.py + rmp/node.py).
+export const MAX_TRACKED_PACKETS = 64;
+const MAX_SEEN_ACKS = 1_000;
+const MAX_COMPLETED_FRAGMENTS = 256;
+const MAX_LAST_ACK_SENT = 256;
+const MAX_SENT_PACKETS = 1_000;
+export const DEFAULT_MAX_ATTEMPTS = 3;
 const MAX_SEEN_REVOCATIONS = 256;
 const MAX_RESOLVE_HOPS = 16;
 const MAX_REASON_LEN = 32;
@@ -166,6 +189,7 @@ export class MeshNode {
       maxNeighbors = MAX_NEIGHBORS,
       maxInbox = MAX_INBOX_MESSAGES,
       maxPending = MAX_PENDING_PACKETS,
+      maxFrameBytes = null,
       trustedOfficialKeys = [],
     } = options;
     for (const [what, cap] of [
@@ -183,6 +207,15 @@ export class MeshNode {
     this.maxNeighbors = maxNeighbors;
     this.maxInbox = maxInbox;
     this.maxPending = maxPending;
+    // Largest frame the caller's transport carries (200 for LoRa);
+    // null means frames are unbounded and packets go out whole.
+    // Oversized packets fragment when this is set (SPEC 6.5).
+    if (
+      maxFrameBytes !== null &&
+      (!Number.isInteger(maxFrameBytes) || maxFrameBytes < 1)
+    )
+      throw new TypeError("maxFrameBytes must be a positive integer or null");
+    this.maxFrameBytes = maxFrameBytes;
 
     const signing = generateKeyPairSync("ed25519");
     const encryption = generateKeyPairSync("x25519");
@@ -216,6 +249,16 @@ export class MeshNode {
     this._seenRotations = new Set();
     this._seenRevocations = new Set();
     this._revokedSelf = false;
+    // Fragment ACK state (SPEC section 6.6): packets sent reliably
+    // and what their destination confirmed, ACKs already forwarded,
+    // completed packets' chunk hashes (late-duplicate full ACKs),
+    // the last partial bitmap ACKed per packet, and packets this
+    // node originated (their ACKs end here).
+    this._ackTracker = new Map(); // packet_id -> {total, received:Set, destination, complete}
+    this._seenAcks = new Set(); // "packet_id:bitmapHex:signerHex"
+    this._completedFragments = new Map(); // "packet_id:total" -> [chunk hashes]
+    this._lastAckSent = new Map(); // "packet_id:total" -> received key
+    this._sentPacketIds = new Map(); // packet_id -> Set of destinations
     this.trustedOfficialKeys = new Set(
       [...trustedOfficialKeys].map((key) =>
         asKeyBytes(key, "trustedOfficialKeys").toString("hex"),
@@ -496,6 +539,38 @@ export class MeshNode {
     return 1;
   }
 
+  // Transmit a packet, fragmenting it when it exceeds the frame cap
+  // (SPEC section 6.5): the CBOR form is split, every fragment
+  // carries the destination (unicast) and this version's TTL, and
+  // the receiver reassembles before routing. Returns how many
+  // neighbors the transmission reached (the best fragment count).
+  _transmitPacket(packet) {
+    const raw = encodePacket(packet);
+    if (this.maxFrameBytes === null || raw.length <= this.maxFrameBytes)
+      return this._transmitFrame(raw);
+    let reached = 0;
+    for (const fragment of fragmentBytes(packet.toCbor(), packet.packet_id, {
+      maxBytes: this.maxFrameBytes,
+      destination: packet.destination,
+      ttl: packet.ttl,
+    }))
+      reached = Math.max(reached, this._transmitFrame(fragment));
+    return reached;
+  }
+
+  // Remember a packet this node originated, so an ACK signed by its
+  // destination ends here even without a tracker entry (bounded).
+  _noteSent(packetId, destination) {
+    let destinations = this._sentPacketIds.get(packetId);
+    if (!destinations) {
+      destinations = new Set();
+      this._sentPacketIds.set(packetId, destinations);
+      while (this._sentPacketIds.size > MAX_SENT_PACKETS)
+        this._sentPacketIds.delete(this._sentPacketIds.keys().next().value);
+    }
+    destinations.add(destination);
+  }
+
   // -- presence beacons (SPEC section 4.4) ---------------------------
 
   sendBeacon() {
@@ -637,7 +712,8 @@ export class MeshNode {
   // origin is the one node that knows for certain it went nowhere.
   _send(packet) {
     this._remember(packet.origin, packet.packet_id, null);
-    const reached = this._transmitFrame(encodePacket(packet));
+    this._noteSent(packet.packet_id, packet.destination);
+    const reached = this._transmitPacket(packet);
     if (reached === 0) this._queuePending(packet, false);
     return packet;
   }
@@ -649,9 +725,42 @@ export class MeshNode {
   // confidential) otherwise. options.encrypt === false forces the
   // readable form.
   sendText(destination, text, options = {}) {
-    let payload;
-    const explicit =
-      options.recipientEncKey ?? options.encryptTo ?? null;
+    return this._send(
+      this._createPacket(
+        "TEXT",
+        destination,
+        this._textPayload(destination, text, options),
+      ),
+    );
+  }
+
+  // SOS is a broadcast: every node delivers and relays it.
+  sendSos(text) {
+    return this._send(
+      this._createPacket("SOS", BROADCAST_DESTINATION, { text }),
+    );
+  }
+
+  // Send a text with ACK and retransmission (SPEC section 6.6,
+  // rmp/node.py send_text_reliable). Async because attempts wait
+  // `ackWaitMs` (doubled each round) for ACKs to travel; on the
+  // synchronous in-memory link they arrive during transmission.
+  // Resolves to {packet, result} where result is
+  // {packetId, delivered, attempts, fragmentsSent, missing, stored,
+  // note}. Only a fragmented unicast packet takes the reliable
+  // path; anything else is sent best-effort and the result says so.
+  async sendTextReliable(destination, text, options = {}) {
+    const packet = this._createPacket(
+      "TEXT",
+      destination,
+      this._textPayload(destination, text, options),
+    );
+    const result = await this.sendReliable(packet, options);
+    return { packet, result };
+  }
+
+  _textPayload(destination, text, options = {}) {
+    const explicit = options.recipientEncKey ?? options.encryptTo ?? null;
     const key =
       options.encrypt === false
         ? null
@@ -660,17 +769,99 @@ export class MeshNode {
           : destination === BROADCAST_DESTINATION
             ? null
             : this.knownEncryptionKey(destination);
-    payload = key
-      ? encryptFor(key, text)
-      : { encrypted: false, text };
-    return this._send(this._createPacket("TEXT", destination, payload));
+    return key ? encryptFor(key, text) : { encrypted: false, text };
   }
 
-  // SOS is a broadcast: every node delivers and relays it.
-  sendSos(text) {
-    return this._send(
-      this._createPacket("SOS", BROADCAST_DESTINATION, { text }),
-    );
+  async sendReliable(packet, options = {}) {
+    const {
+      maxAttempts = DEFAULT_MAX_ATTEMPTS,
+      ackWaitMs = 200,
+      maxFrameBytes = this.maxFrameBytes ?? MAX_FRAGMENT_BYTES,
+    } = options;
+    const cbor = packet.toCbor();
+    if (
+      packet.destination === BROADCAST_DESTINATION ||
+      cbor.length <= maxFrameBytes
+    ) {
+      this._send(packet);
+      return {
+        packetId: packet.packet_id,
+        delivered: false,
+        attempts: 0,
+        fragmentsSent: 0,
+        missing: [],
+        stored: false,
+        note:
+          packet.destination === BROADCAST_DESTINATION
+            ? "broadcast: sent best-effort, delivery unknown"
+            : "packet fits one frame: sent best-effort, delivery unknown",
+      };
+    }
+    const fragments = fragmentBytes(cbor, packet.packet_id, {
+      maxBytes: maxFrameBytes,
+      destination: packet.destination,
+      ttl: packet.ttl,
+    });
+    const total = fragments.length;
+    // The tracker entry exists before the first transmission: ACKs
+    // can arrive synchronously while transmitting.
+    this._remember(packet.origin, packet.packet_id, null);
+    this._noteSent(packet.packet_id, packet.destination);
+    while (this._ackTracker.size >= MAX_TRACKED_PACKETS)
+      this._ackTracker.delete(this._ackTracker.keys().next().value);
+    const tracker = {
+      total,
+      received: new Set(),
+      destination: packet.destination,
+      complete: false,
+    };
+    this._ackTracker.set(packet.packet_id, tracker);
+    let fragmentsSent = 0;
+    let attemptsUsed = 0;
+    try {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        attemptsUsed = attempt;
+        const missing = [];
+        for (let i = 0; i < total; i++)
+          if (!tracker.received.has(i)) missing.push(i);
+        if (missing.length === 0) break;
+        for (const index of missing) this._transmitFrame(fragments[index]);
+        fragmentsSent += missing.length;
+        if (tracker.complete) break;
+        if (attempt < maxAttempts && ackWaitMs > 0)
+          await new Promise((resolve) =>
+            setTimeout(resolve, ackWaitMs * 2 ** (attempt - 1)),
+          );
+      }
+      if (tracker.complete)
+        return {
+          packetId: packet.packet_id,
+          delivered: true,
+          attempts: attemptsUsed,
+          fragmentsSent,
+          missing: [],
+          stored: false,
+          note: "",
+        };
+      const missing = [];
+      for (let i = 0; i < total; i++)
+        if (!tracker.received.has(i)) missing.push(i);
+      // Give up cleanly: store-and-forward keeps the packet for a
+      // later retryPending() instead of dropping it silently.
+      const before = this.pending.length;
+      this._queuePending(packet, false);
+      return {
+        packetId: packet.packet_id,
+        delivered: false,
+        attempts: attemptsUsed,
+        fragmentsSent,
+        missing,
+        stored: this.pending.length > before,
+        note: `gave up after ${maxAttempts} attempts; ${missing.length} of ${total} fragments unconfirmed`,
+      };
+    } finally {
+      this._ackTracker.delete(packet.packet_id);
+    }
   }
 
   // Decrypt an encrypted TEXT packet addressed to this node (throws
@@ -710,9 +901,10 @@ export class MeshNode {
   // vocabulary: "delivered", "relayed", "stored", "duplicate",
   // "invalid", "dropped", "rate_limited", "revoked", plus "beacon"
   // for an accepted presence beacon, "rotation"/"revocation" for
-  // accepted key announcements, and "fragment" for a fragment whose
-  // packet is not complete yet. Malformed or forged frames are
-  // dropped silently — no reply, so as not to inform an attacker.
+  // accepted key announcements, "ack" for a fragment ACK recorded
+  // or relayed, and "fragment" for a fragment whose packet is not
+  // complete yet. Malformed or forged frames are dropped silently
+  // — no reply, so as not to inform an attacker.
   receive(frame) {
     if (!(frame instanceof Uint8Array) || frame.length === 0)
       return "invalid";
@@ -730,22 +922,205 @@ export class MeshNode {
     if (marker === "RMP-FRAG") return this._handleFragment(frame);
     if (marker === "RMP-ROTATE") return this._handleRotation(frame);
     if (marker === "RMP-REVOKE") return this._handleRevocation(frame);
+    if (marker === "RMP-ACK") return this._handleAck(frame);
     if (typeof marker === "string" && marker.startsWith("RMP-"))
-      return "dropped"; // ACK/route update: not handled here
+      return "dropped"; // route update: not handled here
     return this._receivePacketBytes(frame);
   }
 
-  _handleFragment(frame) {
-    let completed;
+  // -- fragment ACKs (SPEC section 6.6) ------------------------------
+
+  // Sign and broadcast an ACK for a fragmented packet addressed to
+  // this node. Remembered first, so the copy that comes back
+  // through the flood is not forwarded again by this node.
+  _sendAck(packetId, total, received) {
+    const ack = {
+      packet_id: packetId,
+      total,
+      received,
+      ttl: DEFAULT_TTL,
+      signer_pubkey: this.signingPubkey,
+    };
+    ack.signature = cryptoSign(
+      null,
+      ackSigningBytes(ack),
+      this._signingPrivateKey,
+    );
+    const frame = encodeAck(ack);
+    const bitmap = decodeAck(frame).bitmap;
+    this._rememberSeen(
+      this._seenAcks,
+      `${packetId}:${bitmap.toString("hex")}:${this.signingPubkey.toString("hex")}`,
+      MAX_SEEN_ACKS,
+    );
+    this._transmitFrame(frame);
+  }
+
+  _sendResetAck(fragment) {
+    // Empty bitmap: "my reassembly failed verification and was
+    // discarded — retransmit everything" (rmp/node.py).
+    this._lastAckSent.delete(`${fragment.packet_id}:${fragment.total}`);
+    this._sendAck(fragment.packet_id, fragment.total, []);
+  }
+
+  // An ACK arrived: record it when it answers a packet this node
+  // sent reliably, then flood it onward once — unless this node
+  // originated the packet (its final recipient) or its TTL is
+  // spent. Verification happens before remembering, so a forged ACK
+  // cannot poison the flood deduplication and block the genuine
+  // one: a relay verifies the signature against the signer key in
+  // the frame and deduplicates per signer; the origin additionally
+  // requires the signer to be the packet's destination. Completion
+  // needs a single complete ACK — a union of partial bitmaps can
+  // cover every index while no version ever verified — and an
+  // empty bitmap is the destination's reset, clearing every
+  // confirmation. Returns "ack" when recorded or relayed, "dropped"
+  // for a duplicate/forged/spent ACK, "invalid" when malformed.
+  _handleAck(frame) {
+    let ack;
     try {
-      completed = this._reassembler.add(frame);
+      ack = decodeAck(frame);
     } catch {
       return "invalid";
     }
-    if (completed === null) return "fragment";
+    const tracker = this._ackTracker.get(ack.packet_id);
+    if (tracker && ack.total === tracker.total && ack.verify(tracker.destination)) {
+      if (ack.received.length === 0) {
+        tracker.received.clear();
+        tracker.complete = false;
+      } else if (ack.received.length === ack.total) {
+        tracker.received = new Set(ack.received);
+        tracker.complete = true;
+      } else {
+        for (const index of ack.received) tracker.received.add(index);
+      }
+      return "ack"; // originated here and genuine: it ends here
+    }
+    // An ACK the tracker rejects may answer another origin's packet
+    // reusing this id for a different destination — relayed below.
+    // But one signed by a destination this node sent the id to ends
+    // here even best-effort: this node is its final recipient.
+    const signerId = nodeIdFromPublicKey(ack.signer_pubkey);
+    if (this._sentPacketIds.get(ack.packet_id)?.has(signerId)) return "ack";
+    if (!ack.verifySigner()) return "dropped"; // forged: unremembered
+    const key = `${ack.packet_id}:${ack.bitmap.toString("hex")}:${ack.signer_pubkey.toString("hex")}`;
+    if (this._seenAcks.has(key)) return "dropped";
+    this._rememberSeen(this._seenAcks, key, MAX_SEEN_ACKS);
+    if (ack.ttl <= 1) return "dropped"; // last hop
+    this._transmitFrame(encodeAck({ ...ack, ttl: ack.ttl - 1 }));
+    return "ack";
+  }
+
+  _handleFragment(frame) {
+    let fragment;
+    try {
+      fragment = decodeFragment(frame);
+    } catch {
+      return "invalid"; // corrupt fragment: silently ignored
+    }
+    const mine =
+      fragment.destination === this.nodeId ||
+      this._aliases.has(fragment.destination);
+    // Already have this packet? A resend whose complete ACK was
+    // lost gets a full ACK instead of a new reassembly — but only
+    // when the chunk really is a chunk of the completed packet
+    // (the same id from another origin is a different packet; a
+    // mismatching chunk drops the entry so a later coincidental
+    // match cannot draw a complete ACK mid-stream).
+    if (mine) {
+      const key = `${fragment.packet_id}:${fragment.total}`;
+      const chunkHashes = this._completedFragments.get(key);
+      if (chunkHashes) {
+        const hash = createHash("sha256").update(fragment.chunk).digest();
+        if (chunkHashes[fragment.index]?.equals(hash)) {
+          this._sendAck(
+            fragment.packet_id,
+            fragment.total,
+            [...Array(fragment.total).keys()],
+          );
+          return "fragment";
+        }
+        this._completedFragments.delete(key);
+      }
+    }
+    let completed;
+    try {
+      completed = this._reassembler.addWithChunks(frame);
+    } catch {
+      return "invalid";
+    }
+    if (completed === null) {
+      // Partial: ACK what this version holds, only when the bitmap
+      // changed, so a duplicate fragment draws no repeat ACK.
+      if (mine) {
+        const snapshot = this._reassembler.snapshot(fragment.packet_id, {
+          total: fragment.total,
+          destination: fragment.destination,
+          ttl: fragment.ttl,
+        });
+        if (snapshot) {
+          const key = `${fragment.packet_id}:${snapshot.total}`;
+          const receivedKey = snapshot.received.join(",");
+          if (this._lastAckSent.get(key) !== receivedKey) {
+            this._sendAck(fragment.packet_id, snapshot.total, snapshot.received);
+            this._lastAckSent.delete(key);
+            this._lastAckSent.set(key, receivedKey);
+            while (this._lastAckSent.size > MAX_LAST_ACK_SENT)
+              this._lastAckSent.delete(this._lastAckSent.keys().next().value);
+          }
+        }
+      }
+      return "fragment";
+    }
+    if (mine)
+      this._lastAckSent.delete(`${fragment.packet_id}:${fragment.total}`);
+    let packet;
+    try {
+      packet = Packet.fromBytes(completed.packet);
+    } catch {
+      // Unparseable reassembly addressed here: a forged fragment
+      // (valid CRC, wrong bytes) can do this — reset, so the sender
+      // retransmits everything instead of trusting partial bitmaps.
+      if (mine) this._sendResetAck(fragment);
+      return "invalid";
+    }
     // The signature is verified on the reassembled packet, never on
-    // a single fragment.
-    return this._receivePacketBytes(completed);
+    // a single fragment. A completion addressed here is confirmed
+    // only after the router delivered it (or a first copy did): a
+    // verified packet can still be dropped here — rate limit,
+    // revoked origin — and confirming it would report a delivery
+    // that never happened. Anything else gets the reset. A TTL-0
+    // completion is a dead copy, not a poisoning: no ACK, no reset,
+    // not remembered, so a later live version still arrives.
+    const addressedHere =
+      packet.destination === this.nodeId ||
+      this._aliases.has(packet.destination);
+    if (addressedHere && packet.ttl > 0) {
+      const result = this._handlePacket(packet);
+      if (result === "delivered" || result === "duplicate") {
+        const key = `${packet.packet_id}:${fragment.total}`;
+        this._completedFragments.delete(key);
+        this._completedFragments.set(
+          key,
+          completed.chunks.map((chunk) =>
+            createHash("sha256").update(chunk).digest(),
+          ),
+        );
+        while (this._completedFragments.size > MAX_COMPLETED_FRAGMENTS)
+          this._completedFragments.delete(
+            this._completedFragments.keys().next().value,
+          );
+        this._sendAck(
+          packet.packet_id,
+          fragment.total,
+          [...Array(fragment.total).keys()],
+        );
+      } else {
+        this._sendResetAck(fragment);
+      }
+      return result;
+    }
+    return this._handlePacket(packet);
   }
 
   _receivePacketBytes(frame) {
@@ -799,7 +1174,7 @@ export class MeshNode {
     // relayed copy carries TTL 0 and the next node drops it
     // unremembered, exactly as the Python router forwards it.
     const forwarded = new Packet({ ...packet, ttl: packet.ttl - 1 });
-    const reached = this._transmitFrame(encodePacket(forwarded));
+    const reached = this._transmitPacket(forwarded);
     // Store-and-forward: a unicast relay that reached nobody is
     // kept for the next neighbor. (The transmit contract reports
     // how many neighbors were reached, not which, so "somebody
@@ -929,7 +1304,7 @@ export class MeshNode {
         const packet = entry.relay
           ? new Packet({ ...entry.packet, ttl: entry.packet.ttl - 1 })
           : entry.packet;
-        if (this._transmitFrame(encodePacket(packet)) > 0) {
+        if (this._transmitPacket(packet) > 0) {
           this.pending.splice(this.pending.indexOf(entry), 1);
           sent.push(entry.packet.packet_id);
         }
