@@ -31,7 +31,10 @@ DEFAULT_MAX_PACKETS = 500
 class PacketStore:
     """Queue of packets awaiting retransmission, with JSON persistence.
 
-    Each entry's key is the `packet_id`; the value holds the serialized
+    Each entry's key is `origin:packet_id` — a `packet_id` is only
+    unique per origin, so keying on the id alone let a packet from
+    another origin reusing the id replace (or block) the stored
+    genuine one; the value holds the serialized
     packet, the destination, when it was stored and how many attempts
     have been made. The file is rewritten on every change (simple and
     robust for v0.1; high volumes would call for a database).
@@ -56,7 +59,17 @@ class PacketStore:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                self._entries = data
+                # Rekey from the stored packet itself: files written
+                # before the key carried the origin used the bare
+                # packet_id, and the packet dict names its origin.
+                self._entries = {}
+                for entry in data.values():
+                    try:
+                        packet = entry["packet"]
+                        key = f"{packet['origin']}:{packet['packet_id']}"
+                    except (KeyError, TypeError):
+                        continue  # not a stored packet: drop it
+                    self._entries[key] = entry
         except (OSError, ValueError):
             # Corrupted or unreadable file: start empty instead of crashing the node.
             self._entries = {}
@@ -87,11 +100,15 @@ class PacketStore:
         and the attempt count are kept: the expiry still runs from
         when the packet was first stored, and retries already made
         still count. Copies of one packet differ only in TTL (the
-        packet_id, payload and signature are the same), so replacing
-        the payload is safe.
+        packet_id, origin, payload and signature are the same), so
+        replacing the payload is safe. A packet from a DIFFERENT
+        origin reusing the same packet_id is a different packet: it
+        gets its own entry and can neither replace nor block this
+        one (the id travels in cleartext, so anyone can reuse it).
         """
         self._prune()
-        existing = self._entries.get(packet.packet_id)
+        key = f"{packet.origin}:{packet.packet_id}"
+        existing = self._entries.get(key)
         if existing is not None:
             stored_ttl = Packet.from_dict(existing["packet"]).ttl
             if packet.ttl <= stored_ttl:
@@ -101,7 +118,7 @@ class PacketStore:
             return True
         if len(self._entries) >= self.max_packets:
             self._evict_oldest()
-        self._entries[packet.packet_id] = {
+        self._entries[key] = {
             "destination": packet.destination,
             "packet": packet.to_dict(),
             "stored_at": time.time(),
@@ -125,16 +142,35 @@ class PacketStore:
         self._prune()
         return [Packet.from_dict(e["packet"]) for e in self._entries.values()]
 
-    def mark_attempt(self, packet_id: str) -> None:
-        """Record that we tried to deliver this packet once more."""
-        if packet_id in self._entries:
-            self._entries[packet_id]["attempts"] += 1
+    def _keys_for(self, packet_id: str, origin: str | None) -> list[str]:
+        if origin is not None:
+            key = f"{origin}:{packet_id}"
+            return [key] if key in self._entries else []
+        return [
+            key for key in self._entries
+            if key.rpartition(":")[2] == packet_id
+        ]
+
+    def mark_attempt(self, packet_id: str, origin: str | None = None) -> None:
+        """Record that we tried to deliver this packet once more.
+        With `origin`, only that origin's packet; without, every
+        stored packet carrying this id (callers that know the packet
+        pass its origin — see `Router.retry_pending`)."""
+        keys = self._keys_for(packet_id, origin)
+        for key in keys:
+            self._entries[key]["attempts"] += 1
+        if keys:
             self._save()
 
-    def remove(self, packet_id: str) -> bool:
-        """Remove a packet (delivered, or we gave up on it)."""
-        if packet_id in self._entries:
-            del self._entries[packet_id]
+    def remove(self, packet_id: str, origin: str | None = None) -> bool:
+        """Remove a packet (delivered, or we gave up on it). With
+        `origin`, only that origin's packet — delivering one origin's
+        packet must not drop another origin's packet that reuses the
+        id; without, every stored packet carrying this id."""
+        keys = self._keys_for(packet_id, origin)
+        for key in keys:
+            del self._entries[key]
+        if keys:
             self._save()
             return True
         return False
@@ -144,7 +180,12 @@ class PacketStore:
         return len(self._entries)
 
     def __contains__(self, packet_id: str) -> bool:
-        return packet_id in self._entries
+        return bool(self._keys_for(packet_id, None))
+
+    def contains(self, packet_id: str, origin: str) -> bool:
+        """True when the packet from `origin` with this id is stored
+        (another origin's packet reusing the id does not count)."""
+        return f"{origin}:{packet_id}" in self._entries
 
     # -- cleanup ---------------------------------------------------------
 

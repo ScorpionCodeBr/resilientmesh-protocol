@@ -517,6 +517,50 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `packet id reused by another origin is not a duplicate`() {
+        // A packet_id is only unique per origin: deduplication keyed
+        // on the id alone let any node that learned a packet's id
+        // (it travels in cleartext) race a validly signed packet of
+        // its own reusing that id ahead of the genuine one — the
+        // genuine packet then read as a duplicate and was neither
+        // delivered nor relayed. The key is (packet_id, origin), so
+        // both packets are processed, while a true copy of either
+        // still deduplicates. The store keys the same way, so the
+        // reused id cannot replace or block the genuine packet
+        // there either.
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        val mallory = Identity.generate("mallory")
+        val genuine = RmpPacket(
+            PacketType.SOS, alice.identity.nodeId, alice.identity.publicKeyBytes,
+            BROADCAST_DESTINATION, linkedMapOf("text" to "real SOS"),
+        ).sign { alice.identity.sign(it) }
+        val reused = RmpPacket(
+            PacketType.SOS, mallory.nodeId, mallory.publicKeyBytes,
+            BROADCAST_DESTINATION, linkedMapOf("text" to "fake"),
+            packetId = genuine.packetId,
+        ).sign { mallory.sign(it) }
+        assertEquals("relayed", bob.receive(reused.toJsonBytes()))
+        assertEquals("relayed", bob.receive(genuine.toJsonBytes()))
+        assertEquals(listOf("fake", "real SOS"), bob.inbox.map { it.payload["text"] })
+        assertEquals(2, bob.router.seenCount())
+        assertEquals("duplicate", bob.receive(genuine.toJsonBytes()))
+        assertEquals(2, bob.inbox.size)
+        // Store: both origins' packets coexist under the reused id.
+        val store = PacketStore()
+        assertTrue(store.add(reused))
+        assertTrue(store.add(genuine))
+        assertEquals(2, store.size())
+        assertTrue(store.contains(genuine.packetId, alice.identity.nodeId))
+        assertTrue(store.remove(genuine.packetId, alice.identity.nodeId))
+        assertFalse(store.contains(genuine.packetId, alice.identity.nodeId))
+        assertTrue(store.contains(genuine.packetId, mallory.nodeId))
+        alice.stop()
+        bob.stop()
+    }
+
+    @Test
     fun `ttl-zero copy does not poison a later live copy`() {
         // A node can hear a packet first via a long detour (TTL already
         // spent) and only later via the short path. The dead copy is

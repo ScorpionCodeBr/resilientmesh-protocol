@@ -179,13 +179,13 @@ def test_store_replacement_keeps_storage_time_and_attempts():
     stale = _packet_with_ttl(a, b.node_id, ttl=1)
     store.add(stale)
     store.mark_attempt(stale.packet_id)
-    stored_at = store._entries[stale.packet_id]["stored_at"]
+    stored_at = store._entries[f"{a.node_id}:{stale.packet_id}"]["stored_at"]
     live = _packet_with_ttl(
         a, b.node_id, ttl=5,
         packet_id=stale.packet_id, timestamp=stale.timestamp,
     )
     assert store.add(live) is True
-    entry = store._entries[stale.packet_id]
+    entry = store._entries[f"{a.node_id}:{stale.packet_id}"]
     assert entry["stored_at"] == stored_at  # expiry still from first store
     assert entry["attempts"] == 1  # the retry already made still counts
     assert Packet.from_dict(entry["packet"]).ttl == 5
@@ -337,3 +337,33 @@ def test_origin_does_not_store_when_a_neighbor_heard_it():
     pkt = a.send_text(c.node_id, "via B")
     assert pkt.packet_id not in a.store
     assert pkt.packet_id in b.store
+
+
+def test_store_packet_id_reused_by_another_origin():
+    """The store keyed entries by packet_id alone, so a packet from
+    another origin reusing the id (it travels in cleartext) replaced
+    the stored genuine packet when its TTL was higher, or blocked it
+    from being stored when its TTL was lower — the retry then sent
+    the wrong packet, or never sent the genuine one. Entries are
+    keyed by (origin, packet_id): both packets are stored, and
+    removing one origin's packet leaves the other's."""
+    store = PacketStore()
+    a = Identity.generate("A")
+    attacker = Identity.generate("attacker")
+    b = Identity.generate("B")
+    genuine = _packet(a, b.node_id)
+    reused = _packet(attacker, b.node_id)
+    reused.packet_id = genuine.packet_id
+    reused.ttl = genuine.ttl  # same TTL: used to block the genuine one
+    reused.sign(attacker.sign)
+    assert store.add(reused) is True
+    assert store.add(genuine) is True
+    assert len(store) == 2
+    assert {p.origin for p in store.pending_for(b.node_id)} == {
+        a.node_id, attacker.node_id,
+    }
+    assert store.contains(genuine.packet_id, a.node_id)
+    assert store.remove(genuine.packet_id, a.node_id) is True
+    assert not store.contains(genuine.packet_id, a.node_id)
+    assert store.contains(genuine.packet_id, attacker.node_id)
+    assert len(store) == 1

@@ -237,3 +237,28 @@ def test_ttl_limita_saltos():
     a._transmit(pkt)
     assert b.router.seen_count() == 1  # B saw it and tried to relay
     assert not any(p.packet_id == pkt.packet_id for p in c.inbox)
+
+
+def test_packet_id_reused_by_another_origin_is_not_a_duplicate():
+    """A packet_id is only unique per origin: deduplication keyed on
+    the id alone let any node that learned a packet's id (it travels
+    in cleartext) race a validly signed packet of its own reusing
+    that id ahead of the genuine one — the genuine packet then read
+    as a duplicate and was neither delivered nor relayed. The key
+    is (packet_id, origin), so both packets are processed, while a
+    true copy of either still deduplicates."""
+    _m, a, b, _c = make_chain()
+    attacker = Identity.generate("attacker")
+    genuine = _packet_from(a.identity, BROADCAST_DESTINATION, text="real SOS",
+                           pkt_type=PacketType.SOS)
+    reused = _packet_from(attacker, BROADCAST_DESTINATION, text="fake",
+                          pkt_type=PacketType.SOS)
+    reused.packet_id = genuine.packet_id
+    reused.sign(attacker.sign)
+    assert b.receive(reused.to_bytes()) == "relayed"
+    assert b.receive(genuine.to_bytes()) == "relayed"
+    assert [p.payload["text"] for p in b.inbox] == ["fake", "real SOS"]
+    assert b.router.seen_count() == 2
+    # A true copy of the genuine packet still deduplicates.
+    assert b.receive(genuine.to_bytes()) == "duplicate"
+    assert len(b.inbox) == 2

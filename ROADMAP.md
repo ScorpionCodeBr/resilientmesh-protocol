@@ -1021,6 +1021,23 @@ limiting against DoS; no PKI/automatic key exchange.
   retransmits, gives up honestly and stores the packet. Still
   never run on a phone — inference from the code, not a phone
   measurement.
+* **Packet id reused by another origin is not a duplicate
+  (Dec/2026):** flood deduplication and store-and-forward keyed on
+  `packet_id` alone, but an id is only unique per origin — the
+  origin chooses it and it travels in cleartext. Any node that
+  learned a packet's id could race a validly signed packet of its
+  own reusing that id ahead of the genuine one, and the genuine
+  packet then read as a duplicate at that node: neither delivered
+  nor relayed (reproduced: a fake SOS ahead of the real one, same
+  id, real one dropped). In the store the reused id replaced the
+  stored genuine packet when its TTL was higher, or blocked it
+  from being stored when lower, so the retry sent the wrong
+  packet or never sent the genuine one. Both implementations now
+  key deduplication and store entries on (`packet_id`, `origin`);
+  a forged copy claiming the genuine origin still cannot poison
+  the entry, because only verified packets are remembered. Still
+  never run on a phone — inference from the code, not a phone
+  measurement.
 
 ## v0.7 — LoRa and scale
 

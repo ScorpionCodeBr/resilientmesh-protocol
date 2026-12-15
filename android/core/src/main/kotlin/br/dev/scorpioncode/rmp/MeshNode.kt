@@ -1732,7 +1732,7 @@ class MeshNode(
                 // look like a duplicate, not a second flood.
                 val restarted = packet.withTtl(DEFAULT_TTL)
                 raw = encodeForTransport(restarted, transport)
-                router.noteRelayedTtl(packet.packetId, DEFAULT_TTL)
+                router.noteRelayedTtl(packet.packetId, packet.origin, DEFAULT_TTL)
                 fallbackNextHop = route.nextHop
             }
             if (raw.size <= transport.maxPayloadBytes) {
@@ -1764,7 +1764,7 @@ class MeshNode(
                         // section 4.7 — a new fragment version; the
                         // reassembler keys on (packet_id, TTL)).
                         // Record the relayed TTL before broadcasting.
-                        router.noteRelayedTtl(packet.packetId, DEFAULT_TTL)
+                        router.noteRelayedTtl(packet.packetId, packet.origin, DEFAULT_TTL)
                         if (broadcastSafely(transport, encodeFragment(decodeFragment(frag).copy(ttl = DEFAULT_TTL)))) anyBroadcastOk = true
                         continue
                     }
@@ -1795,9 +1795,10 @@ class MeshNode(
      * field-test UI asks this right after sending, because clearing
      * the input / claiming "SOS sent" for a queued packet reads as a
      * successful transmission in the test record when nothing was
-     * transmitted at all.
+     * transmitted at all. Only this node's own packet counts:
+     * another origin's stored packet reusing the id is not this send.
      */
-    fun isQueued(packetId: String): Boolean = packetId in store
+    fun isQueued(packetId: String): Boolean = store.contains(packetId, nodeId)
 
     /** Retry all stored packets, for every destination that has something pending. Returns {destination: [delivered packet_ids]}. */
     fun retryPending(): Map<String, List<String>> {
@@ -1861,7 +1862,7 @@ class MeshNode(
 // because it only exists to serve MeshNode.
 // ---------------------------------------------------------------------------
 
-/** How many packet_ids we remember for deduplication. */
+/** How many (packet_id, origin) pairs we remember for deduplication. */
 const val MAX_SEEN_IDS = 10_000
 
 class Router(
@@ -1872,8 +1873,16 @@ class Router(
     // Per-origin DoS defense (SPEC, section 4.5 — see Limits.kt).
     val rateLimiter: RateLimiter = RateLimiter(),
 ) {
-    private val seen = ArrayDeque<String>()
-    private val seenSet = HashSet<String>()
+    // Deduplication keys are (packet_id, origin) pairs: a packet_id
+    // is only unique per origin (the origin chooses it), so keying on
+    // the id alone let any node that learned a packet's id — it
+    // travels in cleartext — race a validly signed packet of its own
+    // reusing that id ahead of the genuine one, and the genuine
+    // packet then read as a duplicate here and was neither delivered
+    // nor relayed. A forged copy claiming the genuine origin still
+    // cannot poison the entry: only verified packets are remembered.
+    private val seen = ArrayDeque<Pair<String, String>>()
+    private val seenSet = HashSet<Pair<String, String>>()
     // Best (highest) TTL at which each seen packet was processed. A
     // packet is normally processed once — but in a flooding mesh a node
     // can first hear it via a long detour (low TTL left) and only later
@@ -1884,7 +1893,7 @@ class Router(
     // simulation — docs/ROUTING_AT_SCALE.md). The application still
     // receives each packet only once (see `handle`). Entries are pruned
     // together with `seen`.
-    private val bestTtl = HashMap<String, Int>()
+    private val bestTtl = HashMap<Pair<String, String>, Int>()
 
     // Old addresses of this node (after a key rotation, v0.7 — see
     // `addAlias`): packets addressed to a retired node_id are still
@@ -1916,8 +1925,9 @@ class Router(
         // the packet via a long detour must not let that stale copy
         // starve the nodes behind it. A packet this node originated
         // (markSeen, no best TTL recorded) is always a duplicate.
-        val best = bestTtl[packet.packetId]
-        if (packet.packetId in seenSet && (best == null || packet.ttl <= best)) return "duplicate"
+        val key = packet.packetId to packet.origin
+        val best = bestTtl[key]
+        if (key in seenSet && (best == null || packet.ttl <= best)) return "duplicate"
 
         // A copy that arrives with no hops left is dropped WITHOUT being
         // remembered: a dead copy must not poison a later live copy.
@@ -1940,7 +1950,7 @@ class Router(
         // Kotlin core — the Python reference had it since v0.7, so
         // the field-test phones accepted a flooding peer's packets
         // without bound.
-        val alreadySeen = packet.packetId in seenSet
+        val alreadySeen = key in seenSet
         if (!alreadySeen && rateLimiter.check(packet.origin) != "ok") {
             return "rate_limited"
         }
@@ -1948,8 +1958,8 @@ class Router(
         // From here the packet is processed: record the best TTL and
         // remember it, so a worse copy is a duplicate and a better copy
         // is processed again (but the application still gets it once).
-        bestTtl[packet.packetId] = packet.ttl
-        remember(packet.packetId)
+        bestTtl[key] = packet.ttl
+        remember(key)
 
         val isMine = packet.destination == nodeId || packet.destination in aliases
         val isBroadcast = packet.destination == BROADCAST_DESTINATION
@@ -1976,7 +1986,7 @@ class Router(
         val store = this.store ?: return emptyList()
         val delivered = ArrayList<String>()
         for (packet in store.pendingFor(destination)) {
-            store.markAttempt(packet.packetId)
+            store.markAttempt(packet.packetId, packet.origin)
             val reached = transmitFn(packet.forwarded())
             // A broadcast has no single destination to reach: reaching
             // any neighbor hands it to the mesh (which floods it on),
@@ -1984,19 +1994,26 @@ class Router(
             if (destination in reached ||
                 (destination == BROADCAST_DESTINATION && reached.isNotEmpty())
             ) {
-                store.remove(packet.packetId)
+                store.remove(packet.packetId, packet.origin)
                 delivered.add(packet.packetId)
             }
         }
         return delivered
     }
 
-    /** Mark a packet_id as seen (used for packets this node itself originated). */
+    /**
+     * Mark a packet as seen (used for packets this node itself
+     * originated). [origin] defaults to this node — the originated
+     * packet's origin; the deduplication key is the
+     * (packet_id, origin) pair, like in [handle].
+     */
     @Synchronized
-    fun markSeen(packetId: String) = remember(packetId)
+    fun markSeen(packetId: String, origin: String = nodeId) =
+        remember(packetId to origin)
 
     /**
-     * Record that this node relayed `packetId` with `ttl` hops left.
+     * Record that this node relayed `packetId` (from `origin`) with
+     * `ttl` hops left.
      * A flood fallback restarts the TTL (SPEC section 4.7), so the
      * relayed copy can carry MORE hops than the copy this node
      * received — the recorded best TTL must follow the relayed copy,
@@ -2007,20 +2024,21 @@ class Router(
      * TTL and need nothing — their flood already starts at TTL 5).
      */
     @Synchronized
-    fun noteRelayedTtl(packetId: String, ttl: Int) {
-        val best = bestTtl[packetId] ?: return
-        if (ttl > best) bestTtl[packetId] = ttl
+    fun noteRelayedTtl(packetId: String, origin: String, ttl: Int) {
+        val key = packetId to origin
+        val best = bestTtl[key] ?: return
+        if (ttl > best) bestTtl[key] = ttl
     }
 
-    private fun remember(packetId: String) {
-        if (packetId in seenSet) return // already recorded (better-TTL re-processing)
+    private fun remember(key: Pair<String, String>) {
+        if (key in seenSet) return // already recorded (better-TTL re-processing)
         if (seen.size == MAX_SEEN_IDS) {
             val oldest = seen.removeFirst()
             seenSet.remove(oldest)
             bestTtl.remove(oldest)
         }
-        seen.addLast(packetId)
-        seenSet.add(packetId)
+        seen.addLast(key)
+        seenSet.add(key)
     }
 
     /** How many distinct packets this node has seen (useful for debugging). */
@@ -2050,7 +2068,12 @@ class PacketStore(
         var attempts: Int = 0,
     )
 
-    private val entries = LinkedHashMap<String, Entry>()
+    // Keyed by (origin, packet_id): a packet_id is only unique per
+    // origin, so keying on the id alone let a packet from another
+    // origin reusing the id replace (or block) the stored genuine
+    // one — the retry then sent the wrong packet, or never sent the
+    // genuine one.
+    private val entries = LinkedHashMap<Pair<String, String>, Entry>()
 
     /**
      * Store a packet to try delivering later. Returns true when the
@@ -2066,23 +2089,27 @@ class PacketStore(
      * and the attempt count are kept: the expiry still runs from
      * when the packet was first stored, and retries already made
      * still count. Copies of one packet differ only in TTL (the
-     * packetId, payload and signature are the same), so replacing
-     * the payload is safe.
+     * packetId, origin, payload and signature are the same), so
+     * replacing the payload is safe. A packet from a DIFFERENT
+     * origin reusing the same packetId is a different packet: it
+     * gets its own entry and can neither replace nor block this one
+     * (the id travels in cleartext, so anyone can reuse it).
      */
     @Synchronized
     fun add(packet: RmpPacket): Boolean {
         prune()
-        val existing = entries[packet.packetId]
+        val key = packet.origin to packet.packetId
+        val existing = entries[key]
         if (existing != null) {
             if (packet.ttl <= existing.packet.ttl) return false
-            entries[packet.packetId] = existing.copy(packet = packet)
+            entries[key] = existing.copy(packet = packet)
             return true
         }
         if (entries.size >= maxPackets) {
             val oldest = entries.minByOrNull { it.value.storedAtMs }?.key ?: return false
             entries.remove(oldest)
         }
-        entries[packet.packetId] = Entry(packet.destination, packet, clockMs())
+        entries[key] = Entry(packet.destination, packet, clockMs())
         return true
     }
 
@@ -2100,15 +2127,39 @@ class PacketStore(
         return entries.values.map { it.packet }
     }
 
-    /** Record that we tried to deliver this packet once more. */
+    private fun keysFor(packetId: String, origin: String?): List<Pair<String, String>> =
+        if (origin != null) {
+            val key = origin to packetId
+            if (key in entries) listOf(key) else emptyList()
+        } else {
+            entries.keys.filter { it.second == packetId }
+        }
+
+    /**
+     * Record that we tried to deliver this packet once more. With
+     * [origin], only that origin's packet; without, every stored
+     * packet carrying this id (callers that know the packet pass
+     * its origin — see [Router.retryPending]).
+     */
     @Synchronized
-    fun markAttempt(packetId: String) {
-        entries[packetId]?.attempts = (entries[packetId]?.attempts ?: 0) + 1
+    fun markAttempt(packetId: String, origin: String? = null) {
+        for (key in keysFor(packetId, origin)) {
+            entries[key]?.let { it.attempts += 1 }
+        }
     }
 
-    /** Remove a packet (delivered, or we gave up on it). */
+    /**
+     * Remove a packet (delivered, or we gave up on it). With
+     * [origin], only that origin's packet — delivering one origin's
+     * packet must not drop another origin's packet that reuses the
+     * id; without, every stored packet carrying this id.
+     */
     @Synchronized
-    fun remove(packetId: String): Boolean = entries.remove(packetId) != null
+    fun remove(packetId: String, origin: String? = null): Boolean {
+        val keys = keysFor(packetId, origin)
+        for (key in keys) entries.remove(key)
+        return keys.isNotEmpty()
+    }
 
     @Synchronized
     fun size(): Int {
@@ -2117,7 +2168,14 @@ class PacketStore(
     }
 
     @Synchronized
-    operator fun contains(packetId: String): Boolean = packetId in entries
+    operator fun contains(packetId: String): Boolean =
+        entries.keys.any { it.second == packetId }
+
+    /** True when the packet from [origin] with this id is stored
+     * (another origin's packet reusing the id does not count). */
+    @Synchronized
+    fun contains(packetId: String, origin: String): Boolean =
+        (origin to packetId) in entries
 
     /** Destinations with packets awaiting delivery. */
     @Synchronized
@@ -2129,6 +2187,6 @@ class PacketStore(
     private fun prune() {
         val now = clockMs()
         val expired = entries.filter { now - it.value.storedAtMs > maxAgeSeconds * 1000L }.keys.toList()
-        for (packetId in expired) entries.remove(packetId)
+        for (key in expired) entries.remove(key)
     }
 }

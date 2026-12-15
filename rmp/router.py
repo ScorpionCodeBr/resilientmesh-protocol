@@ -4,7 +4,15 @@ Since there is no central server or routing table, the RMP uses the
 simplest strategy that works in an emergency network: **controlled
 flooding**. Each node that receives a packet does the following:
 
-1. Have I seen this `packet_id` before? → Discard (it is a copy; prevents an infinite storm).
+1. Have I seen this (`packet_id`, `origin`) before? → Discard (it is a
+   copy; prevents an infinite storm). The origin is part of the key:
+   a `packet_id` is only unique per origin (the origin chooses it), so
+   keying on the id alone let any node that learned a packet's id —
+   it travels in cleartext — race a validly signed packet of its own
+   reusing that id ahead of the genuine one, and the genuine packet
+   then read as a duplicate here and was neither delivered nor
+   relayed. A forged copy claiming the genuine origin still cannot
+   poison the entry: only verified packets are remembered (step 2).
    Exception: a copy with MORE hops left than the best copy already
    processed is processed again (relayed further) — otherwise a stale
    copy heard via a long detour starves the nodes behind this one.
@@ -37,7 +45,7 @@ from rmp import crypto
 from rmp.limits import RateLimiter
 from rmp.packet import BROADCAST_DESTINATION, DEFAULT_TTL, Packet
 
-# How many packet_ids we remember for deduplication. When it fills up, the
+# How many (packet_id, origin) pairs we remember for deduplication. When it fills up, the
 # oldest ones are forgotten (a very old packet reappearing would be
 # relayed again — unlikely, and the TTL would kill it quickly).
 MAX_SEEN_IDS = 10_000
@@ -70,8 +78,8 @@ class Router:
         self._transmit = transmit_fn
         self.store = store
         self.rate_limiter = rate_limiter if rate_limiter is not None else RateLimiter()
-        self._seen: deque[str] = deque(maxlen=MAX_SEEN_IDS)
-        self._seen_set: set[str] = set()
+        self._seen: deque[tuple[str, str]] = deque(maxlen=MAX_SEEN_IDS)
+        self._seen_set: set[tuple[str, str]] = set()
         # Best (highest) TTL at which each seen packet was processed.
         # A packet is normally processed once — but in a flooding mesh
         # a node can first hear it via a long detour (low TTL left) and
@@ -82,7 +90,7 @@ class Router:
         # (found by the scale simulation — docs/ROUTING_AT_SCALE.md).
         # The application still receives each packet only once (see
         # `handle`). Entries are pruned together with `_seen`.
-        self._best_ttl: dict[str, int] = {}
+        self._best_ttl: dict[tuple[str, str], int] = {}
         # Old addresses of this node (after a key rotation, v0.7 — see
         # `add_alias`): packets addressed to a retired node_id are
         # still delivered here, so a peer that missed the rotation
@@ -118,8 +126,9 @@ class Router:
         # the packet via a long detour must not let that stale copy
         # starve the nodes behind it. A packet this node originated
         # (mark_seen, no best TTL recorded) is always a duplicate.
-        best_ttl = self._best_ttl.get(packet.packet_id)
-        if packet.packet_id in self._seen_set and (
+        key = (packet.packet_id, packet.origin)
+        best_ttl = self._best_ttl.get(key)
+        if key in self._seen_set and (
             best_ttl is None or packet.ttl <= best_ttl
         ):
             return "duplicate"
@@ -153,15 +162,15 @@ class Router:
         # no store-and-forward, no reply. A copy that only improves the
         # TTL of a packet already processed is not charged again: the
         # origin already paid for this packet once.
-        already_seen = packet.packet_id in self._seen_set
+        already_seen = key in self._seen_set
         if not already_seen and self.rate_limiter.check(packet.origin) != "ok":
             return "rate_limited"
 
         # From here the packet is processed: record the best TTL and
         # remember it, so a worse copy is a duplicate and a better copy
         # is processed again (but the application still gets it once).
-        self._best_ttl[packet.packet_id] = packet.ttl
-        self._remember(packet.packet_id)
+        self._best_ttl[key] = packet.ttl
+        self._remember(key)
 
         is_mine = (
             packet.destination == self.node_id
@@ -202,7 +211,7 @@ class Router:
             return []
         delivered: list[str] = []
         for packet in self.store.pending_for(destination):
-            self.store.mark_attempt(packet.packet_id)
+            self.store.mark_attempt(packet.packet_id, packet.origin)
             reached = self._transmit(packet.forwarded())
             # A broadcast has no single destination to reach: reaching
             # any neighbor hands it to the mesh (which floods it on),
@@ -210,20 +219,23 @@ class Router:
             if destination in reached or (
                 destination == BROADCAST_DESTINATION and reached
             ):
-                self.store.remove(packet.packet_id)
+                self.store.remove(packet.packet_id, packet.origin)
                 delivered.append(packet.packet_id)
         return delivered
 
     # -- utilities -------------------------------------------------------
 
-    def mark_seen(self, packet_id: str) -> None:
-        """Mark a packet_id as seen (used for packets this node itself
+    def mark_seen(self, packet_id: str, origin: str | None = None) -> None:
+        """Mark a packet as seen (used for packets this node itself
         originated, so it does not process its own message when it comes
-        back through the mesh)."""
-        self._remember(packet_id)
+        back through the mesh). `origin` defaults to this node — the
+        originated packet's origin; the deduplication key is the
+        (packet_id, origin) pair, like in `handle`."""
+        self._remember((packet_id, origin or self.node_id))
 
-    def note_relayed_ttl(self, packet_id: str, ttl: int) -> None:
-        """Record that this node relayed `packet_id` with `ttl` hops
+    def note_relayed_ttl(self, packet_id: str, origin: str, ttl: int) -> None:
+        """Record that this node relayed `packet_id` (from `origin`)
+        with `ttl` hops
         left. A flood fallback restarts the TTL (SPEC section 4.7),
         so the relayed copy can carry MORE hops than the copy this
         node received — the recorded best TTL must follow the relayed
@@ -232,25 +244,27 @@ class Router:
         Only raises the recorded best TTL, never lowers it, and only
         for packets already processed (originated packets have no best
         TTL and need nothing — their flood already starts at TTL 5)."""
-        if packet_id in self._best_ttl:
-            self._best_ttl[packet_id] = max(self._best_ttl[packet_id], ttl)
+        key = (packet_id, origin)
+        if key in self._best_ttl:
+            self._best_ttl[key] = max(self._best_ttl[key], ttl)
 
-    def _remember(self, packet_id: str) -> None:
-        """Mark a packet_id as seen, forgetting the oldest one if full.
+    def _remember(self, key: tuple[str, str]) -> None:
+        """Mark a (packet_id, origin) pair as seen, forgetting the
+        oldest one if full.
 
         Idempotent: a packet processed again (better-TTL copy) is not
         recorded twice — otherwise the eviction below would forget it
         while a duplicate entry still sits in the queue. Forgetting an
         id also drops its best-TTL record.
         """
-        if packet_id in self._seen_set:
+        if key in self._seen_set:
             return
         if len(self._seen) == self._seen.maxlen:
             oldest = self._seen.popleft()
             self._seen_set.discard(oldest)
             self._best_ttl.pop(oldest, None)
-        self._seen.append(packet_id)
-        self._seen_set.add(packet_id)
+        self._seen.append(key)
+        self._seen_set.add(key)
 
     def seen_count(self) -> int:
         """How many distinct packets this node has seen (useful for debugging)."""

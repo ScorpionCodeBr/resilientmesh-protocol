@@ -45,7 +45,7 @@ same in both encodings, and the signature verifies in both.
 |---|---|---|
 | `version` | int | Wire version. `1` = JSON, `2` = CBOR. Any other version → packet rejected. |
 | `type` | string | `TEXT`, `LOCATION`, `SOS`, `BROADCAST`, `PAYMENT_INTENT`, `ACK` |
-| `packet_id` | string | UUID (32 hex). Identifies the packet; it is the basis of deduplication. |
+| `packet_id` | string | UUID (32 hex). Identifies the packet together with `origin` — an id is only unique per origin, so deduplication and store-and-forward key on the (`packet_id`, `origin`) pair (section 4). |
 | `origin` | string | `node_id` of the sender (SHA-256 of the public key, section 3). |
 | `origin_pubkey` | string | Sender's Ed25519 public key, in base64. It travels along so any node can verify the signature without a key server. |
 | `destination` | string | `node_id` of the recipient, or `"*"` (broadcast — everyone receives). |
@@ -59,7 +59,8 @@ same in both encodings, and the signature verifies in both.
 Each retransmission decreases the TTL. If it were signed, the original
 signature would stop being valid at the first hop. TTL is not content — it
 is a hop counter — and inflating it gives the attacker no advantage: each
-node retransmits the same `packet_id` only once (deduplication, section 4),
+node retransmits the same (`packet_id`, `origin`) only once
+(deduplication, section 4),
 and the receiver rejects a TTL above the maximum (5).
 
 ### 2.2 CBOR encoding (v0.2) — the compact form
@@ -207,8 +208,18 @@ Since there is no server or routing table, v0.1 uses **controlled
 flooding**. Each node, upon receiving a packet, does the following, in this
 order:
 
-1. **Have I seen this `packet_id` before?** → Discard (duplicate). Each
-   node remembers the last 10,000 ids; this prevents infinite storms, even
+1. **Have I seen this (`packet_id`, `origin`) before?** → Discard
+   (duplicate). The origin is part of the key: a `packet_id` is only
+   unique per origin (the origin chooses it, and it travels in
+   cleartext), so keying on the id alone let any node race a validly
+   signed packet of its own reusing a learned id ahead of the
+   genuine one — the genuine packet then read as a duplicate and was
+   neither delivered nor relayed. Store-and-forward keys its entries
+   the same way, so the reused id cannot replace or block the stored
+   genuine packet either. A forged copy claiming the genuine origin
+   still cannot poison the entry: only verified packets are
+   remembered (step 2). Each node remembers the last 10,000 pairs;
+   this prevents infinite storms, even
    in meshes with cycles (A→B→C→A). Exception: a copy with MORE hops
    left than the best copy already processed is processed again
    (relayed further) — a node that first heard the packet via a long

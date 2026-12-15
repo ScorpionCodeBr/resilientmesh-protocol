@@ -8,8 +8,19 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 07:14 -03 from the
-> current source, including the forged-beacon rate-limit fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 07:57 -03 from the
+> current source, including the packet-id-reuse fix
+> (deduplication and store-and-forward keyed on packet_id alone,
+> but an id is only unique per origin and travels in cleartext, so
+> a node could race a validly signed packet of its own reusing a
+> learned id ahead of the genuine one and the genuine packet then
+> read as a duplicate -- neither delivered nor relayed; in the
+> store the reused id replaced or blocked the genuine packet.
+> Both now key on (packet_id, origin). The 2-phone test reuses no
+> ids, so this should be invisible -- if a message ever vanishes
+> while a same-id message from the other phone arrived, record
+> it: that is this area failing. Inference from the code, not a
+> phone measurement), the forged-beacon rate-limit fix
 > (the beacon rate limiter timestamped every frame before
 > verification, keyed by the unauthenticated node_id in the frame,
 > so a flood of forged beacons naming a phone kept renewing that
@@ -1224,13 +1235,14 @@
 > or duplicate packet is confirmed, anything else draws the
 > empty-bitmap reset. Inference from the code, not a phone
 > measurement) —
-> 7,814,004 bytes,
-> md5 `93b880cf6bca9e46b3dac483bf650f3b`,
-> sha256 `0510f7a8a15cf8e8575fb032c2c4dfbc308516178a226cdb2fca6153ab63c827`.
-> Verified before the rebuild: 307 Python tests and 275 Kotlin
+> 7,815,812 bytes,
+> md5 `a2af8f9d1b18b4cb443026127993231e`,
+> sha256 `7e966cb39eaa90509a8b3f9e2874f67a208b568f3dc5a0f606e99e6631c0198a`.
+> Verified before the rebuild: 309 Python tests and 276 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-15 07:20 build predates
+> Do not use an older APK copy (the 2026-12-15 07:36 build predates
+> the packet-id-reuse fix; the 2026-12-15 07:20 build predates
 > the complete-ACK-means-delivered fix; the 2026-12-15 06:53 build predates
 > the forged-beacon rate-limit fix; the 2026-12-15 05:44 build predates
 > the forged-ACK-at-a-relay fix; the 2026-12-15 04:59 build predates

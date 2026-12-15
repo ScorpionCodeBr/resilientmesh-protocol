@@ -1812,7 +1812,7 @@ class Node:
                         restarted_packet, profile, restarted_packet.to_bytes()
                     )
                     self.router.note_relayed_ttl(
-                        packet.packet_id, DEFAULT_TTL
+                        packet.packet_id, packet.origin, DEFAULT_TTL
                     )
                 if fragmented:
                     for frag in fragment_bytes(
@@ -1852,7 +1852,7 @@ class Node:
                                 )
                             )
                             self.router.note_relayed_ttl(
-                                packet.packet_id, DEFAULT_TTL
+                                packet.packet_id, packet.origin, DEFAULT_TTL
                             )
                         reached |= self.medium.transmit(
                             self.node_id, profile, frag, packet.packet_id
@@ -1885,8 +1885,9 @@ class Node:
         node yet and will be retried when a neighbor appears. Callers
         that report a send's outcome must ask this first — claiming
         "sent" for a queued packet records a transmission that never
-        happened."""
-        return packet_id in self.store
+        happened. Only this node's own packet counts: another
+        origin's stored packet reusing the id is not this send."""
+        return self.store.contains(packet_id, self.node_id)
 
     def retry_pending(self) -> dict[str, list[str]]:
         """Retry all stored packets, for every destination that has
