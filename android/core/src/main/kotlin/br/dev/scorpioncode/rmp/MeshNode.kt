@@ -1568,23 +1568,42 @@ class MeshNode(
             if (packet.ttl > 0) sendResetAck(fragment, fromNode)
             return handlePacket(packet, fromNode)
         }
-        if (packet.destination == nodeId) {
-            // Remember the completion, then confirm it: the sender
-            // stops retransmitting as soon as this ACK arrives — but
-            // only when the packet is ALIVE (TTL left). A TTL-0
-            // completion is a copy that died en route (v0.8: with
-            // fragment versioning the lowest version usually
-            // completes first — it has the most copies in flight —
-            // and remembering it would make every later, live
-            // version look like a duplicate fragment of a packet
-            // already had). A dead copy is dropped by the router
-            // below without being remembered either, so a later live
-            // version is still accepted.
-            if (packet.ttl > 0) {
+        if (packet.destination == nodeId && packet.ttl > 0) {
+            // Route first, then confirm: the sender stops
+            // retransmitting as soon as a complete ACK arrives and
+            // counts it as delivery, so the ACK must mean the packet
+            // was actually delivered here — not merely reassembled
+            // and verified. The router can still drop a verified
+            // packet addressed to this node: the origin crossed its
+            // rate-limit budget (SPEC 4.5), or its key was revoked.
+            // ACKing before routing told the sender "delivered" for
+            // a message dropped here, and remembering the completion
+            // made every retransmission draw the same complete ACK,
+            // so the loss was permanent and invisible. A duplicate
+            // was delivered by its first copy (a rate-limited or
+            // TTL-0 copy is never remembered), so it confirms too.
+            // Anything else gets the empty-bitmap reset, like a
+            // poisoned reassembly: the sender retransmits, and if
+            // the drop persists it gives up honestly and stores the
+            // packet instead of reporting a delivery that never
+            // happened.
+            val result = handlePacket(packet, fromNode)
+            if (result == "delivered" || result == "duplicate") {
                 rememberCompleted(packet.packetId, fragment.total)
                 sendAck(Ack(packet.packetId, fragment.total, (0 until fragment.total).toSet()), nextHop = fromNode)
+            } else {
+                sendResetAck(fragment, fromNode)
             }
+            return result
         }
+        // A TTL-0 completion addressed here is a copy that died en
+        // route (v0.8: with fragment versioning the lowest version
+        // usually completes first — it has the most copies in
+        // flight — and remembering it would make every later, live
+        // version look like a duplicate fragment of a packet already
+        // had). It is dropped by the router below without being
+        // remembered or ACKed, so a later live version is still
+        // accepted.
         return handlePacket(packet, fromNode)
     }
 

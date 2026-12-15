@@ -1172,13 +1172,22 @@ fits a LoRa frame:
    so the sender counts delivery only on a single full ACK, never
    on the union of partials. The destination sends that full ACK
    (all bits set) only after the reassembled packet's signature
-   verifies and its origin matches its key; it remembers the
-   completion only then, too. If verification fails — a forged
-   fragment poisoned the reassembly — the partial is discarded and
-   the destination answers with a signed **empty-bitmap reset
-   ACK**: the sender's tracker clears every confirmation and
-   retransmits all fragments. Before this rule, one forged
-   fragment made the destination ACK a poisoned reassembly
+   verifies, its origin matches its key, **and the router actually
+   delivered it** (a duplicate of an already-delivered packet
+   confirms too); it remembers the completion only then, too.
+   Verification alone is not delivery: the router can still drop a
+   verified packet addressed to the destination — the origin
+   crossed its rate-limit budget (section 4.5), or its key was
+   revoked — and ACKing before routing told the sender "delivered"
+   for a message dropped at the destination, with the remembered
+   completion answering every retransmission the same way. If
+   verification fails — a forged fragment poisoned the reassembly —
+   or the router drops the verified packet, the destination
+   answers with a signed **empty-bitmap reset ACK**: the sender's
+   tracker clears every confirmation and retransmits all
+   fragments, and if the drop persists it gives up honestly and
+   stores the packet. Before these rules, one forged fragment —
+   or one rate-limited origin — made the destination ACK a packet
    complete and then drop it: the sender reported success for a
    message that never arrived.
 2. **A lost ACK is harmless.** The sender resends the fragments its

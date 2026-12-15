@@ -754,6 +754,37 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `rate limited completion is not acked as delivered`() {
+        // The destination reassembled and verified the packet, then
+        // the per-origin rate limiter (SPEC 4.5) dropped it — but the
+        // complete ACK was sent before routing, so the sender
+        // reported delivery for a message that never reached the
+        // inbox, and the remembered completion answered every
+        // retransmission the same way. Now the packet is routed
+        // first: only a delivered (or duplicate) packet is
+        // confirmed; a dropped one draws the empty-bitmap reset, so
+        // the sender retransmits, gives up honestly, and stores it.
+        val medium = FakeMedium()
+        val alice = loraNode("alice", medium, "bob")
+        val bob = MeshNode(
+            identity = Identity.generate("bob"),
+            transports = listOf(FakeTransport("lora", 200, medium, "bob")),
+            rateLimiter = RateLimiter(maxPackets = 1, windowMs = 60_000, blockMs = 60_000),
+        )
+        medium.link("alice", "bob")
+        val text = "abcdefghij".repeat(50)
+        val (_, first) = alice.sendTextReliable(bob.nodeId, text)
+        assertTrue(first.delivered)
+        assertEquals(1, bob.inbox.size)
+        val (packet2, second) = alice.sendTextReliable(bob.nodeId, text + " again")
+        assertFalse(second.delivered)
+        assertEquals(3, second.attempts)
+        assertTrue(second.stored)
+        assertTrue(alice.store.pendingFor(bob.nodeId).any { it.packetId == packet2.packetId })
+        assertEquals(1, bob.inbox.size)
+    }
+
+    @Test
     fun `reliable short text falls back to best effort`() {
         val medium = FakeMedium()
         val alice = loraNode("alice", medium, "bob")

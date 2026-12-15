@@ -1004,6 +1004,24 @@ limiting against DoS; no PKI/automatic key exchange.
   of one verification per forged frame. Still never run on a
   phone — inference from the code, not a phone measurement.
 
+* **Complete ACK means delivered, not just verified
+  (Dec/2026):** the destination sent the complete ACK and
+  remembered the completion as soon as a fragmented packet
+  reassembled and verified — before routing it. The router can
+  still drop a verified packet addressed to the destination: the
+  origin crossed its per-origin rate-limit budget (SPEC 4.5), or
+  its key was revoked. The sender then reported delivery for a
+  message that never reached the inbox, and the remembered
+  completion answered every retransmission with the same complete
+  ACK, so the loss was permanent and invisible (reproduced: the
+  second reliable message over a 1-packet budget reported
+  delivered, inbox unchanged). Both implementations now route
+  first and confirm only a delivered (or duplicate) packet;
+  anything else draws the empty-bitmap reset, so the sender
+  retransmits, gives up honestly and stores the packet. Still
+  never run on a phone — inference from the code, not a phone
+  measurement.
+
 ## v0.7 — LoRa and scale
 
 * **Routing at scale:** ✅ evaluated in the Python reference

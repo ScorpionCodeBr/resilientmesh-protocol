@@ -356,7 +356,8 @@ class AckTracker(private val maxTracked: Int = MAX_TRACKED_PACKETS) {
 
     /** True only when a single complete ACK arrived -- the
      * destination sends one only after the reassembled packet's
-     * signature verifies. A union of partials is NOT completion. */
+     * signature verifies and the router delivered it. A union of
+     * partials is NOT completion. */
     @Synchronized
     fun isComplete(packetId: String): Boolean =
         states[packetId]?.complete ?: false

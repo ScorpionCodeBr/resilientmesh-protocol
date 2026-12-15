@@ -924,3 +924,42 @@ def test_last_ack_sent_capped_and_cleared_on_completion():
     assert list(capped._last_ack_sent) == [f"{i:032x}" for i in (2, 3, 4)]
     with pytest.raises(ValueError):
         make_node("D", max_last_ack_sent=0)
+
+
+def test_rate_limited_completion_is_not_acked_as_delivered():
+    """A verified packet the router drops must not draw a complete ACK.
+
+    The destination reassembled and verified the packet, then the
+    per-origin rate limiter (SPEC 4.5) dropped it — but the complete
+    ACK was sent before routing, so the sender reported delivery for
+    a message that never reached the inbox, and the remembered
+    completion answered every retransmission the same way. Now the
+    packet is routed first: only a delivered (or duplicate) packet
+    is confirmed; a dropped one draws the empty-bitmap reset, so the
+    sender retransmits, gives up honestly, and stores the packet.
+    """
+    from rmp.limits import RateLimiter
+
+    medium = SimulatedMedium(seed=3)
+    a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+    b = make_node(
+        "B",
+        medium=medium,
+        profiles=[LORA_LOSSLESS],
+        rate_limiter=RateLimiter(max_packets=1, window_s=60, block_s=60),
+    )
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 50, 0)
+    _pkt, result = a.send_text_reliable(b.node_id, TEXT_500, ack_wait_s=0.01)
+    assert result.delivered
+    assert len(b.inbox) == 1
+    # Second reliable message crosses B's budget for A's origin.
+    pkt2, result2 = a.send_text_reliable(
+        b.node_id, TEXT_500 + " again", ack_wait_s=0.01
+    )
+    assert not result2.delivered
+    assert result2.attempts == DEFAULT_MAX_ATTEMPTS
+    assert result2.stored  # kept for a later retry, not silently lost
+    assert pkt2.packet_id in a.store
+    assert len(b.inbox) == 1  # never delivered, and never claimed to be
+    assert pkt2.packet_id not in b._completed_fragments

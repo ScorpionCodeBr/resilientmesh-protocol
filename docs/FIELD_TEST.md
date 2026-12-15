@@ -1214,14 +1214,24 @@
 > the mesh runs, released on a failed start and on stop, and names
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
-> power-management contract, not a phone measurement) —
-> 7,813,936 bytes,
-> md5 `80749b4800077f9c0af118acd7f3b22a`,
-> sha256 `703a99bb431e5f785cb5cc362e7874d4154f7af99dae460af1edafc9fb31c8e1`.
-> Verified before the rebuild: 306 Python tests and 274 Kotlin
+> power-management contract, not a phone measurement), and the
+> complete-ACK-means-delivered fix (a fragmented packet that
+> reassembled and verified was ACKed complete before routing, so
+> when the router then dropped it — the origin over its rate-limit
+> budget, or its key revoked — the sender recorded a delivery that
+> never reached the inbox and every retransmission drew the same
+> complete ACK; the packet is now routed first and only a delivered
+> or duplicate packet is confirmed, anything else draws the
+> empty-bitmap reset. Inference from the code, not a phone
+> measurement) —
+> 7,814,004 bytes,
+> md5 `93b880cf6bca9e46b3dac483bf650f3b`,
+> sha256 `0510f7a8a15cf8e8575fb032c2c4dfbc308516178a226cdb2fca6153ab63c827`.
+> Verified before the rebuild: 307 Python tests and 275 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-15 06:53 build predates
+> Do not use an older APK copy (the 2026-12-15 07:20 build predates
+> the complete-ACK-means-delivered fix; the 2026-12-15 06:53 build predates
 > the forged-beacon rate-limit fix; the 2026-12-15 05:44 build predates
 > the forged-ACK-at-a-relay fix; the 2026-12-15 04:59 build predates
 > the forged rotation/revocation fix; the 2026-12-15 04:16 build

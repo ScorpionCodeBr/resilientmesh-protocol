@@ -70,15 +70,20 @@ Design decisions (read before changing this file):
   traffic from 213–525 transmissions per routed long message to one
   per ACK per hop (see SPEC section 6.6 and
   ``docs/ROUTING_AT_SCALE.md``).
-* **A full bitmap means "verified", partials mean "held bytes".**
+* **A full bitmap means "delivered", partials mean "held bytes".**
   Fragments are unauthenticated (CRC32 only), so a forged fragment
   can win a slot in the destination's reassembly and poison it. The
   destination therefore sends a *complete* ACK only after the
-  reassembled packet's signature verifies, and the sender counts
+  reassembled packet's signature verifies **and the router
+  delivered it** — a verified packet can still be dropped at the
+  destination (the origin crossed its rate-limit budget, or its
+  key was revoked), and confirming it would report a delivery that
+  never happened. The sender counts
   delivery only on a single complete ACK — never on the union of
   partial bitmaps, which can cover every index while no version
-  ever verified. When verification fails, the destination discards
-  the poisoned reassembly and answers with an empty-bitmap reset
+  ever verified. When verification fails, or the router drops the
+  verified packet, the destination discards the reassembly and
+  answers with an empty-bitmap reset
   ACK (signed like any ACK): the tracker clears its confirmed set,
   so the sender retransmits every fragment instead of believing a
   delivery that never happened. A reset is only ever trusted from
@@ -515,7 +520,8 @@ class AckTracker:
     def is_complete(self, packet_id: str) -> bool:
         """True only when a single complete ACK arrived -- the
         destination sends one only after the reassembled packet's
-        signature verifies, so this is the delivery signal. A union
+        signature verifies and the router delivered it, so this is
+        the delivery signal. A union
         of partial bitmaps covering every index is NOT completion."""
         with self._lock:
             state = self._states.get(packet_id)

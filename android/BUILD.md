@@ -6,7 +6,7 @@
 > was installed on this machine (platform 34, build-tools 34.0.0,
 > platform-tools, cmdline-tools under `~/.toolchain/android-sdk/`;
 > Gradle 8.5 under `~/.toolchain/gradle-8.5/`). What *was* compiled
-> and tested here is the `:core` module (pure Kotlin/JVM, 274 tests
+> and tested here is the `:core` module (pure Kotlin/JVM, 275 tests
 > — see below) plus the full `:app` module (BLE + Wi-Fi Direct + UI).
 > The `:app` module is written against the Android SDK 34 APIs and
 > still carries `VERIFY IN ANDROID STUDIO` markers where a signature
@@ -20,8 +20,8 @@
 > ```bash
 > ~/workspace/.toolchain/build-rmp.sh :app:assembleDebug
 > # APK: android/app/build/outputs/apk/debug/app-debug.apk
-> # Verified 2026-12-15: BUILD SUCCESSFUL, 7,813,936 bytes,
-> # sha256 703a99bb431e5f785cb5cc362e7874d4154f7af99dae460af1edafc9fb31c8e1,
+> # Verified 2026-12-15: BUILD SUCCESSFUL, 7,814,004 bytes,
+> # sha256 0510f7a8a15cf8e8575fb032c2c4dfbc308516178a226cdb2fca6153ab63c827,
 > # package br.dev.scorpioncode.rmp 0.6.0, minSdk 33, targetSdk 34,
 > # apksigner v2 verified, launchable MainActivity.
 > ```
