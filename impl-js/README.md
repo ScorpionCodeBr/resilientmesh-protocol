@@ -23,7 +23,9 @@ node impl-js/test-node.mjs   # node behavior, in simulation
 - Packets in both encodings (JSON v1 and CBOR v2): exact field
   types, canonical base64, canonical-JSON signing bytes, Ed25519
   verification, byte-identical re-encoding in both encodings.
-- Link-layer frames: fragments (CRC32-checked, minimal reassembly),
+- Link-layer frames: fragments (CRC32-checked reassembly with the
+  reference's DoS limits: 16 concurrent partials, 1 MB held, 60 s
+  expiry),
   signed bitmap ACKs (destination-only), presence beacons, key
   rotation, revocation (self or trusted official), route updates
   (signer-only) — each decodes, verifies and re-encodes
@@ -105,9 +107,8 @@ not a radio or field test.
 
 ## What it does not do
 
-Honest limits: no transports and no radio; fragment reassembly
-uses the wire layer's minimal reassembler (no partial caps or
-expiry); no routing tables (controlled flooding only) — ACKs
+Honest limits: no transports and no radio; no routing tables
+(controlled flooding only) — ACKs
 flood back with per-signer deduplication instead of routed
 breadcrumbs, and route-update frames are dropped, not relayed;
 no persistence (identity, inbox, queue and key registry live in

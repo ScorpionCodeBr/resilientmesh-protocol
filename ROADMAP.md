@@ -1600,6 +1600,17 @@ limiting against DoS; no PKI/automatic key exchange.
   checks). Honest limits: ACKs flood back (no routed breadcrumbs;
   the JS transport is broadcast-only), no routing tables, no
   transports/radio, no persistence.
+* **Reassembly DoS limits in the JavaScript node (Dec/2026):** the
+  JS reassembler was the wire layer's minimal one — no caps, no
+  expiry — so one neighbor flooding first-fragments of ever-new
+  packet ids grew the partial table without bound for the whole
+  run, the exact hole the Python reference's limits close. It now
+  mirrors them: at most 16 concurrent partials (a stranger's
+  fragment is ignored when full; held partials are never dropped
+  to make room), at most 1 MB held across partials, and a 60 s
+  expiry from the first fragment on the node's clock, purged
+  lazily on the next fragment (45 wire + 26 node checks). Still
+  simulation only — no radio claim.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

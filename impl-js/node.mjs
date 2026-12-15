@@ -37,11 +37,11 @@
 // `sendTextReliable` resends only the unconfirmed fragments.
 // ACKs flood back with per-signer deduplication (this node's
 // transport is broadcast-only, so there are no routed-ACK
-// breadcrumbs). Honest limits: no routing tables (flooding only),
-// no persistence (identity, inbox, queue and key registry live in
-// memory), and fragment reassembly inherits the wire layer's minimal
-// reassembler (no partial caps or expiry). Route-update frames are
-// dropped, not relayed.
+// breadcrumbs), and reassembly carries the reference's DoS limits
+// (16 concurrent partials, 1 MB held, 60 s expiry on the node's
+// clock). Honest limits: no routing tables (flooding only) and no
+// persistence (identity, inbox, queue and key registry live in
+// memory). Route-update frames are dropped, not relayed.
 //
 // Node.js standard library only, like the wire layer.
 
@@ -234,7 +234,7 @@ export class MeshNode {
     this._beaconCounter = 0;
     this._seen = new Map(); // "origin:packet_id" -> best TTL processed, or null if originated here
     this._rate = new Map(); // origin -> {arrivals: [ms], blockedUntil: ms}
-    this._reassembler = new FragmentReassembler();
+    this._reassembler = new FragmentReassembler({ now: this._now });
     this._linkedPeers = new Set();
     this._retrying = false;
     // Key registry (SPEC section 4.6): rotations old id -> new id,

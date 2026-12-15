@@ -398,4 +398,47 @@ expectMalformed("impossible calendar date is malformed", () => {
   isoToMicros("2026-02-30T00:00:00+00:00");
 });
 
+check("reassembly caps: full table ignores strangers, expiry frees it", () => {
+  let nowMs = 1_000_000;
+  const reassembler = new FragmentReassembler({
+    maxConcurrent: 2,
+    maxTotalBytes: 10,
+    timeoutMs: 60_000,
+    now: () => nowMs,
+  });
+  const frag = (id, index, chunk) =>
+    encodeFragment({
+      packet_id: id.toString(16).padStart(32, "0"),
+      index,
+      total: 2,
+      chunk: Buffer.from(chunk),
+      destination: null,
+      ttl: 5,
+    });
+  assert.equal(reassembler.add(frag(1, 0, "aaaa")), null);
+  assert.equal(reassembler.add(frag(1, 0, "aaaa")), null); // duplicate
+  assert.equal(reassembler.bytesHeld(), 4); // not double-counted
+  assert.equal(reassembler.add(frag(2, 0, "bbbb")), null);
+  // Table full: a stranger's first fragment is ignored, and the
+  // partials already held are never dropped to make room.
+  assert.equal(reassembler.add(frag(3, 0, "cccc")), null);
+  assert.equal(reassembler.pendingCount(), 2);
+  assert.equal(
+    reassembler.snapshot("3".padStart(32, "0"), { total: 2, ttl: 5 }),
+    null,
+  );
+  // Byte budget: 8 held of 10, a 4-byte chunk does not fit.
+  assert.equal(reassembler.add(frag(1, 1, "dddd")), null);
+  assert.equal(reassembler.bytesHeld(), 8);
+  // After the timeout the stale partials expire on the next add,
+  // freeing both the slots and the byte budget.
+  nowMs += 60_001;
+  assert.equal(reassembler.add(frag(3, 0, "cccc")), null);
+  assert.equal(reassembler.pendingCount(), 1);
+  assert.equal(reassembler.bytesHeld(), 4);
+  assert.equal(reassembler.add(frag(3, 1, "eeee")).toString(), "cccceeee");
+  assert.equal(reassembler.pendingCount(), 0);
+  assert.equal(reassembler.bytesHeld(), 0);
+});
+
 console.log(`\n${checks} checks passed`);

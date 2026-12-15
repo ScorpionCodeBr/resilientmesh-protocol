@@ -592,4 +592,30 @@ await checkAsync("reliable short text is best-effort and says so", async () => {
   assert.equal(b.inbox[0].text, "hi");
 });
 
+check("stale partial reassembly expires; a full resend still delivers", () => {
+  let nowMs = 1_000_000;
+  const { node: a, frames } = capturingNode({ name: "A" });
+  const b = new MeshNode({ name: "B", now: () => nowMs });
+  const packet = a.sendText(b.nodeId, "first half now, rest a minute later");
+  const whole = frames[0];
+  const half = Math.ceil(whole.length / 2);
+  const fragment = (index) =>
+    encodeFragment({
+      packet_id: packet.packet_id,
+      index,
+      total: 2,
+      chunk: whole.subarray(index * half, (index + 1) * half),
+      destination: b.nodeId,
+      ttl: packet.ttl,
+    });
+  assert.equal(b.receive(fragment(0)), "fragment");
+  nowMs += 61_000; // past the 60 s reassembly timeout
+  // The held half expired, so the second half alone delivers
+  // nothing; resending the first half completes it.
+  assert.equal(b.receive(fragment(1)), "fragment");
+  assert.equal(b.inbox.length, 0);
+  assert.equal(b.receive(fragment(0)), "delivered");
+  assert.equal(b.inbox[0].text, "first half now, rest a minute later");
+});
+
 console.log(`\n${checks} checks passed`);

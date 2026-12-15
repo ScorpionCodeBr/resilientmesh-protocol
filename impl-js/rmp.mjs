@@ -987,17 +987,68 @@ export function fragmentBytes(data, packetId, options = {}) {
   }
 }
 
-// Minimal reassembly: chunks of one (packet_id, total, destination,
-// ttl) version, duplicates ignored, out-of-order fine. Caps and
-// expiry are node behaviour and out of this layer's scope; the
+// Reassembly with the Python reference's DoS limits
+// (rmp/fragment.py): chunks of one (packet_id, total, destination,
+// ttl) version, duplicates ignored, out-of-order fine, but at most
+// `maxConcurrent` incomplete reassemblies and `maxTotalBytes` held
+// across them — a fragment of a new packet version is ignored when
+// the table is full (existing reassemblies are never dropped to
+// make room for a stranger), a fragment that would push held bytes
+// over the budget is ignored, and an incomplete reassembly older
+// than `timeoutMs` (from its first fragment) is discarded, lazily
+// on the next add() or by expire(). Without these, one neighbor
+// flooding first-fragments of ever-new packet ids grew this table
+// without bound for the whole run. The clock is injectable (`now`,
+// milliseconds) so tests can move time without sleeping. The
 // snapshot/chunks views exist so the node can ACK what it holds and
 // remember a completed packet's chunk hashes (SPEC section 6.6).
+export const REASSEMBLY_MAX_CONCURRENT = 16;
+export const REASSEMBLY_MAX_TOTAL_BYTES = 1_000_000;
+export const REASSEMBLY_TIMEOUT_MS = 60_000;
+
 export class FragmentReassembler {
-  constructor() {
-    this.partials = new Map();
+  constructor({
+    maxConcurrent = REASSEMBLY_MAX_CONCURRENT,
+    maxTotalBytes = REASSEMBLY_MAX_TOTAL_BYTES,
+    timeoutMs = REASSEMBLY_TIMEOUT_MS,
+    now = () => Date.now(),
+  } = {}) {
+    for (const [what, cap] of [
+      ["maxConcurrent", maxConcurrent],
+      ["maxTotalBytes", maxTotalBytes],
+      ["timeoutMs", timeoutMs],
+    ]) {
+      if (!Number.isInteger(cap) || cap < 1)
+        throw new TypeError(`${what} must be a positive integer`);
+    }
+    this.maxConcurrent = maxConcurrent;
+    this.maxTotalBytes = maxTotalBytes;
+    this.timeoutMs = timeoutMs;
+    this._now = now;
+    this.partials = new Map(); // key -> {total, chunks, receivedAt, bytes}
+    this._bytesHeld = 0;
   }
   _key(packetId, total, destination, ttl) {
     return [packetId, total, destination ?? "", ttl ?? ""].join(":");
+  }
+  // Discard incomplete reassemblies older than the timeout.
+  // Returns how many were discarded.
+  expire(nowMs = this._now()) {
+    let discarded = 0;
+    for (const [key, partial] of this.partials) {
+      if (nowMs - partial.receivedAt > this.timeoutMs) {
+        this.partials.delete(key);
+        this._bytesHeld -= partial.bytes;
+        discarded++;
+      }
+    }
+    return discarded;
+  }
+  pendingCount() {
+    return this.partials.size;
+  }
+  bytesHeld() {
+    return this._bytesHeld;
   }
   add(buf) {
     const completed = this.addWithChunks(buf);
@@ -1006,6 +1057,7 @@ export class FragmentReassembler {
   // Like add(), but a completion also returns the ordered chunks.
   addWithChunks(buf) {
     const fragment = decodeFragment(buf);
+    this.expire();
     const key = this._key(
       fragment.packet_id,
       fragment.total,
@@ -1014,18 +1066,26 @@ export class FragmentReassembler {
     );
     let partial = this.partials.get(key);
     if (!partial) {
-      partial = { total: fragment.total, chunks: new Map() };
+      if (this.partials.size >= this.maxConcurrent) return null;
+      partial = {
+        total: fragment.total,
+        chunks: new Map(),
+        receivedAt: this._now(),
+        bytes: 0,
+      };
       this.partials.set(key, partial);
     }
-    if (!partial.chunks.has(fragment.index))
-      partial.chunks.set(fragment.index, fragment.chunk);
+    if (partial.chunks.has(fragment.index)) return null; // duplicate
+    if (this._bytesHeld + fragment.chunk.length > this.maxTotalBytes)
+      return null; // would exceed the memory budget: ignore
+    partial.chunks.set(fragment.index, fragment.chunk);
+    partial.bytes += fragment.chunk.length;
+    this._bytesHeld += fragment.chunk.length;
     if (partial.chunks.size !== partial.total) return null;
     const ordered = [];
-    for (let i = 0; i < partial.total; i++) {
-      if (!partial.chunks.has(i)) return null;
-      ordered.push(partial.chunks.get(i));
-    }
+    for (let i = 0; i < partial.total; i++) ordered.push(partial.chunks.get(i));
     this.partials.delete(key);
+    this._bytesHeld -= partial.bytes;
     return { packet: Buffer.concat(ordered), chunks: ordered };
   }
   // What one partial version holds: {total, received: [indices]} or
