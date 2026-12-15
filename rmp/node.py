@@ -132,6 +132,24 @@ MAX_LAST_ACK_SENT = 256
 #: that persists messages loses nothing.
 MAX_INBOX_MESSAGES = 1_000
 
+#: How many neighbors learned from packets alone a node remembers
+#: (see `_note_neighbor`). A beacon neighbor is bounded by the
+#: presence table (256) and expires after 90 s of silence, but a
+#: neighbor learned only because it handed this node a packet was
+#: in neither table: it never expired and nothing capped it, so
+#: every distinct sender that ever spoke — a peer that walked out
+#: of range hours ago, or many fake identities each sending one
+#: valid packet — stayed a "current neighbor" for the whole run.
+#: That stale set is what the queued-send retry and (on Android)
+#: the reached-neighbors approximation read, so a packet for a
+#: long-gone peer could count as handed to a neighbor and leave
+#: the store-and-forward queue without reaching anyone. Packet-
+#: heard neighbors now expire on the same silence horizon as
+#: beacon neighbors, and past this cap the longest-silent one is
+#: forgotten first (its next packet simply re-teaches it, with the
+#: usual new-neighbor retry).
+MAX_HEARD_NEIGHBORS = 256
+
 
 def _encode_for_profile(packet: Packet, profile, json_raw: bytes) -> bytes:
     """The wire bytes for `packet` on one transport profile.
@@ -167,6 +185,7 @@ class Node:
         route_table: RouteTable | None = None,
         max_inbox_messages: int = MAX_INBOX_MESSAGES,
         max_last_ack_sent: int = MAX_LAST_ACK_SENT,
+        max_heard_neighbors: int = MAX_HEARD_NEIGHBORS,
     ):
         if max_inbox_messages < 1:
             raise ValueError(
@@ -175,6 +194,10 @@ class Node:
         if max_last_ack_sent < 1:
             raise ValueError(
                 f"max_last_ack_sent must be >= 1, got {max_last_ack_sent}"
+            )
+        if max_heard_neighbors < 1:
+            raise ValueError(
+                f"max_heard_neighbors must be >= 1, got {max_heard_neighbors}"
             )
         self.identity = identity
         self.medium = medium
@@ -185,6 +208,7 @@ class Node:
         self.inbox: list[Packet] = []  # messages delivered to this node
         self.max_inbox_messages = max_inbox_messages
         self.max_last_ack_sent = max_last_ack_sent
+        self.max_heard_neighbors = max_heard_neighbors
         # Delivered messages dropped because the inbox was full
         # (oldest first — see MAX_INBOX_MESSAGES).
         self.inbox_dropped = 0
@@ -194,6 +218,12 @@ class Node:
         # above is kept as the plain set for backward compatibility and
         # is kept in sync with this table (see prune_neighbors).
         self.presence = presence if presence is not None else NeighborTable()
+        # Neighbors learned from packets alone (no accepted beacon
+        # yet), node_id -> last-heard time on the presence clock,
+        # longest-silent first. Bounded and expiring (see
+        # MAX_HEARD_NEIGHBORS); an accepted beacon moves the neighbor
+        # under the presence table's own expiry and drops it here.
+        self._heard_neighbors: dict[str, float] = {}
         # X25519 public keys learned from beacons, by node_id: the
         # automatic E2EE key exchange (v0.5). A key is removed when its
         # neighbor expires (see prune_neighbors).
@@ -344,6 +374,11 @@ class Node:
             if self.key_registry.apply_rotation(announcement) != "applied":
                 raise RuntimeError("own rotation was rejected by the registry")
             self._old_node_ids.add(old_identity.node_id)
+            # The retired address is still this node, never a neighbor.
+            self.neighbors.discard(old_identity.node_id)
+            self._heard_neighbors.pop(old_identity.node_id, None)
+            self.presence.remove(old_identity.node_id)
+            self._contact_keys.pop(old_identity.node_id, None)
             self.router.add_alias(old_identity.node_id)
             self.identity = new_identity
             self.router.node_id = new_identity.node_id
@@ -409,6 +444,7 @@ class Node:
             blocked = self.key_registry.revoke_local(node_id, reason)
             if blocked:
                 self.neighbors.discard(node_id)
+                self._heard_neighbors.pop(node_id, None)
                 self._contact_keys.pop(node_id, None)
                 self.presence.remove(node_id)
                 # Routes via the blocked node are dropped silently
@@ -808,11 +844,30 @@ class Node:
 
     def _note_neighbor(self, from_node: str | None) -> None:
         """Record that `from_node` spoke to us. A neighbor that
-        (re)appears is a chance to deliver what was stored for it."""
-        if not from_node:
+        (re)appears is a chance to deliver what was stored for it.
+
+        This node is never its own neighbor: a relayed copy of its
+        own packet (or one addressed to a retired alias) coming back
+        must not record it as a peer in range. A sender with no
+        accepted beacon is remembered with its last-heard time,
+        bounded and expiring like a beacon neighbor (see
+        MAX_HEARD_NEIGHBORS); a beacon neighbor's expiry is the
+        presence table's job, so it is not tracked here."""
+        if not from_node or from_node == self.node_id:
+            return
+        if from_node in self._old_node_ids:
             return
         is_new = from_node not in self.neighbors
         self.neighbors.add(from_node)
+        if from_node not in self.presence:
+            # Refresh moves the entry to the newest place, so the
+            # cap below forgets the longest-silent sender first.
+            self._heard_neighbors.pop(from_node, None)
+            self._heard_neighbors[from_node] = self.presence.now()
+            while len(self._heard_neighbors) > self.max_heard_neighbors:
+                forgotten = next(iter(self._heard_neighbors))
+                del self._heard_neighbors[forgotten]
+                self.neighbors.discard(forgotten)
         if is_new:
             self.router.retry_pending(from_node)
             # A new neighbor is also the first chance to hand over a
@@ -919,11 +974,26 @@ class Node:
         retraction is advertised for each of them, so downstream
         nodes drop their copy at once instead of waiting for expiry.
         Returns the removed node_ids. Also keeps the plain `neighbors`
-        set in sync with the presence table."""
-        removed = self.presence.prune(now)
+        set in sync with the presence table. Neighbors learned from
+        packets alone expire on the same silence horizon (see
+        MAX_HEARD_NEIGHBORS): without this they stayed "current"
+        forever, so the queued-send retry and the reached-neighbors
+        approximation kept treating a long-gone peer as in range."""
+        current = self.presence.now() if now is None else now
+        removed = self.presence.prune(current)
+        expired_heard = [
+            node_id
+            for node_id, last_heard in self._heard_neighbors.items()
+            if current - last_heard > self.presence.expiry_s
+        ]
+        for node_id in expired_heard:
+            del self._heard_neighbors[node_id]
+            if node_id not in removed:
+                removed.append(node_id)
         retracted: list[tuple[str, int, int]] = []
         for node_id in removed:
             self.neighbors.discard(node_id)
+            self._heard_neighbors.pop(node_id, None)
             self._contact_keys.pop(node_id, None)
             for route in self.routes.remove_via(node_id):
                 retracted.append(
@@ -955,6 +1025,13 @@ class Node:
         # ignored, so it cannot rejoin the neighbor table (v0.7).
         if self.key_registry.is_revoked(beacon.node_id):
             return
+        # This node is never its own neighbor: an echoed copy of its
+        # own beacon (current id or a retired alias) must not list
+        # it in its own neighbor table or destination choices.
+        if beacon.node_id == self.node_id or (
+            beacon.node_id in self._old_node_ids
+        ):
+            return
         self.prune_neighbors()
         result = self.presence.update(beacon)
         if result == "future-timestamp":
@@ -977,6 +1054,8 @@ class Node:
             self.last_beacon_warning = ""
         is_new = beacon.node_id not in self.neighbors
         self.neighbors.add(beacon.node_id)
+        # The presence table governs this neighbor's expiry now.
+        self._heard_neighbors.pop(beacon.node_id, None)
         self._contact_keys[beacon.node_id] = beacon.encryption_pubkey
         if is_new:
             self.router.retry_pending(beacon.node_id)
@@ -1170,6 +1249,7 @@ class Node:
         ):
             return
         self.neighbors.discard(revocation.node_id)
+        self._heard_neighbors.pop(revocation.node_id, None)
         self._contact_keys.pop(revocation.node_id, None)
         self.presence.remove(revocation.node_id)
         # Routes via the revoked node are dropped (silently: the

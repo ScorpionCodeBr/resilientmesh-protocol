@@ -295,6 +295,14 @@ class NeighborTable(
     val expiryMs: Long
         get() = (beaconIntervalS * missedIntervals * 1000).toLong()
 
+    /**
+     * The table's monotonic clock in millis (injectable in tests).
+     * [MeshNode] timestamps packet-heard neighbors on this same
+     * clock, so one prune judges beacon silence and packet silence
+     * in the same time base.
+     */
+    fun now(): Long = clock()
+
     private val neighbors = LinkedHashMap<String, NeighborInfo>()
     // Last arrival time of a beacon frame per sender (for the rate
     // limiter). Updated on EVERY frame, even a dropped one, so a

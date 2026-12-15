@@ -854,6 +854,27 @@ limiting against DoS; no PKI/automatic key exchange.
   advertisement for that destination can be learned again, as
   after expiry. Still never run on a phone — inference from the
   code, not a phone measurement.
+* **Packet-heard neighbor expiry and cap (Dec/2026):** a beacon
+  neighbor is bounded by the presence table (256) and expires
+  after 90 s of silence, but a neighbor learned only because it
+  handed this node a packet was in neither table — it never
+  expired and nothing capped it (reproduced: 300 distinct
+  packet-only senders, presence table empty, a far-future prune
+  removed none, and the node itself could be recorded as its own
+  neighbor). Every sender that ever spoke stayed a "current
+  neighbor" for the whole run, and that stale set is what the
+  queued-send retry and the Android reached-neighbors
+  approximation read, so a packet for a long-gone peer could
+  count as handed to a neighbor and leave the store-and-forward
+  queue without reaching anyone. Both implementations now expire
+  packet-heard neighbors on the same silence horizon as beacon
+  neighbors, cap them at 256 with the longest-silent forgotten
+  first (speaking again refreshes a sender's place, an accepted
+  beacon moves it under the presence table's expiry), and never
+  record this node — current id or retired alias — as its own
+  neighbor from a relayed packet or an echoed beacon. Still
+  never run on a phone — inference from the code, not a phone
+  measurement.
 
 ## v0.7 — LoRa and scale
 

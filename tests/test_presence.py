@@ -231,6 +231,79 @@ def test_beacon_expiry_after_silence():
     assert b.known_encryption_key(a.node_id) is None
 
 
+def test_packet_heard_neighbor_expires_by_silence():
+    """A neighbor learned from a packet alone (no beacon) used to
+    stay "current" forever: it was in neither the presence table
+    nor any expiry, so the queued-send retry kept treating a
+    long-gone peer as in range. It now expires on the same silence
+    horizon as a beacon neighbor, and speaking again re-teaches it."""
+    clock = FakeClock()
+    a = make_node("A")
+    b = make_node(
+        "B", presence=NeighborTable(
+            beacon_interval_s=10.0, missed_intervals=3, clock=clock
+        )
+    )
+    packet = a.send_text(b.node_id, "hi, no beacon")
+    b.receive(packet.to_bytes(), from_node=a.node_id)
+    assert a.node_id in b.neighbors
+    assert a.node_id not in b.presence
+    clock.advance(20.0)
+    assert b.prune_neighbors() == []
+    assert a.node_id in b.neighbors
+    clock.advance(11.0)
+    assert b.prune_neighbors() == [a.node_id]
+    assert a.node_id not in b.neighbors
+    # Speaking again re-teaches it, with a fresh silence horizon.
+    b.receive(packet.to_bytes(), from_node=a.node_id)
+    assert a.node_id in b.neighbors
+    clock.advance(20.0)
+    assert b.prune_neighbors() == []
+    assert a.node_id in b.neighbors
+
+
+def test_packet_heard_neighbors_are_capped_oldest_silent_first():
+    """Distinct packet senders with no beacons grew the neighbor
+    set without bound (many fake identities, one valid packet
+    each). Past the cap the longest-silent sender is forgotten;
+    a sender that speaks again refreshes its place."""
+    clock = FakeClock()
+    a = make_node("A")
+    b = make_node(
+        "B",
+        presence=NeighborTable(
+            beacon_interval_s=10.0, missed_intervals=3, clock=clock
+        ),
+        max_heard_neighbors=3,
+    )
+    packet = a.send_text(b.node_id, "hi")
+    senders = [f"{i:064x}" for i in range(5)]
+    for sender in senders:
+        b.receive(packet.to_bytes(), from_node=sender)
+    assert b.neighbors == set(senders[2:])
+    # The oldest survivor speaks again: it becomes the newest, so
+    # the next new sender forgets the now-oldest instead of it.
+    b.receive(packet.to_bytes(), from_node=senders[2])
+    extra = f"{99:064x}"
+    b.receive(packet.to_bytes(), from_node=extra)
+    assert b.neighbors == {senders[2], senders[4], extra}
+    with pytest.raises(ValueError):
+        make_node("C", max_heard_neighbors=0)
+
+
+def test_node_is_never_its_own_neighbor():
+    """A relayed copy of this node's own packet, or an echoed copy
+    of its own beacon, must not list it as its own neighbor."""
+    _medium, a, _b, _c = make_chain()
+    packet = a.send_text(a.node_id, "to myself")
+    a.receive(packet.to_bytes(), from_node=a.node_id)
+    assert a.node_id not in a.neighbors
+    beacon = a.send_beacon()
+    a.receive(beacon.to_bytes())
+    assert a.node_id not in a.neighbors
+    assert a.node_id not in a.presence
+
+
 def test_expired_neighbor_message_goes_plaintext():
     clock = FakeClock()
     _medium, a, b, _c = make_chain()

@@ -77,6 +77,25 @@ const val MAX_LAST_ACK_SENT = 256
  * that persists messages loses nothing. */
 const val MAX_INBOX_MESSAGES = 1000
 
+/** How many neighbors learned from packets alone a node remembers
+ * (see `noteNeighbor`). A beacon neighbor is bounded by the
+ * presence table (256) and expires after 90 s of silence, but a
+ * neighbor learned only because it handed this node a packet was
+ * in neither table: it never expired and nothing capped it, so
+ * every distinct sender that ever spoke — a peer that walked out
+ * of range hours ago, or many fake identities each sending one
+ * valid packet — stayed a "current neighbor" for the whole run.
+ * That stale set is what the queued-send retry and the
+ * reached-neighbors approximation in [MeshNode.transmit] read, so
+ * a packet for a long-gone peer could count as handed to a
+ * neighbor and leave the store-and-forward queue without reaching
+ * anyone. Packet-heard neighbors now expire on the same silence
+ * horizon as beacon neighbors, and past this cap the
+ * longest-silent one is forgotten first (its next packet simply
+ * re-teaches it, with the usual new-neighbor retry). Mirrors
+ * `MAX_HEARD_NEIGHBORS` in the Python reference. */
+const val MAX_HEARD_NEIGHBORS = 256
+
 class MeshNode(
     // var, not val: key rotation (v0.7, see `rotateIdentity`) swaps
     // the whole identity for a fresh one.
@@ -90,6 +109,7 @@ class MeshNode(
     routeTable: RouteTable? = null,
     val maxInboxMessages: Int = MAX_INBOX_MESSAGES,
     val maxLastAckSent: Int = MAX_LAST_ACK_SENT,
+    val maxHeardNeighbors: Int = MAX_HEARD_NEIGHBORS,
 ) {
     init {
         require(maxInboxMessages >= 1) {
@@ -97,6 +117,9 @@ class MeshNode(
         }
         require(maxLastAckSent >= 1) {
             "maxLastAckSent must be >= 1, got $maxLastAckSent"
+        }
+        require(maxHeardNeighbors >= 1) {
+            "maxHeardNeighbors must be >= 1, got $maxHeardNeighbors"
         }
     }
 
@@ -134,6 +157,13 @@ class MeshNode(
 
     /** Nodes we have heard something from (kept in sync with [presence]). */
     val neighbors = mutableSetOf<String>()
+
+    // Neighbors learned from packets alone (no accepted beacon
+    // yet), node_id -> last-heard time on the presence clock,
+    // longest-silent first. Bounded and expiring (see
+    // MAX_HEARD_NEIGHBORS); an accepted beacon moves the neighbor
+    // under the presence table's own expiry and drops it here.
+    private val heardNeighbors = LinkedHashMap<String, Long>()
 
     /** Ed25519 public keys (hex) of official channels this node trusts. Configured out of band — the protocol does not decide on its own whom to trust. */
     val trustedOfficialKeys = mutableSetOf<String>()
@@ -369,6 +399,11 @@ class MeshNode(
                 "own rotation was rejected by the registry"
             }
             oldNodeIds.add(oldIdentity.nodeId)
+            // The retired address is still this node, never a neighbor.
+            neighbors.remove(oldIdentity.nodeId)
+            heardNeighbors.remove(oldIdentity.nodeId)
+            presence.remove(oldIdentity.nodeId)
+            contactKeys.remove(oldIdentity.nodeId)
             router.addAlias(oldIdentity.nodeId)
             identity = newIdentity
             router.nodeId = newIdentity.nodeId
@@ -417,6 +452,7 @@ class MeshNode(
             val blocked = keyRegistry.revokeLocal(nodeId, reason)
             if (blocked) {
                 neighbors.remove(nodeId)
+                heardNeighbors.remove(nodeId)
                 contactKeys.remove(nodeId)
                 presence.remove(nodeId)
                 // Routes via the blocked node are dropped silently
@@ -733,10 +769,31 @@ class MeshNode(
     }
 
     private fun noteNeighbor(fromNode: String?) {
+        // This node is never its own neighbor: a relayed copy of
+        // its own packet (or one addressed to a retired alias)
+        // coming back must not record it as a peer in range. A
+        // sender with no accepted beacon is remembered with its
+        // last-heard time, bounded and expiring like a beacon
+        // neighbor (see MAX_HEARD_NEIGHBORS); a beacon neighbor's
+        // expiry is the presence table's job, so it is not tracked
+        // here.
         if (fromNode.isNullOrEmpty() || fromNode == nodeId) return
+        if (synchronized(lock) { fromNode in oldNodeIds }) return
         val isNew = synchronized(lock) {
             val fresh = fromNode !in neighbors
             neighbors.add(fromNode)
+            if (fromNode !in presence) {
+                // Refresh moves the entry to the newest place, so
+                // the cap below forgets the longest-silent sender
+                // first.
+                heardNeighbors.remove(fromNode)
+                heardNeighbors[fromNode] = presence.now()
+                while (heardNeighbors.size > maxHeardNeighbors) {
+                    val forgotten = heardNeighbors.keys.first()
+                    heardNeighbors.remove(forgotten)
+                    neighbors.remove(forgotten)
+                }
+            }
             fresh
         }
         if (isNew) {
@@ -884,14 +941,27 @@ class MeshNode(
      * each of them, so downstream nodes drop their copy at once
      * instead of waiting for expiry. Returns the removed node_ids.
      * Also keeps the plain `neighbors` set in sync with the presence
-     * table.
+     * table. Neighbors learned from packets alone expire on the
+     * same silence horizon (see [MAX_HEARD_NEIGHBORS]): without
+     * this they stayed "current" forever, so the queued-send retry
+     * and the reached-neighbors approximation kept treating a
+     * long-gone peer as in range.
      */
     fun pruneNeighbors(now: Long? = null): List<String> {
-        val removed = presence.prune(now)
+        val current = now ?: presence.now()
+        val removed = ArrayList(presence.prune(current))
         val retracted = ArrayList<RouteEntry>()
         synchronized(lock) {
+            val expiredHeard = heardNeighbors
+                .filter { current - it.value > presence.expiryMs }
+                .keys.toList()
+            for (nodeId in expiredHeard) {
+                heardNeighbors.remove(nodeId)
+                if (nodeId !in removed) removed.add(nodeId)
+            }
             for (nodeId in removed) {
                 neighbors.remove(nodeId)
+                heardNeighbors.remove(nodeId)
                 contactKeys.remove(nodeId)
                 for (route in routes.removeVia(nodeId)) {
                     retracted.add(RouteEntry(route.destination, INFINITY_METRIC, route.seqno))
@@ -914,6 +984,12 @@ class MeshNode(
         // A revoked node stays silent here too: its beacons are
         // ignored, so it cannot rejoin the neighbor table (v0.7).
         if (keyRegistry.isRevoked(beacon.nodeId)) return
+        // This node is never its own neighbor: an echoed copy of
+        // its own beacon (current id or a retired alias) must not
+        // list it in its own neighbor table or destination choices.
+        if (beacon.nodeId == nodeId ||
+            synchronized(lock) { beacon.nodeId in oldNodeIds }
+        ) return
         pruneNeighbors()
         val result = presence.update(beacon)
         if (result == "future-timestamp") {
@@ -938,6 +1014,8 @@ class MeshNode(
         val isNew = synchronized(lock) {
             val fresh = beacon.nodeId !in neighbors
             neighbors.add(beacon.nodeId)
+            // The presence table governs this neighbor's expiry now.
+            heardNeighbors.remove(beacon.nodeId)
             contactKeys[beacon.nodeId] = beacon.encryptionPubkey
             fresh
         }
@@ -1127,6 +1205,7 @@ class MeshNode(
         rememberRevocation(revocation.nodeId)
         if (keyRegistry.applyRevocation(revocation, trustedOfficialKeyBytes()) != "applied") return
         neighbors.remove(revocation.nodeId)
+        heardNeighbors.remove(revocation.nodeId)
         contactKeys.remove(revocation.nodeId)
         presence.remove(revocation.nodeId)
         // Routes via the revoked node are dropped (silently: the

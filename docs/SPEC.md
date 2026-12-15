@@ -286,6 +286,16 @@ it cannot (the Android radios today), only an unrelayed packet
 Beacons are how
 a node finds out who is in direct radio range *before* anyone sends a
 message, and how it learns their X25519 keys for automatic encryption.
+A neighbor learned from a packet alone expires after the same
+silence horizon as a beacon neighbor (section 4.4) and at most 256
+such packet-heard neighbors are remembered, longest-silent forgotten
+first — before this, a packet-heard neighbor never expired and
+nothing capped it, so every sender that ever spoke stayed a
+"current neighbor" for the whole run, and the queued-send retry
+(and, on Android, the reached-neighbors approximation) kept
+treating a long-gone peer as in range. A node is also never its
+own neighbor: a relayed copy of its own packet or an echoed copy
+of its own beacon (current id or a retired alias) teaches nothing.
 Transmission itself still needs no prior discovery (flooding), but
 encryption to a neighbor now does not need a manual step either.
 Since v0.7, being a neighbor is also the trust boundary for routing:

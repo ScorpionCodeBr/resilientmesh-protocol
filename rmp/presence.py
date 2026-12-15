@@ -358,6 +358,14 @@ class NeighborTable:
         """Silence after which a neighbor is considered gone."""
         return self.beacon_interval_s * self.missed_intervals
 
+    def now(self) -> float:
+        """The table's monotonic clock (injectable in tests).
+
+        `Node` timestamps packet-heard neighbors on this same clock,
+        so one prune judges beacon silence and packet silence in the
+        same time base."""
+        return self._clock()
+
     # -- updates ---------------------------------------------------------
 
     def update(self, beacon: Beacon, now: float | None = None) -> str:

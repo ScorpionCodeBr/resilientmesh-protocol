@@ -2117,4 +2117,86 @@ class MeshNodeTest {
         bob.stop()
         capped.stop()
     }
+
+    @Test
+    fun `packet-heard neighbor expires by silence`() {
+        // A neighbor learned from a packet alone (no beacon) used
+        // to stay "current" forever: it was in neither the presence
+        // table nor any expiry, so the queued-send retry and the
+        // reached-neighbors approximation kept treating a long-gone
+        // peer as in range. It now expires on the same silence
+        // horizon as a beacon neighbor, and speaking again
+        // re-teaches it.
+        assertEquals(256, MAX_HEARD_NEIGHBORS)
+        var nowMs = 1_000_000L
+        val alice = MeshNode(identity = Identity.generate("alice"))
+        val bob = MeshNode(
+            identity = Identity.generate("bob"),
+            presence = NeighborTable(
+                beaconIntervalS = 10.0, missedIntervals = 3,
+                clock = { nowMs },
+            ),
+        )
+        val packet = alice.sendText(bob.nodeId, "hi, no beacon")
+        bob.receive(packet.toJsonBytes(), fromNode = alice.nodeId)
+        assertTrue(alice.nodeId in bob.neighbors)
+        assertFalse(alice.nodeId in bob.presence)
+        nowMs += 20_000
+        assertEquals(emptyList<String>(), bob.pruneNeighbors())
+        assertTrue(alice.nodeId in bob.neighbors)
+        nowMs += 11_000
+        assertEquals(listOf(alice.nodeId), bob.pruneNeighbors())
+        assertFalse(alice.nodeId in bob.neighbors)
+        bob.receive(packet.toJsonBytes(), fromNode = alice.nodeId)
+        assertTrue(alice.nodeId in bob.neighbors)
+        nowMs += 20_000
+        assertEquals(emptyList<String>(), bob.pruneNeighbors())
+        assertTrue(alice.nodeId in bob.neighbors)
+        alice.stop()
+        bob.stop()
+    }
+
+    @Test
+    fun `packet-heard neighbors are capped oldest silent first`() {
+        // Distinct packet senders with no beacons grew the neighbor
+        // set without bound (many fake identities, one valid packet
+        // each). Past the cap the longest-silent sender is
+        // forgotten; a sender that speaks again refreshes its place.
+        val alice = MeshNode(identity = Identity.generate("alice"))
+        val bob = MeshNode(
+            identity = Identity.generate("bob"),
+            maxHeardNeighbors = 3,
+        )
+        val packet = alice.sendText(bob.nodeId, "hi")
+        val senders = (0 until 5).map { "%064x".format(it) }
+        for (sender in senders) {
+            bob.receive(packet.toJsonBytes(), fromNode = sender)
+        }
+        assertEquals(senders.drop(2).toSet(), bob.neighbors)
+        bob.receive(packet.toJsonBytes(), fromNode = senders[2])
+        val extra = "%064x".format(99)
+        bob.receive(packet.toJsonBytes(), fromNode = extra)
+        assertEquals(setOf(senders[2], senders[4], extra), bob.neighbors)
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxHeardNeighbors = 0)
+        }
+        alice.stop()
+        bob.stop()
+    }
+
+    @Test
+    fun `node is never its own neighbor`() {
+        // A relayed copy of this node's own packet, or an echoed
+        // copy of its own beacon, must not list it as its own
+        // neighbor.
+        val alice = MeshNode(identity = Identity.generate("alice"))
+        val packet = alice.sendText(alice.nodeId, "to myself")
+        alice.receive(packet.toJsonBytes(), fromNode = alice.nodeId)
+        assertFalse(alice.nodeId in alice.neighbors)
+        val beacon = alice.sendBeacon()
+        alice.receive(beacon.toBytes())
+        assertFalse(alice.nodeId in alice.neighbors)
+        assertFalse(alice.nodeId in alice.presence)
+        alice.stop()
+    }
 }
