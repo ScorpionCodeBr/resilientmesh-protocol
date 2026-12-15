@@ -1542,9 +1542,25 @@ limiting against DoS; no PKI/automatic key exchange.
   limits: no radio (emulated medium, same-computer TCP), no
   persistence. Still open for the portable reference
   implementation: peer review of the frozen spec.
+* **Internal spec review and freeze candidate (Dec/2026):** the SPEC
+  was reviewed against all four implementations — stale status claims
+  corrected (Android compiles, never run on a phone; distance-vector
+  routing with flooding fallback; current limits), and SPEC section
+  14 now carries the implementation matrix, the conformance
+  definition, the freeze rules (a wire change needs a changelog
+  entry, a deliberate vectors diff, and every implementation updated
+  or explicitly left behind) and adoption notes for messaging
+  platforms and banks. No wire format changed; vectors untouched.
+  A spec-consistency test pins the freeze claims so they cannot rot
+  silently.
 * Real pilot in a community: neighborhood mesh network running without
-  internet for days.
-* Documentation for adoption by large messaging platforms and banks.
+  internet for days. **Post-v1.0 limit** (needs people and hardware
+  outside this repository; recorded in SPEC section 14.4, not a
+  v1.0 gate and never claimed as done).
+* Documentation for adoption by large messaging platforms and banks:
+  SPEC section 14.5 (implement against the spec and vectors, payment
+  intent is evidence not validation, official trust keys out of
+  band, read the limits before promising users anything).
 
 ## Ideas outside the roadmap (discuss first)
 

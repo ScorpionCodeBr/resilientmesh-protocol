@@ -3,7 +3,7 @@
 <!-- Tagline atraente e de alto impacto -->
 **Um protocolo aberto e descentralizado de rede mesh híbrida (Wi-Fi/Bluetooth/LoRa) para mensageria de emergência, resiliência em desastres naturais e contingência financeira offline.**
 
-> **Status — v0.6 (dez/2026).** O núcleo do protocolo
+> **Status — candidata a congelamento v1.0 (dez/2026).** O núcleo do protocolo
 > existe e funciona: pacotes assinados, roteamento multi-hop,
 > store-and-forward, cifra de ponta a ponta, canal oficial autenticado e
 > intenção de pagamento assinada — mais a codificação compacta CBOR:
@@ -24,7 +24,7 @@
 > custo medido igual ao caminho mais curto). Desde a v0.6 há também um **app Android** (Kotlin)
 > com transportes reais de BLE e Wi-Fi Direct e uma tela única — o APK
 > agora **compila aqui**, mas **nunca foi instalado nem rodado num
-> celular**: o núcleo Kotlin está verificado (224 testes,
+> celular**: o núcleo Kotlin está verificado (287 testes,
 > formato de fio idêntico ao Python). Ver
 > [`android/BUILD.md`](android/BUILD.md) e
 > [`docs/FIELD_TEST.md`](docs/FIELD_TEST.md). Os transportes de rádio
@@ -49,7 +49,7 @@ Este é um projeto **Open-Source** focado na especificação, arquitetura e impl
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # 268 testes — todos passam
+.venv/bin/python -m pytest -q           # suíte completa — todos passam
 .venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward, fragmentação LoRa, entrega confiável, beacons de presença e E2EE automático, rotação e revogação de chaves, roteamento distance-vector, fragmentos roteados
 ```
 
@@ -70,10 +70,10 @@ Dois nós **reais** conversando por TCP (dois terminais):
 
 ---
 
-## 🏛️ Arquitetura (v0.6)
+## 🏛️ Arquitetura
 
 ```
-rmp/            implementação de referência Python (v0.5.0, sem mudanças na v0.6)
+rmp/            implementação de referência Python
   packet.py      formato do pacote, assinatura, serialização (JSON + CBOR)
   codec.py       codificação compacta CBOR — o pacote com ~175 bytes, cabe no LoRa
   fragment.py    fragmentação com remontagem — pacotes longos pelo LoRa
@@ -96,7 +96,7 @@ android/        app Android (v0.6.0) — Kotlin, rádios reais; o APK
                 compila aqui (ver android/BUILD.md), mas nunca foi
                 instalado nem rodado num celular
   core/          porte em Kotlin puro de rmp/ (formato de fio idêntico,
-                 224 testes) — MeshNode, Packet, Cbor, Crypto, Fragment,
+                 287 testes) — MeshNode, Packet, Cbor, Crypto, Fragment,
                  Ack, Presence, Rotation, Routing, Transport (interface)
   app/           transportes BLE + Wi-Fi Direct, MeshService em primeiro
                  plano, tela única (vizinhos, inbox, envio, SOS)

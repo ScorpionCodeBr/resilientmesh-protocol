@@ -6,7 +6,7 @@
 
 **When the cell towers go down, your phone should still be able to call for help.** RMP is an open, decentralized hybrid mesh protocol (Wi-Fi/Bluetooth/LoRa) that turns everyday devices into an emergency messaging network — no carriers, no servers, no internet required.
 
-> **Status — v0.6 (Dec/2026).** The protocol core
+> **Status — v1.0 freeze candidate (Dec/2026).** The protocol core
 > exists and works: signed packets, multi-hop routing,
 > store-and-forward, end-to-end encryption, authenticated official
 > channel, and signed payment intent — plus the compact CBOR encoding:
@@ -28,7 +28,7 @@
 > Since v0.6 there is also an **Android app** (Kotlin) with real BLE
 > and Wi-Fi Direct transports and a one-screen UI — the APK now
 > **builds here**, but it has **never been installed or run on a
-> phone**: the Kotlin core is verified (224 tests, byte-identical
+> phone**: the Kotlin core is verified (287 tests, byte-identical
 > wire format with Python). See
 > [`android/BUILD.md`](android/BUILD.md) and
 > [`docs/FIELD_TEST.md`](docs/FIELD_TEST.md). The radio transports in
@@ -64,7 +64,7 @@ This is an **open-source** project focused on the specification, architecture, a
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # 268 tests — all passing
+.venv/bin/python -m pytest -q           # full suite — all passing
 .venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward, LoRa fragmentation + reliable delivery + presence beacons and automatic E2EE + key rotation and revocation + distance-vector routing + routed fragments
 ```
 
@@ -114,10 +114,10 @@ Two **real** nodes talking over TCP (two terminals):
 
 ---
 
-## 🏛️ Architecture (v0.6)
+## 🏛️ Architecture
 
 ```
-rmp/            Python reference implementation (v0.5.0, unchanged in v0.6)
+rmp/            Python reference implementation
   packet.py      packet format, signing, serialization (JSON + CBOR)
   codec.py       compact CBOR encoding — the packet in ~175 bytes, fits LoRa
   fragment.py    fragmentation with reassembly — long packets over LoRa
@@ -140,10 +140,12 @@ android/        Android app (v0.6.0) — Kotlin, real radios; the APK
                 builds here (see android/BUILD.md), but it was never
                 installed or run on a phone
   core/          pure-Kotlin port of rmp/ (byte-identical wire format,
-                 224 tests) — MeshNode, Packet, Cbor, Crypto, Fragment,
+                 287 tests) — MeshNode, Packet, Cbor, Crypto, Fragment,
                  Ack, Presence, Rotation, Routing, Transport (interface)
   app/           BLE + Wi-Fi Direct transports, foreground MeshService,
                  one-screen UI (neighbors, inbox, send, SOS)
+impl-js/         JavaScript wire layer + node (vectors + live interop in simulation)
+impl-rs/         Rust wire layer + full node (routing, ACKs, rotation, emulated medium, real loopback TCP)
 ```
 
 **Full specification:** [`docs/SPEC.md`](docs/SPEC.md) — packet
@@ -217,7 +219,7 @@ The protocol operates in a hybrid and adaptive way, optimizing the use of the av
 
 ## ⚠️ Honest Limitations
 
-1. **Real BLE/Wi-Fi Direct/LoRa do not exist in this version** — only simulated (and real TCP on localhost).
+1. **No verified real radio** — BLE/Wi-Fi Direct code compiles in the Android app but has never run on a phone; LoRa is simulated (plus real TCP on localhost). External peer review and a community pilot are post-v1.0 limits (SPEC section 14.4).
 2. **The JSON packet (~515 bytes) does not fit in a 200-byte LoRa frame** — but since v0.2 the same packet as CBOR (~175 bytes) does, so short messages travel over LoRa, and long texts travel as fragments (a 500-character text crosses in 6 fragments; the largest text that crosses is ~14,900 characters). Since v0.4, lost fragments are retransmitted (ACK + resend of missing fragments only, up to 3 attempts), so a long message over lossy LoRa usually arrives — 10/10 in the measured test at 10% loss — but not always.
 3. **No anonymity against a global observer** — origin, destination, and time travel in the clear.
 4. **No protection against a malicious node that drops packets.** Flooding (DoS) is partly defended since v0.7: each node rate-limits valid packets per origin (30/minute by default, 5-minute block on crossing) — but a flood of *invalid* packets still costs one signature verification each, and a Sybil flood is still not stopped. ACKs are signed with Ed25519 since v0.7 (the signer's key rides in the frame and still fits a LoRa frame), so a forged ACK is rejected by the sender and can only delay delivery, never fake it. Since v0.7, routing adds one more hole: a malicious *neighbor* can advertise a false route and attract traffic to blackhole it (route updates are authenticated to the neighbor, not to the route's origin, like in Babel) — packets stay end-to-end signed, so it can delay or drop a message but never forge or read one.

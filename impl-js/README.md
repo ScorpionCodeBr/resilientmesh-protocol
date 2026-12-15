@@ -82,5 +82,5 @@ only); no key rotation or revocation handling — ACK, rotation,
 revocation and route-update frames are dropped, not relayed; no
 persistence (identity, inbox and queue live in memory). The
 full-featured implementations remain the Python reference (`rmp/`)
-and the Kotlin port (`android/core/`), and the portable Rust/Go
-reference implementation on the v1.0 roadmap is still open.
+and the Kotlin port (`android/core/`), and the portable Rust reference implementation is `impl-rs/`
+(SPEC section 14).

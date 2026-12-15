@@ -314,6 +314,6 @@ never run on a phone; the evidence is the conformance-vector
 suite, the node unit tests, and the simulated live exchange with
 Python. The full-featured implementations remain the Python
 reference (`rmp/`) and the Kotlin port (`android/core/`); this
-crate is the portable Rust reference implementation's wire layer,
-node and transports, not yet the whole v1.0 thing — peer review
-of the frozen spec is still open.
+crate is the portable Rust reference implementation (wire layer,
+node and transports) for the v1.0 freeze candidate — external peer review
+of the spec is a post-v1.0 limit (SPEC section 14.4).

@@ -93,8 +93,9 @@ ACKs reliably, and rotates and revokes keys, depending on
 checks mirroring the JavaScript suite, 11 codec unit tests, 54
 node unit tests, 6 transport tests), all passing against the
 same vectors. It is the portable Rust/Go reference
-implementation on the v1.0 roadmap in progress, not the whole
-thing: peer review of the frozen spec is still open.
+portable reference implementation for the v1.0 freeze candidate
+(SPEC section 14): external peer review of the spec is a
+post-v1.0 limit, recorded there, not a claim made here.
 
 Vectors alone prove a codebase speaks the frame formats, not that a
 node can join a mesh, so the JavaScript implementation also carries

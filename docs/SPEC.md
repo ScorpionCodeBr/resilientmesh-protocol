@@ -1,13 +1,18 @@
-# ResilientMesh Protocol (RMP) Specification — v0.6 (Android app)
+# ResilientMesh Protocol (RMP) Specification — v1.0 freeze candidate
 
-> **Status:** working proof of concept. This specification describes what
-> v0.6 **actually does** — and marks with ⚠️ what it **does not** do yet.
-> The Python reference implementation is unchanged in v0.6 (version
-> 0.5.0); v0.6 is the Android app (Kotlin), whose radio claims are
-> unverified on hardware — see section 6.7.
+> **Status:** v1.0 freeze candidate (Dec/2026), after an internal
+> review of this document against the four implementations in this
+> repository (Python, Kotlin, JavaScript, Rust — section 14). This
+> specification describes what the implementations **actually do** —
+> and marks with ⚠️ what they **do not** do. External peer review, a
+> community pilot and any real-radio result are **post-v1.0 limits**
+> (section 14.4), not claims made here: the Android radio code has
+> compiled into a debug APK but has never run on a phone (section
+> 6.7), and every LoRa/BLE/Wi-Fi result in this document is simulation
+> or labeled inference from datasheets and platform contracts.
 > Nothing here is a promise: every claim has a test in `tests/` or a
-> demonstration in `scripts/demo_mesh.py`. v0.1 behavior is preserved
-> except where the changelog (section 13) says otherwise.
+> demonstration in `scripts/demo_mesh.py`. Earlier behavior is
+> preserved except where the changelog (section 13) says otherwise.
 
 Official language of the project: **English**.
 
@@ -25,8 +30,10 @@ Principles (unchanged since v0.1):
    authority to send messages. Identity is the public key.
 2. **Always signed.** Every packet is signed. A message without a valid
    signature is garbage and is discarded.
-3. **Simplicity before scale.** Routing is controlled flooding —
-   simple, robust, and sufficient for small and medium emergency networks.
+3. **Simplicity before scale.** Routing started as controlled
+   flooding and still falls back to it; since v0.7 a known route is
+   used directly (Babel-inspired distance-vector, section 4.7) so
+   unicast does not pay the flood cost when a next hop is known.
 4. **Honesty about limits.** What does not work is written down (see
    section 10). An emergency protocol that exaggerates is dangerous.
 
@@ -582,6 +589,10 @@ address. Rotation and revocation close that gap:
   revocation cannot be escaped by rotating away from it. A node can
   also block a `node_id` locally, with no signature and no broadcast
   (`revoke_local`): a local trust decision, not a network statement.
+* **Frame markers.** Both are CBOR maps whose key `1` is a string
+  marker — `"RMP-ROTATE"` for a rotation, `"RMP-REVOKE"` for a
+  revocation — so neither can be mistaken for a packet (int `2` at
+  key `1`) or for any other frame type (sections 4.4, 4.7, 6.5, 6.6).
 * **Flooding, not beacons.** Rotation and revocation frames are
   flooded (deduplicated, TTL 5): they are only useful if
   the whole mesh learns them. A node that never hears a rotation
@@ -1407,8 +1418,9 @@ section should be repeated as fact on the basis of a field result.
   here, on the JVM, with cross-language test vectors
   (`android/scripts/gen_vectors.py` generates them from the real
   Python implementation; `VectorsTest` decodes and re-encodes every
-  one): **126 Kotlin tests, all passing**, plus the Python suite
-  (130 tests) untouched. The Gradle build itself has not been run.
+  one): **287 Kotlin `:core` tests**, plus the Python suite
+  (section 11). The debug APK builds here (`android/BUILD.md`); it
+  has never been installed or run on a phone.
 * **Transports.** `BleTransport` (advertising + GATT server/client,
   frames up to 512 bytes) and `WifiDirectTransport` (group owner as
   relay hub, length-prefixed frames over TCP — the same framing as
@@ -1419,13 +1431,15 @@ section should be repeated as fact on the basis of a field result.
   field with destination picker, SOS button — a field-test tool, not
   a finished messenger. A foreground `MeshService` (type
   `connectedDevice`) keeps the radios alive with the screen off.
-* **What is NOT verified.** The `:app` module never compiled here;
-  6 API signatures are marked `VERIFY IN ANDROID STUDIO` in the
-  transport code and the manifest. MTU negotiation, GATT exchange,
-  Wi-Fi Direct group formation, screen-off operation, and battery
-  life are all unmeasured. The Python reference implementation is
-  unchanged in v0.6 (still version 0.5.0); the version number 0.6.0
-  belongs to the Android app only.
+* **What is NOT verified.** The `:app` module compiles into a debug
+  APK here, but API signatures marked `VERIFY IN ANDROID STUDIO`
+  remain in the transport code and the manifest, and MTU negotiation,
+  GATT exchange, Wi-Fi Direct group formation, screen-off operation
+  and battery life are all unmeasured on hardware. Package version
+  numbers are per implementation (Python `rmp` 0.5.0, Android app
+  0.6.0, Rust crate 0.1.0); the protocol version this document
+  freezes is the wire behavior in sections 2–6, not any package
+  number.
 * **Known approximations in the Kotlin port** (documented in
   `MeshNode.kt`): a transport is treated as LoRa-like when
   `maxPayloadBytes <= 200` (CBOR + fragmentation), larger transports
@@ -1469,9 +1483,9 @@ node.presence                                 # neighbor table with last-seen ti
 
 ## 8. Offline payments — signed intent, NOT settlement
 
-**Read carefully.** RMP v0.1 offers a **signed payment intent**: "I, the payer, commit to paying X to the payee, with this unique identifier, valid until this date". The intent travels through the mesh, enters a queue (`PaymentQueue`, persisted in JSON) and, when some node regains internet, an **external system** reads the queue and tries to settle each intent.
+**Read carefully.** RMP offers a **signed payment intent**: "I, the payer, commit to paying X to the payee, with this unique identifier, valid until this date". The intent travels through the mesh, enters a queue (`PaymentQueue`, persisted in JSON) and, when some node regains internet, an **external system** reads the queue and tries to settle each intent.
 
-What v0.1 does **NOT** do — and no honest protocol promises offline:
+What RMP does **NOT** do — and no honest protocol promises offline:
 
 * **Does not prevent offline double-spending.** Without a central registry
   or consensus, nothing prevents promising the same money twice while
@@ -1511,7 +1525,7 @@ Implementation: `rmp/broadcast.py`.
 
 ---
 
-## 10. What v0.1 does NOT protect against / does NOT do
+## 10. What RMP does NOT protect against / does NOT do
 
 Honest list — each item is a real limitation, not a detail:
 
@@ -1554,8 +1568,10 @@ Honest list — each item is a real limitation, not a detail:
    long texts cross it only as fragments (section 6.5, up to ~14,900
    characters) — retransmitted when lost (section 6.6), so a long
    message over lossy LoRa usually arrives, but not always.
-7. **No real BLE/Wi-Fi Direct.** Real radios only exist in v0.6
-   (Android). v0.5 proves the protocol, not the radio.
+7. **No verified real radio.** Real BLE/Wi-Fi Direct code exists in
+   the Android app and compiles, but has never run on a phone;
+   LoRa exists only as a simulated profile and labeled inference
+   from datasheets. The protocol is proven in software, not on air.
 8. **Keys without revocation of distant nodes.** Rotation and
    revocation exist since v0.7 (section 4.6): a stolen key can be
    killed network-wide, and an official key can rotate. But a node
@@ -1589,7 +1605,7 @@ See also `SECURITY.md` (full threat model).
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q        # 184 tests
+.venv/bin/python -m pytest -q        # full Python suite
 .venv/bin/python scripts/demo_mesh.py  # demo A -> B -> C + SOS + store-and-forward + LoRa fragmentation + reliable delivery + presence beacons and automatic E2EE + key rotation and revocation
 .venv/bin/python -m rmp.cli demo
 ```
@@ -1629,15 +1645,30 @@ rmp/
   presence.py    signed presence beacons + neighbor table + automatic E2EE (v0.5)
   cli.py         command line (keygen, demo, node)
 impl-js/               third implementation (JavaScript, Node stdlib): wire layer passing the conformance vectors + an independent node (beacons, E2EE, flooding, store-and-forward) interoperating live with the Python reference in simulation — docs/INTEROP.md
+impl-rs/               fourth implementation (Rust): wire layer + node with routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, interoperating live with the Python reference — docs/INTEROP.md
+android/               Kotlin `:core` port (byte-identical wire format) + Android app with BLE/Wi-Fi Direct transports (compiles; never run on a phone)
 scripts/demo_mesh.py   mesh demonstration (10 scenarios)
 scripts/scale_sim.py   routing-at-scale simulation (v0.7) — flooding cost vs shortest path, routed mode
-tests/                 328 pytest tests
+tests/                 Python test suite (including the conformance vectors and the JS/Rust live interop tests)
 docs/SPEC.md           this document
 ```
 
 ---
 
 ## 13. Changelog
+
+### v1.0 freeze candidate (Dec/2026) — internal spec review
+
+* This document was reviewed internally against the four
+  implementations (Python, Kotlin, JavaScript, Rust): stale status
+  claims were corrected (the Android app compiles into a debug APK;
+  routing is distance-vector with a flooding fallback, not flooding
+  only; the limits in section 10 are current, not v0.1's), and
+  section 14 now states the implementation matrix, what conformance
+  means, the freeze rules and the post-v1.0 limits. No wire format
+  changed in this review; the conformance vectors are untouched.
+  External peer review, a community pilot and real-radio results
+  remain post-v1.0 limits (section 14.4) — recorded, not claimed.
 
 ### v0.8 (Dec/2026) — Fragment versioning (TTL-mixing fix)
 
@@ -1671,7 +1702,7 @@ docs/SPEC.md           this document
   500-character text flooded (204 fragment transmissions on a 6-node
   grid, against 108 before versioning) vs routed (18, unchanged).
 
-### v0.7 (in progress, Dec/2026) — DoS defenses (partial, Python reference)
+### v0.7 (Dec/2026) — Routing, DoS defenses, rotation/revocation
 
 * **Distance-vector routing (Babel-inspired)** (`rmp/routing.py`,
   `rmp/node.py`, `rmp/transports.py`, section 4.7): one route per
@@ -1942,3 +1973,83 @@ docs/SPEC.md           this document
 * First working proof of concept: signed JSON packets, controlled
   flooding, store-and-forward, E2EE, simulated transports + real TCP,
   SOS, official channel, signed payment intent. 61 tests.
+
+
+---
+
+## 14. Conformance, freeze and adoption (v1.0)
+
+### 14.1 Implementation matrix
+
+Four implementations live in this repository. "Full node" below means
+the scope of the Python reference: identity, beacons and automatic
+E2EE, flooding with a distance-vector routed path (section 4.7),
+fragmentation with signed bitmap ACKs (sections 6.5/6.6), per-origin
+rate limiting (section 4.5), key rotation and revocation (section
+4.6), store-and-forward, and the transports of section 6.
+
+| Implementation | Scope | Evidence |
+|---|---|---|
+| Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 287 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, rate limiting, fragment reassembly, minimal store-and-forward); no routing tables, no sending fragmentation/reliable ACKs, no rotation/revocation, no transports, no persistence | 44 vector/negative checks, 14 node checks, live exchange with Python in simulation |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP; no radio, no persistence | 115 Rust tests, live exchange with Python in simulation and over real loopback sockets |
+
+All four consume the same conformance vectors
+(`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`
+states what passing means. Simulation and emulation results are
+labeled as such wherever they appear; none of them is a radio or
+field result.
+
+### 14.2 What conformance means
+
+An implementation conforms to this specification when it:
+
+1. decodes every conformance vector to the stated field values,
+   verifies each signature for the right party only, and re-encodes
+   every vector byte-identically (canonical CBOR/JSON, section 2.2);
+2. rejects the malformed frames section 2.2 lists (repeated map keys,
+   coerced field types, trailing bytes, indefinite lengths, tags,
+   non-canonical base64, and the rest);
+3. follows the node rules of sections 4–6 for the scope it claims —
+   a wire-layer-only implementation must say so, as `impl-js/` does,
+   instead of implying node behavior it does not have.
+
+### 14.3 Freeze rules
+
+* The wire behavior in sections 2–6 is frozen for v1.0. A change to
+  any frame format, marker, signing input or acceptance rule is a
+  protocol change: it needs a changelog entry (section 13), a
+  deliberate regeneration of the conformance vectors (the diff in
+  `vectors.json` *is* the change, spelled out in bytes), and every
+  implementation updated or explicitly left behind with its scope
+  restated.
+* Decoders keep accepting the older spellings this document names
+  (for example pre-canonical CBOR map order and fragments without
+  the TTL key); encoders write only the canonical spelling.
+* Editorial fixes that change no behavior are welcome and need no
+  vector regeneration — but a correction to a claim about behavior
+  is not editorial.
+
+### 14.4 Post-v1.0 limits (recorded, not gates)
+
+These need people, hardware or institutions outside this repository,
+so they are honest limits of v1.0 rather than unfinished v1.0 work:
+external peer review of this specification (cryptography and
+networks), a real community pilot running without internet for days,
+real BLE/Wi-Fi Direct/LoRa behavior on hardware, and adoption by
+large messaging platforms or banks. Nothing in this document should
+be read as claiming any of them happened.
+
+### 14.5 Adoption notes
+
+For a messaging platform or a bank evaluating RMP as a contingency
+layer: implement against sections 2–6 and the conformance vectors,
+not against any one codebase; treat the payment intent (section 8)
+as signed evidence for later settlement, never as offline payment
+validation; configure official-channel trust keys out of band
+(section 9); and read section 10 and `SECURITY.md` before promising
+users anything — in particular there is no anonymity, no delivery
+guarantee for unfragmented packets, and no protection against a
+neighbor that blackholes routed traffic beyond the flooding
+fallback.
