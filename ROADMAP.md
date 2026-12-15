@@ -1073,6 +1073,23 @@ limiting against DoS; no PKI/automatic key exchange.
   the packet's own destination. Still never run on a phone —
   inference from the code, not a phone measurement.
 
+* **Reassembly is destination-aware (Dec/2026):** the ACK and
+  fragment tables learned that an id is only unique per origin,
+  but the reassembler itself still keyed its partials by
+  (`packet_id`, TTL, total) alone. Two packets reusing one id for
+  different destinations -- the id travels in cleartext, and the
+  destination travels in the fragment header -- interleaving at
+  a relay swallowed each other's fragments as duplicates (first
+  writer per index): only one packet ever completed, the other
+  was lost at the relay, and a destination could snapshot, and
+  partial-ACK, a bitmap lent by a same-id packet addressed
+  elsewhere that it was relaying (reproduced). Both
+  implementations now key partials by (`packet_id`, TTL, total,
+  destination) -- a broadcast's absent destination is its own
+  key -- and the snapshot a destination ACKs from names its own
+  destination. Still never run on a phone — inference from the
+  code, not a phone measurement.
+
 ## v0.7 — LoRa and scale
 
 * **Routing at scale:** ✅ evaluated in the Python reference

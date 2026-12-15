@@ -8,8 +8,21 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 08:57 -03 from the
-> current source, including the forged-fragment breadcrumb fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 09:23 -03 from the
+> current source, including the destination-aware reassembly fix
+> (the reassembler keyed its partials by packet_id, TTL and total
+> alone, but an id is only unique per origin: two packets reusing
+> one id for different destinations, interleaving at a relay,
+> swallowed each other's fragments as duplicates and only one
+> ever completed, and a destination could partial-ACK a bitmap
+> lent by a same-id packet addressed elsewhere. Partials now key
+> on (packet_id, TTL, total, destination) and the snapshot a
+> destination ACKs from names its own destination. The 2-phone
+> test reuses no ids and sends no fragmented reliable message,
+> so this should be invisible -- if a long message ever vanishes
+> at a relay while a same-id message arrived, record it: that is
+> this area failing. Inference from the code, not a phone
+> measurement), the forged-fragment breadcrumb fix
 > (a relay recorded its ACK return path from the first fragment
 > it heard for a packet, but fragments are unauthenticated and
 > the packet_id travels in cleartext, so one forged fragment
@@ -1265,13 +1278,14 @@
 > or duplicate packet is confirmed, anything else draws the
 > empty-bitmap reset. Inference from the code, not a phone
 > measurement) —
-> 7,816,508 bytes,
-> md5 `a279c8279c7f9482f0cbb8c33a7365a4`,
-> sha256 `53fb3ae404d89710a7db4532d59b5faab035df548db12b834e851cf73e51422a`.
-> Verified before the rebuild: 311 Python tests and 278 Kotlin
+> 7,822,196 bytes,
+> md5 `ae3c39070cd75a8b4de2ad9519d869c8`,
+> sha256 `7acfdb668884877c33228259320321cb7d804767b59e07138212cebf7aea10e6`.
+> Verified before the rebuild: 313 Python tests and 280 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-15 07:57 build predates
+> Do not use an older APK copy (the 2026-12-15 08:57 build predates
+> the destination-aware reassembly fix; the 2026-12-15 07:57 build predates
 > the destination-aware ACK/fragment tables fix; the 2026-12-15
 > 07:36 build predates the packet-id-reuse fix; the 2026-12-15 07:20 build predates
 > the complete-ACK-means-delivered fix; the 2026-12-15 06:53 build predates

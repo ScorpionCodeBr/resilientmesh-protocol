@@ -559,6 +559,45 @@ def test_conflicting_total_gets_its_own_partial():
     assert reassembler.add(genuine[-1]) == cbor5
 
 
+def test_same_id_different_destinations_never_mix():
+    """Two packets reusing one id for different destinations keep
+    separate partials: an id is only unique per origin, so at a relay
+    the second packet's fragments are not duplicates of the first
+    packet's. Keyed without the destination, the interleaved
+    fragments swallowed each other (first writer per index) and
+    only one packet ever completed -- the other was lost at the
+    relay, and a destination could snapshot (and partial-ACK) a
+    bitmap lent by a same-id packet addressed elsewhere."""
+    packet_id = "ab" * 16
+    dest_one, dest_two = "11" * 32, "22" * 32
+    data_one, data_two = b"A" * 300, b"B" * 300
+    frags_one = fragment_bytes(
+        data_one, packet_id, destination=dest_one, ttl=5)
+    frags_two = fragment_bytes(
+        data_two, packet_id, destination=dest_two, ttl=5)
+    assert len(frags_one) == len(frags_two) == 3
+    reassembler = FragmentReassembler()
+    # Interleave: fragment 0 of each, then check each destination's
+    # snapshot describes only its own partial.
+    assert reassembler.add(frags_one[0]) is None
+    assert reassembler.add(frags_two[0]) is None
+    assert reassembler.pending_count() == 2
+    assert reassembler.snapshot(
+        packet_id, ttl=5, total=3, destination=dest_one
+    ) == (3, frozenset({0}))
+    assert reassembler.snapshot(
+        packet_id, ttl=5, total=3, destination=dest_two
+    ) == (3, frozenset({0}))
+    # A broadcast (no destination) partial is its own, too.
+    assert reassembler.snapshot(packet_id, ttl=5, total=3) is None
+    completed = []
+    for one, two in zip(frags_one[1:], frags_two[1:]):
+        completed.append(reassembler.add(one))
+        completed.append(reassembler.add(two))
+    assert completed == [None, None, data_one, data_two]
+    assert reassembler.pending_count() == 0
+
+
 def test_fragment_coerced_field_types_rejected():
     """Index/total/CRC are CBOR integers, never coerced (SPEC 2.2).
 

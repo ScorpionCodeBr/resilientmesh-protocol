@@ -266,11 +266,16 @@ private class Partial(
 /**
  * Collects fragments and rebuilds the original encoded packet.
  *
- * Versioning (v0.8): partials are keyed by (packetId, TTL, total), so
- * fragments of different TTL versions of the same packet never
- * mix -- the reassembled packet's TTL is the true hop count --
- * and a forged fragment claiming a different total lands in its
- * own partial instead of blocking the genuine version. A
+ * Versioning (v0.8): partials are keyed by (packetId, TTL, total,
+ * destination), so fragments of different TTL versions of the same
+ * packet never mix -- the reassembled packet's TTL is the true
+ * hop count -- a forged fragment claiming a different total lands
+ * in its own partial instead of blocking the genuine version, and
+ * two packets reusing one id for different destinations (an id is
+ * only unique per origin, and it travels in cleartext) keep
+ * separate partials at a relay instead of swallowing each other's
+ * fragments as duplicates and mixing into a packet that fails
+ * verification. A
  * packet exists in at most `DEFAULT_TTL + 1` versions on the wire
  * (TTL 5 down to 0), so versioning adds at most 6 partials per
  * packet, all still bounded by the limits below.
@@ -293,7 +298,14 @@ class FragmentReassembler(
     val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
-    private val partials = LinkedHashMap<Triple<String, Int?, Int>, Partial>()
+    private data class PartialKey(
+        val packetId: String,
+        val ttl: Int?,
+        val total: Int,
+        val destination: String?,
+    )
+
+    private val partials = LinkedHashMap<PartialKey, Partial>()
 
     @Synchronized
     fun add(raw: ByteArray): ByteArray? {
@@ -304,9 +316,15 @@ class FragmentReassembler(
         }
         expireLocked()
         // Versioned reassembly (v0.8): one partial per
-        // (packetId, TTL, total) -- versions never mix, and a
-        // conflicting total cannot block the genuine version.
-        val key = Triple(fragment.packetId, fragment.ttl, fragment.total)
+        // (packetId, TTL, total, destination) -- versions never
+        // mix, a conflicting total cannot block the genuine
+        // version, and fragments of a different packet reusing
+        // this id for another destination are not duplicates of
+        // this packet's fragments.
+        val key = PartialKey(
+            fragment.packetId, fragment.ttl, fragment.total,
+            fragment.destination,
+        )
         var partial = partials[key]
         if (partial == null) {
             if (partials.size >= maxConcurrent) return null
@@ -339,7 +357,7 @@ class FragmentReassembler(
         return expired.size
     }
 
-    /** How many incomplete reassemblies are held right now (one per (packetId, TTL, total)). */
+    /** How many incomplete reassemblies are held right now (one per (packetId, TTL, total, destination)). */
     @Synchronized
     fun pendingCount(): Int = partials.size
 
@@ -350,14 +368,23 @@ class FragmentReassembler(
      * (or it already completed).
      *
      * With a `ttl`, the snapshot is that version's (v0.8): the
-     * caller ACKs the version whose fragment just arrived. Without
-     * one, the best version's — the most fragments received, ties
-     * broken toward the highest TTL.
+     * caller ACKs the version whose fragment just arrived.
+     * `destination` names whose partial it is (null for a
+     * broadcast): a destination ACKing its own partial must pass
+     * its own id, or a same-id packet addressed elsewhere --
+     * relayed through this node -- could lend it a bitmap for
+     * fragments it does not hold. Without a `ttl`, the best
+     * version's — the most fragments received, ties broken toward
+     * the highest TTL.
      */
     @Synchronized
-    fun snapshot(packetId: String, ttl: Int? = null, total: Int? = null): Pair<Int, Set<Int>>? {
+    fun snapshot(
+        packetId: String, ttl: Int? = null, total: Int? = null,
+        destination: String? = null,
+    ): Pair<Int, Set<Int>>? {
         if (ttl != null && total != null) {
-            val partial = partials[Triple(packetId, ttl, total)] ?: return null
+            val partial = partials[PartialKey(packetId, ttl, total, destination)]
+                ?: return null
             return partial.total to partial.chunks.keys.toSet()
         }
         // Best version: most fragments received, ties broken toward
@@ -365,7 +392,10 @@ class FragmentReassembler(
         // hops). A legacy partial (TTL null) ranks below any
         // versioned one.
         val best = partials.entries
-            .filter { it.key.first == packetId && (ttl == null || it.key.second == ttl) }
+            .filter {
+                it.key.packetId == packetId && it.key.destination == destination &&
+                    (ttl == null || it.key.ttl == ttl)
+            }
             .maxWithOrNull(
                 compareBy({ it.value.chunks.size }, { it.value.ttl ?: -1 }),
             )

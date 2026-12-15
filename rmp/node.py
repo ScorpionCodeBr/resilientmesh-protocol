@@ -1655,11 +1655,13 @@ class Node:
             # straight back to the neighbor that delivered this
             # fragment (the first step of the return path). The
             # snapshot is this fragment's version (v0.8): the ACK
-            # answers the version that just arrived, not a mix.
+            # answers the version that just arrived, not a mix --
+            # and this destination's partial, not a same-id packet
+            # addressed elsewhere that this node is relaying.
             if fragment.destination == self.node_id:
                 snapshot = self._reassembler.snapshot(
                     fragment.packet_id, ttl=fragment.ttl,
-                    total=fragment.total,
+                    total=fragment.total, destination=fragment.destination,
                 )
                 if snapshot is not None:
                     total, received = snapshot

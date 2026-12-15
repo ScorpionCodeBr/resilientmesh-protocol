@@ -1018,9 +1018,21 @@ Rules:
   reassembled a TTL-0 or TTL-1 mix died early (at 50 nodes the
   flood lost 2–3 of 18 within-TTL pairs this way). Each fragment
   now carries its version's TTL (key 8), and the reassembler keeps
-  one partial reassembly per (packet_id, TTL, total): fragments of
-  different versions never mix, and the reassembled packet's TTL
-  is the true hop count. A relay that reassembles a version then
+  one partial reassembly per (packet_id, TTL, total, destination):
+  fragments of different versions never mix, and the reassembled
+  packet's TTL is the true hop count. The destination is part of
+  the key for the same reason it is part of the ACK tables'
+  (section 6.6): a packet_id is only unique per origin, so two
+  packets reusing one id for different destinations -- the id
+  travels in cleartext, and the destination travels in the
+  fragment header (key 7, absent for a broadcast) -- must keep
+  separate partials at a relay. Keyed without it, their
+  interleaved fragments swallowed each other as duplicates
+  (first writer per index), only one packet ever completed, and
+  a destination could snapshot -- and partial-ACK -- a bitmap
+  lent by a same-id packet addressed elsewhere that it was
+  relaying. The snapshot a destination ACKs from names its own
+  destination for the same reason. A relay that reassembles a version then
   re-fragments the forwarded packet with the decremented TTL, so
   the next hop's fragments carry the next version. Fragments
   without key 8 (older implementations) still reassemble, keyed

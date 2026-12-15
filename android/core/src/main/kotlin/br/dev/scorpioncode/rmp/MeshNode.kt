@@ -1584,9 +1584,14 @@ class MeshNode(
             // but only when the bitmap changed, so a duplicate
             // fragment does not trigger a repeat ACK. The ACK goes
             // straight back to the neighbor that delivered this
-            // fragment (the first step of the return path).
+            // fragment (the first step of the return path). The
+            // snapshot is this destination's partial, not a same-id
+            // packet addressed elsewhere that this node is relaying.
             if (fragment.destination == nodeId) {
-                val snapshot = reassembler.snapshot(fragment.packetId, ttl = fragment.ttl, total = fragment.total)
+                val snapshot = reassembler.snapshot(
+                    fragment.packetId, ttl = fragment.ttl,
+                    total = fragment.total, destination = fragment.destination,
+                )
                 if (snapshot != null) {
                     val (total, received) = snapshot
                     val alreadySent = synchronized(lock) { lastAckSent[fragment.packetId to total] }

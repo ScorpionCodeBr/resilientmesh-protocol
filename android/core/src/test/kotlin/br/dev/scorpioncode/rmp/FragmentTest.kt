@@ -204,10 +204,13 @@ class FragmentTest {
     fun `snapshot reports what has arrived`() {
         val fragments = fragmentBytes(longCbor(), packetId, destination = destination)
         val reassembler = FragmentReassembler()
-        assertNull(reassembler.snapshot(packetId))
+        assertNull(reassembler.snapshot(packetId, destination = destination))
         reassembler.add(fragments[2])
         reassembler.add(fragments[0])
-        assertEquals(6 to setOf(0, 2), reassembler.snapshot(packetId))
+        assertEquals(
+            6 to setOf(0, 2),
+            reassembler.snapshot(packetId, destination = destination),
+        )
     }
 
     @Test
@@ -423,6 +426,47 @@ class FragmentTest {
         for (raw in genuine.dropLast(1)) assertNull(reassembler.add(raw))
         assertEquals(6 to setOf(0, 1, 2, 3, 4), reassembler.snapshot(id, ttl = 5, total = 6))
         assertArrayEquals(cbor5, reassembler.add(genuine.last()))
+    }
+
+    @Test
+    fun `same id different destinations never mix`() {
+        // Two packets reusing one id for different destinations keep
+        // separate partials: an id is only unique per origin, so at
+        // a relay the second packet's fragments are not duplicates
+        // of the first packet's. Keyed without the destination, the
+        // interleaved fragments swallowed each other (first writer
+        // per index) and only one packet ever completed -- the
+        // other was lost at the relay, and a destination could
+        // snapshot (and partial-ACK) a bitmap lent by a same-id
+        // packet addressed elsewhere.
+        val id = "ab".repeat(16)
+        val destOne = "11".repeat(32)
+        val destTwo = "22".repeat(32)
+        val dataOne = ByteArray(300) { 'A'.code.toByte() }
+        val dataTwo = ByteArray(300) { 'B'.code.toByte() }
+        val fragsOne = fragmentBytes(dataOne, id, destination = destOne, ttl = 5)
+        val fragsTwo = fragmentBytes(dataTwo, id, destination = destTwo, ttl = 5)
+        assertEquals(3, fragsOne.size)
+        assertEquals(3, fragsTwo.size)
+        val reassembler = FragmentReassembler()
+        assertNull(reassembler.add(fragsOne[0]))
+        assertNull(reassembler.add(fragsTwo[0]))
+        assertEquals(2, reassembler.pendingCount())
+        assertEquals(
+            3 to setOf(0),
+            reassembler.snapshot(id, ttl = 5, total = 3, destination = destOne),
+        )
+        assertEquals(
+            3 to setOf(0),
+            reassembler.snapshot(id, ttl = 5, total = 3, destination = destTwo),
+        )
+        // A broadcast (no destination) partial is its own, too.
+        assertNull(reassembler.snapshot(id, ttl = 5, total = 3))
+        assertNull(reassembler.add(fragsOne[1]))
+        assertNull(reassembler.add(fragsTwo[1]))
+        assertArrayEquals(dataOne, reassembler.add(fragsOne[2]))
+        assertArrayEquals(dataTwo, reassembler.add(fragsTwo[2]))
+        assertEquals(0, reassembler.pendingCount())
     }
 
     @Test
