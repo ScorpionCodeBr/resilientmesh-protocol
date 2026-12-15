@@ -14,6 +14,8 @@
 //    "recipient_enc_key":"<hex, optional>"}
 //   {"cmd":"send_sos","text":"..."}
 //   {"cmd":"set_max_frame","bytes":200}  (fragment oversized packets)
+//   {"cmd":"advertise_routes"}  (full route-table advertisement)
+//   {"cmd":"prune_neighbors"}  (expire silent neighbors, retract routes)
 //   {"cmd":"rotate"} / {"cmd":"revoke_self"} / {"cmd":"revoke_local","node_id":"..."}
 //   {"cmd":"trust_official","signing_pubkey":"<hex>"}
 //   {"cmd":"tcp_listen"} / {"cmd":"tcp_add_peer","port":N,"node_id":"..."}
@@ -22,9 +24,14 @@
 //
 // The transmit callback reports one neighbor reached (the driver is
 // the medium), so originated packets are handed to the driver
-// instead of being queued — simulation plumbing for tests. The
-// tcp_* commands instead attach the real loopback-TCP transport
-// (transport.mjs), and frames then cross over sockets.
+// instead of being queued — simulation plumbing for tests. A
+// directed send (routed unicast, SPEC section 4.7) lands in
+// "directed_outbox" as {target, frame} instead of "outbox", so the
+// driver can tell a routed send from a flood and deliver it to the
+// named next hop only; every snapshot also carries the route table
+// ("routes"). The tcp_* commands instead attach the real
+// loopback-TCP transport (transport.mjs), and frames then cross
+// over sockets.
 
 import { createInterface } from "node:readline";
 
@@ -34,8 +41,16 @@ import { TcpNodeLink } from "./transport.mjs";
 const node = new MeshNode({ name: process.argv[2] ?? "js-node" });
 let tcpLink = null; // set by tcp_listen; replaces the outbox transmit
 let outbox = [];
+let directedOutbox = [];
 node.transmit = (frame) => {
   outbox.push(Buffer.from(frame).toString("hex"));
+  return 1;
+};
+node.transmitTo = (frame, targetNodeId) => {
+  directedOutbox.push({
+    target: targetNodeId,
+    frame: Buffer.from(frame).toString("hex"),
+  });
   return 1;
 };
 
@@ -45,6 +60,12 @@ function snapshot(extra = {}) {
     signing_pubkey: node.signingPubkey.toString("hex"),
     encryption_pubkey: node.encryptionPubkey.toString("hex"),
     neighbors: [...node.neighbors.keys()],
+    routes: node.routes.allRoutes().map((route) => ({
+      destination: route.destination,
+      next_hop: route.nextHop,
+      metric: route.metric,
+      seqno: route.seqno,
+    })),
     inbox: node.inbox.map((entry) => ({
       packet_id: entry.packet.packet_id,
       type: entry.packet.type,
@@ -55,6 +76,7 @@ function snapshot(extra = {}) {
     pending: node.pending.length,
     tcp_port: tcpLink ? tcpLink.port : null,
     outbox,
+    directed_outbox: directedOutbox,
     ...extra,
   };
 }
@@ -63,6 +85,7 @@ const lines = createInterface({ input: process.stdin });
 for await (const line of lines) {
   if (!line.trim()) continue;
   outbox = [];
+  directedOutbox = [];
   let response;
   try {
     const command = JSON.parse(line);
@@ -90,6 +113,12 @@ for await (const line of lines) {
         });
         break;
       }
+      case "advertise_routes":
+        response = snapshot({ status: "advertised", frames: node.advertiseRoutes() });
+        break;
+      case "prune_neighbors":
+        response = snapshot({ status: "pruned", removed: node.pruneNeighbors() });
+        break;
       case "set_max_frame":
         node.maxFrameBytes = command.bytes;
         response = snapshot({ status: "set" });

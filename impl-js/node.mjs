@@ -2,10 +2,11 @@
 //
 // An independent node built on the wire layer in rmp.mjs, mirroring
 // the Python reference node's core behavior (rmp/node.py,
-// rmp/router.py, rmp/presence.py, rmp/limits.py) closely enough to
-// join a mesh with it in simulation: signed presence beacons,
-// neighbor discovery with the X25519 key for automatic end-to-end
-// encryption, controlled-flooding relay with deduplication,
+// rmp/router.py, rmp/presence.py, rmp/routing.py, rmp/limits.py)
+// closely enough to join a mesh with it in simulation: signed
+// presence beacons, neighbor discovery with the X25519 key for
+// automatic end-to-end encryption, controlled-flooding relay with
+// deduplication, Babel-inspired distance-vector routing,
 // per-origin rate limiting, fragment reassembly on receive, and a
 // minimal in-memory store-and-forward queue.
 //
@@ -14,10 +15,16 @@
 // `node.transmit = (frame) => reachedCount` (broadcast one frame to
 // the neighbors in range; return how many neighbors it reached,
 // or false/0 when it reached nobody) and feeds every received frame
-// to `node.receive(frame)`. linkNodes() wires nodes together
-// in-memory for tests and simulation. There is no radio here and no
-// claim about radio behavior: frames crossing between nodes in the
-// tests are simulation, not a field test.
+// to `node.receive(frame)`. A transport that can address one named
+// neighbor also sets `node.transmitTo = (frame, nodeId) =>
+// reachedCount`, which is what routed unicast sends through; a
+// broadcast-only transport leaves it unset and unicast floods, as
+// before. Both callbacks receive a second/third `meta` argument
+// ({packetId}) naming the frame for delivery records; ignoring it
+// is fine. linkNodes() wires nodes together in-memory for tests
+// and simulation. There is no radio here and no claim about radio
+// behavior: frames crossing between nodes in the tests are
+// simulation, not a field test.
 //
 // Key rotation and revocation (SPEC section 4.6) are handled like
 // the Python reference: a signed rotation moves peers to the new
@@ -36,15 +43,27 @@
 // after the reassembled packet verifies AND is delivered, an
 // empty-bitmap reset when verification or delivery fails — and
 // `sendTextReliable` resends only the unconfirmed fragments.
-// ACKs flood back with per-signer deduplication (this node's
-// transport is broadcast-only, so there are no routed-ACK
+// ACKs flood back with per-signer deduplication (no routed-ACK
 // breadcrumbs), and reassembly carries the reference's DoS limits
 // (16 concurrent partials, 1 MB held, 60 s expiry on the node's
 // clock). Transports live in transport.mjs (emulated medium and
-// real loopback TCP, SPEC section 6). Honest limits: no routing
-// tables (flooding only), no radio and no persistence (identity,
-// inbox, queue and key registry live in memory). Route-update
-// frames are dropped, not relayed.
+// real loopback TCP, SPEC section 6).
+//
+// Distance-vector routing (SPEC section 4.7, routing.mjs) works
+// like the Python reference: the full table is advertised signed
+// to direct neighbors in frames of at most 2 entries, on the beacon
+// schedule (startBeaconing) and via advertiseRoutes(); an update
+// counts only from a presence-table neighbor with a valid
+// signature; triggered updates carry only NEW routes and
+// retractions (damped); a lost neighbor drops its routes and
+// retracts them once; a unicast packet (or fragment) with a known
+// route goes directed to the next hop through transmitTo, and a
+// failed directed send falls back to flooding with the TTL
+// restarted to DEFAULT_TTL. Link cost is ETX-like from the beacon
+// reception ratio. Honest limits: no radio and no persistence
+// (identity, inbox, queue, route table and key registry live in
+// memory), and a broadcast-only transport (no transmitTo) cannot
+// send directed, so its unicast floods even with a route known.
 //
 // Node.js standard library only, like the wire layer.
 
@@ -80,6 +99,18 @@ import {
   microsToIso,
   nodeIdFromPublicKey,
 } from "./rmp.mjs";
+
+import {
+  DEFAULT_ROUTE_UPDATE_INTERVAL_MS,
+  INFINITY_METRIC,
+  LINK_QUALITY_WINDOW,
+  MAX_ROUTES_PER_UPDATE,
+  RouteTable,
+  decodeRouteUpdate,
+  encodeRouteUpdate,
+  linkCostForQuality,
+  signRouteUpdate,
+} from "./routing.mjs";
 
 export const DEFAULT_TTL = 5;
 export const BROADCAST_DESTINATION = "*";
@@ -188,6 +219,7 @@ export class MeshNode {
       name = "",
       now = () => Date.now(),
       transmit = null,
+      transmitTo = null,
       onMessage = null,
       maxNeighbors = MAX_NEIGHBORS,
       maxInbox = MAX_INBOX_MESSAGES,
@@ -206,6 +238,10 @@ export class MeshNode {
     this.name = name;
     this._now = now;
     this.transmit = transmit;
+    // Directed send to one named neighbor, for routed unicast
+    // (SPEC section 4.7): (frame, nodeId, meta) => reached count.
+    // Null on a broadcast-only transport: unicast then floods.
+    this.transmitTo = transmitTo;
     this.onMessage = onMessage;
     this.maxNeighbors = maxNeighbors;
     this.maxInbox = maxInbox;
@@ -235,6 +271,17 @@ export class MeshNode {
     this.pendingDropped = 0;
 
     this._beaconCounter = 0;
+    this._beaconTimer = null;
+    // Distance-vector routes (SPEC section 4.7, routing.mjs):
+    // destination -> next hop, sequence number, metric. A unicast
+    // packet with a known route is sent to its next hop instead of
+    // flooded; without a route it floods as before.
+    this.routes = new RouteTable(this.nodeId, { now: this._now });
+    // Sequence number of the route-update frames this node sends
+    // (one per frame, never reused): delivery records name frames
+    // by packetId, so a reused id would make two frames look like
+    // one transmission when control traffic is counted.
+    this._routeFrameSeq = 0;
     this._seen = new Map(); // "origin:packet_id" -> best TTL processed, or null if originated here
     this._rate = new Map(); // origin -> {arrivals: [ms], blockedUntil: ms}
     this._reassembler = new FragmentReassembler({ now: this._now });
@@ -309,6 +356,9 @@ export class MeshNode {
     this._localBlocks.add(nodeId);
     this.neighbors.delete(nodeId);
     this._contactKeys.delete(nodeId);
+    // Routes via the blocked node are dropped silently (a local
+    // decision: no retraction is advertised).
+    this.routes.removeVia(nodeId);
     return true;
   }
 
@@ -365,6 +415,9 @@ export class MeshNode {
     this._aliases.add(oldNodeId);
     this.neighbors.delete(oldNodeId);
     this._contactKeys.delete(oldNodeId);
+    // The route table moves to the new address too: updates about
+    // the old address are still ignored as self-routes.
+    this.routes.reidentify(nodeIdFromPublicKey(fields.new_pubkey));
     this._signingPrivateKey = signing.privateKey;
     this._encryptionPrivateKey = encryption.privateKey;
     this.signingPubkey = fields.new_pubkey;
@@ -435,6 +488,9 @@ export class MeshNode {
     if (result === "applied") {
       this.neighbors.delete(revocation.node_id);
       this._contactKeys.delete(revocation.node_id);
+      // Routes via the revoked node are dropped silently, as when
+      // a revocation arrives from the mesh.
+      this.routes.removeVia(revocation.node_id);
       this.trustedOfficialKeys.delete(target.toString("hex"));
     }
     this._rememberSeen(this._seenRevocations, revocation.node_id, MAX_SEEN_REVOCATIONS);
@@ -515,6 +571,10 @@ export class MeshNode {
     if (result !== "applied") return "revocation";
     this.neighbors.delete(revocation.node_id);
     this._contactKeys.delete(revocation.node_id);
+    // Routes via the revoked node are dropped (silently: the
+    // revocation itself already floods, and it says nothing about
+    // routes — the next periodic advertisement simply omits them).
+    this.routes.removeVia(revocation.node_id);
     this.trustedOfficialKeys.delete(revocation.pubkey.toString("hex"));
     if (revocation.node_id === this.nodeId) this._revokedSelf = true;
     if (revocation.ttl > 1)
@@ -528,12 +588,13 @@ export class MeshNode {
   // Returns how many neighbors it reached: the callback's numeric
   // return, 1 for a truthy/undefined return, 0 when there is no
   // callback, it returns false/0/null, or it throws (a transport
-  // that throws reached nobody the caller can count on).
-  _transmitFrame(frame) {
+  // that throws reached nobody the caller can count on). meta
+  // names the frame ({packetId}) for delivery records.
+  _transmitFrame(frame, meta = null) {
     if (typeof this.transmit !== "function") return 0;
     let result;
     try {
-      result = this.transmit(frame);
+      result = this.transmit(frame, meta);
     } catch {
       return 0;
     }
@@ -542,22 +603,142 @@ export class MeshNode {
     return 1;
   }
 
+  // Send one frame to a single named neighbor through the caller's
+  // directed callback, with the same reached-count contract. No
+  // directed callback reaches 0 — but callers only attempt a
+  // directed send when one exists, so a broadcast-only transport
+  // floods with the packet's TTL untouched instead of restarting
+  // it at every relay.
+  _transmitFrameTo(frame, targetNodeId, meta = null) {
+    if (typeof this.transmitTo !== "function") return 0;
+    let result;
+    try {
+      result = this.transmitTo(frame, targetNodeId, meta);
+    } catch {
+      return 0;
+    }
+    if (typeof result === "number") return Math.max(0, result);
+    if (result === false || result === null) return 0;
+    return 1;
+  }
+
+  // The route to destination, or null when it must flood. The
+  // destination follows the rotation chain first (SPEC section
+  // 4.6): a packet to a retired address uses the route to the
+  // current one. Returns null for this node itself (no route to
+  // self).
+  _routeTo(destination) {
+    const resolved = this.resolve(destination);
+    if (resolved === this.nodeId || this._aliases.has(resolved))
+      return null;
+    return this.routes.lookup(resolved, this._now());
+  }
+
+  // The route to use for packet, or null when it must flood.
+  // Broadcasts and packets for this node never route (they are
+  // delivered locally or flooded by design). Returns null when no
+  // route is known — the packet then floods as before — and when
+  // the transport cannot address one peer (no transmitTo).
+  _routeFor(packet) {
+    if (packet.destination === BROADCAST_DESTINATION) return null;
+    if (typeof this.transmitTo !== "function") return null;
+    return this._routeTo(packet.destination);
+  }
+
+  // Record that this node relayed packetId (from origin) with ttl
+  // hops left, raising the recorded best TTL (never lowering it,
+  // and never for a packet originated here). A flood fallback
+  // restarts the TTL (SPEC section 4.7), so the relayed copy can
+  // carry MORE hops than the copy this node received — the
+  // recorded best TTL must follow the relayed copy, or a copy of
+  // this node's own flood coming back would look better than what
+  // it received and be relayed a second time. Recorded BEFORE
+  // transmitting: the medium delivers synchronously, so a
+  // neighbor's copy of the flood can come back while the send is
+  // still in progress, and it must look like a duplicate.
+  _noteRelayedTtl(origin, packetId, ttl) {
+    const key = `${origin}:${packetId}`;
+    const best = this._seen.get(key);
+    if (best !== undefined && best !== null && ttl > best)
+      this._seen.set(key, ttl);
+  }
+
   // Transmit a packet, fragmenting it when it exceeds the frame cap
   // (SPEC section 6.5): the CBOR form is split, every fragment
   // carries the destination (unicast) and this version's TTL, and
   // the receiver reassembles before routing. Returns how many
   // neighbors the transmission reached (the best fragment count).
+  //
+  // Distance-vector routing (SPEC section 4.7): when a route to the
+  // destination is known, the packet is sent directly to its next
+  // hop (one transmission per hop) instead of flooded — including
+  // packets that need fragmentation: each fragment is unicast to
+  // the next hop, and a relay reassembles, then re-fragments and
+  // routes onward. When the directed transmission reaches nobody —
+  // the next hop is out of range, offline, or the frame was lost —
+  // the packet (or that fragment) falls back to flooding, with the
+  // TTL RESTARTED to DEFAULT_TTL: hops spent walking toward a dead
+  // next hop must not count against the flood that routes around
+  // it. The restart is narrow: only a failed directed send
+  // restarts the TTL. A packet that floods because no route is
+  // known keeps what TTL it has left, so TTL 5 still caps how far
+  // a flood can reach from the origin. Broadcasts, SOS and packets
+  // with no known route flood exactly as before.
   _transmitPacket(packet) {
     const raw = encodePacket(packet);
-    if (this.maxFrameBytes === null || raw.length <= this.maxFrameBytes)
-      return this._transmitFrame(raw);
-    let reached = 0;
-    for (const fragment of fragmentBytes(packet.toCbor(), packet.packet_id, {
+    const meta = { packetId: packet.packet_id };
+    if (this.maxFrameBytes === null || raw.length <= this.maxFrameBytes) {
+      const route = this._routeFor(packet);
+      if (route) {
+        const reached = this._transmitFrameTo(raw, route.nextHop, meta);
+        if (reached > 0) return reached;
+        // Next hop unreachable: flood with a restarted TTL.
+        this._noteRelayedTtl(packet.origin, packet.packet_id, DEFAULT_TTL);
+        const restarted = new Packet({ ...packet, ttl: DEFAULT_TTL });
+        return this._transmitFrame(encodePacket(restarted), meta);
+      }
+      return this._transmitFrame(raw, meta);
+    }
+    const fragments = fragmentBytes(packet.toCbor(), packet.packet_id, {
       maxBytes: this.maxFrameBytes,
       destination: packet.destination,
       ttl: packet.ttl,
-    }))
-      reached = Math.max(reached, this._transmitFrame(fragment));
+    });
+    return this._transmitFragments(
+      packet,
+      fragments,
+      fragments.map((_, index) => index),
+    );
+  }
+
+  // Transmit the selected fragments of packet, routing each one
+  // (SPEC sections 4.7/6.5): with a known route each fragment is
+  // unicast to the next hop; a fragment whose next hop is
+  // unreachable floods with its TTL version restarted to
+  // DEFAULT_TTL (a new fragment version — the reassembler keys on
+  // the TTL, so it never mixes with the directed version).
+  // Without a route the fragments flood as before. Returns the
+  // best reached count over the fragments sent.
+  _transmitFragments(packet, fragments, indices) {
+    const route = this._routeFor(packet);
+    const meta = { packetId: packet.packet_id };
+    let reached = 0;
+    for (const index of indices) {
+      let fragment = fragments[index];
+      if (route) {
+        const directed = this._transmitFrameTo(fragment, route.nextHop, meta);
+        if (directed > 0) {
+          reached = Math.max(reached, directed);
+          continue;
+        }
+        this._noteRelayedTtl(packet.origin, packet.packet_id, DEFAULT_TTL);
+        fragment = encodeFragment({
+          ...decodeFragment(fragment),
+          ttl: DEFAULT_TTL,
+        });
+      }
+      reached = Math.max(reached, this._transmitFrame(fragment, meta));
+    }
     return reached;
   }
 
@@ -579,6 +760,7 @@ export class MeshNode {
   sendBeacon() {
     if (this._revokedSelf)
       throw new Error("cannot beacon: this identity was revoked");
+    this.pruneNeighbors();
     this._beaconCounter += 1;
     const fields = {
       signing_pubkey: this.signingPubkey,
@@ -604,10 +786,49 @@ export class MeshNode {
       signature: cryptoSign(null, signingBytes, this._signingPrivateKey),
     });
     // Beacons are presence, not messages: never queued, never relayed.
-    this._transmitFrame(frame);
+    this._transmitFrame(frame, {
+      packetId: `beacon:${this.nodeId}:${fields.counter}`,
+    });
     return frame;
   }
 
+  // Send a beacon now and then every intervalMs, in the background:
+  // each round beacons, advertises the full route table (routes
+  // are refreshed on the same schedule as presence, so neighbors
+  // and routes expire together), and retries queued packets whose
+  // path may exist again. Calling it twice does nothing the second
+  // time; stopBeaconing() ends it. A failed round never kills the
+  // node: it is skipped and the next one is still sent. The first
+  // beacon goes out immediately, not after one interval — a
+  // freshly started node must be discoverable at once. The timer
+  // is unref'd, so beaconing alone never keeps a process alive.
+  startBeaconing(intervalMs = DEFAULT_ROUTE_UPDATE_INTERVAL_MS) {
+    if (this._beaconTimer !== null) return;
+    const round = () => {
+      try {
+        this.sendBeacon();
+        this.advertiseRoutes();
+        this._retryQueuedForKnownNeighbors();
+      } catch {
+        // A failed beacon round is skipped; the next still sends.
+      }
+    };
+    round();
+    this._beaconTimer = setInterval(round, intervalMs);
+    this._beaconTimer.unref?.();
+  }
+
+  stopBeaconing() {
+    if (this._beaconTimer !== null) clearInterval(this._beaconTimer);
+    this._beaconTimer = null;
+  }
+
+  // Remove neighbors silent for longer than the expiry horizon —
+  // and drop their learned encryption keys with them, so automatic
+  // encryption stops for a node that is gone. Routes via a removed
+  // neighbor are dropped too, and a retraction is advertised for
+  // each of them, so downstream nodes drop their copy at once
+  // instead of waiting for expiry. Returns the removed node_ids.
   pruneNeighbors(nowMs = this._now()) {
     const removed = [];
     for (const [nodeId, info] of this.neighbors) {
@@ -617,7 +838,34 @@ export class MeshNode {
         removed.push(nodeId);
       }
     }
+    const retracted = [];
+    for (const nodeId of removed)
+      for (const route of this.routes.removeVia(nodeId))
+        retracted.push({
+          destination: route.destination,
+          metric: INFINITY_METRIC,
+          seqno: route.seqno,
+        });
+    if (retracted.length > 0) this._advertiseEntries(retracted);
     return removed;
+  }
+
+  // The fraction of nodeId's beacons received over the last
+  // LINK_QUALITY_WINDOW expected beacons (1.0 = every beacon
+  // arrived, 0.0625 = 1 of the last 16 did), or null when the
+  // neighbor is unknown. This is the ETX-like link-quality
+  // measurement (SPEC section 4.7): the beacon counter is strictly
+  // increasing, so a gap between two accepted beacons means
+  // beacons were lost on that link — no extra traffic is needed to
+  // measure it. A fresh neighbor measures 1.0 (one beacon received,
+  // none missed yet): a new link is assumed good until proven
+  // otherwise.
+  linkQuality(nodeId) {
+    const info = this.neighbors.get(nodeId);
+    if (!info || !info.reception || info.reception.length === 0)
+      return null;
+    const received = info.reception.filter(Boolean).length;
+    return received / info.reception.length;
   }
 
   // The X25519 key learned from a beacon or a rotation
@@ -667,6 +915,23 @@ export class MeshNode {
     if (existing && beacon.counter <= existing.counter) return "invalid";
     if (!existing && this.neighbors.size >= this.maxNeighbors)
       return "dropped"; // table full: strangers wait, neighbors stay
+    // Link-quality measurement: the counter gap since the last
+    // accepted beacon is the beacons this link lost. The window
+    // keeps the last LINK_QUALITY_WINDOW expected beacons (missed
+    // ones first, then this one received); a huge gap only fills
+    // the window once — older misses fell off it anyway. A fresh
+    // neighbor starts with one received beacon (assumed good).
+    let reception;
+    if (existing) {
+      reception = [...(existing.reception ?? [true])];
+      const missed = beacon.counter - existing.counter - 1;
+      for (let i = 0; i < Math.min(missed, LINK_QUALITY_WINDOW); i++)
+        reception.push(false);
+      reception.push(true);
+      reception = reception.slice(-LINK_QUALITY_WINDOW);
+    } else {
+      reception = [true];
+    }
     this.neighbors.delete(beacon.node_id); // refresh moves it to newest
     this.neighbors.set(beacon.node_id, {
       nodeId: beacon.node_id,
@@ -676,6 +941,7 @@ export class MeshNode {
       counter: beacon.counter,
       timestampUs: beacon.timestamp_us,
       lastSeenMs: nowMs,
+      reception,
     });
     this._rememberContactKey(beacon.node_id, beacon.encryption_pubkey);
     // A new neighbor is the first chance to hand over whatever was
@@ -683,6 +949,130 @@ export class MeshNode {
     // carry it onward).
     if (!existing) this.retryPending();
     return "beacon";
+  }
+
+  // -- distance-vector routing (SPEC section 4.7) ---------------------
+
+  // Advertise the full route table to direct neighbors: this
+  // node's own route (metric 0, its own sequence number) plus
+  // every route it knows, in frames of at most
+  // MAX_ROUTES_PER_UPDATE entries each. Returns the number of
+  // frames sent. Expired routes are pruned first (silently — no
+  // retraction: expiry is lazy and symmetric, so a retraction
+  // would add traffic for no new information). A revoked node
+  // cannot advertise (see revokeSelf).
+  advertiseRoutes() {
+    if (this._revokedSelf)
+      throw new Error("cannot advertise routes: this identity was revoked");
+    const nowMs = this._now();
+    this.routes.prune(nowMs);
+    const entries = [
+      { destination: this.nodeId, metric: 0, seqno: this.routes.ownSeqno },
+      ...this.routes
+        .allRoutes(nowMs)
+        .map((route) => ({
+          destination: route.destination,
+          metric: route.metric,
+          seqno: route.seqno,
+        })),
+    ];
+    return this._advertiseEntries(entries);
+  }
+
+  // Send entries ({destination, metric, seqno}) to direct
+  // neighbors as signed route-update frames, at most
+  // MAX_ROUTES_PER_UPDATE entries per frame (a frame must fit a
+  // LoRa frame). Returns the number of frames sent. An empty list
+  // sends nothing.
+  _advertiseEntries(entries) {
+    let frames = 0;
+    for (let i = 0; i < entries.length; i += MAX_ROUTES_PER_UPDATE) {
+      const chunk = entries.slice(i, i + MAX_ROUTES_PER_UPDATE);
+      const update = signRouteUpdate(chunk, this.signingPubkey, (bytes) =>
+        cryptoSign(null, bytes, this._signingPrivateKey),
+      );
+      this._transmitFrame(encodeRouteUpdate(update), {
+        packetId: `route:${this.nodeId}:${this._routeFrameSeq}`,
+      });
+      this._routeFrameSeq += 1;
+      frames += 1;
+    }
+    return frames;
+  }
+
+  // A route-update frame arrived: verify it (signature, sender is
+  // a current neighbor — see routing.mjs), apply each entry to the
+  // route table, and — when the table changed — advertise just the
+  // changed entries onward (a triggered update, like Babel's):
+  // neighbors learn the better route at once instead of waiting
+  // for the next periodic advertisement. A malformed, forged, or
+  // out-of-neighborhood update is ignored silently. Route updates
+  // are never relayed as frames: each node advertises its own
+  // table, so an update only ever travels one hop.
+  _handleRouteUpdate(frame) {
+    let update;
+    try {
+      update = decodeRouteUpdate(frame);
+    } catch {
+      return "route-update";
+    }
+    const senderId = nodeIdFromPublicKey(update.signer_pubkey);
+    // A revoked node stays silent here too: its updates are
+    // ignored, so it cannot inject routes.
+    if (this.isRevoked(senderId)) return "route-update";
+    // Only a direct neighbor may advertise routes: an update is
+    // accepted only from a node in the presence table (proven
+    // nearby by its signed beacons).
+    if (!this.neighbors.has(senderId)) return "route-update";
+    if (!update.verify(senderId)) return "route-update";
+    const changed = [];
+    // The cost of the link this update arrived on, from the
+    // beacons measured from this neighbor (ETX-like): a lossy
+    // direct link costs more than a clean two-hop path, so the
+    // table prefers the clean path. Unknown neighbors cannot reach
+    // this code (only current neighbors may advertise), so the
+    // quality is always measured — null still falls back to
+    // LINK_COST inside linkCostForQuality.
+    const linkCost = linkCostForQuality(this.linkQuality(senderId));
+    const nowMs = this._now();
+    for (const entry of update.entries) {
+      if (entry.destination === this.nodeId) continue; // never route to self
+      const before = this.routes.lookup(entry.destination, nowMs);
+      const result = this.routes.update(
+        entry.destination,
+        senderId,
+        entry.seqno,
+        entry.metric,
+        { nowMs, linkCost },
+      );
+      const after = this.routes.lookup(entry.destination, nowMs);
+      if (result === "accepted" && after) {
+        // Triggered update only when the route is NEW: a better
+        // path to a known destination (a new next hop or a lower
+        // metric) rides the next periodic advertisement instead.
+        // During convergence a node can improve the same route many
+        // times; advertising every improvement would re-flood the
+        // mesh for each one. Reachability still converges in one
+        // triggered round; only the metric takes a few periodic
+        // rounds to settle.
+        if (!before)
+          changed.push({
+            destination: entry.destination,
+            metric: after.metric,
+            seqno: after.seqno,
+          });
+      } else if (result === "retracted" && before) {
+        // Propagate the retraction downstream: the route is gone
+        // here too, so neighbors must drop their copy.
+        changed.push({
+          destination: entry.destination,
+          metric: INFINITY_METRIC,
+          seqno: entry.seqno,
+        });
+      }
+    }
+    if (changed.length > 0) this._advertiseEntries(changed);
+    return "route-update";
   }
 
   // -- sending -------------------------------------------------------
@@ -828,7 +1218,10 @@ export class MeshNode {
         for (let i = 0; i < total; i++)
           if (!tracker.received.has(i)) missing.push(i);
         if (missing.length === 0) break;
-        for (const index of missing) this._transmitFrame(fragments[index]);
+        // Routed fragments (SPEC section 4.7): each missing
+        // fragment is unicast to the next hop when a route is
+        // known, flooding (TTL restarted) when it is unreachable.
+        this._transmitFragments(packet, fragments, missing);
         fragmentsSent += missing.length;
         if (tracker.complete) break;
         if (attempt < maxAttempts && ackWaitMs > 0)
@@ -905,8 +1298,10 @@ export class MeshNode {
   // "invalid", "dropped", "rate_limited", "revoked", plus "beacon"
   // for an accepted presence beacon, "rotation"/"revocation" for
   // accepted key announcements, "ack" for a fragment ACK recorded
-  // or relayed, and "fragment" for a fragment whose packet is not
-  // complete yet. Malformed or forged frames are dropped silently
+  // or relayed, "route-update" for a route advertisement (applied
+  // or silently ignored), and "fragment" for a fragment whose
+  // packet is not complete yet. Malformed or forged frames are
+  // dropped silently
   // — no reply, so as not to inform an attacker.
   receive(frame) {
     if (!(frame instanceof Uint8Array) || frame.length === 0)
@@ -926,8 +1321,12 @@ export class MeshNode {
     if (marker === "RMP-ROTATE") return this._handleRotation(frame);
     if (marker === "RMP-REVOKE") return this._handleRevocation(frame);
     if (marker === "RMP-ACK") return this._handleAck(frame);
+    // Route updates (SPEC section 4.7): signed route advertisements
+    // from a direct neighbor. They are never relayed either — a
+    // node only learns routes from its own neighbors.
+    if (marker === "RMP-ROUTE") return this._handleRouteUpdate(frame);
     if (typeof marker === "string" && marker.startsWith("RMP-"))
-      return "dropped"; // route update: not handled here
+      return "dropped"; // a frame type this node does not handle
     return this._receivePacketBytes(frame);
   }
 
@@ -1299,11 +1698,16 @@ export class MeshNode {
   // as they would have. Returns the packet_ids that reached at
   // least one neighbor; the rest stay queued.
   retryPending() {
+    return this._retryPending(() => true);
+  }
+
+  _retryPending(worthRetrying) {
     if (this._retrying) return [];
     this._retrying = true;
     try {
       const sent = [];
       for (const entry of [...this.pending]) {
+        if (!worthRetrying(entry.packet)) continue;
         const packet = entry.relay
           ? new Packet({ ...entry.packet, ttl: entry.packet.ttl - 1 })
           : entry.packet;
@@ -1317,13 +1721,38 @@ export class MeshNode {
       this._retrying = false;
     }
   }
+
+  // Retry queued packets whose path may exist again, on the beacon
+  // schedule. The other retry triggers fire only when a NEW
+  // neighbor appears; that misses the ordinary order where the
+  // destination is discovered first, a send queues because the
+  // path is not up yet, and then the path comes back — the
+  // destination never becomes "new" again. Only destinations with
+  // a plausible path are retried — the destination itself is a
+  // current neighbor, a broadcast with any neighbor present, or a
+  // route whose next hop is a current neighbor — so a packet for
+  // an absent destination is not re-flooded every round.
+  _retryQueuedForKnownNeighbors() {
+    if (this.pending.length === 0 || this.neighbors.size === 0) return [];
+    return this._retryPending((packet) => {
+      if (packet.destination === BROADCAST_DESTINATION) return true;
+      if (this.neighbors.has(this.resolve(packet.destination)))
+        return true;
+      const route = this._routeTo(packet.destination);
+      return route !== null && this.neighbors.has(route.nextHop);
+    });
+  }
 }
 
 // Wire two nodes together in-memory: each one's transmit delivers
 // the frame to the other (and to any other linked peer) and reports
-// how many peers it reached. This is the simulated medium for tests
-// — synchronous, lossless, no radio. It owns both nodes' transmit
-// callbacks; setting transmit manually afterwards replaces the link.
+// how many peers it reached, and transmitTo delivers to the one
+// linked peer with that node_id (routed unicast), reaching nobody
+// when that peer is not linked. This is the simulated medium for
+// tests — synchronous, lossless, no radio. It owns both nodes'
+// transmit callbacks; setting transmit manually afterwards
+// replaces the broadcast half of the link (replace transmitTo too,
+// or routed sends still follow the old link).
 export function linkNodes(a, b) {
   a._linkedPeers.add(b);
   b._linkedPeers.add(a);
@@ -1335,6 +1764,15 @@ export function linkNodes(a, b) {
         reached += 1;
       }
       return reached;
+    };
+    node.transmitTo = (frame, targetNodeId) => {
+      for (const peer of node._linkedPeers) {
+        if (peer.nodeId === targetNodeId) {
+          peer.receive(frame);
+          return 1;
+        }
+      }
+      return 0;
     };
   }
 }

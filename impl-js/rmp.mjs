@@ -1342,44 +1342,104 @@ export function encodeRevocation(revocation) {
 
 // Route update (SPEC 4.7): {1:"RMP-ROUTE", 2:signer_pubkey,
 // 3:[[destination, metric, seqno], ...], 4:signature over keys 1-3}.
+// The table and the node wiring live in routing.mjs/node.mjs; this
+// is the wire form, with the reference's structural validation
+// (rmp/routing.py decode_route_update): at most 2 entries (a frame
+// must fit LoRa), each destination 32 raw bytes, metric in
+// [0, 65535] (65535 is a retraction), seqno >= 1, no destination
+// twice. Entries are sorted by destination in the signing bytes
+// and on the wire, so the same table always signs and encodes the
+// same bytes. A seqno past the safe-integer range is malformed
+// here, where Python's big ints would carry it.
+const MAX_ROUTES_PER_UPDATE = 2;
+const INFINITY_METRIC = 65_535;
+
+function sortedRouteEntries(entries) {
+  return [...entries].sort((a, b) =>
+    a.destination < b.destination ? -1 : a.destination > b.destination ? 1 : 0,
+  );
+}
+
+export function routeUpdateSigningBytes(signerPubkey, entries) {
+  return encodeCbor(
+    new Map([
+      [1, "RMP-ROUTE"],
+      [2, Buffer.from(signerPubkey)],
+      [
+        3,
+        sortedRouteEntries(entries).map((e) => [
+          Buffer.from(e.destination, "hex"),
+          e.metric,
+          e.seqno,
+        ]),
+      ],
+    ]),
+  );
+}
+
 export function decodeRouteUpdate(buf) {
   const map = signedFrame(buf, "RMP-ROUTE", "route update");
   requireOnlyKeys(map, [1, 2, 3, 4], "route update");
   const signer_pubkey = requireBytes(mapField(map, 2, "route update"), 32, "route signer_pubkey");
   const rawEntries = mapField(map, 3, "route update");
-  if (!Array.isArray(rawEntries)) fail("route entries are not an array");
+  if (!Array.isArray(rawEntries) || rawEntries.length > MAX_ROUTES_PER_UPDATE)
+    fail(
+      `route update has ${Array.isArray(rawEntries) ? rawEntries.length : "?"} ` +
+        `entries, at most ${MAX_ROUTES_PER_UPDATE} allowed`,
+    );
+  const seenDestinations = new Set();
   const entries = rawEntries.map((entry) => {
     if (!Array.isArray(entry) || entry.length !== 3)
       fail("route entry is not a 3-element array");
-    return {
-      destination: requireBytes(entry[0], 32, "route destination").toString("hex"),
-      metric: Number(requireInt(entry[1], "route metric")),
-      seqno: Number(requireInt(entry[2], "route seqno")),
-    };
+    const destination = requireBytes(entry[0], 32, "route destination").toString("hex");
+    const metric = requireInt(entry[1], "route metric");
+    const seqno = requireInt(entry[2], "route seqno");
+    if (metric < 0 || metric > INFINITY_METRIC)
+      fail(`route entry metric out of range: ${metric}`);
+    if (seqno < 1 || seqno > BigInt(Number.MAX_SAFE_INTEGER))
+      fail(`route entry seqno out of range: ${seqno}`);
+    if (seenDestinations.has(destination))
+      fail(`route update lists ${destination} twice`);
+    seenDestinations.add(destination);
+    return { destination, metric: Number(metric), seqno: Number(seqno) };
   });
   const signature = requireBytes(mapField(map, 4, "route update"), 64, "route signature");
   return {
     signer_pubkey,
     entries,
     signature,
-    signingBytes: () => prefixSigningBytes(map, 3),
+    signingBytes: () => routeUpdateSigningBytes(signer_pubkey, entries),
     verify(signerNodeId) {
       return (
         nodeIdFromPublicKey(signer_pubkey) === signerNodeId &&
-        verifySignature(signer_pubkey, prefixSigningBytes(map, 3), signature)
+        verifySignature(
+          signer_pubkey,
+          routeUpdateSigningBytes(signer_pubkey, entries),
+          signature,
+        )
       );
     },
   };
 }
 
 export function encodeRouteUpdate(update) {
+  // Updates are always signed, and at most 2 entries fit a LoRa
+  // frame — an unsigned or oversized update never goes on the wire
+  // (rmp/routing.py encode_route_update).
+  if (update.signer_pubkey?.length !== 32 || update.signature?.length !== 64)
+    fail("route update must be signed before encoding");
+  if (update.entries.length > MAX_ROUTES_PER_UPDATE)
+    fail(
+      `route update has ${update.entries.length} entries, at most ` +
+        `${MAX_ROUTES_PER_UPDATE} fit a LoRa frame — split the table`,
+    );
   return encodeCbor(
     new Map([
       [1, "RMP-ROUTE"],
       [2, update.signer_pubkey],
       [
         3,
-        update.entries.map((e) => [
+        sortedRouteEntries(update.entries).map((e) => [
           Buffer.from(e.destination, "hex"),
           e.metric,
           e.seqno,

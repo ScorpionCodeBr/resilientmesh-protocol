@@ -143,17 +143,26 @@ export class SimulatedMedium {
     return nodeId;
   }
 
-  // Register a MeshNode and wire its transmit callback to this
+  // Register a MeshNode and wire its transmit callbacks to this
   // medium on the given profile, so sendText/sendBeacon/relays go
-  // through the emulation and the reached count is the medium's.
-  // The closure follows the node object, so a key rotation (which
-  // changes nodeId) re-keys the registration instead of stranding
-  // the node under its retired address. Setting node.transmit
-  // manually afterwards replaces the wiring.
+  // through the emulation and the reached count is the medium's:
+  // transmit broadcasts, transmitTo sends directed to one named
+  // neighbor (routed unicast, SPEC section 4.7), and the frame's
+  // packetId rides into the delivery records, so pathFor can
+  // reconstruct a packet's path. The closure follows the node
+  // object, so a key rotation (which changes nodeId) re-keys the
+  // registration instead of stranding the node under its retired
+  // address. Setting node.transmit manually afterwards replaces
+  // the broadcast half of the wiring (replace transmitTo too, or
+  // routed sends still follow the medium).
   attach(node, p, x = 0.0, y = 0.0) {
     checkProfile(p);
     this.register(node, x, y);
-    node.transmit = (frame) => this.transmit(node, p, frame).size;
+    node.transmit = (frame, meta) =>
+      this.transmit(node, p, frame, meta?.packetId ?? null).size;
+    node.transmitTo = (frame, targetNodeId, meta) =>
+      this.transmitTo(node, p, frame, targetNodeId, meta?.packetId ?? null)
+        .size;
     return node;
   }
 
@@ -428,9 +437,16 @@ export class LoopbackTcpTransport {
 
 // Wire a MeshNode to loopback TCP: received frames go into
 // node.receive(), and node.transmit broadcasts to every configured
-// peer. The node's transmit contract is synchronous (return how
-// many neighbors were reached) while a TCP send is not, so the
-// count is the peers not currently known down; a failed send
+// peer. Routed unicast does not send directed here — a TCP send is
+// asynchronous, so its failure cannot be reported synchronously
+// for the flood fallback, and the Python reference broadcasts
+// packets to its TCP peers the same way; route advertisements
+// still cross (they are broadcasts), so the table is learned even
+// though sends flood. sendTo below is the directed primitive for
+// callers that can await it. The node's transmit contract is
+// synchronous (return how many neighbors were reached) while a
+// TCP send is not, so the count is the peers not currently known
+// down; a failed send
 // marks its peer down (later transmissions report it unreached,
 // so the node queues instead of believing a dead peer), still
 // probes it, and a probe that succeeds marks it up and retries
@@ -451,6 +467,7 @@ export class TcpNodeLink {
       this._statuses.push(this.node.receive(frame));
     });
     node.transmit = (frame) => this._broadcast(frame);
+    node.transmitTo = null; // broadcast-only, see the class comment
   }
 
   get port() {

@@ -1,4 +1,4 @@
-# RMP in JavaScript — third implementation (wire layer, node, transports)
+# RMP in JavaScript — third implementation (wire layer, node, routing, transports)
 
 An independent implementation of the ResilientMesh Protocol,
 written from `docs/SPEC.md` and the conformance vectors
@@ -42,11 +42,15 @@ in simulation, mirroring the reference node's core behavior
   `node:crypto`; `nodeId` is the SHA-256 of the signing public key.
 - Transport is the caller's: set `node.transmit = (frame) => count`
   to broadcast one frame to the neighbors in range (return how many
-  it reached, or `false`/`0` for nobody) and feed received frames
-  to `node.receive(frame)`, which returns the Python router's
-  status vocabulary (`delivered`, `relayed`, `stored`, `duplicate`,
-  `invalid`, `dropped`, `rate_limited`, plus `beacon`/`fragment`).
-  `linkNodes(a, b)` wires nodes together in-memory for tests.
+  it reached, or `false`/`0` for nobody), set
+  `node.transmitTo = (frame, nodeId) => count` when the transport
+  can address one named neighbor (routed unicast sends through it;
+  without it, unicast floods), and feed received frames to
+  `node.receive(frame)`, which returns the Python router's status
+  vocabulary (`delivered`, `relayed`, `stored`, `duplicate`,
+  `invalid`, `dropped`, `rate_limited`, plus
+  `beacon`/`fragment`/`route-update`). `linkNodes(a, b)` wires
+  nodes together in-memory for tests.
 - Signed presence beacons with strictly increasing counters:
   replayed, forged or far-future beacons are rejected, neighbors
   (with their X25519 keys) expire after 90 s of silence, the table
@@ -79,6 +83,36 @@ in simulation, mirroring the reference node's core behavior
   ACK from the destination's key, never a union of partials, and a
   forged ACK cannot fake delivery or poison a relay's flood
   deduplication (per-signer dedup, signature checked first).
+- Distance-vector routing (SPEC section 4.7, `routing.mjs`),
+  mirroring `rmp/routing.py` and the Python node's wiring: a route
+  table (one route per destination: next hop, sequence number,
+  metric; one perfect hop costs 256, infinity is 65,535) with
+  Babel's feasibility condition, the same-neighbor refresh
+  re-costing exception, a capped source table (1,024 destinations,
+  oldest retraction-only entry evicted), and 90 s route expiry.
+  The full table is advertised signed to direct neighbors in
+  frames of at most 2 entries (192 bytes, LoRa-sized) on the
+  beacon schedule (`startBeaconing()` beacons, advertises and
+  retries queued packets each round; `advertiseRoutes()` sends one
+  round on demand); an update counts only from a presence-table
+  neighbor with a valid signature — a stranger's, a forged one, or
+  a revoked advertiser's is ignored — and triggered updates carry
+  only NEW routes and retractions (damped, as in the reference).
+  A lost neighbor drops its routes and retracts them once; a
+  retraction only removes a route whose next hop is its sender.
+  Link cost is ETX-like from the beacon-reception ratio over the
+  last 16 expected beacons (`linkQuality()`), capped at 4,096, so
+  a lossy direct link can cost more than a clean two-hop path. A
+  unicast packet — or each fragment of one — with a known route
+  goes directed to the next hop; a failed directed send falls
+  back to flooding with the TTL restarted to 5 (only then), and
+  the relayed TTL is recorded first so the flood's own copy coming
+  back is a duplicate. The destination follows the rotation
+  chain, rotation moves the table to the new address, and
+  revocation (announced or local) drops routes via the dead node
+  silently. All of it is exercised in simulation — the emulated
+  medium's delivery records prove a routed send takes the
+  next-hop path and a bystander hears nothing — never on a radio.
 - Key rotation and revocation (SPEC section 4.6), mirroring the
   Python reference: `rotateIdentity()` retires the key with a
   signed announcement carrying the new X25519 key (peers follow to
@@ -101,9 +135,11 @@ transport, kept honestly apart:
   (Wi-Fi Direct / BLE / LoRa / loopback), positions, range, size
   cap, online/offline, per-pair loss and delivery records
   (`pathFor` reconstructs a packet's path). `attach(node, BLE, x, y)`
-  wires a node's transmit callback to the medium — a send nobody
-  can hear queues in store-and-forward and retries when a neighbor
-  appears — and the registration follows the node across key
+  wires a node's transmit callbacks to the medium — broadcast,
+  plus directed `transmitTo` for routed unicast, with the frame's
+  packet id riding into the delivery records — a send nobody can
+  hear queues in store-and-forward and retries when a neighbor
+  appears, and the registration follows the node across key
   rotation. The seeded draw reproduces a JavaScript run, not a
   Python or Rust one. No radio is touched.
 - `LoopbackTcpTransport` / `TcpNodeLink` are **real** TCP on
@@ -125,7 +161,12 @@ each side following the other's key rotation and dropping the
 other's revoked origin, fragmentation/ACKs both ways (Python
 fragments a long text to the JS node, whose signed partial and
 complete ACKs Python verifies; the frame-capped JS node fragments
-a long text back for Python to reassemble), and real loopback
+a long text back for Python to reassemble), route tables
+converging both ways (Python advertisements teach the JS node,
+its advertisements and triggered updates teach the Python nodes
+their routes to each other via it, and routed unicast goes
+directed to the next hop — a bystander on the sender's medium
+hears nothing, where a flood would reach it), and real loopback
 TCP both ways (beacons and encrypted texts over sockets, no
 frame handed between processes). The frame-handing exchange is
 simulation and the TCP exchange is same-computer sockets —
@@ -134,12 +175,13 @@ neither is a radio or field test.
 ## What it does not do
 
 Honest limits: no radio (the medium is emulated, TCP is
-loopback only); no routing tables
-(controlled flooding only) — ACKs
-flood back with per-signer deduplication instead of routed
-breadcrumbs, and route-update frames are dropped, not relayed;
-no persistence (identity, inbox, queue and key registry live in
-memory). The
+loopback only); ACKs flood back with per-signer deduplication
+instead of routed breadcrumbs, and a broadcast-only transport
+(no `transmitTo` — the loopback-TCP link included, as in the
+Python reference) floods unicast even with a route known, though
+advertisements still cross and the table is learned; no
+persistence (identity, inbox, queue, route table and key
+registry live in memory). The
 full-featured implementations remain the Python reference (`rmp/`)
 and the Kotlin port (`android/core/`), and the portable Rust reference implementation is `impl-rs/`
 (SPEC section 14).

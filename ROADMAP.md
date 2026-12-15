@@ -1635,6 +1635,32 @@ limiting against DoS; no PKI/automatic key exchange.
   349 Python tests). Honest limits: no radio (emulated medium,
   same-computer TCP), no routing tables, no persistence. Still
   open for JavaScript parity: routing tables and persistence.
+* **Distance-vector routing in the JavaScript node (Dec/2026):**
+  `impl-js/routing.mjs` mirrors `rmp/routing.py` (SPEC section
+  4.7) and `impl-js/node.mjs` mirrors the Python wiring: route
+  table with Babel's feasibility condition and the same-neighbor
+  refresh re-costing exception, capped source table, 90 s expiry,
+  signed neighbor-only route updates (at most 2 entries per
+  LoRa-sized frame, byte-identical with the reference for fixed
+  inputs), full-table advertisement on the beacon schedule
+  (`startBeaconing`/`advertiseRoutes`), damped triggered updates
+  (NEW routes and retractions only), neighbor-loss retractions
+  that only remove routes via their sender, ETX-like link costs
+  from the beacon-reception ratio, routed unicast and routed
+  fragments through a directed `transmitTo` callback (the emulated
+  medium and the in-memory link provide one), and the flood
+  fallback with TTL restarted to 5 only on a failed directed send.
+  Destination follows the rotation chain, rotation moves the
+  table, revocation drops routes via the dead node silently. The
+  node suite proves convergence and the next-hop path on the
+  emulated medium (a bystander hears nothing of a routed send),
+  and the interop suite converges route tables both ways against
+  Python and routes unicast directed across implementations
+  (45 wire + 40 node + 8 transport checks). Simulation and
+  emulation only — no radio claim. Honest limits: ACKs flood back
+  (no routed breadcrumbs), a broadcast-only transport floods
+  unicast even with a route known, no persistence. Still open for
+  JavaScript parity: persistence.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

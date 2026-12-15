@@ -8,10 +8,13 @@ stdin/stdout JSON lines with hex frames) joins a simulated mesh with
 Python reference nodes — beacons are exchanged and learned, an
 encrypted text crosses Python -> JS relay -> Python and is decrypted
 at the far end, a JS-originated encrypted text is decrypted by
-Python, and a JS SOS is delivered to Python nodes.
+Python, a JS SOS is delivered to Python nodes, and distance-vector
+route advertisements converge both ways so unicast then goes
+directed to the next hop instead of flooding.
 
-Simulation only: frames are handed between processes by this test,
-no radio is involved. Skipped when Node.js is not installed.
+Simulation only: frames are handed between processes by this test
+(the loopback-TCP test excepted), no radio is involved. Skipped
+when Node.js is not installed.
 """
 
 from __future__ import annotations
@@ -29,6 +32,16 @@ from rmp.fragment import fragment_bytes
 from rmp.identity import Identity
 from rmp.node import Node
 from rmp.packet import Packet, PacketType
+from rmp.routing import decode_route_update
+from rmp.transports import SimulatedMedium, TransportProfile
+
+# Lossless Wi-Fi, as in tests/conftest.py, so the Python nodes'
+# advertisements and directed sends are deterministic.
+WIFI_LOSSLESS = TransportProfile(
+    name="wifi-direct", range_meters=100.0,
+    latency_min_s=0.0, latency_max_s=0.0,
+    loss_rate=0.0, max_payload_bytes=1_000_000,
+)
 
 HARNESS = (
     Path(__file__).resolve().parent.parent
@@ -353,3 +366,150 @@ def test_js_and_python_talk_over_real_loopback_tcp():
             assert a.decrypt_text(a.inbox[-1]) == "js to python over tcp"
         finally:
             a.stop_tcp()
+
+
+class CaptureStub:
+    """A stand-in on a Python node's simulated medium that records
+    every frame delivered to it. Registered under the JavaScript
+    node's id, it captures what the Python node broadcasts and what
+    it sends directed to the JS next hop; registered under another
+    id, it proves a flood would have reached a bystander that a
+    directed send does not."""
+
+    def __init__(self, node_id: str):
+        self.node_id = node_id
+        self.frames: list[bytes] = []
+
+    def receive(self, raw: bytes, via: str = "", from_node: str | None = None):
+        self.frames.append(raw)
+        return "captured"
+
+    def drain(self) -> list[bytes]:
+        frames, self.frames = self.frames, []
+        return frames
+
+
+def test_js_and_python_route_tables_converge_and_unicast_routes():
+    """A (Python) — B (JavaScript) — C (Python): distance-vector
+    route advertisements (SPEC section 4.7) converge both ways and
+    unicast then goes directed to the next hop, in simulation.
+
+    Each Python node sits on its own simulated medium with a
+    capture stub standing in for B (and, on A's medium, a bystander
+    D), so A and C never hear each other directly — every route
+    they learn to each other comes through B's advertisements, and
+    a directed send from A is distinguishable from a flood by D
+    hearing nothing."""
+    medium_a = SimulatedMedium(seed=1)
+    medium_c = SimulatedMedium(seed=2)
+    a = Node(Identity.generate("A"), medium=medium_a, profiles=[WIFI_LOSSLESS])
+    c = Node(Identity.generate("C"), medium=medium_c, profiles=[WIFI_LOSSLESS])
+    with js_node("B") as b:
+        stub_b_on_a = CaptureStub(b.node_id)
+        stub_d_on_a = CaptureStub("dd" * 32)
+        stub_b_on_c = CaptureStub(b.node_id)
+        medium_a.register(stub_b_on_a, 0.0, 0.0)
+        medium_a.register(stub_d_on_a, 0.0, 0.0)
+        medium_c.register(stub_b_on_c, 0.0, 0.0)
+        exchange_beacons(b, a, c)
+        stub_b_on_a.drain()
+        stub_d_on_a.drain()
+        stub_b_on_c.drain()
+
+        def deliver_to_js(frames: list[bytes]) -> dict:
+            response = {}
+            for frame in frames:
+                response = b.receive(frame)
+                assert response["status"] == "route-update"
+            return response
+
+        # C advertises its own route; the JS node learns it direct
+        # and triggered-advertises the new route at once.
+        assert c.advertise_routes() == 1
+        response = deliver_to_js(stub_b_on_c.drain())
+        routes = {r["destination"]: r for r in response["routes"]}
+        assert routes[c.node_id]["next_hop"] == c.node_id
+        assert routes[c.node_id]["metric"] == 256
+        assert len(response["outbox"]) == 1  # triggered update
+        triggered = bytes.fromhex(response["outbox"][0])
+        assert decode_route_update(triggered).entries == ((c.node_id, 256, 1),)
+        # A learns C via B from that triggered update alone.
+        assert a.receive(triggered) == "route-update"
+        route = a.routes.lookup(c.node_id)
+        assert route is not None
+        assert (route.next_hop, route.metric) == (b.node_id, 512)
+        stub_b_on_a.drain()  # A's own triggered update, not delivered
+        stub_d_on_a.drain()
+
+        # Symmetric: A advertises, JS learns A, C learns A via B
+        # from the JS node's triggered update.
+        assert a.advertise_routes() == 1
+        response = deliver_to_js(stub_b_on_a.drain())
+        routes = {r["destination"]: r for r in response["routes"]}
+        assert routes[a.node_id]["next_hop"] == a.node_id
+        assert routes[a.node_id]["metric"] == 256
+        assert len(response["outbox"]) == 1
+        triggered = bytes.fromhex(response["outbox"][0])
+        assert c.receive(triggered) == "route-update"
+        route = c.routes.lookup(a.node_id)
+        assert route is not None
+        assert (route.next_hop, route.metric) == (b.node_id, 512)
+        stub_b_on_c.drain()
+
+        # The JS node's full advertisement (own route plus A and C:
+        # three entries, two LoRa-sized frames) teaches both Python
+        # nodes the direct route to B.
+        advertised = b.command({"cmd": "advertise_routes"})
+        assert advertised["frames"] == 2
+        for frame_hex in advertised["outbox"]:
+            frame = bytes.fromhex(frame_hex)
+            assert len(frame) <= 200
+            assert len(decode_route_update(frame).entries) <= 2
+            assert a.receive(frame) == "route-update"
+            assert c.receive(frame) == "route-update"
+        for node, other in ((a, c), (c, a)):
+            direct = node.routes.lookup(b.node_id)
+            assert direct is not None
+            assert (direct.next_hop, direct.metric) == (b.node_id, 256)
+            indirect = node.routes.lookup(other.node_id)
+            assert indirect is not None
+            assert (indirect.next_hop, indirect.metric) == (b.node_id, 512)
+        stub_b_on_a.drain()
+        stub_d_on_a.drain()
+        stub_b_on_c.drain()
+
+        # JS-originated unicast to C goes directed to the next hop
+        # (C itself), not flooded; C decrypts it.
+        sent = b.command(
+            {"cmd": "send_text", "destination": c.node_id,
+             "text": "routed from JS"}
+        )
+        assert sent["outbox"] == []
+        assert len(sent["directed_outbox"]) == 1
+        assert sent["directed_outbox"][0]["target"] == c.node_id
+        frame = bytes.fromhex(sent["directed_outbox"][0]["frame"])
+        assert c.receive(frame) == "delivered"
+        received = next(p for p in c.inbox if p.packet_id == sent["packet_id"])
+        assert c.decrypt_text(received) == "routed from JS"
+
+        # A -> C unicast is directed to B only: the bystander D on
+        # A's medium hears nothing, where a flood would reach it.
+        packet = a.send_text(
+            c.node_id,
+            "routed across implementations",
+            encrypt_to=c.identity.encryption_public_key_bytes,
+        )
+        captured = stub_b_on_a.drain()
+        assert len(captured) == 1
+        assert stub_d_on_a.drain() == []
+        # The JS relay forwards it directed to C, not flooded.
+        relayed = b.receive(captured[0])
+        assert relayed["status"] == "relayed"
+        assert relayed["outbox"] == []
+        assert len(relayed["directed_outbox"]) == 1
+        assert relayed["directed_outbox"][0]["target"] == c.node_id
+        frame = bytes.fromhex(relayed["directed_outbox"][0]["frame"])
+        assert Packet.from_bytes(frame).ttl == packet.ttl - 1
+        assert c.receive(frame) == "delivered"
+        received = next(p for p in c.inbox if p.packet_id == packet.packet_id)
+        assert c.decrypt_text(received) == "routed across implementations"

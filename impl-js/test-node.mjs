@@ -2,16 +2,32 @@
 // (impl-js/node.mjs): beacons and neighbor discovery, automatic
 // E2EE, controlled-flooding relay, deduplication, TTL handling,
 // forged/replayed frame rejection, SOS broadcast, fragment
-// reassembly on receive, rate limiting, inbox/queue caps and
-// store-and-forward — all in simulation over the in-memory link
-// helper, no radio involved. Cross-implementation exchange with
-// the Python reference lives in tests/test_js_interop.py.
+// reassembly on receive, rate limiting, inbox/queue caps,
+// store-and-forward, and distance-vector routing (SPEC section
+// 4.7: feasibility, retractions, ETX link costs, routed unicast
+// and fragments over the emulated medium) — all in simulation over
+// the in-memory link helper and the emulated medium, no radio
+// involved. Cross-implementation exchange with the Python
+// reference lives in tests/test_js_interop.py.
 //
 // Run: node impl-js/test-node.mjs   (exit code 0 = all checks passed)
 
 import assert from "node:assert/strict";
+import { createPrivateKey, sign as cryptoSign } from "node:crypto";
 
-import { MeshNode, linkNodes } from "./node.mjs";
+import { MeshNode, linkNodes, unlinkNodes } from "./node.mjs";
+import {
+  INFINITY_METRIC,
+  LINK_COST,
+  MAX_LINK_COST,
+  RouteTable,
+  decodeRouteUpdate,
+  encodeRouteUpdate,
+  isRouteUpdate,
+  linkCostForQuality,
+  signRouteUpdate,
+} from "./routing.mjs";
+import { SimulatedMedium, WIFI_DIRECT } from "./transport.mjs";
 import {
   Packet,
   decodeAck,
@@ -141,12 +157,14 @@ check("forged, tampered and malformed frames are dropped silently", () => {
   );
   assert.equal(b.receive(Buffer.from("not a frame")), "invalid");
   assert.equal(b.receive(Buffer.alloc(0)), "invalid");
-  // A malformed ACK is invalid; a signed frame type this node does
-  // not handle is dropped, not relayed.
+  // A malformed ACK is invalid; a malformed route update is
+  // silently ignored (the Python receive() still reports
+  // "route-update" for the marker), never relayed.
   const ackFrame = encodeCbor(new Map([[1, "RMP-ACK"]]));
   assert.equal(b.receive(ackFrame), "invalid");
   const routeFrame = encodeCbor(new Map([[1, "RMP-ROUTE"]]));
-  assert.equal(b.receive(routeFrame), "dropped");
+  assert.equal(b.receive(routeFrame), "route-update");
+  assert.equal(b.routes.size, 0);
   assert.equal(b.inbox.length, 0);
   assert.equal(out.length, 0); // no reply to any of it
 });
@@ -360,7 +378,6 @@ check("forged rotation/revocation do not poison the genuine frames", () => {
   assert.equal(a.receive(revocation), "revocation");
   assert.equal(a.isRevoked(b.nodeId), true);
   assert.equal(a.isRevoked(oldId), true); // rotated into a revoked id
-  void bOut;
 });
 
 check("revoked origin is dropped; revoked node cannot send, beacon or rotate", () => {
@@ -616,6 +633,580 @@ check("stale partial reassembly expires; a full resend still delivers", () => {
   assert.equal(b.inbox.length, 0);
   assert.equal(b.receive(fragment(0)), "delivered");
   assert.equal(b.inbox[0].text, "first half now, rest a minute later");
+});
+
+// -- distance-vector routing (SPEC section 4.7) ----------------------
+//
+// Simulation only: nodes exchange frames over the in-memory link
+// helper and the emulated medium (transport.mjs). No radio, no
+// field claim.
+
+const LOSSLESS_WIFI = { ...WIFI_DIRECT, lossRate: 0 };
+
+// Beacon once and advertise until every node routes to every other
+// (triggered updates propagate synchronously, so one round is
+// usually enough; the loop is a safety net, as in the Python
+// suite's converge()).
+function convergeRouting(nodes) {
+  for (const node of nodes) node.sendBeacon();
+  for (let round = 0; round < 3; round++) {
+    for (const node of nodes) node.advertiseRoutes();
+    if (
+      nodes.every((node) =>
+        nodes.every(
+          (other) =>
+            other === node || node.routes.lookup(other.nodeId) !== null,
+        ),
+      )
+    )
+      return;
+  }
+  throw new Error("routes did not converge");
+}
+
+check("route table: feasibility, refresh re-costing, retraction, expiry", () => {
+  let nowMs = 1_000_000;
+  const table = new RouteTable("self", { now: () => nowMs });
+  // Stored metric adds the link cost to the advertised metric.
+  assert.equal(table.update("d1", "b", 1, 0), "accepted");
+  assert.equal(table.lookup("d1").metric, LINK_COST);
+  assert.equal(table.lookup("d1").nextHop, "b");
+  // Same seqno, worse metric: rejected. Same seqno, lower: accepted.
+  assert.equal(table.update("d1", "c", 1, 512), "rejected");
+  assert.equal(table.lookup("d1").nextHop, "b");
+  assert.equal(table.update("d1", "c", 1, 0, { linkCost: 128 }), "accepted");
+  assert.equal(table.lookup("d1").metric, 128);
+  // Older seqno: rejected even at metric 0. Newer seqno wins even
+  // with a worse metric — genuinely newer information.
+  assert.equal(table.update("d1", "b", 0, 0), "rejected"); // seqno < 1
+  assert.equal(table.update("d1", "b", 2, 4096), "accepted");
+  assert.equal(table.lookup("d1").metric, 4096 + LINK_COST);
+  assert.equal(table.update("d1", "b", 1, 0), "rejected"); // stale generation
+  // Refresh from the same neighbor at the same advertised metric
+  // re-costs when only the measured link cost moved (degrade and
+  // improve), without changing the next hop.
+  assert.equal(table.update("d1", "b", 2, 4096, { linkCost: 512 }), "refreshed");
+  assert.equal(table.lookup("d1").metric, 4096 + 512);
+  // Improving again lowers the total, which is a strictly better
+  // route for the same generation: accepted, same next hop.
+  assert.equal(table.update("d1", "b", 2, 4096, { linkCost: 256 }), "accepted");
+  assert.equal(table.lookup("d1").metric, 4096 + 256);
+  assert.equal(table.lookup("d1").nextHop, "b");
+  // But a metric increase ADVERTISED by the neighbor is rejected:
+  // counting to infinity stays impossible.
+  assert.equal(table.update("d1", "b", 2, 8192), "rejected");
+  assert.equal(table.lookup("d1").metric, 4096 + 256);
+  // A refresh extends expiry: 80 s on, still live after a refresh.
+  nowMs += 80_000;
+  assert.equal(table.update("d1", "b", 2, 4096), "refreshed");
+  nowMs += 80_000;
+  assert.ok(table.lookup("d1"));
+  // Self-routes and malformed updates are rejected.
+  assert.equal(table.update("self", "b", 1, 0), "rejected");
+  assert.equal(table.update("d2", "self", 1, 0), "rejected");
+  assert.equal(table.update("d2", "b", 1, INFINITY_METRIC + 1), "rejected");
+  assert.equal(table.update("d2", "b", 1, 0, { linkCost: 0 }), "rejected");
+  assert.equal(
+    table.update("d2", "b", 1, 0, { linkCost: MAX_LINK_COST + 1 }),
+    "rejected",
+  );
+  // Retraction only concerns the path through its sender: c's
+  // retraction cannot kill the route via b; b's can, and then a
+  // stale finite advertisement from the same generation cannot
+  // resurrect it — until the source entry expires (90 s).
+  assert.equal(table.update("d1", "c", 2, INFINITY_METRIC), "rejected");
+  assert.ok(table.lookup("d1"));
+  assert.equal(table.update("d1", "b", 2, INFINITY_METRIC), "retracted");
+  assert.equal(table.lookup("d1"), null);
+  assert.equal(table.update("d1", "b", 2, 0), "rejected");
+  nowMs += 91_000;
+  assert.equal(table.update("d1", "b", 2, 0), "accepted");
+  // Expiry prunes silently; removeVia returns destination order.
+  table.update("d2", "b", 1, 0);
+  table.update("d3", "c", 1, 0);
+  assert.deepEqual(
+    table.removeVia("b").map((route) => route.destination),
+    ["d1", "d2"],
+  );
+  nowMs += 91_000;
+  assert.deepEqual(
+    table.prune().map((route) => route.destination),
+    ["d3"],
+  );
+  assert.equal(table.size, 0);
+  // Own seqno and reidentify (rotation): the old address stays a
+  // self-route, the table keeps its routes.
+  assert.equal(table.bumpOwnSeqno(), 2);
+  table.update("d9", "b", 1, 0);
+  table.reidentify("self2");
+  assert.equal(table.ownNodeId, "self2");
+  assert.equal(table.update("self", "b", 1, 0), "rejected");
+  assert.equal(table.update("d8", "self", 1, 0), "rejected");
+  assert.ok(table.lookup("d9"));
+});
+
+check("route table caps: full table and source-table eviction", () => {
+  let nowMs = 1_000_000;
+  const full = new RouteTable("self", { now: () => nowMs, maxRoutes: 2 });
+  assert.equal(full.update("d1", "n", 1, 0), "accepted");
+  assert.equal(full.update("d2", "n", 1, 0), "accepted");
+  assert.equal(full.update("d3", "n", 1, 0), "rejected"); // table full
+  assert.equal(full.update("d1", "n", 2, 0), "accepted"); // existing improves
+  // Source table capped against a retraction flood: oldest
+  // retraction-only entry evicted, live routes never evicted.
+  const table = new RouteTable("self", {
+    now: () => nowMs,
+    maxSeenDestinations: 3,
+  });
+  for (let i = 0; i < 16; i++)
+    assert.equal(table.update(`r${i}`, "n", 1, INFINITY_METRIC), "ignored");
+  assert.equal(table.size, 0);
+  assert.equal(table.update("r15", "n", 1, 0), "rejected"); // still remembered
+  assert.equal(table.update("r0", "n", 1, 0), "accepted"); // evicted: re-learned
+  for (let i = 16; i < 24; i++)
+    assert.equal(table.update(`r${i}`, "n", 1, INFINITY_METRIC), "ignored");
+  assert.equal(table.seenSeqno("r0"), 1); // live route's entry kept
+  assert.ok(table.lookup("r0"));
+  // Every entry backing a live route: a retraction for an unknown
+  // destination is ignored and not remembered, and a new finite
+  // route is rejected rather than stored unremembered.
+  const capped = new RouteTable("self", {
+    now: () => nowMs,
+    maxRoutes: 8,
+    maxSeenDestinations: 2,
+  });
+  capped.update("d1", "n", 1, 0);
+  capped.update("d2", "n", 1, 0);
+  assert.equal(capped.update("dx", "n", 1, INFINITY_METRIC), "ignored");
+  assert.equal(capped.seenSeqno("dx"), null);
+  assert.equal(capped.update("d3", "n", 1, 0), "rejected");
+  assert.equal(capped.update("d1", "n", 1, INFINITY_METRIC), "retracted");
+  assert.equal(capped.update("d1", "n", 1, 0), "rejected");
+  assert.throws(
+    () => new RouteTable("self", { maxSeenDestinations: 0 }),
+    RangeError,
+  );
+});
+
+check("link cost for quality: ETX units, cap, unknown neighbor", () => {
+  assert.equal(linkCostForQuality(null), LINK_COST);
+  assert.equal(linkCostForQuality(1.0), 256);
+  assert.equal(linkCostForQuality(0.5), 512);
+  assert.equal(linkCostForQuality(0.25), 1024);
+  assert.equal(linkCostForQuality(1 / 16), MAX_LINK_COST);
+  assert.equal(linkCostForQuality(0), MAX_LINK_COST);
+  assert.throws(() => linkCostForQuality(1.5), RangeError);
+  assert.throws(() => linkCostForQuality(-0.1), RangeError);
+});
+
+check("route-update frame is byte-identical with the Python reference", () => {
+  // Produced by rmp/routing.py encode_route_update with the fixed
+  // Ed25519 seed 00..1f, entries given unsorted: (22..22, 256, 1)
+  // then (11..11, 0, 1). 192 bytes: 2 entries fit a LoRa frame.
+  const pythonFrame = Buffer.from(
+    "a40169524d502d524f55544502582003a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b80382835820111111111111111111111111111111111111111111111111111111111111111100018358202222222222222222222222222222222222222222222222222222222222222222190100010458401a1e77978cd2abfca00bb12b417a80b2920c62ed6c11bbc3be95539b00de7bf3916942e2b841f96cd7f15e460cfd2231dea2599ac59af4e77f68f8a4bfb1d906",
+    "hex",
+  );
+  assert.equal(pythonFrame.length, 192);
+  assert.ok(isRouteUpdate(pythonFrame));
+  const update = decodeRouteUpdate(pythonFrame);
+  assert.deepEqual(update.entries, [
+    { destination: "11".repeat(32), metric: 0, seqno: 1 },
+    { destination: "22".repeat(32), metric: 256, seqno: 1 },
+  ]);
+  const signerId =
+    "56475aa75463474c0285df5dbf2bcab73da651358839e9b77481b2eab107708c";
+  assert.equal(update.verify(signerId), true);
+  assert.equal(update.verify("11".repeat(32)), false); // signer only
+  assert.deepEqual(encodeRouteUpdate(update), pythonFrame);
+  // Signing the same entries with the same seed in JavaScript
+  // produces the identical bytes (Ed25519 is deterministic).
+  const seed = Buffer.from([...Array(32).keys()]);
+  const privateKey = createPrivateKey({
+    key: Buffer.concat([
+      Buffer.from("302e020100300506032b657004220420", "hex"),
+      seed,
+    ]),
+    format: "der",
+    type: "pkcs8",
+  });
+  const signed = signRouteUpdate(
+    [
+      { destination: "22".repeat(32), metric: 256, seqno: 1 },
+      { destination: "11".repeat(32), metric: 0, seqno: 1 },
+    ],
+    update.signer_pubkey,
+    (bytes) => cryptoSign(null, bytes, privateKey),
+  );
+  assert.deepEqual(encodeRouteUpdate(signed), pythonFrame);
+  // Strict decode, mirroring decode_route_update: too many
+  // entries, a destination twice, metric above infinity, seqno 0,
+  // a short destination, a short signature.
+  const entry = (destination, metric, seqno) => [
+    Buffer.from(destination, "hex"),
+    metric,
+    seqno,
+  ];
+  const frameWith = (entries, signature = Buffer.alloc(64)) =>
+    encodeCbor(
+      new Map([
+        [1, "RMP-ROUTE"],
+        [2, update.signer_pubkey],
+        [3, entries],
+        [4, signature],
+      ]),
+    );
+  const d1 = "11".repeat(32);
+  const d2 = "22".repeat(32);
+  assert.throws(() =>
+    decodeRouteUpdate(frameWith([entry(d1, 0, 1), entry(d2, 0, 1), entry(d1, 0, 1)])),
+  );
+  assert.throws(() =>
+    decodeRouteUpdate(frameWith([entry(d1, 0, 1), entry(d1, 256, 1)])),
+  );
+  assert.throws(() => decodeRouteUpdate(frameWith([entry(d1, 65_536, 1)])));
+  assert.throws(() => decodeRouteUpdate(frameWith([entry(d1, 0, 0)])));
+  assert.throws(() =>
+    decodeRouteUpdate(frameWith([[Buffer.alloc(16), 0, 1]])),
+  );
+  assert.throws(() =>
+    decodeRouteUpdate(frameWith([entry(d1, 0, 1)], Buffer.alloc(63))),
+  );
+  assert.equal(isRouteUpdate(Buffer.from("{}")), false);
+  // Encode refuses an unsigned update and an oversized one.
+  assert.throws(() =>
+    encodeRouteUpdate({ signer_pubkey: update.signer_pubkey, entries: [] }),
+  );
+  assert.throws(() =>
+    encodeRouteUpdate({
+      signer_pubkey: update.signer_pubkey,
+      entries: [
+        { destination: d1, metric: 0, seqno: 1 },
+        { destination: d2, metric: 0, seqno: 1 },
+        { destination: d1, metric: 0, seqno: 1 },
+      ],
+      signature: Buffer.alloc(64),
+    }),
+  );
+});
+
+check("routes converge on a line; routed unicast takes the next-hop path", () => {
+  // A - B - C line on the emulated medium, D a bystander neighbor
+  // of B only: a flood from A would be delivered to D as well, a
+  // routed send must not be.
+  const medium = new SimulatedMedium({ seed: 1 });
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  const c = new MeshNode({ name: "C" });
+  const d = new MeshNode({ name: "D" });
+  medium.attach(a, LOSSLESS_WIFI, 0, 0);
+  medium.attach(b, LOSSLESS_WIFI, 60, 0);
+  medium.attach(c, LOSSLESS_WIFI, 120, 0);
+  medium.attach(d, LOSSLESS_WIFI, 60, -90);
+  convergeRouting([a, b, c, d]);
+  assert.equal(a.routes.lookup(b.nodeId).nextHop, b.nodeId);
+  assert.equal(a.routes.lookup(b.nodeId).metric, LINK_COST);
+  assert.equal(a.routes.lookup(c.nodeId).nextHop, b.nodeId);
+  assert.equal(a.routes.lookup(c.nodeId).metric, 2 * LINK_COST);
+  assert.equal(c.routes.lookup(a.nodeId).nextHop, b.nodeId);
+  assert.equal(c.routes.lookup(a.nodeId).metric, 2 * LINK_COST);
+  const packet = a.sendText(c.nodeId, "Hi C, routed!");
+  assert.equal(c.inbox.at(-1).text, "Hi C, routed!");
+  // Exactly two transmissions, A -> B and B -> C (delivery records
+  // carry the packet id): nobody else relayed or even heard it.
+  assert.deepEqual(
+    medium.pathFor(packet.packet_id).map((hop) => [hop.fromNode, hop.toNode]),
+    [
+      [a.nodeId, b.nodeId],
+      [b.nodeId, c.nodeId],
+    ],
+  );
+  assert.equal(d.inbox.length, 0);
+  // Broadcasts still flood with routes known.
+  a.sendSos("SOS routed mesh");
+  assert.ok(b.inbox.some((entry) => entry.text === "SOS routed mesh"));
+  assert.ok(c.inbox.some((entry) => entry.text === "SOS routed mesh"));
+  assert.ok(d.inbox.some((entry) => entry.text === "SOS routed mesh"));
+});
+
+check("advertiseRoutes chunks the table by 2 and refuses when revoked", () => {
+  const { node: a, frames } = capturingNode({ name: "A" });
+  const neighbor = new MeshNode({ name: "N" });
+  for (let i = 0; i < 5; i++)
+    a.routes.update(`${i}`.repeat(64).slice(0, 64), neighbor.nodeId, 1, 0);
+  // Own route + 5 known = 6 entries = 3 frames of 2, each fitting
+  // a 200-byte LoRa frame and verifying for A.
+  assert.equal(a.advertiseRoutes(), 3);
+  assert.equal(frames.length, 3);
+  let entries = 0;
+  for (const frame of frames) {
+    assert.ok(frame.length <= 200);
+    const update = decodeRouteUpdate(frame);
+    assert.ok(update.entries.length <= 2);
+    assert.equal(update.verify(a.nodeId), true);
+    entries += update.entries.length;
+  }
+  assert.equal(entries, 6);
+  const { node: revoked } = capturingNode({ name: "R" });
+  revoked.revokeSelf();
+  assert.throws(() => revoked.advertiseRoutes(), /revoked/);
+});
+
+check("triggered updates are damped: better path rides the next round", () => {
+  const { node: a, frames: aOut } = capturingNode({ name: "A" });
+  const { node: b, frames: bOut } = capturingNode({ name: "B" });
+  const { node: c, frames: cOut } = capturingNode({ name: "C" });
+  // Everyone beacons; each frame is handed to the nodes it names as
+  // neighbors (A-B, A-C, B-C triangle, by hand).
+  b.sendBeacon();
+  c.sendBeacon();
+  const bBeacon = bOut.shift();
+  const cBeacon = cOut.shift();
+  a.receive(bBeacon);
+  a.receive(cBeacon);
+  b.receive(cBeacon);
+  // C advertises to B: B learns C direct. B then advertises (own
+  // route + C): A learns C via B at 512 — both routes new, so A
+  // triggered-advertises them at once.
+  c.advertiseRoutes();
+  b.receive(cOut.shift());
+  bOut.length = 0;
+  b.advertiseRoutes();
+  aOut.length = 0;
+  assert.equal(a.receive(bOut.shift()), "route-update");
+  assert.equal(a.routes.lookup(c.nodeId).nextHop, b.nodeId);
+  assert.equal(a.routes.lookup(c.nodeId).metric, 2 * LINK_COST);
+  assert.ok(aOut.length > 0); // triggered: new routes
+  // C advertises its own route to A: a strictly better path to a
+  // KNOWN destination. The table improves, but nothing is
+  // triggered — the improvement rides the next periodic round.
+  cOut.length = 0;
+  c.advertiseRoutes();
+  aOut.length = 0;
+  assert.equal(a.receive(cOut.shift()), "route-update");
+  assert.equal(a.routes.lookup(c.nodeId).nextHop, c.nodeId);
+  assert.equal(a.routes.lookup(c.nodeId).metric, LINK_COST);
+  assert.equal(aOut.length, 0);
+});
+
+check("stranger, forged and revoked advertisers are ignored", () => {
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  const stranger = new MeshNode({ name: "M" });
+  linkNodes(a, b);
+  convergeRouting([a, b]);
+  assert.equal(a.routes.lookup(b.nodeId).metric, LINK_COST);
+  // A signed update from a node A never beaconed with: ignored,
+  // even though the signature is genuine (neighbor trust boundary).
+  const ghost = new MeshNode({ name: "Ghost" });
+  const { frames: strangerOut } = capturingNode();
+  stranger.transmit = (frame) => strangerOut.push(Buffer.from(frame));
+  stranger.routes.update(ghost.nodeId, b.nodeId, 1, 0);
+  stranger.advertiseRoutes();
+  for (const frame of strangerOut)
+    assert.equal(a.receive(frame), "route-update");
+  assert.equal(a.routes.lookup(ghost.nodeId), null);
+  assert.equal(a.routes.lookup(stranger.nodeId), null);
+  // A forged update naming B (metric tampered after signing): the
+  // signature fails and A's direct route is untouched.
+  const genuine = signRouteUpdate(
+    [{ destination: b.nodeId, metric: 0, seqno: 1 }],
+    b.signingPubkey,
+    (bytes) => cryptoSign(null, bytes, b._signingPrivateKey),
+  );
+  const forged = encodeRouteUpdate({
+    ...genuine,
+    entries: [{ destination: b.nodeId, metric: 9999, seqno: 1 }],
+  });
+  assert.equal(a.receive(forged), "route-update");
+  assert.equal(a.routes.lookup(b.nodeId).metric, LINK_COST);
+  // B revokes itself: the revocation drops A's route via B, and a
+  // later update from B is ignored (a revoked node stays silent).
+  b.revokeSelf("compromised");
+  assert.equal(a.routes.lookup(b.nodeId), null);
+  assert.equal(a.receive(encodeRouteUpdate(genuine)), "route-update");
+  assert.equal(a.routes.lookup(b.nodeId), null);
+});
+
+check("neighbor loss retracts routes downstream; then flooding delivers", () => {
+  let nowMs = Date.now();
+  const now = () => nowMs;
+  const nodes = ["A", "B", "C", "D"].map(
+    (name) => new MeshNode({ name, now }),
+  );
+  const [a, b, c, d] = nodes;
+  linkNodes(a, b);
+  linkNodes(b, c);
+  linkNodes(c, d);
+  convergeRouting(nodes);
+  assert.equal(a.routes.lookup(d.nodeId).nextHop, b.nodeId);
+  assert.equal(b.routes.lookup(d.nodeId).nextHop, c.nodeId);
+  // D goes silent. A, B and C keep beaconing and advertising (the
+  // beacon schedule), so only D expires: after 90 s of silence C
+  // prunes it and retracts D, so B and A drop their routes at once
+  // (B's direct route to C itself is untouched: the retraction
+  // only concerns the path through C).
+  for (let round = 0; round < 4; round++) {
+    nowMs += 25_000;
+    for (const node of [a, b, c]) {
+      node.sendBeacon();
+      node.advertiseRoutes();
+    }
+  }
+  assert.equal(c.routes.lookup(d.nodeId), null);
+  assert.equal(b.routes.lookup(d.nodeId), null);
+  assert.equal(a.routes.lookup(d.nodeId), null);
+  assert.equal(b.routes.lookup(c.nodeId).nextHop, c.nodeId);
+  // A message to D now floods (no route) instead of dying at a dead
+  // next hop: D is still linked, just silent, and receives it.
+  const packet = a.sendText(d.nodeId, "D, are you there?");
+  assert.ok(d.inbox.some((entry) => entry.packet.packet_id === packet.packet_id));
+});
+
+check("failed directed send floods with TTL restarted; return copy is a duplicate", () => {
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  const c = new MeshNode({ name: "C" });
+  const e = new MeshNode({ name: "E" });
+  const f = new MeshNode({ name: "F" });
+  linkNodes(a, b);
+  linkNodes(b, c);
+  linkNodes(a, e);
+  linkNodes(e, f);
+  linkNodes(f, c);
+  convergeRouting([a, b, c, e, f]);
+  // A's route to C is the short way via B; the detour A-E-F-C is
+  // 3 hops. B then vanishes from A's link.
+  assert.equal(a.routes.lookup(c.nodeId).nextHop, b.nodeId);
+  assert.equal(a.routes.lookup(c.nodeId).metric, 2 * LINK_COST);
+  unlinkNodes(a, b);
+  // A packet that arrives at A with only 2 hops left: the directed
+  // send to B fails, the flood fallback restarts the TTL to 5, and
+  // the 3-hop detour delivers it. Without the restart the flood
+  // would reach F with TTL 1 and die there.
+  const { node: origin, frames } = capturingNode({ name: "O" });
+  const sent = origin.sendText(c.nodeId, "around the dead relay");
+  assert.equal(a.receive(withTtl(frames[0], 2)), "relayed");
+  const delivered = c.inbox.find(
+    (entry) => entry.packet.packet_id === sent.packet_id,
+  );
+  assert.ok(delivered);
+  assert.equal(delivered.text, "around the dead relay");
+  assert.equal(delivered.packet.ttl, 3); // 5 restarted, 2 relays spent
+  // The flood's own copy coming back to A (TTL 4) is a duplicate,
+  // not a second flood: the relayed TTL 5 was recorded before
+  // transmitting.
+  let aTransmissions = 0;
+  const transmit = a.transmit;
+  a.transmit = (frame, meta) => {
+    aTransmissions += 1;
+    return transmit(frame, meta);
+  };
+  assert.equal(a.receive(withTtl(frames[0], 4)), "duplicate");
+  assert.equal(aTransmissions, 0);
+});
+
+check("ETX: beacon gaps price the link into the route metric", () => {
+  const { node: a } = capturingNode({ name: "A" });
+  const { node: b, frames: bOut } = capturingNode({ name: "B" });
+  for (let i = 0; i < 4; i++) b.sendBeacon();
+  assert.equal(a.receive(bOut[0]), "beacon"); // counter 1
+  assert.equal(a.linkQuality(b.nodeId), 1.0); // assumed good
+  assert.equal(a.receive(bOut[3]), "beacon"); // counter 4: two lost
+  assert.equal(a.linkQuality(b.nodeId), 0.5);
+  // B advertises its own route at metric 0; A stores it at the
+  // measured link cost 256 / 0.5 = 512.
+  b.advertiseRoutes();
+  assert.equal(a.receive(bOut.at(-1)), "route-update");
+  assert.equal(a.routes.lookup(b.nodeId).metric, 512);
+  assert.equal(a.routes.lookup(b.nodeId).linkCost, 512);
+  assert.equal(a.linkQuality("ff".repeat(32)), null);
+});
+
+await checkAsync("routed fragments and reliable delivery over the medium", async () => {
+  const medium = new SimulatedMedium({ seed: 3 });
+  const a = new MeshNode({ name: "A", maxFrameBytes: 200 });
+  const b = new MeshNode({ name: "B", maxFrameBytes: 200 });
+  const c = new MeshNode({ name: "C", maxFrameBytes: 200 });
+  const d = new MeshNode({ name: "D", maxFrameBytes: 200 });
+  medium.attach(a, LOSSLESS_WIFI, 0, 0);
+  medium.attach(b, LOSSLESS_WIFI, 60, 0);
+  medium.attach(c, LOSSLESS_WIFI, 120, 0);
+  medium.attach(d, LOSSLESS_WIFI, 60, -90); // bystander, neighbor of B only
+  convergeRouting([a, b, c, d]);
+  const packet = a.sendText(c.nodeId, LONG_TEXT);
+  assert.equal(c.inbox.at(-1).text, LONG_TEXT);
+  // Every fragment traveled A -> B and B -> C, directed: the
+  // bystander heard none of them.
+  const path = medium.pathFor(packet.packet_id);
+  assert.ok(path.length >= 4);
+  assert.equal(path.length % 2, 0);
+  for (const hop of path) {
+    assert.ok(
+      (hop.fromNode === a.nodeId && hop.toNode === b.nodeId) ||
+        (hop.fromNode === b.nodeId && hop.toNode === c.nodeId),
+    );
+  }
+  // Reliable delivery routes its fragments the same way and the
+  // destination's ACKs flood back to complete it.
+  const { result } = await a.sendTextReliable(c.nodeId, LONG_TEXT, {
+    ackWaitMs: 0,
+  });
+  assert.equal(result.delivered, true);
+  assert.equal(c.inbox.at(-1).text, LONG_TEXT);
+});
+
+check("rotation moves the table; destination follows the chain; local block drops routes", () => {
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  const c = new MeshNode({ name: "C" });
+  linkNodes(a, b);
+  linkNodes(b, c);
+  convergeRouting([a, b, c]);
+  assert.equal(a.routes.lookup(c.nodeId).nextHop, b.nodeId);
+  const oldB = b.nodeId;
+  b.rotateIdentity();
+  // B's table moved with it: its route to C survived, its own
+  // address is the new one, and the old address is a self-route.
+  assert.equal(b.routes.ownNodeId, b.nodeId);
+  assert.equal(b.routes.lookup(c.nodeId).nextHop, c.nodeId);
+  assert.equal(b.routes.update(oldB, c.nodeId, 1, 0), "rejected");
+  // B beacons and advertises under the new identity; A learns the
+  // new direct route, and a packet addressed to the retired
+  // address resolves and routes to the current one.
+  b.sendBeacon();
+  b.advertiseRoutes();
+  assert.equal(a.routes.lookup(b.nodeId).nextHop, b.nodeId);
+  const packet = a.sendText(oldB, "still routed after rotation");
+  assert.equal(packet.destination, b.nodeId);
+  assert.equal(b.inbox.at(-1).text, "still routed after rotation");
+  // A local block drops routes via the blocked node silently.
+  let aFrames = 0;
+  const transmit = a.transmit;
+  a.transmit = (frame, meta) => {
+    aFrames += 1;
+    return transmit(frame, meta);
+  };
+  assert.equal(a.revokeLocal(b.nodeId), true);
+  assert.equal(a.routes.lookup(b.nodeId), null);
+  assert.equal(aFrames, 0); // no retraction for a local decision
+});
+
+check("startBeaconing beacons and advertises on the same schedule", () => {
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  linkNodes(a, b);
+  a.startBeaconing(60_000);
+  try {
+    // The first round is immediate: B discovered A from the beacon
+    // and learned the direct route from the advertisement.
+    assert.ok(b.neighbors.has(a.nodeId));
+    assert.equal(b.routes.lookup(a.nodeId).nextHop, a.nodeId);
+    assert.equal(b.routes.lookup(a.nodeId).metric, LINK_COST);
+    a.startBeaconing(60_000); // second call does nothing
+  } finally {
+    a.stopBeaconing();
+  }
 });
 
 console.log(`\n${checks} checks passed`);
