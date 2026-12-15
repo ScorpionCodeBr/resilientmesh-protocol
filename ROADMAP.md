@@ -926,6 +926,21 @@ limiting against DoS; no PKI/automatic key exchange.
   reached. Python reference only (TCP is its transport; the
   Android radios already had the rule). Still never run on a
   phone — inference from the code, not a phone measurement.
+* **Field-test guide synced to the current build (Dec/2026):**
+  `docs/FIELD_TEST.md` still described the 2026-12-14 23:43
+  build (old size, md5/sha256, 290 Python / 253 Kotlin tests)
+  although seven later rounds changed the APK (screen push-off,
+  inbox cap, partial-ACK bitmap cap, route source-table cap,
+  packet-heard neighbor expiry/cap, contact-key cap, relay-client
+  cap) — a tester verifying the hash would have concluded they
+  held the wrong APK, or installed the stale copy the script
+  warns against. The guide now names the current build
+  (7,702,564 bytes, sha256
+  `1328ef1794cf26cb89116ddf38158c6b7e91e38505088bd5d14a2d4b020b5f17`,
+  299 Python / 261 Kotlin tests, apksigner verified), records
+  what each of those fixes looks like failing in the test, and
+  `android/BUILD.md`'s verified counts/APK facts match. Docs
+  only; still never run on a phone.
 
 ## v0.7 — LoRa and scale
 

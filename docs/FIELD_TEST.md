@@ -8,8 +8,65 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 23:43 -03 from the
-> current source, including the stale GATT client
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 04:16 -03 from the
+> current source, including the Wi-Fi Direct relay-client cap
+> (the group owner's relay server accepted clients without bound
+> and its socket listens on every interface, so anything that can
+> reach the phone could open connections indefinitely, each
+> holding reader/writer threads and a slot in every broadcast
+> fan-out; the relay now serves at most 32 clients, a reconnect
+> under a registered key replaces and is never refused, and
+> refusals are reported once per full episode. With two or three
+> phones this cap should never be reached — if a relay refusal
+> appears in the 2-phone test, record it: that is this fix
+> failing. Inference from the socket contract, not a phone
+> measurement), the contact-key cap (a flooded rotation
+> announcement left a learned X25519 key in no expiry and nothing
+> capped it, so every identity that ever rotated left one entry
+> for the whole run; learned keys are now capped at 1,024,
+> least recently learned-or-used first, never forgetting a
+> current beacon neighbor's key while a rotation-only key can
+> go, so a rotation flood cannot silently downgrade a neighbor
+> in range to plaintext. Inference from the code, not a phone
+> measurement), the packet-heard neighbor expiry and cap (a
+> neighbor learned only because it handed this node a packet
+> never expired and nothing capped it, so every sender that ever
+> spoke stayed "current" for the whole run and a queued send
+> could count as handed to a long-gone peer; packet-heard
+> neighbors now expire on the same 90 s silence horizon as
+> beacon neighbors, cap at 256 longest-silent-first, and the
+> node never records itself. If a phone that left range long
+> ago still counts as reached, record the timing: that is this
+> fix failing. Inference from the code, not a phone
+> measurement), the route source-table cap (Babel's source
+> table beside the capped route table was unbounded, so one
+> neighbor advertising retractions for ever-new destinations
+> grew it without bound; it now caps at 1,024 destinations,
+> evicting the oldest entry with no live route. Inference from
+> the code, not a phone measurement), the partial-ACK bitmap
+> cap (the last-ACKed bitmap table dropped an entry only on a
+> reset ACK, so every fragmented packet addressed to this node
+> left one entry for the whole run; the entry now drops on
+> completion and the table caps at 256, oldest evicted first.
+> Inference from the code, not a phone measurement), the inbox
+> cap (the inbox was the one uncapped table — a long test, or
+> many fake identities each under the per-origin rate limit,
+> grew it without bound while the screen copies it every 2 s;
+> the newest 1,000 delivered messages are kept, drops are
+> counted and the status line names the dropped count, so a
+> shortened history is never read as the whole record.
+> Inference from the code, not a phone measurement), the
+> field-test screen push-off fix (the neighbor listing was
+> uncapped above the weighted inbox, but the neighbor table
+> legitimately holds up to 256 entries — a crowded room, or
+> forged beacons filling the table, pushed the destination
+> spinner, message input and SEND/SOS buttons off the bottom
+> of the screen; the listing now shows 8 neighbors plus an
+> "… and N more" line, every neighbor still selectable in the
+> spinner, and the status view is height-capped and scrollable.
+> If the send controls ever leave the screen, record the
+> neighbor count: that is this fix failing. Inference from the
+> layout, not a phone measurement), the stale GATT client
 > connect/notification fix
 > (every GATT client callback identity-guarded against a link
 > already dropped and replaced except two: a connection
@@ -1108,13 +1165,17 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 7,670,420 bytes,
-> md5 `8117fe362190440a0aa54b2116dac2de`,
-> sha256 `d8456960e67406387b6f686849478000bf896261ca20e9e570a43bf59dbcefdb`.
-> Verified before the rebuild: 290 Python tests and 253 Kotlin
+> 7,702,564 bytes,
+> md5 `30ac922099d744b47e50f5629058f9bb`,
+> sha256 `1328ef1794cf26cb89116ddf38158c6b7e91e38505088bd5d14a2d4b020b5f17`.
+> Verified before the rebuild: 299 Python tests and 261 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 19:56 build predates
+> Do not use an older APK copy (the 2026-12-14 23:43 build predates
+> the field-test screen push-off, inbox cap, partial-ACK bitmap
+> cap, route source-table cap, packet-heard neighbor expiry/cap,
+> contact-key cap and Wi-Fi Direct relay-client cap fixes; the
+> 2026-12-14 19:56 build predates
 > the stale-GATT-service-added fix; the 2026-12-14 18:53 build predates
 > the Wi-Fi Direct channel re-initialization retry fix; the
 > 2026-12-14 11:43 build predates
