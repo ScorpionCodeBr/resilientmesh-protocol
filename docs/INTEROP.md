@@ -1,0 +1,99 @@
+# Interoperability — conformance vectors
+
+An independent implementation of RMP proves it speaks the same
+protocol by passing the conformance vectors, not by reading the
+reference code and hoping. This page says what the vectors are, what
+passing means, and how the two implementations in this repository
+(Python reference, Kotlin `:core`) are held to them.
+
+## The vectors
+
+`android/core/src/test/resources/vectors.json` — one JSON file,
+generated from the Python reference by
+`android/scripts/gen_vectors.py` from **fixed keys, fixed packet ids
+and fixed timestamps**, so regeneration is deterministic: run the
+generator twice and the file is byte-identical.
+
+It contains, for two fixed identities (Alice, Bob):
+
+| Section | Contents |
+|---|---|
+| `keys` | Signing/encryption public keys and the derived `node_id`s |
+| `identity_pem_alice` | Alice's identity file exactly as saved (test keys only — the seeds are in the generator) |
+| `packets` | 10 signed packets covering every type: plain/unicode/encrypted TEXT, LOCATION, SOS with and without location, BROADCAST, PAYMENT_INTENT, ACK packet, and a 500-character TEXT |
+| `fragments` | That long packet's CBOR and its 6 fragments |
+| `acks` | Signed full and partial bitmap ACKs |
+| `beacons` | Two signed presence beacons (counters 1 and 2) |
+| `rotations` | One signed key-rotation announcement |
+| `revocations` | Self-revocation and official revocation |
+| `route_updates` | Signed route advertisement and retraction |
+
+Every entry carries both the wire bytes (hex) and the decoded fields,
+including the exact signing bytes and signature, so an implementation
+can check each layer separately: decode, field values, signature,
+re-encode.
+
+## What passing means
+
+For every vector, an implementation must:
+
+1. **Decode** the wire bytes to the stated field values.
+2. **Verify** the signature — and only for the right party: an ACK
+   verifies for the packet's destination and for nobody else, a
+   route update for its signer, an official revocation only under a
+   trusted official key.
+3. **Re-encode byte-identically.** Wire encoding is canonical CBOR
+   (deterministic map order, shortest exact float form) and
+   canonical JSON (sorted keys), so the bytes are a function of the
+   logical frame alone. In particular a packet decoded from its JSON
+   form must re-encode to the same CBOR bytes as the same packet
+   decoded from CBOR — dict-as-is payloads (PAYMENT_INTENT, ACK)
+   included. (This was not always true: payload key order once leaked
+   into the CBOR bytes, so the same packet transcoded differently
+   depending on the encoding it arrived in. The vectors caught it
+   when the Python suite started consuming them; see below.)
+4. **Reject** what the SPEC calls malformed: repeated map keys,
+   coerced field types, trailing bytes, indefinite lengths, tags,
+   non-canonical base64, and the rest of SPEC section 2.2. The
+   vectors pin the positive cases; the negative cases live in each
+   implementation's test suite.
+
+Decoders accept the pre-canonical CBOR spelling (construction-order
+maps) so older frames still verify and relay; encoders write only
+the canonical spelling.
+
+## How this repository is held to them
+
+Both implementations consume the same file in their test suites:
+
+- Kotlin: `android/core/src/test/kotlin/br/dev/scorpioncode/rmp/VectorsTest.kt`
+- Python: `tests/test_vectors.py`
+
+The Python suite consuming the vectors matters as much as the Kotlin
+one. The vectors are generated *from* the Python implementation, so
+if only the port checked them, a Python wire-format change plus a
+regeneration would pass everywhere and the format would drift
+silently. With both suites pinned to the same bytes, any format
+change shows up as a deliberate, reviewable diff in
+`vectors.json` that both suites judge — which is the minimum a
+frozen specification (v1.0) needs.
+
+## Regenerating
+
+```sh
+.venv/bin/python android/scripts/gen_vectors.py
+```
+
+Only regenerate when a wire format changes **on purpose**, and say
+so in the commit: the diff in `vectors.json` is the format change,
+spelled out in bytes. A regeneration with no diff is the expected
+result of running it on an unchanged tree.
+
+## Limits
+
+The vectors prove byte-level agreement between implementations.
+They do not prove radio behaviour: no vector has ever crossed a
+real BLE, Wi-Fi Direct or LoRa link, and field behaviour remains
+inference from datasheets and platform contracts (see
+`docs/HARDWARE_EXPECTATIONS.md`), labelled as inference wherever it
+is stated.

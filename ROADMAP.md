@@ -1374,6 +1374,23 @@ limiting against DoS; no PKI/automatic key exchange.
 * Reference implementation in a portable language (Rust or Go) in
   addition to Python.
 * Interoperability tested between independent implementations.
+  **Conformance vectors pinned in both implementations (Dec/2026):**
+  `docs/INTEROP.md` — the fixed-key vectors
+  (`android/core/src/test/resources/vectors.json`: 10 packets, 6
+  fragments, signed ACKs/beacons/rotation/revocations/route
+  updates) are now consumed by the Python suite
+  (`tests/test_vectors.py`, 12 tests) as well as the Kotlin
+  `VectorsTest`, so a wire-format change plus regeneration can no
+  longer drift silently: it shows up as a deliberate diff both
+  suites judge. Pinning them in Python immediately caught a real
+  divergence — dict-as-is payloads (PAYMENT_INTENT, ACK) carried
+  construction key order into the CBOR bytes, so the same packet
+  re-encoded differently depending on the encoding it arrived in.
+  All wire frames are now canonical CBOR in both implementations
+  (decoders still accept the older spelling); only the
+  payment-intent vector's bytes changed, same length. Still open:
+  a third, independent implementation passing the vectors, and
+  peer review of the frozen spec.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days.
 * Documentation for adoption by large messaging platforms and banks.

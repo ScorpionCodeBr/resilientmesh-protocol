@@ -287,7 +287,17 @@ def is_cbor(raw: bytes) -> bool:
 
 
 def encode_packet(packet: Packet) -> bytes:
-    """Encode a packet as CBOR (protocol version 2)."""
+    """Encode a packet as canonical CBOR (protocol version 2).
+
+    Canonical (deterministic) encoding is what makes the wire bytes a
+    function of the logical packet alone: a dict-as-is payload
+    (PAYMENT_INTENT, ACK) keeps whatever key order it was built or
+    decoded with, so without it the same packet re-encoded to
+    different bytes depending on whether it arrived as JSON (sorted
+    keys) or as CBOR (construction order) — two relays transcoding
+    the same packet produced different frames. Decoders accept both
+    spellings; encoders now write only the canonical one.
+    """
     data = {
         _KEY_VERSION: CBOR_VERSION,
         _KEY_TYPE: _TYPE_CODES[packet.type],
@@ -299,7 +309,7 @@ def encode_packet(packet: Packet) -> bytes:
         _KEY_PAYLOAD: _encode_payload(packet.type, packet.payload),
         _KEY_SIGNATURE: packet.signature,
     }
-    return cbor2.dumps(data)
+    return cbor2.dumps(data, canonical=True)
 
 
 def decode_packet(raw: bytes) -> Packet:

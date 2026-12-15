@@ -68,8 +68,13 @@ class VectorsTest {
             // Byte-identical re-encoding, both encodings.
             assertArrayEquals(cbor, packet.toCbor(), "$name: CBOR re-encode")
             assertEquals(vector["json"] as String, packet.toJsonBytes().toString(Charsets.UTF_8), "$name: JSON re-encode")
-            // And the JSON form decodes to the same packet.
-            assertEquals(packet, RmpPacket.fromBytes(packet.toJsonBytes()), "$name: JSON decode")
+            // And the JSON form decodes to the same packet — and
+            // re-encodes to the same CBOR bytes (canonical encoding:
+            // wire bytes depend on the logical packet alone, not on
+            // the payload map order each encoding happened to carry).
+            val fromJson = RmpPacket.fromBytes(packet.toJsonBytes())
+            assertEquals(packet, fromJson, "$name: JSON decode")
+            assertArrayEquals(cbor, fromJson.toCbor(), "$name: JSON->CBOR re-encode")
         }
     }
 

@@ -327,7 +327,9 @@ object PacketCodec {
             CborValue.IntVal(KEY_PAYLOAD) to encodePayload(packet.type, packet.payload),
             CborValue.IntVal(KEY_SIGNATURE) to (packet.signature?.let { CborValue.Bytes(it) } ?: CborValue.Null),
         )
-        return Cbor.encode(map)
+        // Canonical: wire bytes depend on the logical packet alone,
+        // not on the payload map's construction/decode order.
+        return Cbor.encode(map, canonical = true)
     }
 
     fun decodePacket(raw: ByteArray): RmpPacket {

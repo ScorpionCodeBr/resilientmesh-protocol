@@ -117,6 +117,19 @@ rule holds for the JSON encoding: a JSON object with a repeated key —
 at the top level or nested in the payload — is malformed and must be
 rejected, for the same reason (first-entry vs last-entry parsers read
 different TTLs and different payloads from the same signed bytes).
+Encoders write **canonical CBOR** for every frame (packets,
+fragments, ACKs, beacons, route updates, rotations, revocations):
+deterministic map order and the shortest exact float form, so the
+wire bytes are a function of the logical frame alone. A dict-as-is
+payload (PAYMENT_INTENT, ACK) once carried its construction key
+order into the CBOR bytes, so the same packet re-encoded
+differently depending on whether it had arrived as JSON (sorted
+keys) or as CBOR — two relays transcoding one packet produced
+different frames. Decoders still accept the older
+construction-order spelling, so frames written before canonical
+encoding verify and relay (and come out canonical). The conformance
+vectors both implementations are pinned to are described in
+`docs/INTEROP.md`.
 Base64 fields (`origin_pubkey`, `signature`, the encrypted-text
 envelope, a payment intent's signature) must be in canonical form —
 the exact spelling the encoder produces. Junk characters, excess

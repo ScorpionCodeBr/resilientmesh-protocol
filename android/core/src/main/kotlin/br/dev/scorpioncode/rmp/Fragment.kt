@@ -102,7 +102,7 @@ fun encodeFragment(fragment: Fragment): ByteArray {
     if (ttl != null) {
         entries.add(CborValue.IntVal(8) to CborValue.IntVal(ttl.toLong()))
     }
-    return Cbor.encode(CborValue.Map(entries))
+    return Cbor.encode(CborValue.Map(entries), canonical = true)
 }
 
 /**

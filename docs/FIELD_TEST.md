@@ -1304,11 +1304,16 @@
 > complete ACK; the packet is now routed first and only a delivered
 > or duplicate packet is confirmed, anything else draws the
 > empty-bitmap reset. Inference from the code, not a phone
-> measurement) —
-> 7,832,548 bytes,
-> md5 `9d45581e007cfb49961d25d521f1b8b8`,
-> sha256 `c622dd26107a1d950d1813ed6269fa74696c22d6db86fceacb7c17240694cba8`.
-> Verified before the rebuild: 314 Python tests and 287 Kotlin
+> measurement), and the canonical-CBOR wire encoding (dict-as-is
+> payloads carried construction key order into the CBOR bytes, so
+> the same packet re-encoded differently depending on the encoding
+> it arrived in; all frames now encode canonical CBOR, decoders
+> still accept the older spelling, and the conformance vectors are
+> pinned in both test suites — see `docs/INTEROP.md`) —
+> 7,571,916 bytes,
+> md5 `631f7fa96251511fb458edcd018a2377`,
+> sha256 `d3d163815983edfa7a8d35494019290c573fffaa5575246a10a08519607b2dc6`.
+> Verified before the rebuild: 326 Python tests and 287 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
 > Do not use an older APK copy (the 2026-12-15 10:08 build predates

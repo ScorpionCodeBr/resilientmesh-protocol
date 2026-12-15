@@ -182,7 +182,7 @@ def _packet_id_to_bytes(packet_id: str) -> bytes:
 
 
 def encode_fragment(fragment: Fragment) -> bytes:
-    """Encode one fragment as CBOR bytes (fits in a LoRa frame)."""
+    """Encode one fragment as canonical CBOR bytes (fits in a LoRa frame)."""
     data: dict = {
         _FRAG_MARKER: FRAGMENT_MARKER,
         _FRAG_PACKET_ID: _packet_id_to_bytes(fragment.packet_id),
@@ -200,7 +200,7 @@ def encode_fragment(fragment: Fragment) -> bytes:
         # this fragment belongs to, so the reassembler only mixes
         # fragments of the same version. Omitted for legacy fragments.
         data[_FRAG_TTL] = fragment.ttl
-    return cbor2.dumps(data)
+    return cbor2.dumps(data, canonical=True)
 
 
 def decode_fragment(raw: bytes) -> Fragment:

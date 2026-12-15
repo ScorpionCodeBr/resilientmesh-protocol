@@ -206,7 +206,7 @@ fun encodeAck(ack: Ack): ByteArray {
         CborValue.IntVal(6) to CborValue.Bytes(ack.signerPubkey),
         CborValue.IntVal(7) to CborValue.Bytes(ack.signature),
     )
-    return Cbor.encode(map)
+    return Cbor.encode(map, canonical = true)
 }
 
 /** Decode and validate one ACK frame (raises [IllegalArgumentException] if invalid).

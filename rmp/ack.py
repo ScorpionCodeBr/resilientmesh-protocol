@@ -345,7 +345,8 @@ def encode_ack(ack: Ack) -> bytes:
             _ACK_TTL: ack.ttl,
             _ACK_SIGNER: ack.signer_pubkey,
             _ACK_SIGNATURE: ack.signature,
-        }
+        },
+        canonical=True,
     )
 
 
