@@ -783,6 +783,22 @@ limiting against DoS; no PKI/automatic key exchange.
   only the current generation acts. Still never run on a
   phone — inference from the advertiser/scanner contracts,
   not a phone measurement.
+* **Stale GATT client connect/notification (Dec/2026):** every
+  GATT client callback identity-guarded against a dropped and
+  replaced link except two — a connection completing after its
+  link was already dropped (watchdog, failed setup) ran service
+  discovery anyway and, when that succeeded, left the old GATT
+  connection open and unregistered for good (no watchdog watches
+  an unregistered link, and the peer counts a connection this
+  phone has forgotten), and a notification queued on the dead
+  connection delivered its frame after the replacement
+  subscribed, resurrecting a neighbor entry for a peer that had
+  left. Both now act only for the registered link; the connect
+  check runs under the registration lock so a connection
+  completing before its link is inserted waits instead of
+  being mistaken for stale. Still never run on a phone —
+  inference from the GATT client contract, not a phone
+  measurement.
 
 ## v0.7 — LoRa and scale
 

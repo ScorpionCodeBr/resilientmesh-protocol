@@ -1088,6 +1088,7 @@ class BleTransport(
     }
 
     private val gattClientCallback = object : BluetoothGattCallback() {
+        @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(
             gatt: BluetoothGatt, status: Int, newState: Int
         ) {
@@ -1099,8 +1100,33 @@ class BleTransport(
                 // refused discovery would drop-and-report a link
                 // warning beside the whole-radio one (see
                 // advertisingFailed), and a successful one would
-                // act on a link stopInternal already forgot.
-                if (!running) {
+                // act on a link stopInternal already forgot. The
+                // same holds for a connection completing after
+                // its link was already dropped (watchdog, failed
+                // setup) and possibly replaced by the next scan
+                // window's reconnect to the same peer: this was
+                // the one client callback with no identity guard,
+                // so the dead link ran service discovery anyway
+                // and, when that succeeded, onServicesDiscovered
+                // dropped the answer by identity and left the
+                // old GATT connection open and unregistered for
+                // good — no watchdog watches an unregistered
+                // link, and the peer counts a connection this
+                // phone has forgotten. The check runs under the
+                // clientLinks lock connectAsClient holds across
+                // connectGatt + registration, so a connection
+                // completing on a binder thread before the
+                // registering thread inserts its link waits and
+                // then sees itself registered instead of being
+                // mistaken for stale.
+                val registered = synchronized(clientLinks) {
+                    clientLinks[address]?.gatt === gatt
+                }
+                if (!running || !registered) {
+                    try {
+                        gatt.disconnect()
+                    } catch (_: Exception) {
+                    }
                     try {
                         gatt.close()
                     } catch (_: Exception) {
@@ -1482,8 +1508,19 @@ class BleTransport(
         ) {
             // API 33+ overload: the value arrives as a parameter.
             // (On older APIs the deprecated one-argument overload
-            // below is called instead.)
-            if (characteristic.uuid == FRAME_CHARACTERISTIC_UUID) {
+            // below is called instead.) A notification from a
+            // link already dropped and replaced must not deliver
+            // its frame: every sibling callback identity-guards
+            // against exactly that replacement, but this one
+            // delivered whatever arrived while the transport
+            // ran, so a frame queued on the dead connection
+            // could land after the replacement subscribed —
+            // resurrecting a neighbor entry for a peer that had
+            // already left, or clearing a standing frame warning
+            // with traffic from a link this phone dropped.
+            if (characteristic.uuid == FRAME_CHARACTERISTIC_UUID &&
+                clientLinks[gatt.device.address]?.gatt === gatt
+            ) {
                 deliverFrame(value.copyOf())
             }
         }
@@ -1497,8 +1534,11 @@ class BleTransport(
             // characteristic. Deprecated in API 33 because reading
             // shared mutable state is not memory-safe; minSdk is 33,
             // so the framework calls the overload above — this one
-            // stays only as a harmless fallback.
-            if (characteristic.uuid == FRAME_CHARACTERISTIC_UUID) {
+            // stays only as a harmless fallback. Same identity
+            // guard as the API 33+ overload above.
+            if (characteristic.uuid == FRAME_CHARACTERISTIC_UUID &&
+                clientLinks[gatt.device.address]?.gatt === gatt
+            ) {
                 characteristic.value?.let { deliverFrame(it.copyOf()) }
             }
         }

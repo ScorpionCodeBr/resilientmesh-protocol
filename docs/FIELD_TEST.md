@@ -8,8 +8,21 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 23:22 -03 from the
-> current source, including the stale BLE advertising/scan
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 23:43 -03 from the
+> current source, including the stale GATT client
+> connect/notification fix
+> (every GATT client callback identity-guarded against a link
+> already dropped and replaced except two: a connection
+> completing after its link was dropped ran service discovery
+> anyway and left the old GATT connection open and unregistered
+> for good, and a notification queued on the dead connection
+> delivered its frame after the replacement subscribed,
+> resurrecting a neighbor entry for a peer that had left. Both
+> now act only for the registered link. If a peer that walked
+> away keeps showing as a neighbor, or BLE connections pile up
+> across reconnects — record the timing: that is this fix
+> failing. Inference from the GATT client contract, not a
+> phone measurement), the stale BLE advertising/scan
 > callback fix
 > (the advertise and scan callbacks name nothing that identifies
 > the start they answer, and one shared callback served every
