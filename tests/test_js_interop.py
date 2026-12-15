@@ -292,3 +292,64 @@ def test_js_node_fragments_and_acks_with_python():
         assert statuses[-1] == "delivered"
         received = next(p for p in a.inbox if p.packet_id == sent["packet_id"])
         assert a.decrypt_text(received) == long_text
+
+
+def test_js_and_python_talk_over_real_loopback_tcp():
+    """The JavaScript transport (impl-js/transport.mjs) is real TCP
+    on 127.0.0.1 with the Python framing (SPEC 6.1): beacons cross
+    in both directions, each side learns the other's X25519 key,
+    and an encrypted text crosses each way over sockets — no frame
+    is handed between processes by this test. Same-computer TCP,
+    still no radio."""
+    import time
+
+    a = Node(Identity.generate("A"))
+    with js_node("B") as b:
+        js_port = b.command({"cmd": "tcp_listen"})["tcp_port"]
+        assert js_port > 0
+        a.start_tcp(0)
+        try:
+            python_port = a._tcp.actual_port
+            a.add_tcp_peer("127.0.0.1", js_port)
+            b.command(
+                {"cmd": "tcp_add_peer", "port": python_port, "node_id": a.node_id}
+            )
+
+            # JS beacon -> Python over a real socket: A learns B and
+            # its encryption key.
+            b.command({"cmd": "beacon"})
+            deadline = time.time() + 5
+            while a.known_encryption_key(b.node_id) is None:
+                assert time.time() < deadline, "Python never learned the JS beacon"
+                time.sleep(0.02)
+            assert a.known_encryption_key(b.node_id) == b.encryption_pubkey
+
+            # Python beacon -> JS over a real socket.
+            a.send_beacon()
+            polled = b.command({"cmd": "tcp_poll", "wait_ms": 500})
+            assert polled["tcp_statuses"] == ["beacon"]
+            assert a.node_id in polled["neighbors"]
+
+            # Encrypted text Python -> JS over TCP.
+            packet = a.send_text(b.node_id, "python to js over tcp")
+            assert packet.payload["encrypted"] is True
+            polled = b.command({"cmd": "tcp_poll", "wait_ms": 500})
+            assert polled["tcp_statuses"] == ["delivered"]
+            assert polled["inbox"][-1]["text"] == "python to js over tcp"
+
+            # Encrypted text JS -> Python over TCP.
+            sent = b.command(
+                {
+                    "cmd": "send_text",
+                    "destination": a.node_id,
+                    "text": "js to python over tcp",
+                }
+            )
+            assert sent["encrypted"] is True
+            deadline = time.time() + 5
+            while not a.inbox:
+                assert time.time() < deadline, "Python never received the JS text"
+                time.sleep(0.02)
+            assert a.decrypt_text(a.inbox[-1]) == "js to python over tcp"
+        finally:
+            a.stop_tcp()

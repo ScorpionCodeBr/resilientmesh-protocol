@@ -115,11 +115,15 @@ nodes, each side follows the other's key rotation and drops
 the other's revoked origin, and fragmentation/ACKs cross both
 ways (Python fragments a long text to the JS node, whose signed
 partial/complete ACKs Python verifies; the frame-capped JS node
-fragments a long text back). The JS node's own behavior suite is
-`impl-js/test-node.mjs`
-(25 checks). Its limits are stated in `impl-js/README.md`: no
-transports or radio, flooding only (no routing tables; ACKs flood
-back instead of routed breadcrumbs), no persistence.
+fragments a long text back), and the two implementations also
+talk over real loopback TCP sockets (`impl-js/transport.mjs`,
+SPEC section 6.1 framing: beacons and encrypted texts cross both
+ways, no frame handed between processes). The JS node's own
+suites are `impl-js/test-node.mjs` (26 checks) and
+`impl-js/test-transport.mjs` (8 checks: emulated medium plus
+loopback TCP between JS nodes). Its limits are stated in
+`impl-js/README.md`: no radio, flooding only (no routing tables;
+ACKs flood back instead of routed breadcrumbs), no persistence.
 
 The Rust implementation is held to the same live exchange, and
 one step further: `impl-rs/src/node.rs` is a node of the same

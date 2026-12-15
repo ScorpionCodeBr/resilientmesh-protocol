@@ -1,4 +1,4 @@
-# RMP in JavaScript — third implementation (wire layer and node)
+# RMP in JavaScript — third implementation (wire layer, node, transports)
 
 An independent implementation of the ResilientMesh Protocol,
 written from `docs/SPEC.md` and the conformance vectors
@@ -10,6 +10,7 @@ Node 18+ runs:
 ```sh
 node impl-js/test.mjs        # conformance vectors (wire layer)
 node impl-js/test-node.mjs   # node behavior, in simulation
+node impl-js/test-transport.mjs  # emulated medium + real loopback TCP
 ```
 
 ## Wire layer (`rmp.mjs`)
@@ -91,6 +92,29 @@ in simulation, mirroring the reference node's core behavior
   the flood deduplication. The registry is bounded (1,024
   rotations/revocations/contact keys).
 
+## Transports (`transport.mjs`)
+
+SPEC section 6, mirroring `rmp/transports.py` and the Rust
+transport, kept honestly apart:
+
+- `SimulatedMedium` is an **emulation**: the same profiles
+  (Wi-Fi Direct / BLE / LoRa / loopback), positions, range, size
+  cap, online/offline, per-pair loss and delivery records
+  (`pathFor` reconstructs a packet's path). `attach(node, BLE, x, y)`
+  wires a node's transmit callback to the medium — a send nobody
+  can hear queues in store-and-forward and retries when a neighbor
+  appears — and the registration follows the node across key
+  rotation. The seeded draw reproduces a JavaScript run, not a
+  Python or Rust one. No radio is touched.
+- `LoopbackTcpTransport` / `TcpNodeLink` are **real** TCP on
+  127.0.0.1 with the Python framing (4-byte big-endian length +
+  frame, one connection per send), the same caps as Rust
+  (10,000,000-byte frames, 64 connections, 5 s stall timeout),
+  and non-loopback peers refused outright. A failed send marks
+  the peer down so the node queues instead of believing it; a
+  later successful probe retries the queued packets. Same
+  computer only — not a radio.
+
 Live exchange with the Python reference is tested by
 `tests/test_js_interop.py`, which drives this node through
 `interop-harness.mjs` (JSON lines, hex frames): beacons exchanged
@@ -98,16 +122,19 @@ and learned both ways, an encrypted text relayed Python → JS →
 Python and decrypted at the far end, a JS-originated encrypted
 text decrypted by Python, a JS SOS delivered to Python nodes, and
 each side following the other's key rotation and dropping the
-other's revoked origin, and fragmentation/ACKs both ways (Python
+other's revoked origin, fragmentation/ACKs both ways (Python
 fragments a long text to the JS node, whose signed partial and
 complete ACKs Python verifies; the frame-capped JS node fragments
-a long text back for Python to reassemble).
-That is simulation — frames handed between processes by the test —
-not a radio or field test.
+a long text back for Python to reassemble), and real loopback
+TCP both ways (beacons and encrypted texts over sockets, no
+frame handed between processes). The frame-handing exchange is
+simulation and the TCP exchange is same-computer sockets —
+neither is a radio or field test.
 
 ## What it does not do
 
-Honest limits: no transports and no radio; no routing tables
+Honest limits: no radio (the medium is emulated, TCP is
+loopback only); no routing tables
 (controlled flooding only) — ACKs
 flood back with per-signer deduplication instead of routed
 breadcrumbs, and route-update frames are dropped, not relayed;

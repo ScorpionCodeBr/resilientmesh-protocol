@@ -957,7 +957,13 @@ exposed the asymmetry). The Rust implementation
 (`impl-rs/src/transport.rs`) speaks the same framing, binds
 loopback only, caps a received frame at 10,000,000 bytes, handles
 at most 64 connections at once, and drops a connection that stalls
-mid-frame after 5 s.
+mid-frame after 5 s. The JavaScript implementation
+(`impl-js/transport.mjs`) speaks it too, with the same caps, and
+refuses non-loopback peers outright; because its node's transmit
+contract is synchronous while a TCP send is not, a failed send
+marks the peer down (later transmissions report it unreached, so
+the node queues instead of believing a dead peer) and a later
+successful probe retries the queued packets.
 
 ### 6.2 Simulated medium (`SimulatedMedium`)
 
@@ -969,7 +975,12 @@ nothing here pretends to. The Rust implementation emulates the same
 medium with the same profiles and delivery records, returning the
 deliveries for the caller to feed into each node instead of
 delivering re-entrantly; its seeded draw reproduces a Rust run, not
-a Python one.
+a Python one. The JavaScript implementation
+(`impl-js/transport.mjs`) emulates it as well — same profiles,
+range/size/offline/loss checks, per-pair loss and delivery
+records, delivering into attached nodes like Python and re-keying
+a registration when its node rotates; its seeded draw reproduces
+a JavaScript run, not a Python or Rust one.
 
 ### 6.3 LoRa and packet size — fixed for short messages in v0.2
 
@@ -1992,7 +2003,7 @@ rate limiting (section 4.5), key rotation and revocation (section
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
 | Kotlin (`android/core/`) | Full core node, byte-identical wire format; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 287 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, rate limiting, fragment reassembly, minimal store-and-forward, key rotation/revocation); no routing tables, no sending fragmentation/reliable ACKs, no transports, no persistence | 44 vector/negative checks, 18 node checks, live exchange with Python in simulation |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, rate limiting, fragmentation with reliable signed bitmap ACKs, minimal store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports); no routing tables, no radio, no persistence | 45 vector/negative checks, 26 node checks, 8 transport checks, live exchange with Python in simulation and over real loopback sockets |
 | Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP; no radio, no persistence | 115 Rust tests, live exchange with Python in simulation and over real loopback sockets |
 
 All four consume the same conformance vectors

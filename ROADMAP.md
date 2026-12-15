@@ -1611,6 +1611,30 @@ limiting against DoS; no PKI/automatic key exchange.
   expiry from the first fragment on the node's clock, purged
   lazily on the next fragment (45 wire + 26 node checks). Still
   simulation only — no radio claim.
+* **Transports in the JavaScript node (Dec/2026):**
+  `impl-js/transport.mjs` mirrors `rmp/transports.py` (SPEC
+  section 6) — the emulated `SimulatedMedium` (same profiles,
+  positions, range/size/offline checks, per-pair link loss,
+  delivery records and `pathFor`; `attach` wires a node's transmit
+  callback to the medium and follows it across key rotation;
+  seeded mulberry32 deterministic per seed but not Python's or
+  Rust's sequence — emulation, never a radio) and a **real**
+  loopback-TCP transport (127.0.0.1 only, Python framing: 4-byte
+  big-endian length + frame, one connection per send;
+  received-frame cap 10,000,000 bytes, at most 64 concurrent
+  connections, 5 s stall timeout, non-loopback peers refused)
+  with `TcpNodeLink` wiring it to a `MeshNode` (broadcast to
+  configured peers, directed to peers labelled by node_id; a
+  failed send marks the peer down so the node queues instead of
+  believing it, and a successful probe retries the queue — the
+  transmit contract is synchronous while a TCP send is not). The
+  interop suite proves it over real sockets: JavaScript and
+  Python beacons cross both ways, each side learns the other's
+  X25519 key, and an encrypted text crosses each way with no
+  frame handed between processes by the test (8 transport checks,
+  349 Python tests). Honest limits: no radio (emulated medium,
+  same-computer TCP), no routing tables, no persistence. Still
+  open for JavaScript parity: routing tables and persistence.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

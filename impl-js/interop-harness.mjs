@@ -16,18 +16,23 @@
 //   {"cmd":"set_max_frame","bytes":200}  (fragment oversized packets)
 //   {"cmd":"rotate"} / {"cmd":"revoke_self"} / {"cmd":"revoke_local","node_id":"..."}
 //   {"cmd":"trust_official","signing_pubkey":"<hex>"}
+//   {"cmd":"tcp_listen"} / {"cmd":"tcp_add_peer","port":N,"node_id":"..."}
+//   {"cmd":"tcp_poll","wait_ms":N}  (wait, then snapshot + tcp_statuses)
 //   {"cmd":"quit"}
 //
 // The transmit callback reports one neighbor reached (the driver is
 // the medium), so originated packets are handed to the driver
-// instead of being queued. This is simulation plumbing for tests,
-// not a transport.
+// instead of being queued — simulation plumbing for tests. The
+// tcp_* commands instead attach the real loopback-TCP transport
+// (transport.mjs), and frames then cross over sockets.
 
 import { createInterface } from "node:readline";
 
 import { MeshNode } from "./node.mjs";
+import { TcpNodeLink } from "./transport.mjs";
 
 const node = new MeshNode({ name: process.argv[2] ?? "js-node" });
+let tcpLink = null; // set by tcp_listen; replaces the outbox transmit
 let outbox = [];
 node.transmit = (frame) => {
   outbox.push(Buffer.from(frame).toString("hex"));
@@ -48,6 +53,7 @@ function snapshot(extra = {}) {
       text: entry.text,
     })),
     pending: node.pending.length,
+    tcp_port: tcpLink ? tcpLink.port : null,
     outbox,
     ...extra,
   };
@@ -108,7 +114,29 @@ for await (const line of lines) {
         node.trustedOfficialKeys.add(command.signing_pubkey);
         response = snapshot({ status: "trusted" });
         break;
+      case "tcp_listen": {
+        if (!tcpLink) tcpLink = new TcpNodeLink(node);
+        await tcpLink.listen(0);
+        response = snapshot({ status: "listening" });
+        break;
+      }
+      case "tcp_add_peer":
+        if (!tcpLink) throw new Error("tcp_listen first");
+        tcpLink.addPeer(command.port, command.node_id ?? null);
+        response = snapshot({ status: "peer-added" });
+        break;
+      case "tcp_poll": {
+        // TCP delivery is asynchronous: wait, let in-flight sends
+        // settle, then report what arrived since the last poll.
+        if (!tcpLink) throw new Error("tcp_listen first");
+        await new Promise((resolve) =>
+          setTimeout(resolve, command.wait_ms ?? 0));
+        await tcpLink.settled();
+        response = snapshot({ tcp_statuses: tcpLink.drainStatuses() });
+        break;
+      }
       case "quit":
+        if (tcpLink) await tcpLink.stop();
         process.stdout.write(JSON.stringify(snapshot({ status: "bye" })) + "\n");
         process.exit(0);
         break;

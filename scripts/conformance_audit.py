@@ -254,11 +254,15 @@ def main(argv: list[str] | None = None) -> int:
         node = shutil.which("node")
         if node:
             checks.append(run_suite(
-                "JavaScript wire vectors (44 checks)",
+                "JavaScript wire vectors (45 checks)",
                 [node, "impl-js/test.mjs"], timeout=300))
             checks.append(run_suite(
-                "JavaScript node behavior (18 checks)",
+                "JavaScript node behavior (26 checks)",
                 [node, "impl-js/test-node.mjs"], timeout=300))
+            checks.append(run_suite(
+                "JavaScript transports (8 checks, emulated medium + "
+                "real loopback TCP)",
+                [node, "impl-js/test-transport.mjs"], timeout=300))
         else:
             checks.append(Check("JavaScript suites", "SKIP",
                                 "node not found"))

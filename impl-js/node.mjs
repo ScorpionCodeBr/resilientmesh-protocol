@@ -9,7 +9,8 @@
 // per-origin rate limiting, fragment reassembly on receive, and a
 // minimal in-memory store-and-forward queue.
 //
-// Transport is deliberately not included: the caller sets
+// Transport is the caller's (transport.mjs provides an emulated
+// medium and real loopback TCP): the caller sets
 // `node.transmit = (frame) => reachedCount` (broadcast one frame to
 // the neighbors in range; return how many neighbors it reached,
 // or false/0 when it reached nobody) and feeds every received frame
@@ -39,9 +40,11 @@
 // transport is broadcast-only, so there are no routed-ACK
 // breadcrumbs), and reassembly carries the reference's DoS limits
 // (16 concurrent partials, 1 MB held, 60 s expiry on the node's
-// clock). Honest limits: no routing tables (flooding only) and no
-// persistence (identity, inbox, queue and key registry live in
-// memory). Route-update frames are dropped, not relayed.
+// clock). Transports live in transport.mjs (emulated medium and
+// real loopback TCP, SPEC section 6). Honest limits: no routing
+// tables (flooding only), no radio and no persistence (identity,
+// inbox, queue and key registry live in memory). Route-update
+// frames are dropped, not relayed.
 //
 // Node.js standard library only, like the wire layer.
 
