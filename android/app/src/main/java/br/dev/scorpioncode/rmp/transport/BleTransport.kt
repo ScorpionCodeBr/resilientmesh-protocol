@@ -266,6 +266,37 @@ class BleTransport(
     // measurement.
     private var serverService: BluetoothGattService? = null
 
+    // Which server generation may act through the server callback.
+    // The service identity above only identifies onServiceAdded:
+    // every other server callback (disconnect, MTU, notification
+    // sent, characteristic/descriptor writes) names only the peer
+    // device, so with one shared callback object a report from a
+    // server a Bluetooth toggle or STOP already closed was
+    // indistinguishable from the new server's own once the restart
+    // made `running` true again — a stale disconnect removed the
+    // peer that had just re-subscribed to the new server (and its
+    // MTU and queued notifications), so notifications to it stopped
+    // while it believed itself subscribed and never re-subscribed;
+    // a stale MTU or descriptor write repopulated the maps
+    // stopInternal cleared with a dead link's values; a stale
+    // notification-sent released the new server's in-flight
+    // notification to the same peer. Each opened server therefore
+    // gets its own callback carrying its generation, and only the
+    // current generation acts. Guarded by
+    // synchronized(gattServerLock), like serverService.
+    // Inference from the GATT server contract, not a phone
+    // measurement.
+    private var nextServerGeneration = 0
+    private var currentServerGeneration = 0
+
+    /** True while [generation] is the live GATT server's. */
+    private fun isCurrentServerGeneration(generation: Int): Boolean =
+        synchronized(gattServerLock) {
+            running && generation != 0 &&
+                generation == currentServerGeneration &&
+                gattServer != null
+        }
+
     // GATT server failure state (see startGattServer): opening the
     // server used to be the one start step with no retry and no
     // lasting report — openGattServer returning null was reported
@@ -687,7 +718,13 @@ class BleTransport(
         }
     }
 
-    private val gattServerCallback = object : BluetoothGattServerCallback() {
+    // One callback per opened server, carrying that server's
+    // generation (see currentServerGeneration): only the current
+    // generation's reports may act.
+    private fun gattServerCallback(
+        generation: Int,
+    ): BluetoothGattServerCallback =
+        object : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService) {
             // addService only starts the addition; this callback is
             // the result. A failure here used to be invisible: the
@@ -733,6 +770,10 @@ class BleTransport(
                 gattServer = null
                 serverCharacteristic = null
                 serverService = null
+                // This server is dead: its late disconnect/MTU/
+                // write reports must not act on the replacement
+                // the broadcast retry opens.
+                currentServerGeneration = 0
             }
             subscribers.clear()
             serverMtu.clear()
@@ -748,6 +789,10 @@ class BleTransport(
         override fun onConnectionStateChange(
             device: BluetoothDevice, status: Int, newState: Int
         ) {
+            // A disconnect from a dead server generation must not
+            // evict the same peer's fresh subscription to the new
+            // server (see currentServerGeneration).
+            if (!isCurrentServerGeneration(generation)) return
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 subscribers.remove(device.address)
                 serverMtu.remove(device.address)
@@ -777,8 +822,12 @@ class BleTransport(
             // after Bluetooth off / STOP must not repopulate the
             // map stopInternal cleared: after a restart, broadcast
             // would trust a stale MTU the new link never granted
-            // and hand the stack frames it truncates.
-            if (!running) return
+            // and hand the stack frames it truncates. The
+            // generation check covers the restart half of that
+            // hole: running is true again by then, and only the
+            // generation tells a dead server's MTU from the new
+            // link's (see currentServerGeneration).
+            if (!isCurrentServerGeneration(generation)) return
             serverMtu[device.address] = mtu
         }
 
@@ -799,8 +848,12 @@ class BleTransport(
             // failure status would write a link warning beside
             // the whole-radio one, cleared only if a peer later
             // subscribes or confirms a frame (see
-            // advertisingFailed).
-            if (!running) return
+            // advertisingFailed). A dead generation's report
+            // after a restart is dropped the same way: by address
+            // alone it would release the new server's in-flight
+            // notification to the same peer (see
+            // currentServerGeneration).
+            if (!isCurrentServerGeneration(generation)) return
             val released = synchronized(notifyQueue) {
                 if (notifyInFlightAddress != device.address) {
                     false
@@ -842,6 +895,14 @@ class BleTransport(
             offset: Int,
             value: ByteArray,
         ) {
+            // A write to a dead server generation is dropped
+            // whole: delivering it is harmless (dedup), but its
+            // response would go out through the NEW server under
+            // the old request id (see currentServerGeneration).
+            // The peer's link to the dead server is gone either
+            // way; it reconnects to the new one from its next
+            // scan window.
+            if (!isCurrentServerGeneration(generation)) return
             // A peer wrote a full frame to our characteristic. The
             // frame is delivered exactly as received; the protocol
             // layer above decides what it means.
@@ -873,8 +934,13 @@ class BleTransport(
             // silently go nowhere — the most common "BLE works one
             // way" bug. A late write after Bluetooth off / STOP
             // must not repopulate the subscriber map stopInternal
-            // cleared (the response below still goes out).
-            if (running && descriptor.uuid == CCCD_UUID) {
+            // cleared — nor may a dead generation's write after a
+            // restart, when running is true again (see
+            // currentServerGeneration); its response would also
+            // go out through the new server under the old
+            // request id, so the whole report is dropped.
+            if (!isCurrentServerGeneration(generation)) return
+            if (descriptor.uuid == CCCD_UUID) {
                 if (value.contentEquals(
                         BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                     )
@@ -1603,6 +1669,10 @@ class BleTransport(
         // (see serverService).
         synchronized(gattServerLock) {
             serverService = null
+            // No live generation: late reports from the server
+            // just closed must not act on its replacement (see
+            // currentServerGeneration).
+            currentServerGeneration = 0
             gattServerFailed = false
             lastGattServerAttemptMs = 0L
         }
@@ -1813,9 +1883,14 @@ class BleTransport(
                     "next beacon round."
             } else {
                 var server: BluetoothGattServer? = null
+                // This attempt's generation, claimed by its own
+                // callback; it becomes current only when the
+                // service addition is issued below, so reports
+                // from a server that never opened cannot act.
+                val generation = ++nextServerGeneration
                 try {
                     server = manager.openGattServer(
-                        appContext, gattServerCallback
+                        appContext, gattServerCallback(generation)
                     )
                     if (server == null) {
                         gattServerFailed = true
@@ -1848,8 +1923,12 @@ class BleTransport(
                             gattServer = server
                             serverCharacteristic = characteristic
                             // Only this service's onServiceAdded may
-                            // act on this server (see serverService).
+                            // act on this server (see serverService),
+                            // and only this generation's other
+                            // reports may act at all (see
+                            // currentServerGeneration).
                             serverService = service
+                            currentServerGeneration = generation
                             server = null // ownership moved; do not close
                         } else {
                             gattServerFailed = true

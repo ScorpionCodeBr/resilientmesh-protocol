@@ -8,8 +8,22 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 21:52 -03 from the
-> current source, including the BLE subscription-retry pause fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 22:16 -03 from the
+> current source, including the stale GATT server callback fix
+> (only the service-added answer was identity-guarded; every other
+> GATT server report — disconnect, MTU, notification-sent, writes —
+> names only the peer device, and one shared callback served every
+> server generation, so a report from a server closed by a
+> Bluetooth toggle or STOP could act on the new server after the
+> restart: a stale disconnect removed the peer that had just
+> re-subscribed, and notifications to it stopped while it believed
+> itself subscribed. Each opened server now carries its own
+> generation and only the current one acts. If, after toggling
+> Bluetooth off and on mid-test, one direction over BLE silently
+> stops while the other keeps working — record the timing and
+> which direction: that is this fix failing. Inference from the
+> GATT server contract, not a phone measurement), the BLE
+> subscription-retry pause fix
 > (the CCCD subscription retry was the last bounded chain that
 > gave up for good: 5 retries 30 s apart, then peer -> us
 > notifications stayed dead for the life of a link whose writes

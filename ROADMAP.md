@@ -718,6 +718,27 @@ limiting against DoS; no PKI/automatic key exchange.
   cannot issue rival restarts; a refused retry-timer post pauses
   the same way instead of losing the retry. Still never run on a
   phone — inference from the code, not a phone measurement.
+* **Stale GATT server callbacks (Dec/2026):** the service-added
+  answer was identity-guarded, but every other GATT server
+  callback — disconnect, MTU, notification-sent,
+  characteristic/descriptor writes — names only the peer device,
+  and one shared callback object served every server generation,
+  so a report from a server a Bluetooth toggle or STOP already
+  closed was indistinguishable from the new server's own once the
+  restart made `running` true again: a stale disconnect removed
+  the peer that had just re-subscribed to the new server (with its
+  MTU and queued notifications), so notifications to it stopped
+  while it believed itself subscribed and never re-subscribed; a
+  stale MTU or descriptor write repopulated the maps the stop had
+  cleared with a dead link's values; a stale notification-sent
+  released the new server's in-flight notification to the same
+  peer; a stale write's response would have gone out through the
+  new server under the old request id. Each opened server now
+  gets its own callback carrying its generation, current only
+  once its service addition is issued and invalidated on stop
+  and on a failed service addition; only the current generation
+  acts. Still never run on a phone — inference from the GATT
+  server contract, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 
