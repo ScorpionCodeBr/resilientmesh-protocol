@@ -513,6 +513,41 @@ def test_beacon_rate_limit():
     assert table.get(alice.node_id).counter == 2
 
 
+def test_forged_beacons_cannot_rate_limit_the_genuine_neighbor():
+    """The rate-limiter clock only advances on an ACCEPTED beacon.
+
+    It used to timestamp every frame before verification, keyed by
+    the unauthenticated node_id in the frame — so a flood of forged
+    beacons naming a victim (its public key is public) kept renewing
+    the victim's rate-limit window and every genuine beacon landed
+    inside it, suppressing discovery for as long as the flood lasted.
+    Forged and replayed frames must change nothing."""
+    clock = FakeClock()
+    table = _small_table(clock)
+    alice = Identity.generate("Ana")
+    assert table.update(Beacon.create(alice, counter=1)) == "accepted"
+    genuine = Beacon.create(alice, counter=2)
+    forged = dataclasses.replace(genuine, name="Mallory")
+    # A forged flood naming Alice, faster than the 0.5 s gap: the
+    # first forgery after the gap is verified and rejected, the
+    # rest must not renew her window either.
+    for _ in range(5):
+        clock.advance(0.4)
+        assert table.update(forged) in ("rate-limited", "bad-signature")
+    # 2.0 s after the accepted beacon the genuine one is accepted,
+    # although a forgery arrived 0.4 s ago.
+    assert table.update(genuine) == "accepted"
+    assert table.get(alice.node_id).counter == 2
+    # A replay of the accepted beacon does not renew the window
+    # either: the next genuine beacon only waits out the gap from
+    # the accepted one, not from the replay.
+    clock.advance(0.4)
+    assert table.update(genuine) == "rate-limited"
+    clock.advance(0.2)
+    assert table.update(genuine) == "replay"
+    assert table.update(Beacon.create(alice, counter=3)) == "accepted"
+
+
 def test_beacon_rate_limit_at_node_level():
     _medium, a, b, _c = make_chain()
     a.send_beacon()  # counter 1: accepted by B

@@ -23,13 +23,20 @@ Design decisions (read before changing this file):
   wall-clock timestamp, and an Ed25519 signature over all of it. A
   forged beacon fails the signature; a replayed beacon fails the
   counter check (the counter must strictly increase per node).
-* **Rate limiting happens BEFORE verification.** Verifying a signature
-  costs CPU; a flood of beacons from one node could keep a node busy
-  verifying forever. So a frame arriving less than
-  ``MIN_BEACON_GAP_S`` after the previous frame from the same node is
-  dropped without verifying. That bounds the verification work per
-  sender. It does not stop a Sybil flood (many fake identities) —
-  nothing in v0.5 does; see SPEC section 10.
+* **Rate limiting is measured from the last ACCEPTED beacon.** A
+  frame arriving less than ``MIN_BEACON_GAP_S`` after the last
+  accepted beacon from the same node is dropped without verifying,
+  which bounds how often one identity can make this node accept (and
+  verify) beacons. The clock is only ever advanced by an accepted
+  beacon — never by a frame that merely claims the node_id. The
+  earlier rule timestamped every frame before verification, so a
+  flood of forged beacons naming a victim (its public key is public)
+  kept renewing the victim's rate-limit window and every genuine
+  beacon landed inside it: discovery of that neighbor was suppressed
+  for as long as the flood lasted, and the entry expired. A forged
+  frame now changes nothing; it costs one verification, like any
+  invalid packet (SPEC section 10). It does not stop a Sybil flood
+  (many fake identities) — nothing in v0.5 does.
 * **Expiry is by silence, on a monotonic clock.** A neighbor stays
   listed while its beacons keep arriving; after
   ``beacon_interval_s * missed_intervals`` (default 30 s * 3 = 90 s)
@@ -104,9 +111,11 @@ DEFAULT_MISSED_INTERVALS = 3
 #: neighbors are never evicted to make room for a stranger).
 DEFAULT_MAX_NEIGHBORS = 256
 
-#: Minimum time between two beacon frames from the same node. A frame
-#: arriving sooner is dropped WITHOUT verifying its signature
-#: (anti-flood: signature verification is the expensive part).
+#: Minimum time between two ACCEPTED beacons from the same node. A
+#: frame arriving sooner after the last accepted one is dropped
+#: WITHOUT verifying its signature. Only an accepted beacon advances
+#: this clock: timestamping unverified frames let forged beacons
+#: naming a victim suppress the victim's genuine beacons.
 DEFAULT_MIN_BEACON_GAP_S = 0.5
 
 #: How far in the future a beacon's timestamp may be (clock-skew
@@ -348,10 +357,14 @@ class NeighborTable:
         self._clock = clock if clock is not None else time.monotonic
         self._lock = threading.Lock()
         self._neighbors: dict[str, NeighborInfo] = {}
-        # Last arrival time of a beacon frame per sender (for the rate
-        # limiter). Updated on EVERY frame, even a dropped one, so a
-        # continuous flood keeps being dropped.
-        self._last_frame_at: dict[str, float] = {}
+        # Arrival time of the last ACCEPTED beacon per sender (for
+        # the rate limiter). Only an accepted beacon writes here: a
+        # forged, replayed, future-dated or table-full frame must not
+        # renew the claimed sender's rate-limit window, or a flood of
+        # forgeries naming a victim would suppress its genuine
+        # beacons (the node_id in a frame is unauthenticated until
+        # the signature verifies).
+        self._last_accepted_at: dict[str, float] = {}
 
     @property
     def expiry_s(self) -> float:
@@ -381,17 +394,26 @@ class NeighborTable:
           newer signed timestamp is a restarted node, accepted);
         * ``"table-full"`` — unknown node and the table is full.
 
-        A rejected beacon changes nothing except the rate-limiter
-        timestamp: it does not refresh the neighbor's last-seen time.
+        A rejected beacon changes nothing: it does not refresh the
+        neighbor's last-seen time, and it does not advance the
+        rate-limiter clock either — only an accepted beacon does, so
+        forged frames naming a victim cannot suppress its genuine
+        beacons.
         """
         now = self._clock() if now is None else now
         with self._lock:
-            # Rate limit first (before the expensive signature check).
-            last_frame = self._last_frame_at.get(beacon.node_id)
-            self._last_frame_at[beacon.node_id] = now
-            while len(self._last_frame_at) > MAX_TRACKED_SENDERS:
-                self._last_frame_at.pop(next(iter(self._last_frame_at)))
-            if last_frame is not None and now - last_frame < self.min_beacon_gap_s:
+            # Rate limit first (before the expensive signature
+            # check), measured from the last ACCEPTED beacon of the
+            # claimed sender. Nothing is written here: writing the
+            # arrival time of an unverified frame let a forged-beacon
+            # flood naming a victim keep renewing the victim's
+            # window, so genuine beacons were rate-limited for as
+            # long as the flood lasted.
+            last_accepted = self._last_accepted_at.get(beacon.node_id)
+            if (
+                last_accepted is not None
+                and now - last_accepted < self.min_beacon_gap_s
+            ):
                 return "rate-limited"
             if not beacon.verify():
                 return "bad-signature"
@@ -448,6 +470,16 @@ class NeighborTable:
                 # incarnation's misses say nothing about this link
                 # now, so the window starts fresh either way.
                 reception = deque([True], maxlen=LINK_QUALITY_WINDOW)
+            # Accepted: this beacon — and only an accepted one —
+            # advances the rate-limiter clock. Refreshing moves the
+            # entry to the newest place, so the cap forgets the
+            # longest-silent sender first.
+            self._last_accepted_at.pop(beacon.node_id, None)
+            self._last_accepted_at[beacon.node_id] = now
+            while len(self._last_accepted_at) > MAX_TRACKED_SENDERS:
+                self._last_accepted_at.pop(
+                    next(iter(self._last_accepted_at))
+                )
             self._neighbors[beacon.node_id] = NeighborInfo(
                 node_id=beacon.node_id,
                 encryption_pubkey=beacon.encryption_pubkey,

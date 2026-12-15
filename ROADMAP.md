@@ -990,6 +990,19 @@ limiting against DoS; no PKI/automatic key exchange.
   entry from the genuine ACK and still dies at the origin, and
   genuine copies still deduplicate. Still never run on a phone —
   inference from the code, not a phone measurement.
+* **Forged beacons cannot rate-limit the genuine neighbor
+  (Dec/2026):** the beacon rate limiter timestamped every frame
+  before verification, keyed by the unauthenticated `node_id` in
+  the frame, so a flood of forged beacons naming a victim (its
+  public key is public) kept renewing the victim's 0.5 s window and
+  every genuine beacon landed inside it — discovery of that
+  neighbor suppressed for as long as the flood lasted, its entry
+  expiring after 90 s (reproduced in both implementations). The
+  clock now only advances on an accepted beacon, like the packet
+  rate limiter counting only valid packets: forged, replayed,
+  future-dated and table-full frames change nothing, at the price
+  of one verification per forged frame. Still never run on a
+  phone — inference from the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

@@ -8,8 +8,20 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 06:53 -03 from the
-> current source, including the forged-ACK-at-a-relay fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 07:14 -03 from the
+> current source, including the forged-beacon rate-limit fix
+> (the beacon rate limiter timestamped every frame before
+> verification, keyed by the unauthenticated node_id in the frame,
+> so a flood of forged beacons naming a phone kept renewing that
+> phone's 0.5 s window and its genuine beacons were rate-limited
+> for as long as the flood lasted -- discovery suppressed, the
+> neighbor entry expiring after 90 s. Only an accepted beacon now
+> advances that clock, so forged or replayed beacons change
+> nothing. The 2-phone test sends no forged beacons, so this
+> should be invisible -- if one phone ever stops appearing as a
+> neighbor while both are beaconing in range, record it: that is
+> this area failing. Inference from the code, not a phone
+> measurement), the forged-ACK-at-a-relay fix
 > (the originator verified an ACK before remembering it, but a
 > relay -- which does not know the destination -- remembered and
 > forwarded under packet_id + bitmap alone, so a forged ACK
@@ -1203,13 +1215,14 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 7,554,152 bytes,
-> md5 `90acb1ec3b6b2f5e49bc953d350b6581`,
-> sha256 `a6becf2e5be80622eda64e676e97926930534883ee0ee2ad176dcd375a2aefb7`.
-> Verified before the rebuild: 305 Python tests and 273 Kotlin
+> 7,813,936 bytes,
+> md5 `80749b4800077f9c0af118acd7f3b22a`,
+> sha256 `703a99bb431e5f785cb5cc362e7874d4154f7af99dae460af1edafc9fb31c8e1`.
+> Verified before the rebuild: 306 Python tests and 274 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-15 05:44 build predates
+> Do not use an older APK copy (the 2026-12-15 06:53 build predates
+> the forged-beacon rate-limit fix; the 2026-12-15 05:44 build predates
 > the forged-ACK-at-a-relay fix; the 2026-12-15 04:59 build predates
 > the forged rotation/revocation fix; the 2026-12-15 04:16 build
 > predates the per-origin packet rate limiter; the 2026-12-14 23:43 build predates

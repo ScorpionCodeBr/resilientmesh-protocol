@@ -407,12 +407,20 @@ frame (`rmp/presence.py`).
   monotonic clock, so a wall-clock jump cannot expire (or revive)
   neighbors. Expired entries are pruned when a beacon arrives or is
   sent, or explicitly with `Node.prune_neighbors()`.
-* **Rate limiting, before verification.** A frame arriving less than
-  0.5 s after the previous frame from the same node is dropped
-  WITHOUT verifying its signature — verification is the expensive
-  part, and a flood of beacons must not keep a node busy verifying
-  forever. That bounds the work per sender; it does not stop a
-  Sybil flood (many fake identities) — nothing in v0.5 does.
+* **Rate limiting, measured from the last accepted beacon.** A frame
+  arriving less than 0.5 s after the last *accepted* beacon from the
+  same node is dropped WITHOUT verifying its signature. Only an
+  accepted beacon advances that clock — a rejected frame (forged,
+  replayed, future-dated, table-full) changes nothing. The earlier
+  rule timestamped every frame before verification, keyed by the
+  unauthenticated `node_id` in the frame, so a flood of forged
+  beacons naming a victim (its public key is public) kept renewing
+  the victim's window and every genuine beacon landed inside it:
+  discovery of that neighbor was suppressed for as long as the flood
+  lasted, and its entry expired. A forged frame now costs one
+  verification, like any invalid packet (section 10); the limiter
+  bounds how often one identity can be accepted, and it does not
+  stop a Sybil flood (many fake identities) — nothing in v0.5 does.
 * **Bounded table.** At most 256 neighbors; when full, new nodes are
   ignored (existing neighbors are never evicted for a stranger).
 
@@ -1399,10 +1407,12 @@ Honest list — each item is a real limitation, not a detail:
    neighbor table are all bounded — but a flood of *invalid* packets
    still costs one signature verification each, and a Sybil flood
    (many fake identities, each under its own budget) is still not
-   stopped. A flood of forged ACKs costs the sender one verification
-   each (relays forward them unverified), but it can only delay
-   delivery, never fake it (section 6.6). Beacons alone are
-   rate-limited since v0.5 (section 4.4).
+   stopped. A flood of forged ACKs or forged beacons likewise costs
+   one verification each — relays verify an ACK against the signer
+   key in its frame before remembering or forwarding it, and a
+   beacon's rate-limit clock only advances on an accepted beacon, so
+   neither flood can block the genuine frame (sections 4.4, 6.6);
+   both can only delay delivery or discovery, never fake either.
 4. **No delivery guarantee for small packets and broadcasts.** Without
    mandatory ACK, the sender does not know if they arrived.
    Fragmented unicast packets sent with `send_text_reliable` are the
@@ -1700,8 +1710,11 @@ docs/SPEC.md           this document
   without manual setup; beacons are one hop only (never relayed), so
   presence means direct radio range. Forged beacons fail the
   signature, replays fail the counter, beacons from the far future
-  fail the clock-skew guard, and frames arriving faster than 0.5 s
-  from the same node are dropped before verification (rate limiting).
+  fail the clock-skew guard, and frames arriving less than 0.5 s
+  after the last accepted beacon from the same node are dropped
+  before verification (rate limiting — only an accepted beacon
+  advances that clock, so forged beacons naming a victim cannot
+  suppress its genuine ones).
   Neighbors expire after 3 missed intervals (90 s) of silence, and
   the learned key expires with them.
 * **Automatic E2EE** (section 5.3): a beacon's X25519 key is recorded

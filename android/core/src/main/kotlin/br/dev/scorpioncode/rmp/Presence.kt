@@ -15,9 +15,13 @@ package br.dev.scorpioncode.rmp
 // exception: a restarted node resets its counter to 1, and a lower
 // counter carrying a newer signed timestamp than the last accepted
 // beacon is that restart announcing itself, not a replay (a replay
-// carries its original, older timestamp). Rate limiting
-// happens BEFORE verification: a frame arriving less than 0.5 s after
-// the previous frame from the same node is dropped without verifying.
+// carries its original, older timestamp). Rate limiting is measured
+// from the last ACCEPTED beacon: a frame arriving less than 0.5 s
+// after it is dropped without verifying, and only an accepted
+// beacon advances that clock — timestamping every unverified frame
+// let a flood of forged beacons naming a victim keep renewing the
+// victim's window, so its genuine beacons were rate-limited for as
+// long as the flood lasted.
 //
 // Beacons also measure link quality (v0.7, ETX-like): the counter is
 // strictly increasing, so a gap between two accepted beacons means
@@ -47,7 +51,7 @@ const val DEFAULT_MISSED_INTERVALS = 3
 /** Largest neighbor table. When full, new nodes are ignored. */
 const val DEFAULT_MAX_NEIGHBORS = 256
 
-/** Minimum time between two beacon frames from the same node. */
+/** Minimum time between two ACCEPTED beacons from the same node. */
 const val DEFAULT_MIN_BEACON_GAP_S = 0.5
 
 /** How far in the future a beacon's timestamp may be (clock-skew guard). */
@@ -304,10 +308,14 @@ class NeighborTable(
     fun now(): Long = clock()
 
     private val neighbors = LinkedHashMap<String, NeighborInfo>()
-    // Last arrival time of a beacon frame per sender (for the rate
-    // limiter). Updated on EVERY frame, even a dropped one, so a
-    // continuous flood keeps being dropped.
-    private val lastFrameAt = LinkedHashMap<String, Long>()
+    // Arrival time of the last ACCEPTED beacon per sender (for the
+    // rate limiter). Only an accepted beacon writes here: a forged,
+    // replayed, future-dated or table-full frame must not renew the
+    // claimed sender's rate-limit window, or a flood of forgeries
+    // naming a victim would suppress its genuine beacons (the
+    // node_id in a frame is unauthenticated until the signature
+    // verifies).
+    private val lastAcceptedAt = LinkedHashMap<String, Long>()
     // Link-quality measurement (v0.7, ETX-like): per neighbor, the
     // reception of the last LINK_QUALITY_WINDOW beacons it was
     // expected to send (true = received, false = missed, oldest
@@ -318,13 +326,14 @@ class NeighborTable(
     @Synchronized
     fun update(beacon: Beacon, now: Long? = null): String {
         val current = now ?: clock()
-        // Rate limit first (before the expensive signature check).
-        val lastFrame = lastFrameAt[beacon.nodeId]
-        lastFrameAt[beacon.nodeId] = current
-        while (lastFrameAt.size > MAX_TRACKED_SENDERS) {
-            lastFrameAt.remove(lastFrameAt.keys.first())
-        }
-        if (lastFrame != null && current - lastFrame < (minBeaconGapS * 1000).toLong()) {
+        // Rate limit first (before the expensive signature check),
+        // measured from the last ACCEPTED beacon of the claimed
+        // sender. Nothing is written here: writing the arrival time
+        // of an unverified frame let a forged-beacon flood naming a
+        // victim keep renewing the victim's window, so genuine
+        // beacons were rate-limited for as long as the flood lasted.
+        val lastAccepted = lastAcceptedAt[beacon.nodeId]
+        if (lastAccepted != null && current - lastAccepted < (minBeaconGapS * 1000).toLong()) {
             return "rate-limited"
         }
         if (!beacon.verify()) return "bad-signature"
@@ -378,6 +387,15 @@ class NeighborTable(
         }
         reception.addLast(true)
         while (reception.size > LINK_QUALITY_WINDOW) reception.removeFirst()
+        // Accepted: this beacon — and only an accepted one — advances
+        // the rate-limiter clock. Refreshing moves the entry to the
+        // newest place, so the cap forgets the longest-silent sender
+        // first.
+        lastAcceptedAt.remove(beacon.nodeId)
+        lastAcceptedAt[beacon.nodeId] = current
+        while (lastAcceptedAt.size > MAX_TRACKED_SENDERS) {
+            lastAcceptedAt.remove(lastAcceptedAt.keys.first())
+        }
         neighbors[beacon.nodeId] = NeighborInfo(
             nodeId = beacon.nodeId,
             encryptionPubkey = beacon.encryptionPubkey,

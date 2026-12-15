@@ -316,10 +316,42 @@ class PresenceTest {
         clock.advance(100L)
         val second = Beacon.create(alice, counter = 2, timestampUs = 1_796_000_000_000_000L)
         assertEquals("rate-limited", table.update(second))
-        // 600 ms after the first: accepted (gap measured from the last frame).
+        // 600 ms after the first: accepted (gap measured from the last accepted beacon).
         clock.advance(600L)
         val third = Beacon.create(alice, counter = 2, timestampUs = 1_796_000_000_000_000L)
         assertEquals("accepted", table.update(third))
+    }
+
+    @Test
+    fun `forged beacons cannot rate limit the genuine neighbor`() {
+        // The rate-limiter clock only advances on an ACCEPTED beacon.
+        // It used to timestamp every frame before verification, keyed
+        // by the unauthenticated node_id in the frame — so a flood of
+        // forged beacons naming a victim kept renewing the victim's
+        // rate-limit window and every genuine beacon landed inside
+        // it, suppressing discovery for as long as the flood lasted.
+        val clock = FakeClock()
+        val table = smallTable(clock)
+        val alice = Identity.generate("Ana")
+        val ts = 1_796_000_000_000_000L
+        assertEquals("accepted", table.update(Beacon.create(alice, counter = 1, timestampUs = ts)))
+        val genuine = Beacon.create(alice, counter = 2, timestampUs = ts)
+        val forged = genuine.copy(name = "Mallory")
+        repeat(5) {
+            clock.advance(400L)
+            val result = table.update(forged)
+            assertTrue(result == "rate-limited" || result == "bad-signature", result)
+        }
+        // 2 s after the accepted beacon the genuine one is accepted,
+        // although a forgery arrived 400 ms ago.
+        assertEquals("accepted", table.update(genuine))
+        assertEquals(2, table.get(alice.nodeId)!!.counter)
+        // A replay does not renew the window either.
+        clock.advance(400L)
+        assertEquals("rate-limited", table.update(genuine))
+        clock.advance(200L)
+        assertEquals("replay", table.update(genuine))
+        assertEquals("accepted", table.update(Beacon.create(alice, counter = 3, timestampUs = ts)))
     }
 
     @Test
