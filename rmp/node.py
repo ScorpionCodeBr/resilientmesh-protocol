@@ -93,23 +93,32 @@ MAX_SEEN_ROTATIONS = 256
 MAX_SEEN_REVOCATIONS = 256
 
 #: How many fragment return paths a node remembers for routed ACKs
-#: (see `_remember_breadcrumb`): packet_id -> the neighbor that
-#: first sent this node a fragment of that packet. A stale entry is
-#: harmless — the ACK falls back to flooding when the unicast fails.
+#: (see `_remember_breadcrumb`): (packet_id, destination) -> the
+#: neighbor that first sent this node a fragment of that packet.
+#: The destination is part of the key: a packet_id is only unique
+#: per origin, so the same id addressed elsewhere is a different
+#: packet with a different return path. A stale entry is harmless
+#: — the ACK falls back to flooding when the unicast fails.
 MAX_ACK_BREADCRUMBS = 256
 
 #: How many packets this node remembers originating (see
-#: `_note_sent`): an ACK for one of them ends here even when the
-#: packet was sent best-effort and has no tracker entry — the node
-#: is the ACK's final recipient, so it must not forward it. ACKs
+#: `_note_sent`): an ACK signed by that packet's destination ends
+#: here even when the packet was sent best-effort and has no
+#: tracker entry — the node is the ACK's final recipient, so it
+#: must not forward it. An ACK for the same packet_id signed by a
+#: different destination is another origin's packet (an id is only
+#: unique per origin) and is relayed like any other ACK. ACKs
 #: arrive within seconds of the send, so 1,000 entries is ample;
 #: an evicted entry only means a very late ACK is forwarded once,
 #: like any relayed ACK.
 MAX_SENT_PACKETS = 1_000
 
 #: How many partial-ACK bitmaps a node remembers (see
-#: `_remember_last_ack`): packet_id -> the fragment indices last
-#: ACKed, so a duplicate fragment does not trigger a repeat ACK.
+#: `_remember_last_ack`): (packet_id, total) -> the fragment
+#: indices last ACKed, so a duplicate fragment does not trigger a
+#: repeat ACK. The total is part of the key: the same id with a
+#: different fragment count is a different packet, and its first
+#: partial ACK must not be suppressed by the other packet's.
 #: The entry is dropped when the packet completes, but a packet
 #: that never completes (its reassembly expires after 60 s) left
 #: its entry behind forever, so incomplete packets accumulated
@@ -340,29 +349,37 @@ class Node:
         # cannot deduplicate-block the genuine ACK (see _handle_ack).
         self._seen_acks: dict[tuple[str, bytes, bytes], None] = {}
         # Fragment return paths for routed ACKs (v0.7, see
-        # `_remember_breadcrumb`): packet_id -> the neighbor that
-        # first sent this node a fragment of that packet. The
-        # destination sends each ACK to the neighbor that delivered
-        # the triggering fragment, and each relay forwards it to its
-        # breadcrumb neighbor, so an ACK travels back along the
-        # fragments' actual path instead of flooding.
-        self._ack_breadcrumbs: dict[str, str] = {}
-        # Packets this node originated (see `_note_sent`): an ACK for
-        # one of them ends here, even a late one for a best-effort
-        # packet with no tracker entry — this node is the ACK's final
-        # recipient, so it must not forward it onward.
-        self._sent_packet_ids: dict[str, None] = {}
-        # Fragmented packets already completed and delivered, as
-        # packet_id -> total fragments. A late duplicate fragment
-        # (the sender never saw our "complete" ACK) gets a full ACK
-        # back instead of starting a new reassembly.
+        # `_remember_breadcrumb`): (packet_id, destination) -> the
+        # neighbor that first sent this node a fragment of that
+        # packet. The destination sends each ACK to the neighbor
+        # that delivered the triggering fragment, and each relay
+        # forwards it to its breadcrumb neighbor, so an ACK travels
+        # back along the fragments' actual path instead of flooding.
+        self._ack_breadcrumbs: dict[tuple[str, str], str] = {}
+        # Packets this node originated (see `_note_sent`), as
+        # packet_id -> the destinations they were sent to: an ACK
+        # signed by one of those destinations ends here, even a late
+        # one for a best-effort packet with no tracker entry — this
+        # node is the ACK's final recipient, so it must not forward
+        # it onward. The destination matters: an id is only unique
+        # per origin, so an ACK for the same id signed by another
+        # destination answers another origin's packet and must be
+        # relayed, not eaten here.
+        self._sent_packet_ids: dict[str, set[str]] = {}
+        # Fragmented packets already completed and delivered here,
+        # as packet_id -> total fragments. A late duplicate fragment
+        # addressed to this node (the sender never saw our
+        # "complete" ACK) gets a full ACK back instead of starting a
+        # new reassembly. A fragment with the same id addressed
+        # elsewhere is a different packet passing through: it is
+        # reassembled and relayed, never answered from this table.
         self._completed_fragments: dict[str, int] = {}
-        # Last bitmap ACKed per packet, so a duplicate fragment does
-        # not trigger a repeat ACK with the same information.
-        # Bounded (see MAX_LAST_ACK_SENT) and dropped on completion:
-        # an incomplete packet's reassembly expires, but this entry
-        # used to stay for the whole run.
-        self._last_ack_sent: dict[str, frozenset[int]] = {}
+        # Last bitmap ACKed per (packet_id, total), so a duplicate
+        # fragment does not trigger a repeat ACK with the same
+        # information. Bounded (see MAX_LAST_ACK_SENT) and dropped
+        # on completion: an incomplete packet's reassembly expires,
+        # but this entry used to stay for the whole run.
+        self._last_ack_sent: dict[tuple[str, int], frozenset[int]] = {}
         # RLock (not a plain Lock): transmission is synchronous and a packet
         # can come back to this same node during its own send (A→B→A); with
         # a plain Lock that would deadlock forever; with an RLock, the same
@@ -544,24 +561,29 @@ class Node:
         in the queue long after delivery, evicting packets that
         still need it."""
         with self._lock:
-            self._note_sent(packet.packet_id)
+            self._note_sent(packet.packet_id, packet.destination)
             self.router.mark_seen(packet.packet_id)
             reached = self._transmit(packet)
             if not reached:
                 self.store.add(packet)
             return reached
 
-    def _note_sent(self, packet_id: str) -> None:
-        """Remember that this node originated `packet_id` (v0.7,
-        routed ACKs — see `_handle_ack`): an ACK for a packet this
-        node sent ends here, even when the packet was sent
-        best-effort and has no tracker entry. Without this, the
-        origin would forward its own packets' ACKs onward like a
-        relay — the ACK would flood the neighborhood again after
-        already arriving. Bounded (oldest entries evicted first); a
-        forgotten packet only means a very late ACK is forwarded
-        once, which is harmless."""
-        self._sent_packet_ids[packet_id] = None
+    def _note_sent(self, packet_id: str, destination: str) -> None:
+        """Remember that this node originated `packet_id` for
+        `destination` (v0.7, routed ACKs — see `_handle_ack`): an
+        ACK signed by that destination for a packet this node sent
+        ends here, even when the packet was sent best-effort and
+        has no tracker entry. Without this, the origin would
+        forward its own packets' ACKs onward like a relay — the ACK
+        would flood the neighborhood again after already arriving.
+        The destination is remembered with the id because an id is
+        only unique per origin: an ACK for the same id signed by a
+        different destination answers another origin's packet, and
+        eating it here would leave that sender reporting failure
+        for a delivered message. Bounded (oldest entries evicted
+        first); a forgotten packet only means a very late ACK is
+        forwarded once, which is harmless."""
+        self._sent_packet_ids.setdefault(packet_id, set()).add(destination)
         while len(self._sent_packet_ids) > MAX_SENT_PACKETS:
             self._sent_packet_ids.pop(next(iter(self._sent_packet_ids)))
 
@@ -734,7 +756,7 @@ class Node:
         # The reliable LoRa path originates the packet here, not via
         # `_send`: note it as sent (see `_note_sent`), so ACKs for it
         # end here even after the tracker entry is forgotten.
-        self._note_sent(packet.packet_id)
+        self._note_sent(packet.packet_id, packet.destination)
         self.router.mark_seen(packet.packet_id)
         # The destination is recorded so the tracker can authenticate
         # the ACKs (v0.7): only the destination's signature counts.
@@ -1411,19 +1433,29 @@ class Node:
         while len(self._seen_acks) > MAX_SEEN_ACKS:
             self._seen_acks.pop(next(iter(self._seen_acks)))
 
-    def _remember_breadcrumb(self, packet_id: str, from_node: str) -> None:
+    def _remember_breadcrumb(
+        self, packet_id: str, destination: str, from_node: str
+    ) -> None:
         """Remember the return path for one fragmented packet (v0.7,
         routed ACKs — see ``rmp/ack.py``): `from_node` is the neighbor
-        that first sent this node a fragment of `packet_id`, so an
-        ACK for that packet can be unicast back toward the origin
-        instead of flooded. First receipt wins: later copies of the
-        same fragment arrive from other neighbors, but the first one
-        is already on a path back to the origin, so it is kept. The
-        table is bounded (oldest entries evicted first); a missing
-        or stale entry is harmless — the ACK falls back to flooding.
+        that first sent this node a fragment of `packet_id`
+        addressed to `destination`, so an ACK for that packet can be
+        unicast back toward the origin instead of flooded. The
+        destination is part of the key — an id is only unique per
+        origin, and the ACK's signer names its destination, so the
+        same id addressed elsewhere keeps its own return path
+        instead of inheriting this one's neighbor (a unicast to the
+        wrong neighbor that happens to be reachable never falls
+        back to flooding, and the ACK dies there). First receipt
+        wins: later copies of the same fragment arrive from other
+        neighbors, but the first one is already on a path back to
+        the origin, so it is kept. The table is bounded (oldest
+        entries evicted first); a missing or stale entry is harmless
+        — the ACK falls back to flooding.
         """
-        if packet_id not in self._ack_breadcrumbs:
-            self._ack_breadcrumbs[packet_id] = from_node
+        key = (packet_id, destination)
+        if key not in self._ack_breadcrumbs:
+            self._ack_breadcrumbs[key] = from_node
             while len(self._ack_breadcrumbs) > MAX_ACK_BREADCRUMBS:
                 self._ack_breadcrumbs.pop(next(iter(self._ack_breadcrumbs)))
 
@@ -1491,16 +1523,28 @@ class Node:
             ack = decode_ack(raw)
         except ValueError:
             return
-        if ack.packet_id in self._ack_tracker:
-            # I originated the packet: the ACK ends here, recorded
-            # only when genuine (a forgery is dropped silently).
-            self._ack_tracker.record(ack)
+        if ack.packet_id in self._ack_tracker and self._ack_tracker.record(ack):
+            # I originated the packet and the ACK is genuine (signed
+            # by its destination, right fragment count): it ends
+            # here. An ACK the tracker rejects is NOT eaten: an id
+            # is only unique per origin, so it may answer another
+            # origin's packet reusing this id for a different
+            # destination — that ACK still has somewhere to go, and
+            # it falls through to the relay path below (a forgery
+            # signed with the attacker's own key is deduplicated
+            # under that key and dies at the genuine origin; a
+            # garbage signature is dropped by verify_signer).
             return
-        if ack.packet_id in self._sent_packet_ids:
-            # I originated this packet best-effort (no tracker entry):
-            # the ACK ends here too — this node is its final
-            # recipient, so forwarding it would flood the
-            # neighborhood again after it already arrived.
+        # The ACK's signer is the destination it answers for.
+        signer_id = crypto.node_id_from_public_key(ack.signer_pubkey)
+        if signer_id in self._sent_packet_ids.get(ack.packet_id, ()):
+            # I originated this packet best-effort to that
+            # destination (no tracker entry, or the tracker already
+            # rejected the ACK above): the ACK ends here too — this
+            # node is its final recipient, so forwarding it would
+            # flood the neighborhood again after it already arrived.
+            # The same id signed by a different destination is
+            # another origin's packet and is relayed below.
             return
         if not ack.verify_signer():
             return  # forged signature: neither remembered nor forwarded
@@ -1511,7 +1555,7 @@ class Node:
         if ack.ttl <= 1:
             return  # last hop: no further forwarding
         forwarded = encode_ack(ack.forwarded())
-        next_hop = self._ack_breadcrumbs.get(ack.packet_id)
+        next_hop = self._ack_breadcrumbs.get((ack.packet_id, signer_id))
         if next_hop is not None:
             if self._transmit_raw_to(forwarded, ack.packet_id, next_hop):
                 return
@@ -1529,14 +1573,18 @@ class Node:
             self._completed_fragments.pop(next(iter(self._completed_fragments)))
 
     def _remember_last_ack(
-        self, packet_id: str, received: frozenset[int]
+        self, packet_id: str, total: int, received: frozenset[int]
     ) -> None:
         """Remember the partial bitmap just ACKed (bounded, oldest
-        evicted first — see MAX_LAST_ACK_SENT). Re-ACKing a packet
-        refreshes its place, so an actively arriving packet is not
-        evicted by newer incomplete ones."""
-        self._last_ack_sent.pop(packet_id, None)
-        self._last_ack_sent[packet_id] = received
+        evicted first — see MAX_LAST_ACK_SENT), keyed by
+        (packet_id, total): the same id with a different fragment
+        count is a different packet, and its first partial ACK must
+        not be suppressed as a repeat of this one's. Re-ACKing a
+        packet refreshes its place, so an actively arriving packet
+        is not evicted by newer incomplete ones."""
+        key = (packet_id, total)
+        self._last_ack_sent.pop(key, None)
+        self._last_ack_sent[key] = received
         while len(self._last_ack_sent) > self.max_last_ack_sent:
             self._last_ack_sent.pop(next(iter(self._last_ack_sent)))
 
@@ -1545,7 +1593,7 @@ class Node:
         verification and was discarded -- retransmit everything"
         (see rmp/ack.py). Signed like any ACK, so only the real
         destination can reset a sender's tracker."""
-        self._last_ack_sent.pop(fragment.packet_id, None)
+        self._last_ack_sent.pop((fragment.packet_id, fragment.total), None)
         self._send_ack(
             Ack(fragment.packet_id, fragment.total, frozenset()),
             next_hop=from_node,
@@ -1566,19 +1614,34 @@ class Node:
         # `_remember_breadcrumb`). The destination itself needs no
         # breadcrumb: it answers each ACK straight to the neighbor
         # that delivered the fragment (see below). A packet this node
-        # originated needs none either: its ACKs end in the tracker,
-        # so recording one would only evict a useful entry.
+        # originated to that destination needs none either: its ACKs
+        # end in the tracker, so recording one would only evict a
+        # useful entry. Tracking the same id to a different
+        # destination is a different packet, though — its return
+        # path is recorded like any other relayed packet's.
         if (
             fragment.destination is not None
             and fragment.destination != self.node_id
             and from_node is not None
-            and fragment.packet_id not in self._ack_tracker
+            and self._ack_tracker.destination(fragment.packet_id)
+            != fragment.destination
         ):
-            self._remember_breadcrumb(fragment.packet_id, from_node)
-        # The destination already has this packet: the fragment is a
+            self._remember_breadcrumb(
+                fragment.packet_id, fragment.destination, from_node
+            )
+        # This node already has this packet: the fragment is a
         # resend whose "complete" ACK was lost. Answer with a full
-        # ACK instead of starting a new reassembly.
-        if fragment.packet_id in self._completed_fragments:
+        # ACK instead of starting a new reassembly — but only when
+        # the fragment is addressed here. The same id addressed
+        # elsewhere is a different packet passing through (an id is
+        # only unique per origin): answering it from this table
+        # signed a complete ACK this node had no right to sign and
+        # swallowed every fragment, so the packet was never
+        # reassembled or relayed onward.
+        if (
+            fragment.destination == self.node_id
+            and fragment.packet_id in self._completed_fragments
+        ):
             # Answer with the total recorded at completion, never the
             # total this (unauthenticated) fragment claims: a forged
             # fragment naming a completed packet could otherwise make
@@ -1606,12 +1669,16 @@ class Node:
                 )
                 if snapshot is not None:
                     total, received = snapshot
-                    if self._last_ack_sent.get(fragment.packet_id) != received:
+                    if self._last_ack_sent.get(
+                        (fragment.packet_id, total)
+                    ) != received:
                         self._send_ack(
                             Ack(fragment.packet_id, total, received),
                             next_hop=from_node,
                         )
-                        self._remember_last_ack(fragment.packet_id, received)
+                        self._remember_last_ack(
+                            fragment.packet_id, total, received
+                        )
             return "fragment"
         # The packet completed (or failed verification below): the
         # partial-ACK bitmap has done its job either way. Dropping
@@ -1619,7 +1686,9 @@ class Node:
         # one entry each; a late duplicate fragment is answered
         # from _completed_fragments, not from this table.
         if fragment.destination == self.node_id:
-            self._last_ack_sent.pop(fragment.packet_id, None)
+            self._last_ack_sent.pop(
+                (fragment.packet_id, fragment.total), None
+            )
         try:
             packet = Packet.from_bytes(completed)
         except ValueError:

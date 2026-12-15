@@ -8,8 +8,23 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 07:57 -03 from the
-> current source, including the packet-id-reuse fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 08:28 -03 from the
+> current source, including the destination-aware ACK/fragment
+> tables fix (an id is only unique per origin, but the ACK and
+> fragment tables still keyed on packet_id alone: a phone that had
+> sent or was tracking a packet with id X ate the genuine ACK,
+> signed by a different destination, for another origin's packet
+> reusing X, and a relay that had completed a packet X addressed
+> to itself answered fragments of a different packet X addressed
+> elsewhere with a complete ACK it had no right to sign,
+> swallowing them instead of relaying. ACKs for another
+> destination are now relayed, completed ids answer only
+> fragments addressed here, and breadcrumbs key on
+> (packet_id, destination). The 2-phone test reuses no ids, so
+> this should be invisible -- if a long message ever reports
+> failure while it arrived, or vanishes at a relay, record it:
+> that is this area failing. Inference from the code, not a
+> phone measurement), the packet-id-reuse fix
 > (deduplication and store-and-forward keyed on packet_id alone,
 > but an id is only unique per origin and travels in cleartext, so
 > a node could race a validly signed packet of its own reusing a
@@ -1235,14 +1250,15 @@
 > or duplicate packet is confirmed, anything else draws the
 > empty-bitmap reset. Inference from the code, not a phone
 > measurement) —
-> 7,815,812 bytes,
-> md5 `a2af8f9d1b18b4cb443026127993231e`,
-> sha256 `7e966cb39eaa90509a8b3f9e2874f67a208b568f3dc5a0f606e99e6631c0198a`.
-> Verified before the rebuild: 309 Python tests and 276 Kotlin
+> 7,816,508 bytes,
+> md5 `a279c8279c7f9482f0cbb8c33a7365a4`,
+> sha256 `53fb3ae404d89710a7db4532d59b5faab035df548db12b834e851cf73e51422a`.
+> Verified before the rebuild: 311 Python tests and 278 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-15 07:36 build predates
-> the packet-id-reuse fix; the 2026-12-15 07:20 build predates
+> Do not use an older APK copy (the 2026-12-15 07:57 build predates
+> the destination-aware ACK/fragment tables fix; the 2026-12-15
+> 07:36 build predates the packet-id-reuse fix; the 2026-12-15 07:20 build predates
 > the complete-ACK-means-delivered fix; the 2026-12-15 06:53 build predates
 > the forged-beacon rate-limit fix; the 2026-12-15 05:44 build predates
 > the forged-ACK-at-a-relay fix; the 2026-12-15 04:59 build predates

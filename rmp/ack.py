@@ -57,7 +57,11 @@ Design decisions (read before changing this file):
   directly to the neighbor that delivered the fragment that
   triggered it, and each relay forwards the ACK to its breadcrumb
   neighbor. The chain ends at the origin, which records the ACK and
-  stops it. A breadcrumb is a fact about the fragment's actual path,
+  stops it. Breadcrumbs are keyed by (packet_id, destination) —
+  the fragment names its destination and the ACK's signer names
+  it too — because an id is only unique per origin and the same
+  id addressed elsewhere is a different packet with a different
+  return path. A breadcrumb is a fact about the fragment's actual path,
   so it works for routed fragments (the chain is the route) and for
   flooded ones (the chain is the reverse flood tree — still one hop
   per hop, not one broadcast per node in range). Whenever a unicast
@@ -65,8 +69,11 @@ Design decisions (read before changing this file):
   lost — or no breadcrumb exists, the ACK falls back to flooding,
   exactly as before, so a missing or stale breadcrumb can only cost
   airtime, never delivery. The table is bounded (256 entries, first
-  receipt wins) and a stale entry is harmless: packet_ids are random,
-  and the flood fallback covers a wrong neighbor. This cut ACK
+  receipt wins) and a stale entry is harmless: the flood fallback
+  covers a wrong neighbor. An ACK naming an id this node sent or
+  tracks, but signed by a different destination than the one it
+  sent that id to, answers another origin's packet reusing the
+  id — it is relayed onward, never eaten here. This cut ACK
   traffic from 213–525 transmissions per routed long message to one
   per ACK per hop (see SPEC section 6.6 and
   ``docs/ROUTING_AT_SCALE.md``).

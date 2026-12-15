@@ -6,7 +6,7 @@
 > was installed on this machine (platform 34, build-tools 34.0.0,
 > platform-tools, cmdline-tools under `~/.toolchain/android-sdk/`;
 > Gradle 8.5 under `~/.toolchain/gradle-8.5/`). What *was* compiled
-> and tested here is the `:core` module (pure Kotlin/JVM, 276 tests
+> and tested here is the `:core` module (pure Kotlin/JVM, 278 tests
 > — see below) plus the full `:app` module (BLE + Wi-Fi Direct + UI).
 > The `:app` module is written against the Android SDK 34 APIs and
 > still carries `VERIFY IN ANDROID STUDIO` markers where a signature
@@ -20,8 +20,8 @@
 > ```bash
 > ~/workspace/.toolchain/build-rmp.sh :app:assembleDebug
 > # APK: android/app/build/outputs/apk/debug/app-debug.apk
-> # Verified 2026-12-15: BUILD SUCCESSFUL, 7,815,812 bytes,
-> # sha256 7e966cb39eaa90509a8b3f9e2874f67a208b568f3dc5a0f606e99e6631c0198a,
+> # Verified 2026-12-15: BUILD SUCCESSFUL, 7,816,508 bytes,
+> # sha256 53fb3ae404d89710a7db4532d59b5faab035df548db12b834e851cf73e51422a,
 > # package br.dev.scorpioncode.rmp 0.6.0, minSdk 33, targetSdk 34,
 > # apksigner v2 verified, launchable MainActivity.
 > ```
@@ -68,7 +68,7 @@ java -jar junit-platform-console-standalone-1.10.2.jar \
 
 In Android Studio the same tests run as the `:core` unit tests
 (`./gradlew :core:test`). They also run here via the Gradle build
-(see the one-command rebuild above): verified 2026-12-15, 276 tests,
+(see the one-command rebuild above): verified 2026-12-15, 278 tests,
 0 failures — up from 221 on 2026-12-09 (field-test hardening:
 table caps, neighbor/contact-key expiry, relay-client cap);
 before that, 221 tests, 0 failures — 220 with the v0.8 store-staleness
@@ -117,7 +117,7 @@ android/
   settings.gradle.kts / build.gradle.kts / gradle.properties
   gradle/wrapper/gradle-wrapper.properties   (Gradle 8.5)
   core/            pure Kotlin/JVM port of rmp/ (packet, CBOR, crypto,
-                   fragment, ACK, presence, limits, MeshNode) + 276 tests
+                   fragment, ACK, presence, limits, MeshNode) + 278 tests
   core/README.md   wire-format contract (read before touching :core)
   app/             Android app: BLE + Wi-Fi Direct transports,
                    foreground MeshService, one-screen UI

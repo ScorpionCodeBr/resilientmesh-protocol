@@ -1149,9 +1149,11 @@ fits a LoRa frame:
   else, tampered with after signing, or unsigned — is dropped and
   changes nothing, so it can no longer make the sender stop
   retransmitting early and report a delivery that never happened.
-  Verification happens *before* the ACK is remembered for flood
-  deduplication at the originator, so a forgery cannot block the
-  genuine ACK there. A relay does not know the destination, so it
+  An ACK the originator's tracker rejects is relayed onward like
+  any ACK for another destination (from there, a forgery
+  targeting its packet and a genuine ACK for another origin's
+  packet reusing the id are indistinguishable), deduplicated per
+  signer, so a forgery cannot block the genuine ACK there. A relay does not know the destination, so it
   cannot verify against it — but it verifies the signature against
   the signer key in the frame and deduplicates per signer
   (`packet_id` + bitmap + signer key): a forged ACK injected
@@ -1206,18 +1208,34 @@ fits a LoRa frame:
    all). A duplicate fragment at the destination is answered with a
    full ACK — the destination remembers completed fragmented packets
    for this — and the router's deduplication discards the reassembled
-   duplicate, so the message is delivered exactly once.
+   duplicate, so the message is delivered exactly once. The
+   remembered completion answers only fragments addressed to that
+   node: the same id addressed elsewhere is a different packet
+   passing through (an id is only unique per origin, section 4),
+   and answering it from the completion table signed a complete
+   ACK the relay had no right to sign and swallowed every
+   fragment, so the packet was never reassembled or relayed.
 3. **ACKs route back along the fragments' return path (v0.7).** An
    ACK is not a packet and carries no route to consult — a relay
    does not know the packet's origin. Instead, every node remembers,
    for each fragmented packet it relayed, which neighbor first sent
-   it a fragment of that packet — a *breadcrumb*. The destination
+   it a fragment of that packet — a *breadcrumb*, keyed by
+   (`packet_id`, destination): the fragment names its destination
+   and the ACK's signer names it too, so the same id addressed
+   elsewhere keeps its own return path instead of inheriting
+   another packet's neighbor. The destination
    sends each ACK directly to the neighbor that delivered the
    fragment that triggered it, and each relay forwards the ACK to
    its breadcrumb neighbor. The chain ends at the origin, which
    records the ACK (reliable send) or simply stops it (best-effort
-   send — the origin remembers the packet_ids it sent, so an ACK
-   for one of them ends there even with no tracker entry). A
+   send — the origin remembers the packet_ids it sent and the
+   destinations it sent them to, so an ACK signed by that
+   destination ends there even with no tracker entry). An ACK
+   naming a sent or tracked id but signed by a different
+   destination answers another origin's packet reusing the id:
+   it is relayed onward, never eaten at a node that merely sent
+   the same id elsewhere — eating it left that sender reporting
+   failure for a delivered message. A
    breadcrumb is a fact about the fragment's actual path, so it
    works for routed fragments (the chain is the route) and for
    flooded ones (the chain is the reverse flood tree — still one

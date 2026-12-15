@@ -531,11 +531,14 @@ def test_ack_forjado_nao_bloqueia_ack_genuino():
 
     While A is waiting for ACKs for a packet to B, the attacker
     injects a forged "complete" ACK with the same bitmap the genuine
-    ACK will carry. Because verification happens before the ACK is
-    remembered for flood deduplication, the forgery is dropped
-    without poisoning the table — it is not even remembered — so the
-    genuine ACK that arrives afterwards is still accepted and the
-    send completes.
+    ACK will carry. The tracker rejects it (the signer is not B),
+    and A relays it like any ACK for another destination — from
+    here, a forgery targeting A's packet and a genuine ACK for
+    another origin's packet reusing the id are indistinguishable,
+    and eating the second would strand that sender. Relay
+    deduplication is per signer, so the forgery is remembered only
+    under the attacker's key and cannot block the genuine ACK,
+    which is still accepted afterwards.
     """
     medium, a, b = _lora_nodes(profile=LORA_LOSSLESS)
     attacker = make_node("M", medium=medium, profiles=[LORA_LOSSLESS])
@@ -547,9 +550,10 @@ def test_ack_forjado_nao_bloqueia_ack_genuino():
     )
     assert a.receive(encode_ack(forged)) == "ack"
     assert not a._ack_tracker.is_complete(packet_id)
-    # The forgery was not remembered: the genuine ACK with the same
-    # bitmap is not treated as a duplicate.
-    assert (packet_id, forged.bitmap(), forged.signer_pubkey) not in a._seen_acks
+    # The forgery is remembered only under the attacker's signer
+    # key: the genuine ACK with the same bitmap is a different
+    # deduplication entry, not a duplicate.
+    assert (packet_id, forged.bitmap(), forged.signer_pubkey) in a._seen_acks
     genuine = Ack(packet_id, 6, frozenset(range(6))).sign(
         b.identity.sign, b.identity.public_key_bytes
     )
@@ -670,7 +674,7 @@ def test_ack_routed_back_along_return_path():
     assert len(received) == 1
     assert received[0].payload["text"] == TEXT_500
     # The breadcrumb chain formed: B heard the packet from A.
-    assert b._ack_breadcrumbs.get(pkt.packet_id) == a.node_id
+    assert b._ack_breadcrumbs.get((pkt.packet_id, c.node_id)) == a.node_id
     # 6 ACKs (one per fragment) x 2 hops, all unicast, none flooded.
     assert counts["unicast"] == 12, f"ACK methods: {counts}"
     assert counts["broadcast"] == 0, f"ACK methods: {counts}"
@@ -697,7 +701,7 @@ def test_ack_without_breadcrumb_falls_back_to_flood():
         c.identity.sign, c.identity.public_key_bytes
     )
     assert b.receive(encode_ack(ack)) == "ack"
-    assert ("dd" * 16) not in b._ack_breadcrumbs
+    assert ("dd" * 16, c.node_id) not in b._ack_breadcrumbs
     assert counts["broadcast"] >= 1  # B flooded it onward
     assert counts["unicast"] == 0
 
@@ -719,7 +723,7 @@ def test_ack_breadcrumb_next_hop_offline_falls_back_to_flood():
     medium.set_position(c.node_id, 120, 0)
     # B relayed a fragment from A once, so it has the breadcrumb —
     # then A goes offline.
-    b._remember_breadcrumb("ee" * 16, a.node_id)
+    b._remember_breadcrumb("ee" * 16, c.node_id, a.node_id)
     medium.set_online(a.node_id, False)
     counts = _track_ack_methods(medium)
     ack = Ack("ee" * 16, 6, frozenset({0, 1})).sign(
@@ -739,16 +743,20 @@ def test_ack_breadcrumb_table_is_bounded():
 
     _medium, a, _b = _lora_nodes(profile=LORA_LOSSLESS)
     for i in range(MAX_ACK_BREADCRUMBS + 10):
-        a._remember_breadcrumb(f"{i:032x}", "ff" * 16)
+        a._remember_breadcrumb(f"{i:032x}", "ee" * 16, "ff" * 16)
     assert len(a._ack_breadcrumbs) == MAX_ACK_BREADCRUMBS
     # The oldest entries are gone; the newest are kept.
-    assert f"{0:032x}" not in a._ack_breadcrumbs
-    assert f"{9:032x}" not in a._ack_breadcrumbs
-    assert f"{MAX_ACK_BREADCRUMBS + 9:032x}" in a._ack_breadcrumbs
+    assert (f"{0:032x}", "ee" * 16) not in a._ack_breadcrumbs
+    assert (f"{9:032x}", "ee" * 16) not in a._ack_breadcrumbs
+    assert (f"{MAX_ACK_BREADCRUMBS + 9:032x}", "ee" * 16) in a._ack_breadcrumbs
     # First receipt wins: re-remembering a packet that is still in
     # the table does not move it to another neighbor.
-    a._remember_breadcrumb(f"{200:032x}", "aa" * 16)
-    assert a._ack_breadcrumbs[f"{200:032x}"] == "ff" * 16
+    a._remember_breadcrumb(f"{200:032x}", "ee" * 16, "aa" * 16)
+    assert a._ack_breadcrumbs[(f"{200:032x}", "ee" * 16)] == "ff" * 16
+    # The same id addressed elsewhere is a different packet with
+    # its own return path, not a duplicate of the first.
+    a._remember_breadcrumb(f"{200:032x}", "dd" * 16, "aa" * 16)
+    assert a._ack_breadcrumbs[(f"{200:032x}", "dd" * 16)] == "aa" * 16
 
 
 def test_origin_stops_ack_of_best_effort_packet():
@@ -781,6 +789,92 @@ def test_origin_stops_ack_of_best_effort_packet():
     # in particular, A broadcast none of them onward.
     assert counts["unicast"] == 12, f"ACK methods: {counts}"
     assert counts["broadcast"] == 0, f"ACK methods: {counts}"
+
+def test_ack_for_other_destination_is_relayed_not_eaten():
+    """An ACK ends only at the origin of the packet it answers.
+
+    A packet_id is only unique per origin, but the sent/tracker
+    tables keyed on the id alone: a node that had sent (best-effort)
+    or was tracking a packet with id X ate every ACK naming X —
+    including the genuine ACK, signed by a different destination,
+    for another origin's packet reusing X. That sender then
+    reported failure for a delivered message. Now an ACK the
+    tracker rejects, or whose signer is not a destination this
+    node sent X to, falls through to the relay path.
+    """
+    for tracked in (False, True):
+        medium = SimulatedMedium(seed=11)
+        a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+        b = make_node("B", medium=medium, profiles=[LORA_LOSSLESS])
+        c = make_node("C", medium=medium, profiles=[LORA_LOSSLESS])
+        d = make_node("D", medium=medium, profiles=[LORA_LOSSLESS])
+        for node, x in ((a, 0), (b, 60), (c, 120), (d, 180)):
+            medium.set_position(node.node_id, x, 0)
+        packet_id = "ab" * 16
+        # A sent packet X to D (best-effort, or still tracking it);
+        # C's ACK answers another origin's packet X addressed to C.
+        a._note_sent(packet_id, d.node_id)
+        if tracked:
+            a._ack_tracker.expect(packet_id, 6, d.node_id)
+        counts = _track_ack_methods(medium)
+        ack = Ack(packet_id, 6, frozenset(range(6))).sign(
+            c.identity.sign, c.identity.public_key_bytes
+        )
+        assert a.receive(encode_ack(ack)) == "ack"
+        # Relayed onward (B heard it), not eaten at A, and A's own
+        # tracker was not completed by another packet's ACK.
+        assert counts["broadcast"] >= 1, f"tracked={tracked}: {counts}"
+        if tracked:
+            assert not a._ack_tracker.is_complete(packet_id)
+        # An ACK signed by D, the destination A actually sent X
+        # to, still ends at A.
+        counts = _track_ack_methods(medium)
+        own = Ack(packet_id, 6, frozenset(range(6))).sign(
+            d.identity.sign, d.identity.public_key_bytes
+        )
+        assert a.receive(encode_ack(own)) == "ack"
+        assert counts == {"unicast": 0, "broadcast": 0}
+        if tracked:
+            assert a._ack_tracker.is_complete(packet_id)
+
+
+def test_completed_id_does_not_swallow_fragment_for_other_destination():
+    """A completed packet id answers only fragments addressed here.
+
+    B completed packet X addressed to B. A fragment of a different
+    packet reusing X, addressed to C, then arrived at B to be
+    relayed — but the completed table keyed on the id alone, so B
+    signed a complete ACK it had no right to sign and swallowed
+    every fragment: the packet was never reassembled or relayed.
+    Now the fragment enters reassembly like any other relayed
+    fragment, and no ACK is signed by B for it.
+    """
+    from rmp.fragment import Fragment, encode_fragment
+
+    medium = SimulatedMedium(seed=11)
+    a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+    b = make_node("B", medium=medium, profiles=[LORA_LOSSLESS])
+    c = make_node("C", medium=medium, profiles=[LORA_LOSSLESS])
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 120, 0)
+    packet_id = "ab" * 16
+    b._remember_completed(packet_id, 6)
+    counts = _track_ack_methods(medium)
+    fragment = encode_fragment(
+        Fragment(packet_id, 0, 6, b"hello", destination=c.node_id, ttl=5)
+    )
+    assert b.receive(fragment, from_node=a.node_id) == "fragment"
+    # Held for reassembly/relay, and B signed no ACK for C's packet.
+    assert b._reassembler.pending_count() == 1
+    assert counts == {"unicast": 0, "broadcast": 0}
+    # A duplicate fragment of the packet B actually completed,
+    # addressed to B, still draws the full ACK.
+    fragment = encode_fragment(
+        Fragment(packet_id, 0, 6, b"hello", destination=b.node_id, ttl=5)
+    )
+    assert b.receive(fragment, from_node=a.node_id) == "fragment"
+    assert counts["unicast"] + counts["broadcast"] >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -921,7 +1015,7 @@ def test_last_ack_sent_capped_and_cleared_on_completion():
                 )
             )
         )
-    assert list(capped._last_ack_sent) == [f"{i:032x}" for i in (2, 3, 4)]
+    assert list(capped._last_ack_sent) == [(f"{i:032x}", 2) for i in (2, 3, 4)]
     with pytest.raises(ValueError):
         make_node("D", max_last_ack_sent=0)
 

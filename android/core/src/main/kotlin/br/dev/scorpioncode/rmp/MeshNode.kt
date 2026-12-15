@@ -39,22 +39,31 @@ const val MAX_SEEN_ROTATIONS = 256
 const val MAX_SEEN_REVOCATIONS = 256
 
 /** How many fragment return paths a node remembers for routed ACKs
- * (see `rememberBreadcrumb`): packet_id -> the neighbor that first
- * sent this node a fragment of that packet. A stale entry is
- * harmless — the ACK falls back to flooding when the unicast fails. */
+ * (see `rememberBreadcrumb`): (packet_id, destination) -> the
+ * neighbor that first sent this node a fragment of that packet.
+ * The destination is part of the key: a packet_id is only unique
+ * per origin, so the same id addressed elsewhere is a different
+ * packet with a different return path. A stale entry is harmless
+ * — the ACK falls back to flooding when the unicast fails. */
 const val MAX_ACK_BREADCRUMBS = 256
 
 /** How many packets this node remembers originating (see `noteSent`):
- * an ACK for one of them ends here even when the packet was sent
- * best-effort and has no tracker entry — the node is the ACK's final
- * recipient, so it must not forward it. ACKs arrive within seconds
+ * an ACK signed by that packet's destination ends here even when
+ * the packet was sent best-effort and has no tracker entry — the
+ * node is the ACK's final recipient, so it must not forward it. An
+ * ACK for the same packet_id signed by a different destination is
+ * another origin's packet (an id is only unique per origin) and is
+ * relayed like any other ACK. ACKs arrive within seconds
  * of the send, so 1,000 entries is ample; an evicted entry only
  * means a very late ACK is forwarded once, like any relayed ACK. */
 const val MAX_SENT_PACKETS = 1000
 
 /** How many partial-ACK bitmaps a node remembers (see
- * `rememberLastAck`): packet_id -> the fragment indices last ACKed,
- * so a duplicate fragment does not trigger a repeat ACK. The entry
+ * `rememberLastAck`): (packet_id, total) -> the fragment indices
+ * last ACKed, so a duplicate fragment does not trigger a repeat
+ * ACK. The total is part of the key: the same id with a different
+ * fragment count is a different packet, and its first partial ACK
+ * must not be suppressed by the other packet's. The entry
  * is dropped when the packet completes, but a packet that never
  * completes (its reassembly expires after 60 s) left its entry
  * behind forever, so incomplete packets accumulated one entry each
@@ -261,37 +270,45 @@ class MeshNode(
     // the genuine ACK (see handleAck).
     private val seenAcks = LinkedHashMap<Triple<String, String, String>, Unit>()
 
-    // Fragmented packets already completed and delivered, as
-    // packet_id -> total fragments. A late duplicate fragment (the
-    // sender never saw our "complete" ACK) gets a full ACK back
-    // instead of starting a new reassembly.
+    // Fragmented packets already completed and delivered here, as
+    // packet_id -> total fragments. A late duplicate fragment
+    // addressed to this node (the sender never saw our "complete"
+    // ACK) gets a full ACK back instead of starting a new
+    // reassembly. A fragment with the same id addressed elsewhere
+    // is a different packet passing through: it is reassembled and
+    // relayed, never answered from this table.
     private val completedFragments = LinkedHashMap<String, Int>()
 
-    // Last bitmap ACKed per packet, so a duplicate fragment does not
-    // trigger a repeat ACK with the same information. Bounded (see
-    // MAX_LAST_ACK_SENT) and dropped on completion: an incomplete
-    // packet's reassembly expires, but this entry used to stay for
-    // the whole run. Insertion-ordered for oldest-first eviction.
-    private val lastAckSent = LinkedHashMap<String, Set<Int>>()
+    // Last bitmap ACKed per (packet_id, total), so a duplicate
+    // fragment does not trigger a repeat ACK with the same
+    // information. Bounded (see MAX_LAST_ACK_SENT) and dropped on
+    // completion: an incomplete packet's reassembly expires, but
+    // this entry used to stay for the whole run. Insertion-ordered
+    // for oldest-first eviction.
+    private val lastAckSent = LinkedHashMap<Pair<String, Int>, Set<Int>>()
 
     /** Partial-ACK bitmaps currently remembered (diagnostics/tests). */
     internal val lastAckSentCount: Int
         get() = synchronized(lock) { lastAckSent.size }
 
     // Fragment return paths for routed ACKs (v0.7, see
-    // `rememberBreadcrumb`): packet_id -> the neighbor that first
-    // sent this node a fragment of that packet. The destination sends
-    // each ACK to the neighbor that delivered the triggering
-    // fragment, and each relay forwards it to its breadcrumb
-    // neighbor, so an ACK travels back along the fragments' actual
-    // path instead of flooding.
-    private val ackBreadcrumbs = LinkedHashMap<String, String>()
+    // `rememberBreadcrumb`): (packet_id, destination) -> the
+    // neighbor that first sent this node a fragment of that packet.
+    // The destination sends each ACK to the neighbor that delivered
+    // the triggering fragment, and each relay forwards it to its
+    // breadcrumb neighbor, so an ACK travels back along the
+    // fragments' actual path instead of flooding.
+    private val ackBreadcrumbs = LinkedHashMap<Pair<String, String>, String>()
 
-    // Packets this node originated (see `noteSent`): an ACK for one
-    // of them ends here, even a late one for a best-effort packet
-    // with no tracker entry — this node is the ACK's final
-    // recipient, so it must not forward it onward.
-    private val sentPacketIds = LinkedHashMap<String, Unit>()
+    // Packets this node originated (see `noteSent`), as packet_id
+    // -> the destinations they were sent to: an ACK signed by one
+    // of those destinations ends here, even a late one for a
+    // best-effort packet with no tracker entry — this node is the
+    // ACK's final recipient, so it must not forward it onward. The
+    // destination matters: an id is only unique per origin, so an
+    // ACK for the same id signed by another destination answers
+    // another origin's packet and must be relayed, not eaten here.
+    private val sentPacketIds = LinkedHashMap<String, MutableSet<String>>()
 
     // Key rotations and revocations this node knows about (v0.7, see
     // Rotation.kt): which old addresses moved where, and which keys
@@ -533,7 +550,7 @@ class MeshNode(
      * still need it.
      */
     private fun send(packet: RmpPacket): Set<String> {
-        noteSent(packet.packetId)
+        noteSent(packet.packetId, packet.destination)
         router.markSeen(packet.packetId)
         val reached = transmit(packet)
         if (reached.isEmpty()) {
@@ -542,17 +559,23 @@ class MeshNode(
         return reached
     }
 
-    /** Remember that this node originated `packetId` (v0.7, routed
-     * ACKs — see `handleAck`): an ACK for a packet this node sent
-     * ends here, even when the packet was sent best-effort and has
-     * no tracker entry. Without this, the origin would forward its
-     * own packets' ACKs onward like a relay — the ACK would flood
-     * the neighborhood again after already arriving. Bounded
-     * (oldest entries evicted first); a forgotten packet only means
-     * a very late ACK is forwarded once, which is harmless. */
-    private fun noteSent(packetId: String) {
+    /** Remember that this node originated `packetId` for
+     * `destination` (v0.7, routed ACKs — see `handleAck`): an ACK
+     * signed by that destination for a packet this node sent ends
+     * here, even when the packet was sent best-effort and has no
+     * tracker entry. Without this, the origin would forward its own
+     * packets' ACKs onward like a relay — the ACK would flood the
+     * neighborhood again after already arriving. The destination is
+     * remembered with the id because an id is only unique per
+     * origin: an ACK for the same id signed by a different
+     * destination answers another origin's packet, and eating it
+     * here would leave that sender reporting failure for a
+     * delivered message. Bounded (oldest entries evicted first); a
+     * forgotten packet only means a very late ACK is forwarded
+     * once, which is harmless. */
+    private fun noteSent(packetId: String, destination: String) {
         synchronized(lock) {
-            sentPacketIds[packetId] = Unit
+            sentPacketIds.getOrPut(packetId) { HashSet() }.add(destination)
             while (sentPacketIds.size > MAX_SENT_PACKETS) {
                 sentPacketIds.remove(sentPacketIds.keys.first())
             }
@@ -680,7 +703,7 @@ class MeshNode(
         // The reliable LoRa path originates the packet here, not via
         // `send`: note it as sent (see `noteSent`), so ACKs for it
         // end here even after the tracker entry is forgotten.
-        noteSent(packet.packetId)
+        noteSent(packet.packetId, packet.destination)
         router.markSeen(packet.packetId)
         // The destination is recorded so the tracker can authenticate
         // the ACKs (v0.7): only the destination's signature counts.
@@ -1364,16 +1387,23 @@ class MeshNode(
 
     /** Remember the return path for one fragmented packet (v0.7,
      * routed ACKs — see `Ack.kt`): `fromNode` is the neighbor that
-     * first sent this node a fragment of `packetId`, so an ACK for
-     * that packet can be unicast back toward the origin instead of
-     * flooded. First receipt wins: later copies of the same fragment
-     * arrive from other neighbors, but the first one is already on a
-     * path back to the origin, so it is kept. The table is bounded
-     * (oldest entries evicted first); a missing or stale entry is
-     * harmless — the ACK falls back to flooding. */
-    private fun rememberBreadcrumb(packetId: String, fromNode: String) {
-        if (packetId !in ackBreadcrumbs) {
-            ackBreadcrumbs[packetId] = fromNode
+     * first sent this node a fragment of `packetId` addressed to
+     * `destination`, so an ACK for that packet can be unicast back
+     * toward the origin instead of flooded. The destination is part
+     * of the key — an id is only unique per origin, and the ACK's
+     * signer names its destination, so the same id addressed
+     * elsewhere keeps its own return path instead of inheriting
+     * this one's neighbor (a unicast to the wrong neighbor that
+     * happens to be reachable never falls back to flooding, and the
+     * ACK dies there). First receipt wins: later copies of the same
+     * fragment arrive from other neighbors, but the first one is
+     * already on a path back to the origin, so it is kept. The
+     * table is bounded (oldest entries evicted first); a missing or
+     * stale entry is harmless — the ACK falls back to flooding. */
+    private fun rememberBreadcrumb(packetId: String, destination: String, fromNode: String) {
+        val key = packetId to destination
+        if (key !in ackBreadcrumbs) {
+            ackBreadcrumbs[key] = fromNode
             while (ackBreadcrumbs.size > MAX_ACK_BREADCRUMBS) {
                 ackBreadcrumbs.remove(ackBreadcrumbs.keys.first())
             }
@@ -1424,17 +1454,29 @@ class MeshNode(
         // deduplication entry from the genuine ACK (and still dies
         // at the origin, the trust boundary), and genuine copies —
         // same signer, same bitmap — still deduplicate as before.
-        if (ack.packetId in ackTracker) {
-            // I originated the packet: the ACK ends here, recorded
-            // only when genuine (a forgery is dropped silently).
-            ackTracker.record(ack)
+        if (ack.packetId in ackTracker && ackTracker.record(ack)) {
+            // I originated the packet and the ACK is genuine (signed
+            // by its destination, right fragment count): it ends
+            // here. An ACK the tracker rejects is NOT eaten: an id
+            // is only unique per origin, so it may answer another
+            // origin's packet reusing this id for a different
+            // destination — that ACK still has somewhere to go, and
+            // it falls through to the relay path below (a forgery
+            // signed with the attacker's own key is deduplicated
+            // under that key and dies at the genuine origin; a
+            // garbage signature is dropped by verifySigner).
             return
         }
-        if (ack.packetId in sentPacketIds) {
-            // I originated this packet best-effort (no tracker entry):
-            // the ACK ends here too — this node is its final
-            // recipient, so forwarding it would flood the
-            // neighborhood again after it already arrived.
+        // The ACK's signer is the destination it answers for.
+        val signerId = Crypto.nodeIdFromPublicKey(ack.signerPubkey)
+        if (signerId in (sentPacketIds[ack.packetId] ?: emptySet())) {
+            // I originated this packet best-effort to that
+            // destination (no tracker entry, or the tracker already
+            // rejected the ACK above): the ACK ends here too — this
+            // node is its final recipient, so forwarding it would
+            // flood the neighborhood again after it already arrived.
+            // The same id signed by a different destination is
+            // another origin's packet and is relayed below.
             return
         }
         if (!ack.verifySigner()) return // forged signature: neither remembered nor forwarded
@@ -1453,7 +1495,7 @@ class MeshNode(
         // exists, so one failed hop does not make the rest of the
         // path flood.
         val forwarded = encodeAck(ack.forwarded())
-        val nextHop = ackBreadcrumbs[ack.packetId]
+        val nextHop = ackBreadcrumbs[ack.packetId to signerId]
         if (nextHop != null) {
             if (unicastRaw(forwarded, nextHop)) return
             // Next hop unreachable: fall back to flooding below.
@@ -1473,12 +1515,15 @@ class MeshNode(
     /** Remember the partial bitmap just ACKed (bounded, oldest
      * evicted first — see MAX_LAST_ACK_SENT). Re-ACKing a packet
      * refreshes its place, so an actively arriving packet is not
-     * evicted by newer incomplete ones. Caller holds the node lock
-     * (receive does). */
-    private fun rememberLastAck(packetId: String, received: Set<Int>) {
+     * evicted by newer incomplete ones. Keyed by (packetId, total):
+     * the same id with a different fragment count is a different
+     * packet, and its first partial ACK must not be suppressed as a
+     * repeat of this one's. Caller holds the node lock (receive
+     * does). */
+    private fun rememberLastAck(packetId: String, total: Int, received: Set<Int>) {
         synchronized(lock) {
-            lastAckSent.remove(packetId)
-            lastAckSent[packetId] = received
+            lastAckSent.remove(packetId to total)
+            lastAckSent[packetId to total] = received
             while (lastAckSent.size > maxLastAckSent) {
                 lastAckSent.remove(lastAckSent.keys.first())
             }
@@ -1488,7 +1533,7 @@ class MeshNode(
     /** Empty-bitmap ACK: reassembly failed verification and was
      * discarded -- retransmit everything (see AckTracker). */
     private fun sendResetAck(fragment: Fragment, fromNode: String?) {
-        synchronized(lock) { lastAckSent.remove(fragment.packetId) }
+        synchronized(lock) { lastAckSent.remove(fragment.packetId to fragment.total) }
         sendAck(Ack(fragment.packetId, fragment.total, emptySet()), nextHop = fromNode)
     }
 
@@ -1506,15 +1551,30 @@ class MeshNode(
         // `rememberBreadcrumb`). The destination itself needs no
         // breadcrumb: it answers each ACK straight to the neighbor
         // that delivered the fragment (see below). A packet this node
-        // originated needs none either: its ACKs end in the tracker,
-        // so recording one would only evict a useful entry.
-        if (fragment.destination != null && fragment.destination != nodeId && fromNode != null && fragment.packetId !in ackTracker) {
-            rememberBreadcrumb(fragment.packetId, fromNode)
+        // originated to that destination needs none either: its ACKs
+        // end in the tracker, so recording one would only evict a
+        // useful entry. Tracking the same id to a different
+        // destination is a different packet, though — its return
+        // path is recorded like any other relayed packet's.
+        if (fragment.destination != null && fragment.destination != nodeId && fromNode != null &&
+            ackTracker.destination(fragment.packetId) != fragment.destination
+        ) {
+            rememberBreadcrumb(fragment.packetId, fragment.destination, fromNode)
         }
-        // The destination already has this packet: the fragment is a
+        // This node already has this packet: the fragment is a
         // resend whose "complete" ACK was lost. Answer with a full
-        // ACK instead of starting a new reassembly.
-        val completedTotal = synchronized(lock) { completedFragments[fragment.packetId] }
+        // ACK instead of starting a new reassembly — but only when
+        // the fragment is addressed here. The same id addressed
+        // elsewhere is a different packet passing through (an id is
+        // only unique per origin): answering it from this table
+        // signed a complete ACK this node had no right to sign and
+        // swallowed every fragment, so the packet was never
+        // reassembled or relayed onward.
+        val completedTotal = if (fragment.destination == nodeId) {
+            synchronized(lock) { completedFragments[fragment.packetId] }
+        } else {
+            null
+        }
         if (completedTotal != null) {
             sendAck(Ack(fragment.packetId, completedTotal, (0 until completedTotal).toSet()), nextHop = fromNode)
             return "fragment"
@@ -1530,10 +1590,10 @@ class MeshNode(
                 val snapshot = reassembler.snapshot(fragment.packetId, ttl = fragment.ttl, total = fragment.total)
                 if (snapshot != null) {
                     val (total, received) = snapshot
-                    val alreadySent = synchronized(lock) { lastAckSent[fragment.packetId] }
+                    val alreadySent = synchronized(lock) { lastAckSent[fragment.packetId to total] }
                     if (alreadySent != received) {
                         sendAck(Ack(fragment.packetId, total, received), nextHop = fromNode)
-                        rememberLastAck(fragment.packetId, received)
+                        rememberLastAck(fragment.packetId, total, received)
                     }
                 }
             }
@@ -1545,7 +1605,7 @@ class MeshNode(
         // one entry each; a late duplicate fragment is answered
         // from completedFragments, not from this table.
         if (fragment.destination == nodeId) {
-            synchronized(lock) { lastAckSent.remove(fragment.packetId) }
+            synchronized(lock) { lastAckSent.remove(fragment.packetId to fragment.total) }
         }
         val packet = try {
             RmpPacket.fromBytes(completed)

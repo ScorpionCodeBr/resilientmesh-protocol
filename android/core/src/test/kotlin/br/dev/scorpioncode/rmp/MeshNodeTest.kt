@@ -2086,6 +2086,78 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `ack for other destination is relayed not eaten`() {
+        // A packet_id is only unique per origin, but the sent table
+        // keyed on the id alone: a node that had sent a packet with
+        // id X ate every ACK naming X — including the genuine ACK,
+        // signed by a different destination, for another origin's
+        // packet reusing X. That sender then reported failure for a
+        // delivered message. Now an ACK whose signer is not a
+        // destination this node sent X to is relayed like any other.
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedLoraNode("alice", medium, clock, "bob")
+        routedLoraNode("bob", medium, clock, "alice", "carol")
+        val carol = routedLoraNode("carol", medium, clock, "bob", "dave")
+        val dave = routedLoraNode("dave", medium, clock, "carol")
+        // Alice sent a packet to Dave best-effort; Carol's ACK
+        // answers another origin's packet reusing that id for Carol.
+        val packet = alice.sendText(dave.nodeId, "hello dave")
+        val aliceTransport = alice.transports[0] as FakeTransport
+        aliceTransport.resetCounters()
+        val ack = Ack(packet.packetId, 6, (0 until 6).toSet()).sign(
+            carol.identity.signingKeyPair.private,
+            carol.identity.publicKeyBytes,
+        )
+        assertEquals("ack", alice.receive(encodeAck(ack)))
+        // Relayed onward, not eaten at Alice.
+        assertTrue(aliceTransport.ackBroadcastCalls >= 1)
+        // An ACK signed by Dave, the destination Alice actually
+        // sent the packet to, still ends at Alice.
+        aliceTransport.resetCounters()
+        val own = Ack(packet.packetId, 6, (0 until 6).toSet()).sign(
+            dave.identity.signingKeyPair.private,
+            dave.identity.publicKeyBytes,
+        )
+        assertEquals("ack", alice.receive(encodeAck(own)))
+        assertEquals(0, aliceTransport.ackBroadcastCalls)
+        assertEquals(0, aliceTransport.ackUnicastCalls)
+    }
+
+    @Test
+    fun `completed id does not swallow fragment for other destination`() {
+        // Bob completed packet X addressed to Bob. A fragment of a
+        // different packet reusing X, addressed to Carol, then
+        // arrived at Bob to be relayed — but the completed table
+        // keyed on the id alone, so Bob signed a complete ACK it had
+        // no right to sign and swallowed every fragment. Now the
+        // fragment enters reassembly and Bob signs no ACK for it.
+        val medium = FakeMedium()
+        val clock = FakeClockMs()
+        val alice = routedLoraNode("alice", medium, clock, "bob")
+        val bob = routedLoraNode("bob", medium, clock, "alice", "carol")
+        val carol = routedLoraNode("carol", medium, clock, "bob")
+        val text = "abcdefghij".repeat(50) // 500 chars, 6 fragments
+        val (packet, result) = alice.sendTextReliable(bob.nodeId, text)
+        assertTrue(result.delivered)
+        val bobTransport = bob.transports[0] as FakeTransport
+        bobTransport.resetCounters()
+        val relayed = encodeFragment(
+            Fragment(packet.packetId, 0, 6, "hello".toByteArray(), destination = carol.nodeId, ttl = 5),
+        )
+        assertEquals("fragment", bob.receive(relayed, alice.nodeId))
+        assertEquals(0, bobTransport.ackBroadcastCalls)
+        assertEquals(0, bobTransport.ackUnicastCalls)
+        // A duplicate fragment of the packet Bob actually
+        // completed, addressed to Bob, still draws the full ACK.
+        val duplicate = encodeFragment(
+            Fragment(packet.packetId, 0, 6, "hello".toByteArray(), destination = bob.nodeId, ttl = 5),
+        )
+        assertEquals("fragment", bob.receive(duplicate, alice.nodeId))
+        assertTrue(bobTransport.ackBroadcastCalls + bobTransport.ackUnicastCalls >= 1)
+    }
+
+    @Test
     fun `update from non-neighbor is ignored`() {
         val medium = FakeMedium()
         val clock = FakeClockMs()

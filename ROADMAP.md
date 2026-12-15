@@ -1038,6 +1038,26 @@ limiting against DoS; no PKI/automatic key exchange.
   the entry, because only verified packets are remembered. Still
   never run on a phone — inference from the code, not a phone
   measurement.
+* **ACK and fragment tables are destination-aware (Dec/2026):**
+  deduplication learned that an id is only unique per origin, but
+  the ACK/fragment tables still keyed on `packet_id` alone. A node
+  that had sent (best-effort) or was tracking a packet with id X
+  ate every ACK naming X — including the genuine ACK, signed by a
+  different destination, for another origin's packet reusing X —
+  so that sender reported failure for a delivered message
+  (reproduced). A relay that had completed a packet X addressed
+  to itself likewise answered fragments of a different packet X
+  addressed elsewhere from its completion table, signing a
+  complete ACK it had no right to sign and swallowing every
+  fragment instead of reassembling and relaying it (reproduced).
+  Both implementations now relay an ACK the tracker rejects or
+  whose signer is not a destination this node sent that id to,
+  answer completed ids only for fragments addressed here, key
+  breadcrumbs by (`packet_id`, destination) — the fragment names
+  its destination and the ACK's signer names it too — and key the
+  last-partial-ACK bitmap by (`packet_id`, total). Still never
+  run on a phone — inference from the code, not a phone
+  measurement.
 
 ## v0.7 — LoRa and scale
 
