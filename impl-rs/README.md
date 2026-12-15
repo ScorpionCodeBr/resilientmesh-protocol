@@ -21,8 +21,8 @@ negative cases. Unit tests in `src/lib.rs` pin the codecs
 themselves (CBOR integer/float extremes, Python-style float
 spelling, canonical base64, timestamp conversion, strict JSON),
 and unit tests in `src/node.rs` pin the node behavior below —
-68 Rust tests in total (44 vector and negative-case checks,
-7 codec unit tests, 17 node unit tests).
+79 Rust tests in total (44 vector and negative-case checks,
+7 codec unit tests, 28 node unit tests).
 
 ## Wire layer (`src/lib.rs`)
 
@@ -55,8 +55,9 @@ and unit tests in `src/node.rs` pin the node behavior below —
 
 `MeshNode` is a node that can join a mesh with the Python reference
 in simulation, mirroring the reference node's core behavior
-(`rmp/node.py`, `rmp/router.py`, `rmp/presence.py`, `rmp/limits.py`)
-and the JavaScript node's scope:
+(`rmp/node.py`, `rmp/router.py`, `rmp/presence.py`, `rmp/limits.py`,
+`rmp/routing.py`). It started with the JavaScript node's scope and
+now also routes:
 
 - Identity: Ed25519 signing + X25519 encryption keys, generated
   from system randomness (`MeshNode::generate`) or built from fixed
@@ -64,10 +65,14 @@ and the JavaScript node's scope:
   the SHA-256 of the signing public key.
 - Transport is the caller's: set `node.transmit` to a callback that
   broadcasts one frame to the neighbors in range and returns how
-  many it reached (0 for nobody), and feed received frames to
+  many it reached (0 for nobody), optionally set `node.transmit_to`
+  to a directed callback that sends one frame to a single named
+  neighbor (routed unicast uses it; without it, or when it
+  refuses, unicast floods), and feed received frames to
   `node.receive(frame)`, which returns the Python router's status
   vocabulary (`ReceiveStatus`: delivered, relayed, stored,
-  duplicate, invalid, dropped, rate-limited, plus beacon/fragment).
+  duplicate, invalid, dropped, rate-limited, plus
+  beacon/fragment/route-update).
   Unlike the JavaScript node there is no in-memory link helper —
   Rust's ownership rules make its synchronous re-entrant delivery a
   poor fit — so simulation wiring lives in the tests and harness.
@@ -97,15 +102,52 @@ and the JavaScript node's scope:
   queued (cap 500) and retried by `retry_pending()` and when a new
   neighbor's beacon arrives. Received fragments are reassembled
   before routing.
+- Distance-vector routing (SPEC section 4.7, mirroring
+  `rmp/routing.py`): a route table (destination → next hop,
+  sequence number, metric, 90 s expiry, cap 1,024) with Babel's
+  feasibility condition — a newer sequence number wins, the same
+  sequence number needs a strictly lower metric, an equal metric
+  from the same next hop refreshes (re-costing when only the
+  measured link cost moved), and a metric increase is rejected so
+  metrics never count upward around a loop — plus a source table
+  (cap 1,024, oldest entry without a live route evicted first) so
+  a stale advertisement cannot resurrect a retracted route.
+  `advertise_routes()` broadcasts the full table (own route at
+  metric 0, own sequence number starting at 1) as signed
+  route-update frames of at most 2 entries, so each frame fits a
+  200-byte LoRa frame; received updates are accepted only from a
+  current beacon-learned neighbor whose signature verifies, are
+  never relayed, and trigger an immediate advertisement only for
+  a new route or a retraction (a better path rides the next
+  periodic round). Link costs are ETX-like: the beacon-reception
+  ratio over the last 16 expected beacons, `256 / ratio` capped
+  at 4,096, so a lossy direct link can cost more than a clean
+  two-hop path. A neighbor expiring drops the routes via it and
+  advertises one-shot retractions (metric infinity, the route's
+  own sequence number; a retraction only removes a route via its
+  sender). Unicast with a known route whose next hop is a current
+  neighbor goes directed through `transmit_to`; no route, no
+  directed callback or a refused directed send floods instead —
+  with the TTL restarted to 5 after a failed directed send, as in
+  Python — and broadcasts/SOS always flood. As in Python, an
+  update is authenticated to the sending neighbor, not the
+  route's origin, so a lying neighbor can blackhole routed
+  traffic but never forge or read end-to-end-signed packets.
 
 Live exchange with the Python reference is tested by
 `tests/test_rs_interop.py`, which builds and drives this node
 through `src/bin/interop-harness.rs` (JSON lines, hex frames,
-mirroring `impl-js/interop-harness.mjs`): beacons exchanged and
-learned both ways, an encrypted text relayed Python → Rust →
-Python and decrypted at the far end, a Rust-originated encrypted
-text decrypted by Python, a Python reply read by the Rust node,
-and a Rust SOS delivered to both Python nodes. That is simulation
+mirroring `impl-js/interop-harness.mjs`, extended with an
+`advertise_routes` command, a route-table snapshot and a
+directed-outbox): beacons exchanged and learned both ways, an
+encrypted text relayed Python → Rust → Python and decrypted at
+the far end, a Rust-originated encrypted text decrypted by
+Python, a Python reply read by the Rust node, a Rust SOS
+delivered to both Python nodes, route tables converging both
+ways (Python advertisements teach the Rust node; its
+advertisements and triggered updates teach the Python nodes
+their routes to each other via it), and routed unicast going
+directed to the next hop instead of flooding. That is simulation
 — frames handed between processes by the test — not a radio or
 field test. The Python suite skips cleanly when Cargo is not
 installed.
@@ -125,20 +167,24 @@ the vectors file. Versions are pinned in `Cargo.lock`.
 ## What it does not do
 
 Honest limits: no transports and no radio; no sending-side
-fragmentation or reliable/bitmap ACKs (received fragments do
-reassemble, through the wire layer's minimal reassembler without
-partial caps or expiry); no routing tables (controlled flooding
-only); no key rotation or revocation handling — ACK, rotation,
-revocation and route-update frames are dropped, not relayed; no
-persistence (identity, inbox and queue live in memory). A relay
-stores a unicast packet only when its transmission reached nobody
-(the transmit callback reports a count, not which neighbors were
-reached, where the Python router also stores when the destination
-itself was not reached). It has never run on a phone; the evidence
-is the conformance-vector suite, the node unit tests, and the
-simulated live exchange with Python. The full-featured
-implementations remain the Python reference (`rmp/`) and the Kotlin
-port (`android/core/`); this crate is the portable Rust reference
-implementation's wire layer and first node, not yet the whole
-v1.0 thing — transports and routing in Rust, and peer review of
-the frozen spec, are still open.
+fragmentation (so no routed fragments) or reliable/bitmap ACKs
+(received fragments do reassemble, through the wire layer's
+minimal reassembler without partial caps or expiry); no key
+rotation or revocation handling — ACK, rotation and revocation
+frames are dropped, not relayed, the route table has no
+retired-address aliases, and a revoked neighbor's route updates
+are not filtered the way the Python node filters them; no
+persistence (identity, inbox, queue and routes live in memory,
+and the own route sequence number restarts at 1 with the node,
+as in Python). A relay stores a unicast packet only when its
+transmission reached nobody (the transmit callback reports a
+count, not which neighbors were reached, where the Python router
+also stores when the destination itself was not reached). It has
+never run on a phone; the evidence is the conformance-vector
+suite, the node unit tests, and the simulated live exchange with
+Python. The full-featured implementations remain the Python
+reference (`rmp/`) and the Kotlin port (`android/core/`); this
+crate is the portable Rust reference implementation's wire layer
+and node, not yet the whole v1.0 thing — transports, rotation/
+revocation, fragment-sending and reliable ACKs in Rust, and peer
+review of the frozen spec, are still open.

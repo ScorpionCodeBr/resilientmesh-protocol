@@ -1416,9 +1416,9 @@ limiting against DoS; no PKI/automatic key exchange.
   and `sha2`), decoding, verifying and re-encoding every vector
   byte-identically (51 tests, including the SPEC 2.2 negative
   cases). It is the first slice of the portable reference
-  implementation above, not the whole thing. Still open: the
-  Rust/Go reference node (routing, E2EE and transports in Rust)
-  and peer review of the frozen spec.
+  implementation above, not the whole thing. Still open then:
+  the Rust/Go reference node (routing, E2EE and transports in
+  Rust) and peer review of the frozen spec.
   **Fourth node joining a mesh (Dec/2026):** `impl-rs/src/node.rs`
   grows the Rust wire layer into an independent node with the
   JavaScript node's scope — Ed25519 identity with signing, X25519
@@ -1431,16 +1431,31 @@ limiting against DoS; no PKI/automatic key exchange.
   mirroring the JavaScript one: beacons learned both ways, an
   encrypted text relayed by the Rust node and decrypted by the
   Python destination, a Rust-originated encrypted text and SOS
-  delivered to Python nodes (17 Rust node tests, 68 Rust tests in
-  total, 330 Python tests). Where the JavaScript node and the
+  delivered to Python nodes. Where the JavaScript node and the
   Python reference/SPEC differ, the Rust node follows Python/SPEC
   (restarted-node beacon accepted; 0.5 s accepted-beacon gap,
-  SPEC 4.4). Honest limits: no transports/radio, flooding only
-  (no distance-vector routing), no sending fragmentation or
-  reliable ACKs, no rotation/revocation handling, no persistence
-  — and the exchange is simulation, never a radio. Still open for
-  the portable reference implementation: routing tables and
-  transports in Rust, and peer review of the frozen spec.
+  SPEC 4.4).
+  **Distance-vector routing in the Rust node (Dec/2026):** the
+  Rust node now also routes (SPEC section 4.7, mirroring
+  `rmp/routing.py`) — route table with Babel's feasibility
+  condition and source table (caps 1,024/1,024, 90 s expiry),
+  ETX-like link costs from the beacon-reception window, signed
+  route-update frames of at most 2 entries accepted only from
+  current neighbors, damped triggered updates (new route or
+  retraction only), one-shot retractions on neighbor expiry, and
+  routed unicast through an optional directed-send callback with
+  flood fallback (TTL restart on a failed directed send, as in
+  Python). The interop suite proves it live in simulation: route
+  tables converge both ways between Python and Rust (triggered
+  updates included) and routed unicast goes directed to the next
+  hop instead of flooding (28 Rust node tests, 79 Rust tests in
+  total, 331 Python tests). Honest limits: no transports/radio,
+  no sending fragmentation (so no routed fragments) or reliable
+  ACKs, no rotation/revocation handling, no persistence — and
+  the exchange is simulation, never a radio. Still open for the
+  portable reference implementation: transports, rotation/
+  revocation, fragment-sending and reliable ACKs in Rust, and
+  peer review of the frozen spec.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days.
 * Documentation for adoption by large messaging platforms and banks.

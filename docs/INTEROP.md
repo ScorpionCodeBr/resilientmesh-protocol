@@ -85,15 +85,16 @@ The Rust implementation (`impl-rs/`, Dec/2026) is the fourth: a
 wire layer with the same honest scope as `impl-js/rmp.mjs`
 (canonical CBOR/JSON, packets, fragments, signed ACKs, beacons,
 rotation, revocation, route updates, strict Ed25519 verification)
-plus a node with the same honest scope as `impl-js/node.mjs`
-(below), depending on `ed25519-dalek`, `x25519-dalek`,
-`chacha20poly1305`, `hkdf`, `sha2` and `getrandom` — 68 tests
-(44 vector and negative-case checks mirroring the JavaScript
-suite, 7 codec unit tests, 17 node unit tests), all passing
-against the same vectors. It is the portable Rust/Go reference
-implementation on the v1.0 roadmap in progress, not the whole
-thing: there are no Rust transports or routing tables yet, and
-peer review of the frozen spec is still open.
+plus a node that started with the same honest scope as
+`impl-js/node.mjs` (below) and now also routes, depending on
+`ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `hkdf`,
+`sha2` and `getrandom` — 79 tests (44 vector and negative-case
+checks mirroring the JavaScript suite, 7 codec unit tests, 28
+node unit tests), all passing against the same vectors. It is
+the portable Rust/Go reference implementation on the v1.0
+roadmap in progress, not the whole thing: there are no Rust
+transports yet, and peer review of the frozen spec is still
+open.
 
 Vectors alone prove a codebase speaks the frame formats, not that a
 node can join a mesh, so the JavaScript implementation also carries
@@ -115,30 +116,40 @@ transports or radio, no sending-side fragmentation or reliable
 ACKs, flooding only (no routing tables), no rotation/revocation
 handling, no persistence.
 
-The Rust implementation is held to the same live exchange:
-`impl-rs/src/node.rs` is a node of the same scope (identity with
-signing, signed beacons and neighbor/key learning, automatic
-E2EE, controlled-flooding relay, deduplication, rate limiting,
-fragment reassembly on receive, minimal store-and-forward), and
+The Rust implementation is held to the same live exchange, and
+one step further: `impl-rs/src/node.rs` is a node of the same
+scope (identity with signing, signed beacons and neighbor/key
+learning, automatic E2EE, controlled-flooding relay,
+deduplication, rate limiting, fragment reassembly on receive,
+minimal store-and-forward) plus distance-vector routing (SPEC
+section 4.7: feasibility condition, source table, ETX-like link
+costs, signed neighbor-only route updates, damped triggered
+updates, retractions, routed unicast with flood fallback), and
 `tests/test_rs_interop.py` drives it through
 `impl-rs/src/bin/interop-harness.rs` — the same JSON-lines,
-hex-frames protocol as the JavaScript harness — in the same
-simulated A (Python) — B (Rust) — C (Python) line: beacons learned
-both ways, an encrypted text relayed by the Rust node and
-decrypted by C, a Rust-originated encrypted text (key learned from
-A's beacon) decrypted by A, A's auto-encrypted reply read by B,
-and a Rust SOS delivered to both Python nodes. Where the
-JavaScript node and the Python reference/SPEC differ, the Rust
-node follows Python/SPEC: a restarted node's beacon (lower
-counter, newer signed timestamp) is accepted, and beacons
-arriving less than 0.5 s after the last accepted beacon from the
-same node are dropped before verification (SPEC section 4.4) —
-the interop test waits out that gap before its replay check. Its
-limits are the JavaScript node's, stated in `impl-rs/README.md`:
-no transports or radio, no sending-side fragmentation or reliable
-ACKs, flooding only (no routing tables), no rotation/revocation
-handling, no persistence. The Python suite skips cleanly when
-Cargo is not installed.
+hex-frames protocol as the JavaScript harness, extended with an
+`advertise_routes` command, a route-table snapshot and a
+directed-outbox — in the same simulated A (Python) — B (Rust) —
+C (Python) line: beacons learned both ways, an encrypted text
+relayed by the Rust node and decrypted by C, a Rust-originated
+encrypted text (key learned from A's beacon) decrypted by A, A's
+auto-encrypted reply read by B, a Rust SOS delivered to both
+Python nodes, route tables converging both ways (Python
+advertisements teach B, B's advertisements and triggered updates
+teach A and C their routes to each other via B), and routed
+unicast going directed to the next hop — A to C reaching only B
+on A's medium, where a flood would also reach a bystander, and
+B relaying it directed to C. Where the JavaScript node and the
+Python reference/SPEC differ, the Rust node follows Python/SPEC:
+a restarted node's beacon (lower counter, newer signed
+timestamp) is accepted, and beacons arriving less than 0.5 s
+after the last accepted beacon from the same node are dropped
+before verification (SPEC section 4.4) — the interop test waits
+out that gap before its replay check. Its remaining limits are
+stated in `impl-rs/README.md`: no transports or radio, no
+sending-side fragmentation (so no routed fragments) or reliable
+ACKs, no rotation/revocation handling, no persistence. The
+Python suite skips cleanly when Cargo is not installed.
 
 The Python suite consuming the vectors matters as much as the Kotlin
 one. The vectors are generated *from* the Python implementation, so

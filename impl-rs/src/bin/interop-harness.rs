@@ -11,16 +11,22 @@
 //! Commands (one JSON object per line):
 //!   {"cmd":"info"}
 //!   {"cmd":"beacon"}
+//!   {"cmd":"advertise_routes"}
 //!   {"cmd":"receive","frame":"<hex>"}
 //!   {"cmd":"send_text","destination":"<node_id>","text":"...",
 //!    "recipient_enc_key":"<hex, optional>"}
 //!   {"cmd":"send_sos","text":"..."}
 //!   {"cmd":"quit"}
 //!
-//! The transmit callback reports one neighbor reached (the driver
-//! is the medium), so originated packets are handed to the driver
-//! instead of being queued. This is simulation plumbing for tests,
-//! not a transport. JSON parsing/serialization reuse the wire
+//! Every response also carries the node's route table ("routes":
+//! destination/next_hop/metric/seqno) and the frames its directed
+//! transmit callback emitted ("directed_outbox": target + frame),
+//! so the driver can prove a routed unicast went to its next hop
+//! instead of flooding. The transmit callback reports one neighbor
+//! reached (the driver is the medium), so originated packets are
+//! handed to the driver instead of being queued, and the directed
+//! callback always hands its frame to the driver. This is
+//! simulation plumbing for tests, not a transport. JSON parsing/serialization reuse the wire
 //! layer's strict parser and canonical encoder, so the harness
 //! needs no dependency of its own.
 
@@ -41,7 +47,12 @@ fn text_map(pairs: Vec<(&str, Value)>) -> Value {
     )
 }
 
-fn snapshot(node: &MeshNode, outbox: Vec<String>, extra: Vec<(&str, Value)>) -> String {
+fn snapshot(
+    node: &mut MeshNode,
+    outbox: Vec<String>,
+    directed_outbox: Vec<(String, String)>,
+    extra: Vec<(&str, Value)>,
+) -> String {
     let mut pairs = vec![
         ("node_id", Value::Text(node.node_id.clone())),
         (
@@ -86,8 +97,38 @@ fn snapshot(node: &MeshNode, outbox: Vec<String>, extra: Vec<(&str, Value)>) -> 
         ),
         ("pending", Value::Int(node.pending().len() as i128)),
         (
+            "routes",
+            Value::Array(
+                node.routes()
+                    .iter()
+                    .map(|route| {
+                        text_map(vec![
+                            ("destination", Value::Text(route.destination.clone())),
+                            ("next_hop", Value::Text(route.next_hop.clone())),
+                            ("metric", Value::Int(route.metric as i128)),
+                            ("seqno", Value::Int(route.seqno as i128)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
             "outbox",
             Value::Array(outbox.into_iter().map(Value::Text).collect()),
+        ),
+        (
+            "directed_outbox",
+            Value::Array(
+                directed_outbox
+                    .into_iter()
+                    .map(|(target, frame)| {
+                        text_map(vec![
+                            ("target", Value::Text(target)),
+                            ("frame", Value::Text(frame)),
+                        ])
+                    })
+                    .collect(),
+            ),
         ),
     ];
     pairs.extend(extra);
@@ -118,6 +159,14 @@ fn main() -> ExitCode {
         captured.borrow_mut().push(to_hex(frame));
         1
     }));
+    let directed_outbox: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let captured = directed_outbox.clone();
+    node.transmit_to = Some(Box::new(move |target, frame| {
+        captured
+            .borrow_mut()
+            .push((target.to_string(), to_hex(frame)));
+        true
+    }));
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -130,12 +179,18 @@ fn main() -> ExitCode {
             continue;
         }
         outbox.borrow_mut().clear();
+        directed_outbox.borrow_mut().clear();
         let mut quit = false;
         let extra: Vec<(&str, Value)> = match handle(&mut node, &line, &mut quit) {
             Ok(extra) => extra,
             Err(error) => vec![("error", Value::Text(error))],
         };
-        let response = snapshot(&node, outbox.borrow().clone(), extra);
+        let response = snapshot(
+            &mut node,
+            outbox.borrow().clone(),
+            directed_outbox.borrow().clone(),
+            extra,
+        );
         if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
             break;
         }
@@ -158,6 +213,13 @@ fn handle(
         "beacon" => {
             node.send_beacon().map_err(|e| e.to_string())?;
             Ok(vec![("status", Value::Text("sent".to_string()))])
+        }
+        "advertise_routes" => {
+            let frames = node.advertise_routes().map_err(|e| e.to_string())?;
+            Ok(vec![
+                ("status", Value::Text("sent".to_string())),
+                ("frames", Value::Int(frames as i128)),
+            ])
         }
         "receive" => {
             let frame_hex = required_text(&command, "frame")?;

@@ -7,14 +7,22 @@
 //! with them in simulation: signed presence beacons, neighbor
 //! discovery with the X25519 key for automatic end-to-end
 //! encryption, controlled-flooding relay with deduplication,
-//! per-origin rate limiting, fragment reassembly on receive, and a
-//! minimal in-memory store-and-forward queue.
+//! per-origin rate limiting, fragment reassembly on receive, a
+//! minimal in-memory store-and-forward queue, and distance-vector
+//! routing (SPEC section 4.7, mirroring `rmp/routing.py`): signed
+//! route-update frames from direct neighbors only, Babel's
+//! feasibility condition, ETX-like link costs from the beacon
+//! reception ratio, damped triggered updates, one-shot retractions,
+//! and routed unicast to the next hop with a flood fallback.
 //!
 //! Transport is deliberately not included: the caller sets
 //! `node.transmit` to a callback that broadcasts one frame to the
 //! neighbors in range and returns how many neighbors it reached
-//! (0 when it reached nobody), and feeds every received frame to
-//! `node.receive(frame)`. There is no radio here and no claim about
+//! (0 when it reached nobody), optionally sets `node.transmit_to`
+//! to a callback that sends one frame to a single named neighbor
+//! (the directed send routed unicast uses; without it, or when it
+//! refuses, unicast floods as before), and feeds every received
+//! frame to `node.receive(frame)`. There is no radio here and no claim about
 //! radio behavior: frames crossing between nodes in the tests are
 //! simulation, not a field test. Unlike the JavaScript node there
 //! is no in-memory link helper: Rust's ownership rules make the
@@ -40,13 +48,22 @@
 //! status vocabulary (`invalid`/`dropped` for a rejected beacon),
 //! where Python's `Node.receive` returns `"beacon"` either way.
 //!
-//! Honest limits of this round: no sending-side fragmentation and no
-//! reliable/bitmap ACKs, no routing tables (flooding only), no key
-//! rotation or revocation handling, no persistence (identity, inbox
-//! and queue live in memory), and fragment reassembly inherits the
-//! wire layer's minimal reassembler (no partial caps or expiry).
-//! Unsupported signed frames (ACK, rotation, revocation, route
-//! update) are dropped, not relayed.
+//! Honest limits of this round: no sending-side fragmentation (so
+//! no routed fragments either) and no reliable/bitmap ACKs, no key
+//! rotation or revocation handling (so no retired-address aliases
+//! in the route table's self set, and a revoked neighbor's route
+//! updates are not filtered the way the Python node filters them),
+//! no persistence (identity, inbox, queue and routes live in
+//! memory; the own route sequence number restarts at 1 with the
+//! node, as in Python), and fragment reassembly inherits the wire
+//! layer's minimal reassembler (no partial caps or expiry).
+//! Unsupported signed frames (ACK, rotation, revocation) are
+//! dropped, not relayed. Route updates are never relayed either:
+//! each node advertises its own table, so an update travels one
+//! hop. As in Python, a route update is authenticated to the
+//! neighbor that sent it, not to the route's origin, so a lying
+//! neighbor can blackhole routed traffic (packets stay end-to-end
+//! signed, so it cannot forge or read them).
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -59,8 +76,9 @@ use sha2::Sha256;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
 use crate::{
-    decode_base64_canonical, decode_beacon, decode_cbor, encode_base64, encode_beacon,
-    micros_to_iso, node_id_from_public_key, to_hex, Beacon, FragmentReassembler, Packet, Value,
+    decode_base64_canonical, decode_beacon, decode_cbor, decode_route_update, encode_base64,
+    encode_beacon, encode_route_update, micros_to_iso, node_id_from_public_key, to_hex, Beacon,
+    FragmentReassembler, Packet, RouteEntry, RouteUpdate, Value,
 };
 
 pub const DEFAULT_TTL: i32 = 5;
@@ -81,6 +99,31 @@ pub const RATE_LIMIT_BLOCK_MS: i64 = 300_000;
 const MAX_TRACKED_ORIGINS: usize = 1_024;
 const MAX_TRACKED_BEACON_SENDERS: usize = 1_024;
 const MAX_BEACON_NAME_LEN: usize = 32;
+// Distance-vector routing (SPEC section 4.7, rmp/routing.py).
+/// Cost of one perfect link, in metric units (Babel's units).
+pub const LINK_COST: i64 = 256;
+/// Beacons in the link-quality window: a link delivering 1 in 16
+/// is the worst the window can measure.
+pub const LINK_QUALITY_WINDOW: usize = 16;
+/// Largest cost one link may have: `LINK_COST * LINK_QUALITY_WINDOW`.
+pub const MAX_LINK_COST: i64 = LINK_COST * LINK_QUALITY_WINDOW as i64; // 4096
+/// Metric that means "no route" — a retraction (Babel's infinity).
+pub const INFINITY_METRIC: i64 = 65_535;
+/// How long a route lives without a refresh (3 advertisement
+/// rounds, the same horizon as neighbor expiry).
+pub const ROUTE_EXPIRY_MS: i64 = 90_000;
+/// Largest route table. When full, new destinations are ignored;
+/// existing routes are never evicted for a stranger.
+pub const MAX_ROUTES: usize = 1_024;
+/// Largest source table (highest sequence number remembered per
+/// destination). Past the cap the oldest entry with no live route
+/// is evicted; an entry backing a live route never is.
+pub const MAX_SEEN_DESTINATIONS: usize = 1_024;
+/// Routes one update frame carries at most: 2 entries are 192
+/// bytes and fit a 200-byte LoRa frame; 3 are 231 and do not.
+pub const MAX_ROUTES_PER_UPDATE: usize = 2;
+/// Largest frame a route update may occupy (the LoRa frame size).
+pub const MAX_ROUTE_UPDATE_BYTES: usize = 200;
 
 const E2EE_INFO: &[u8] = b"rmp-v1-e2ee";
 
@@ -124,6 +167,7 @@ pub enum ReceiveStatus {
     RateLimited,
     Beacon,
     Fragment,
+    RouteUpdate,
 }
 
 impl ReceiveStatus {
@@ -138,6 +182,7 @@ impl ReceiveStatus {
             ReceiveStatus::RateLimited => "rate_limited",
             ReceiveStatus::Beacon => "beacon",
             ReceiveStatus::Fragment => "fragment",
+            ReceiveStatus::RouteUpdate => "route-update",
         }
     }
 }
@@ -154,6 +199,12 @@ pub struct Neighbor {
     pub counter: i128,
     pub timestamp_us: i128,
     pub last_seen_ms: i64,
+    /// Reception of the last `LINK_QUALITY_WINDOW` expected beacons
+    /// (true = received, false = missed, oldest first): the
+    /// ETX-like link-quality measurement (SPEC sections 4.4/4.7).
+    /// A fresh neighbor starts with one received beacon, assumed
+    /// good until its beacons prove otherwise.
+    pub reception: VecDeque<bool>,
 }
 
 /// One delivered packet. `text` is the readable text — decrypted
@@ -195,6 +246,8 @@ pub struct NodeOptions {
     pub max_neighbors: usize,
     pub max_inbox: usize,
     pub max_pending: usize,
+    pub max_routes: usize,
+    pub max_seen_destinations: usize,
 }
 
 impl Default for NodeOptions {
@@ -204,6 +257,8 @@ impl Default for NodeOptions {
             max_neighbors: MAX_NEIGHBORS,
             max_inbox: MAX_INBOX_MESSAGES,
             max_pending: MAX_PENDING_PACKETS,
+            max_routes: MAX_ROUTES,
+            max_seen_destinations: MAX_SEEN_DESTINATIONS,
         }
     }
 }
@@ -224,6 +279,460 @@ fn text_map(pairs: Vec<(&str, Value)>) -> Value {
             .map(|(k, v)| (Value::Text(k.to_string()), v))
             .collect(),
     )
+}
+
+/// The link cost for a measured beacon-reception ratio (ETX-like,
+/// SPEC section 4.7): a perfect link (ratio 1.0) costs `LINK_COST`,
+/// a link delivering half its beacons costs twice that — the
+/// expected number of transmissions per successful delivery, in
+/// Babel units, rounded up, capped at `MAX_LINK_COST`. `None` (no
+/// beacons measured yet) costs `LINK_COST`: a new neighbor is
+/// assumed good until proven otherwise. Returns `None` for a ratio
+/// outside [0, 1] (the Python reference raises there).
+pub fn link_cost_for_quality(reception_ratio: Option<f64>) -> Option<i64> {
+    let ratio = match reception_ratio {
+        None => return Some(LINK_COST),
+        Some(ratio) => ratio,
+    };
+    if !(0.0..=1.0).contains(&ratio) {
+        return None;
+    }
+    if ratio <= 0.0 {
+        return Some(MAX_LINK_COST);
+    }
+    Some(MAX_LINK_COST.min((LINK_COST as f64 / ratio).ceil() as i64))
+}
+
+/// One route: how to reach `destination`, and how good the path is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    pub destination: String,
+    /// Node_id of the direct neighbor to send to.
+    pub next_hop: String,
+    /// Sequence number of the route's origin (loop freedom).
+    pub seqno: i64,
+    /// Cost of the path (`LINK_COST` per perfect hop).
+    pub metric: i64,
+    /// Millisecond time when this route dies without refresh.
+    pub expires_at_ms: i64,
+    /// Measured cost of the first hop (this node's link to the
+    /// next hop, ETX-like): a refresh re-costs the route when only
+    /// this moved (see `RouteTable::update`).
+    pub link_cost: i64,
+}
+
+/// What applying one advertised route did, in the Python
+/// `RouteTable.update` vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteUpdateOutcome {
+    /// A new route, or a strictly better one (newer sequence
+    /// number, or same sequence number with a lower metric).
+    Accepted,
+    /// The same route again (same sequence number, same next
+    /// hop): only the expiry moved, or the metric was re-costed
+    /// because this node's measured link cost moved while the
+    /// neighbor's advertised metric did not.
+    Refreshed,
+    /// A retraction (metric infinity) removed the route.
+    Retracted,
+    /// Stale, malformed, a route to self, or the table is full.
+    Rejected,
+    /// A retraction for a destination with no route (nothing to
+    /// remove; the generation is still remembered when the source
+    /// table has room for it).
+    Ignored,
+}
+
+impl RouteUpdateOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RouteUpdateOutcome::Accepted => "accepted",
+            RouteUpdateOutcome::Refreshed => "refreshed",
+            RouteUpdateOutcome::Retracted => "retracted",
+            RouteUpdateOutcome::Rejected => "rejected",
+            RouteUpdateOutcome::Ignored => "ignored",
+        }
+    }
+}
+
+/// The route table: destination -> next hop, sequence number,
+/// metric, mirroring `rmp/routing.py` `RouteTable`. Routes to
+/// `own_node_id` (via a neighbor) are never stored — a node does
+/// not route to itself through someone else. Times are
+/// milliseconds on the node's clock, passed in by the caller.
+pub struct RouteTable {
+    own_node_id: String,
+    expiry_ms: i64,
+    max_routes: usize,
+    max_seen_destinations: usize,
+    /// This node's router sequence number: starts at 1, strictly
+    /// increasing while the node runs, never bumped periodically
+    /// (a newer sequence number must always mean genuinely newer
+    /// information, or metrics could count upward around a loop).
+    own_seqno: i64,
+    routes: Vec<Route>,
+    // Highest sequence number seen per destination, even after its
+    // route is gone (Babel's source table), oldest first: a stale
+    // advertisement for a retracted destination is rejected until
+    // the entry expires with the route, so a live destination is
+    // always re-learnable.
+    seen: Vec<(String, i64, i64)>, // (destination, seqno, expires_at_ms)
+}
+
+impl RouteTable {
+    pub fn new(
+        own_node_id: String,
+        expiry_ms: i64,
+        max_routes: usize,
+        max_seen_destinations: usize,
+    ) -> RouteTable {
+        RouteTable {
+            own_node_id,
+            expiry_ms,
+            max_routes,
+            max_seen_destinations,
+            own_seqno: 1,
+            routes: Vec::new(),
+            seen: Vec::new(),
+        }
+    }
+
+    pub fn own_seqno(&self) -> i64 {
+        self.own_seqno
+    }
+
+    /// Increment this node's router sequence number and return it.
+    /// Used when the node must override stale information about
+    /// itself; not called periodically (see `own_seqno`).
+    pub fn bump_own_seqno(&mut self) -> i64 {
+        self.own_seqno += 1;
+        self.own_seqno
+    }
+
+    pub fn len(&self) -> usize {
+        self.routes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+
+    /// Apply one advertised route (SPEC section 4.7 feasibility).
+    /// `advertised_metric` is the metric as the neighbor advertised
+    /// it; the stored metric adds this node's measured link cost to
+    /// that neighbor, except for a retraction (infinity stays
+    /// infinity). The sequence number is the origin's, not the
+    /// neighbor's. A metric increase for the same sequence number
+    /// is rejected, so metrics can never count upward around a
+    /// loop; a refresh from the same neighbor at the same
+    /// advertised metric may re-cost the route when only the link
+    /// cost moved, but never re-routes it.
+    pub fn update(
+        &mut self,
+        destination: &str,
+        next_hop: &str,
+        seqno: i128,
+        advertised_metric: i128,
+        link_cost: i64,
+        now_ms: i64,
+    ) -> RouteUpdateOutcome {
+        if destination == self.own_node_id || next_hop == self.own_node_id {
+            return RouteUpdateOutcome::Rejected; // never route to/via self
+        }
+        if !(1..=i64::MAX as i128).contains(&seqno) {
+            return RouteUpdateOutcome::Rejected;
+        }
+        if !(0..=INFINITY_METRIC as i128).contains(&advertised_metric) {
+            return RouteUpdateOutcome::Rejected;
+        }
+        if !(1..=MAX_LINK_COST).contains(&link_cost) {
+            return RouteUpdateOutcome::Rejected;
+        }
+        let seqno = seqno as i64;
+        let advertised_metric = advertised_metric as i64;
+
+        // A source-table entry that expired no longer counts: the
+        // destination is re-learnable from scratch (its route
+        // expired at the same time). Without this, a retraction
+        // would block re-learning forever.
+        if let Some(pos) = self
+            .seen
+            .iter()
+            .position(|(dest, _, _)| dest == destination)
+        {
+            if now_ms > self.seen[pos].2 {
+                self.seen.remove(pos);
+            }
+        }
+        let seen_seqno = self
+            .seen
+            .iter()
+            .find(|(dest, _, _)| dest == destination)
+            .map(|(_, seqno, _)| *seqno);
+
+        // A retraction only ever concerns the path through its
+        // sender: if this node's route goes via a different
+        // neighbor, the retraction is about another path and must
+        // not touch it, or one node's retraction would kill its
+        // neighbors' direct routes.
+        if advertised_metric == INFINITY_METRIC {
+            if let Some(current) = self.routes.iter().find(|r| r.destination == destination) {
+                if next_hop != current.next_hop {
+                    return RouteUpdateOutcome::Rejected;
+                }
+            }
+            if seen_seqno.is_some_and(|seen| seqno < seen) {
+                return RouteUpdateOutcome::Rejected; // stale retraction
+            }
+            return self.retract(destination, seqno, now_ms);
+        }
+        if seen_seqno.is_some_and(|seen| seqno < seen) {
+            return RouteUpdateOutcome::Rejected; // stale advertisement
+        }
+        if seen_seqno == Some(seqno) {
+            let Some(current) = self
+                .routes
+                .iter()
+                .find(|r| r.destination == destination)
+                .cloned()
+            else {
+                // The route is gone but the generation is remembered
+                // (a retraction was seen): a finite advertisement
+                // from the same generation is stale and must not
+                // resurrect it.
+                return RouteUpdateOutcome::Rejected;
+            };
+            let new_metric = advertised_metric + link_cost;
+            if new_metric < current.metric {
+                return self.store(destination, next_hop, seqno, new_metric, link_cost, now_ms);
+            }
+            if next_hop == current.next_hop
+                && (new_metric == current.metric
+                    // The neighbor's advertised metric is unchanged
+                    // (it equals what this route was stored with) —
+                    // only this node's measured link cost moved.
+                    || advertised_metric == current.metric - current.link_cost)
+            {
+                // A refresh from the same neighbor, re-costed in
+                // place when only the link cost moved: a degrading
+                // link gets more expensive at once instead of
+                // waiting for the route to expire. A higher metric
+                // advertised by the neighbor is still rejected
+                // below, so counting to infinity stays impossible.
+                if let Some(route) = self
+                    .routes
+                    .iter_mut()
+                    .find(|r| r.destination == destination)
+                {
+                    route.link_cost = link_cost;
+                    route.metric = new_metric;
+                    route.expires_at_ms = now_ms + self.expiry_ms;
+                }
+                // A refresh extends the source entry too: while the
+                // route is live, an older generation must stay
+                // rejected.
+                if let Some(entry) = self
+                    .seen
+                    .iter_mut()
+                    .find(|(dest, _, _)| dest == destination)
+                {
+                    entry.2 = now_ms + self.expiry_ms;
+                }
+                return RouteUpdateOutcome::Refreshed;
+            }
+            return RouteUpdateOutcome::Rejected;
+        }
+        // Newer generation than anything seen (or the first one):
+        // it wins even with a worse metric — it is genuinely newer
+        // information.
+        if !self.routes.iter().any(|r| r.destination == destination)
+            && self.routes.len() >= self.max_routes
+        {
+            return RouteUpdateOutcome::Rejected; // table full
+        }
+        self.store(
+            destination,
+            next_hop,
+            seqno,
+            advertised_metric + link_cost,
+            link_cost,
+            now_ms,
+        )
+    }
+
+    // Remember a destination's generation in the source table,
+    // bounded by max_seen_destinations. Re-remembering refreshes
+    // its place. Past the cap the oldest entry with no live route
+    // is evicted — an entry backing a live route is never evicted,
+    // or an older generation could overwrite that route. Returns
+    // false when every entry backs a live route and this
+    // destination cannot be remembered at all.
+    fn remember_seen(&mut self, destination: &str, seqno: i64, now_ms: i64) -> bool {
+        if let Some(pos) = self
+            .seen
+            .iter()
+            .position(|(dest, _, _)| dest == destination)
+        {
+            self.seen.remove(pos);
+        } else if self.seen.len() >= self.max_seen_destinations {
+            let victim = self
+                .seen
+                .iter()
+                .position(|(dest, _, _)| !self.routes.iter().any(|r| &r.destination == dest));
+            match victim {
+                Some(pos) => {
+                    self.seen.remove(pos);
+                }
+                None => return false,
+            }
+        }
+        self.seen
+            .push((destination.to_string(), seqno, now_ms + self.expiry_ms));
+        true
+    }
+
+    // Move a source-table entry to the newest place without
+    // changing its generation or expiry, so a route removed
+    // locally (its retraction is about to be advertised) is not
+    // the first entry a retraction flood evicts.
+    fn touch_seen(&mut self, destination: &str) {
+        if let Some(pos) = self
+            .seen
+            .iter()
+            .position(|(dest, _, _)| dest == destination)
+        {
+            let entry = self.seen.remove(pos);
+            self.seen.push(entry);
+        }
+    }
+
+    fn store(
+        &mut self,
+        destination: &str,
+        next_hop: &str,
+        seqno: i64,
+        metric: i64,
+        link_cost: i64,
+        now_ms: i64,
+    ) -> RouteUpdateOutcome {
+        if !self.remember_seen(destination, seqno, now_ms) {
+            return RouteUpdateOutcome::Rejected; // source table full of live routes
+        }
+        self.routes.retain(|r| r.destination != destination);
+        self.routes.push(Route {
+            destination: destination.to_string(),
+            next_hop: next_hop.to_string(),
+            seqno,
+            metric,
+            expires_at_ms: now_ms + self.expiry_ms,
+            link_cost,
+        });
+        RouteUpdateOutcome::Accepted
+    }
+
+    // Drop the route and remember the generation so a stale finite
+    // advertisement cannot resurrect it. When the source table is
+    // full of live routes the generation cannot be remembered; the
+    // route is still dropped, as in the Python reference.
+    fn retract(&mut self, destination: &str, seqno: i64, now_ms: i64) -> RouteUpdateOutcome {
+        let before = self.routes.len();
+        self.routes.retain(|r| r.destination != destination);
+        let removed = self.routes.len() != before;
+        self.remember_seen(destination, seqno, now_ms);
+        if removed {
+            RouteUpdateOutcome::Retracted
+        } else {
+            RouteUpdateOutcome::Ignored
+        }
+    }
+
+    /// The route to `destination`, or `None` when unknown or
+    /// expired. An expired route is removed on lookup, so a later
+    /// update is judged against the source table (which remembers
+    /// the generation until it expires too).
+    pub fn lookup(&mut self, destination: &str, now_ms: i64) -> Option<Route> {
+        let pos = self
+            .routes
+            .iter()
+            .position(|r| r.destination == destination)?;
+        if now_ms > self.routes[pos].expires_at_ms {
+            self.routes.remove(pos);
+            return None;
+        }
+        Some(self.routes[pos].clone())
+    }
+
+    /// All live routes, sorted by destination (so advertisements
+    /// are deterministic). Expired routes are removed first.
+    pub fn all_routes(&mut self, now_ms: i64) -> Vec<Route> {
+        self.prune(now_ms);
+        let mut routes = self.routes.clone();
+        routes.sort_by(|a, b| a.destination.cmp(&b.destination));
+        routes
+    }
+
+    /// The highest sequence number seen for `destination` (`None`
+    /// when nothing was seen, or the entry expired).
+    pub fn seen_seqno(&mut self, destination: &str, now_ms: i64) -> Option<i64> {
+        let pos = self
+            .seen
+            .iter()
+            .position(|(dest, _, _)| dest == destination)?;
+        if now_ms > self.seen[pos].2 {
+            self.seen.remove(pos);
+            return None;
+        }
+        Some(self.seen[pos].1)
+    }
+
+    /// Remove one route immediately (the source-table entry stays:
+    /// a retraction must still be honored for it).
+    pub fn remove(&mut self, destination: &str) -> Option<Route> {
+        let pos = self
+            .routes
+            .iter()
+            .position(|r| r.destination == destination)?;
+        let removed = self.routes.remove(pos);
+        self.touch_seen(destination);
+        Some(removed)
+    }
+
+    /// Remove all routes whose next hop is `next_hop` (a neighbor
+    /// went away), in destination order — the caller advertises a
+    /// retraction for each of them.
+    pub fn remove_via(&mut self, next_hop: &str) -> Vec<Route> {
+        let mut removed: Vec<Route> = self
+            .routes
+            .iter()
+            .filter(|r| r.next_hop == next_hop)
+            .cloned()
+            .collect();
+        self.routes.retain(|r| r.next_hop != next_hop);
+        for route in &removed {
+            self.touch_seen(&route.destination);
+        }
+        removed.sort_by(|a, b| a.destination.cmp(&b.destination));
+        removed
+    }
+
+    /// Remove expired routes and expired source-table entries.
+    /// Returns the expired routes in destination order. The caller
+    /// does not advertise retractions for them: expiry is lazy and
+    /// symmetric, so a retraction would add traffic for no new
+    /// information.
+    pub fn prune(&mut self, now_ms: i64) -> Vec<Route> {
+        let mut expired: Vec<Route> = self
+            .routes
+            .iter()
+            .filter(|r| now_ms > r.expires_at_ms)
+            .cloned()
+            .collect();
+        self.routes.retain(|r| now_ms <= r.expires_at_ms);
+        self.seen
+            .retain(|(_, _, expires_at_ms)| now_ms <= *expires_at_ms);
+        expired.sort_by(|a, b| a.destination.cmp(&b.destination));
+        expired
+    }
 }
 
 // The CBOR packet form spells packet_id/destination as raw bytes, so
@@ -297,6 +806,12 @@ struct RateEntry {
 /// range, return how many neighbors it reached (0 = nobody).
 pub type TransmitFn = Box<dyn FnMut(&[u8]) -> usize>;
 
+/// The caller's directed transport: send one frame to the single
+/// named neighbor, return whether it was handed to that neighbor.
+/// Routed unicast uses it when a route's next hop is a current
+/// neighbor; a refusal (or no callback) falls back to flooding.
+pub type TransmitToFn = Box<dyn FnMut(&str, &[u8]) -> bool>;
+
 /// Called with each delivered inbox entry, as it is delivered.
 pub type OnMessageFn = Box<dyn FnMut(&InboxEntry)>;
 
@@ -306,6 +821,9 @@ pub struct MeshNode {
     /// `None` reaches nobody, so originated and relayed unicast
     /// packets queue for store-and-forward.
     pub transmit: Option<TransmitFn>,
+    /// Directed send to one named neighbor, for routed unicast.
+    /// `None` (or a refusal) means a routed packet floods instead.
+    pub transmit_to: Option<TransmitToFn>,
     pub on_message: Option<OnMessageFn>,
 
     signing_key: SigningKey,
@@ -337,6 +855,11 @@ pub struct MeshNode {
     last_accepted_beacon: Vec<(String, i64)>,
     reassembler: FragmentReassembler,
     retrying: bool,
+    // Distance-vector routes (SPEC section 4.7): destination ->
+    // next hop, sequence number, metric. A unicast packet with a
+    // known route is sent to its next hop instead of flooded;
+    // without a route it floods as before.
+    routes: RouteTable,
 }
 
 impl MeshNode {
@@ -358,6 +881,8 @@ impl MeshNode {
             ("max_neighbors", options.max_neighbors),
             ("max_inbox", options.max_inbox),
             ("max_pending", options.max_pending),
+            ("max_routes", options.max_routes),
+            ("max_seen_destinations", options.max_seen_destinations),
         ] {
             if cap < 1 {
                 return fail(format!("{what} must be a positive integer"));
@@ -367,10 +892,18 @@ impl MeshNode {
         let signing_pubkey = *signing_key.verifying_key().as_bytes();
         let encryption_secret = StaticSecret::from(encryption_seed);
         let encryption_pubkey = *X25519PublicKey::from(&encryption_secret).as_bytes();
+        let node_id = node_id_from_public_key(&signing_pubkey);
         Ok(MeshNode {
             name: options.name,
-            node_id: node_id_from_public_key(&signing_pubkey),
+            routes: RouteTable::new(
+                node_id.clone(),
+                ROUTE_EXPIRY_MS,
+                options.max_routes,
+                options.max_seen_destinations,
+            ),
+            node_id,
             transmit: None,
+            transmit_to: None,
             on_message: None,
             signing_key,
             encryption_secret,
@@ -445,6 +978,43 @@ impl MeshNode {
         self.pending_dropped
     }
 
+    /// All live routes, sorted by destination (expired routes are
+    /// pruned first, silently — no retraction).
+    pub fn routes(&mut self) -> Vec<Route> {
+        let now_ms = self.now_ms();
+        self.routes.all_routes(now_ms)
+    }
+
+    /// The live route to `destination`, or `None` when unknown,
+    /// expired, or the destination is this node itself.
+    pub fn route_to(&mut self, destination: &str) -> Option<Route> {
+        if destination == self.node_id || destination == BROADCAST_DESTINATION {
+            return None;
+        }
+        let now_ms = self.now_ms();
+        self.routes.lookup(destination, now_ms)
+    }
+
+    /// This node's router sequence number (advertised with its own
+    /// route at metric 0).
+    pub fn own_seqno(&self) -> i64 {
+        self.routes.own_seqno()
+    }
+
+    /// The fraction of `node_id`'s beacons received over the last
+    /// `LINK_QUALITY_WINDOW` expected beacons (1.0 = every beacon
+    /// arrived), or `None` when the neighbor is unknown. A fresh
+    /// neighbor measures 1.0: a new link is assumed good until
+    /// proven otherwise.
+    pub fn link_quality(&self, node_id: &str) -> Option<f64> {
+        let neighbor = self.neighbors.iter().find(|n| n.node_id == node_id)?;
+        if neighbor.reception.is_empty() {
+            return None;
+        }
+        let received = neighbor.reception.iter().filter(|seen| **seen).count();
+        Some(received as f64 / neighbor.reception.len() as f64)
+    }
+
     // -- transport -----------------------------------------------------
 
     // Broadcast one frame through the caller's transmit callback.
@@ -462,13 +1032,95 @@ impl MeshNode {
         }
     }
 
+    // Send one frame to a single named neighbor through the
+    // caller's directed callback. No callback refuses, exactly
+    // like a neighbor out of range: the caller floods instead.
+    fn transmit_frame_to(&mut self, target: &str, frame: &[u8]) -> bool {
+        match self.transmit_to.take() {
+            Some(mut transmit_to) => {
+                let handed = transmit_to(target, frame);
+                self.transmit_to = Some(transmit_to);
+                handed
+            }
+            None => false,
+        }
+    }
+
+    // The route to use for `packet`, or None when it must flood:
+    // broadcasts and packets for this node never route, and the
+    // next hop must be a current (unexpired) neighbor.
+    fn route_for(&mut self, packet: &Packet) -> Option<Route> {
+        if packet.destination == BROADCAST_DESTINATION || packet.destination == self.node_id {
+            return None;
+        }
+        let now_ms = self.now_ms();
+        let route = self.routes.lookup(&packet.destination, now_ms)?;
+        let neighbor_current = self.neighbors.iter().any(|info| {
+            info.node_id == route.next_hop && now_ms - info.last_seen_ms <= NEIGHBOR_EXPIRY_MS
+        });
+        if neighbor_current {
+            Some(route)
+        } else {
+            None
+        }
+    }
+
+    // Record that this node relayed a packet with `ttl` hops left,
+    // raising the recorded best TTL (never lowering it, and never
+    // for a packet originated here). A flood fallback restarts the
+    // TTL, so the relayed copy can carry more hops than the copy
+    // received; without this, a copy of the node's own flood
+    // coming back would look better than what it received and be
+    // relayed a second time (SPEC section 4.7).
+    fn note_relayed_ttl(&mut self, origin: &str, packet_id: &str, ttl: i32) {
+        if let Some(best) = self
+            .seen
+            .get_mut(&(origin.to_string(), packet_id.to_string()))
+        {
+            if let Some(current) = best {
+                if ttl > *current {
+                    *current = ttl;
+                }
+            }
+        }
+    }
+
     fn transmit_packet(&mut self, packet: &Packet) -> usize {
-        match encode_packet(packet) {
-            Some(frame) => self.transmit_frame(&frame),
+        let Some(frame) = encode_packet(packet) else {
             // Unencodable in either form: reached nobody, so the
             // caller queues it like any other unreached packet.
-            None => 0,
+            return 0;
+        };
+        // Distance-vector routing (SPEC section 4.7): a unicast
+        // packet with a known route goes directly to its next hop
+        // (one transmission per hop) instead of flooded — for
+        // origination, relay and store-and-forward retries alike,
+        // because the decision lives in the transmit path.
+        // Broadcasts, SOS and packets with no known route flood.
+        if self.transmit_to.is_some() {
+            if let Some(route) = self.route_for(packet) {
+                if self.transmit_frame_to(&route.next_hop, &frame) {
+                    return 1; // handed to the next hop
+                }
+                // The next hop refused (out of range, offline, frame
+                // lost): fall back to flooding with the TTL
+                // restarted to DEFAULT_TTL, so hops spent walking
+                // toward a dead next hop do not count against the
+                // flood that routes around it. The restart is
+                // narrow: only a failed directed send restarts the
+                // TTL. Record the relayed TTL before transmitting,
+                // so a copy of this flood coming back looks like a
+                // duplicate, not a second flood.
+                let mut restarted = packet.clone();
+                restarted.ttl = DEFAULT_TTL;
+                self.note_relayed_ttl(&packet.origin, &packet.packet_id, DEFAULT_TTL);
+                return match encode_packet(&restarted) {
+                    Some(restarted_frame) => self.transmit_frame(&restarted_frame),
+                    None => 0,
+                };
+            }
         }
+        self.transmit_frame(&frame)
     }
 
     // -- presence beacons (SPEC section 4.4) ---------------------------
@@ -477,6 +1129,7 @@ impl MeshNode {
     /// this node's X25519 public key. Beacons are presence, not
     /// messages: never queued, never relayed. Returns the frame.
     pub fn send_beacon(&mut self) -> NodeResult<Vec<u8>> {
+        self.prune_neighbors();
         self.beacon_counter += 1;
         let mut beacon = Beacon {
             node_id: self.node_id.clone(),
@@ -499,8 +1152,12 @@ impl MeshNode {
     }
 
     /// Remove neighbors silent for longer than the expiry horizon
-    /// (90 s by default), learned keys included. Returns the
-    /// removed node_ids.
+    /// (90 s by default), learned keys included. Routes via a
+    /// removed neighbor are dropped too, and a one-shot retraction
+    /// (metric infinity, the route's own sequence number) is
+    /// advertised for each, so downstream nodes drop their copy at
+    /// once instead of waiting for expiry. Returns the removed
+    /// node_ids.
     pub fn prune_neighbors(&mut self) -> Vec<String> {
         let now_ms = self.now_ms();
         self.prune_neighbors_at(now_ms)
@@ -516,6 +1173,17 @@ impl MeshNode {
                 true
             }
         });
+        let mut retracted: Vec<(String, i64, i64)> = Vec::new();
+        for node_id in &removed {
+            for route in self.routes.remove_via(node_id) {
+                retracted.push((route.destination, INFINITY_METRIC, route.seqno));
+            }
+        }
+        if !retracted.is_empty() {
+            // Best effort: a retraction that cannot be encoded or
+            // reaches nobody still leaves expiry to clean up.
+            let _ = self.advertise_entries(retracted);
+        }
         removed
     }
 
@@ -571,7 +1239,7 @@ impl MeshNode {
             .neighbors
             .iter()
             .find(|info| info.node_id == beacon.node_id)
-            .map(|info| (info.counter, info.timestamp_us));
+            .map(|info| (info.counter, info.timestamp_us, info.reception.clone()));
         // The counter is strictly increasing per node; anything else
         // is a replay of an old frame — with the restart exception
         // (SPEC 4.4): a lower counter with a NEWER signed timestamp
@@ -579,11 +1247,12 @@ impl MeshNode {
         // same node announcing a new incarnation, not a replay. An
         // equal counter is never a restart.
         let restarted = matches!(
-            existing,
-            Some((counter, timestamp_us))
-                if beacon.counter < counter && beacon.timestamp_us > timestamp_us
+            &existing,
+            Some((counter, timestamp_us, _))
+                if beacon.counter < *counter && beacon.timestamp_us > *timestamp_us
         );
-        if let Some((counter, _)) = existing {
+        if let Some((counter, _, _)) = &existing {
+            let counter = *counter;
             if beacon.counter <= counter && !restarted {
                 return ReceiveStatus::Invalid;
             }
@@ -591,6 +1260,28 @@ impl MeshNode {
         if existing.is_none() && self.neighbors.len() >= self.max_neighbors {
             return ReceiveStatus::Dropped; // table full: strangers wait, neighbors stay
         }
+        // Link-quality measurement: the counter gap since the last
+        // accepted beacon is the beacons this link lost. The window
+        // keeps the last LINK_QUALITY_WINDOW expected beacons
+        // (missed ones first, then this one received); a huge gap
+        // only fills the window once. A new or restarted neighbor
+        // starts fresh: the old incarnation's misses say nothing
+        // about this link now.
+        let reception = match &existing {
+            Some((counter, _, reception)) if !restarted => {
+                let mut reception = reception.clone();
+                let missed = (beacon.counter - counter - 1).clamp(0, LINK_QUALITY_WINDOW as i128);
+                for _ in 0..missed {
+                    reception.push_back(false);
+                }
+                reception.push_back(true);
+                while reception.len() > LINK_QUALITY_WINDOW {
+                    reception.pop_front();
+                }
+                reception
+            }
+            _ => VecDeque::from([true]),
+        };
         let signing_pubkey: [u8; 32] = beacon.signing_pubkey.clone().try_into().unwrap();
         let encryption_pubkey: [u8; 32] = beacon.encryption_pubkey.clone().try_into().unwrap();
         self.neighbors.retain(|info| info.node_id != beacon.node_id);
@@ -602,6 +1293,7 @@ impl MeshNode {
             counter: beacon.counter,
             timestamp_us: beacon.timestamp_us,
             last_seen_ms: now_ms,
+            reception,
         });
         // Accepted: this beacon — and only an accepted one —
         // advances the rate-limiter clock.
@@ -618,6 +1310,175 @@ impl MeshNode {
             self.retry_pending();
         }
         ReceiveStatus::Beacon
+    }
+
+    // -- distance-vector routing (SPEC section 4.7) --------------------
+
+    /// Advertise the full route table to direct neighbors: this
+    /// node's own route (metric 0, its own sequence number) plus
+    /// every route it knows, in signed frames of at most
+    /// `MAX_ROUTES_PER_UPDATE` entries each, broadcast through
+    /// `transmit`. Returns the number of frames sent. Expired
+    /// routes are pruned first (silently — no retraction: expiry
+    /// is lazy and symmetric, so a retraction would add traffic
+    /// for no new information). The caller drives the schedule,
+    /// on the same cadence as beacons, so neighbors and routes
+    /// expire together.
+    pub fn advertise_routes(&mut self) -> NodeResult<usize> {
+        let now_ms = self.now_ms();
+        self.routes.prune(now_ms);
+        let mut entries = vec![(self.node_id.clone(), 0, self.routes.own_seqno())];
+        entries.extend(
+            self.routes
+                .all_routes(now_ms)
+                .into_iter()
+                .map(|route| (route.destination, route.metric, route.seqno)),
+        );
+        self.advertise_entries(entries)
+    }
+
+    // Send (destination, metric, seqno) entries to direct
+    // neighbors as signed route-update frames, at most
+    // MAX_ROUTES_PER_UPDATE entries per frame (a frame must fit a
+    // LoRa frame). Entries are sorted by destination inside each
+    // frame, as the Python reference signs and encodes them, so
+    // the signature covers the same bytes in both implementations.
+    // Returns the number of frames sent; an empty list sends
+    // nothing.
+    fn advertise_entries(&mut self, entries: Vec<(String, i64, i64)>) -> NodeResult<usize> {
+        let mut frames = 0;
+        for chunk in entries.chunks(MAX_ROUTES_PER_UPDATE) {
+            let mut sorted: Vec<(String, i64, i64)> = chunk.to_vec();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut update = RouteUpdate {
+                signer_pubkey: self.signing_pubkey.to_vec(),
+                entries: sorted
+                    .into_iter()
+                    .map(|(destination, metric, seqno)| RouteEntry {
+                        destination,
+                        metric: metric as i128,
+                        seqno: seqno as i128,
+                    })
+                    .collect(),
+                signature: vec![0u8; 64],
+            };
+            let signing_bytes = update
+                .signing_bytes()
+                .map_err(|e| NodeError(e.to_string()))?;
+            update.signature = self.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+            let frame = encode_route_update(&update).map_err(|e| NodeError(e.to_string()))?;
+            self.transmit_frame(&frame);
+            frames += 1;
+        }
+        Ok(frames)
+    }
+
+    // A route-update frame arrived: verify it (signature, sender
+    // is a current neighbor), apply each entry to the route table,
+    // and advertise changed entries onward only when a route is
+    // new or was retracted (a damped triggered update — a better
+    // path to a known destination rides the next periodic
+    // advertisement, or convergence would re-flood the mesh for
+    // every improvement). A malformed, forged or
+    // out-of-neighborhood update is ignored silently. Route
+    // updates are never relayed as frames: each node advertises
+    // its own table, so an update only ever travels one hop.
+    fn handle_route_update(&mut self, frame: &[u8]) -> ReceiveStatus {
+        let update = match decode_route_update(frame) {
+            Ok(update) => update,
+            Err(_) => return ReceiveStatus::RouteUpdate,
+        };
+        // Structure the wire layer does not check (the Python
+        // decoder rejects the whole frame for any of these): at
+        // most MAX_ROUTES_PER_UPDATE entries, no destination twice,
+        // metric and sequence number in range.
+        let mut destinations: Vec<&str> = Vec::new();
+        for entry in &update.entries {
+            if destinations.contains(&entry.destination.as_str())
+                || !(0..=INFINITY_METRIC as i128).contains(&entry.metric)
+                || !(1..=i64::MAX as i128).contains(&entry.seqno)
+            {
+                return ReceiveStatus::RouteUpdate;
+            }
+            destinations.push(&entry.destination);
+        }
+        if update.entries.len() > MAX_ROUTES_PER_UPDATE {
+            return ReceiveStatus::RouteUpdate;
+        }
+        let sender_id = node_id_from_public_key(&update.signer_pubkey);
+        // Only a direct neighbor may advertise routes: an update is
+        // accepted only from a node proven nearby by its signed
+        // beacons and not yet expired. Expired neighbors are
+        // pruned first (which also retracts routes via them).
+        let now_ms = self.now_ms();
+        self.prune_neighbors_at(now_ms);
+        if !self.neighbors.iter().any(|info| info.node_id == sender_id) {
+            return ReceiveStatus::RouteUpdate;
+        }
+        // The signature is checked over the entries sorted by
+        // destination, as the Python reference signs them, and the
+        // signer key must hash to the sender's node_id, so an
+        // attacker signing with their own key cannot impersonate a
+        // neighbor.
+        let mut sorted = update.clone();
+        sorted
+            .entries
+            .sort_by(|a, b| a.destination.cmp(&b.destination));
+        if !sorted.verify(&sender_id) {
+            return ReceiveStatus::RouteUpdate;
+        }
+        // The cost of the link this update arrived on, from the
+        // beacons measured from this neighbor (ETX-like): a lossy
+        // direct link costs more than a clean two-hop path, so the
+        // table prefers the clean path.
+        let link_cost = link_cost_for_quality(self.link_quality(&sender_id)).unwrap_or(LINK_COST);
+        let mut changed: Vec<(String, i64, i64)> = Vec::new();
+        for entry in &update.entries {
+            if entry.destination == self.node_id {
+                continue; // never route to self via a neighbor
+            }
+            let before = self.routes.lookup(&entry.destination, now_ms);
+            let result = self.routes.update(
+                &entry.destination,
+                &sender_id,
+                entry.seqno,
+                entry.metric,
+                link_cost,
+                now_ms,
+            );
+            let after = self.routes.lookup(&entry.destination, now_ms);
+            match result {
+                RouteUpdateOutcome::Accepted => {
+                    // Triggered update only when the route is new:
+                    // reachability converges in one triggered
+                    // round; only the metric takes a few periodic
+                    // rounds to settle, and a packet sent in that
+                    // window takes the longer path it already knows.
+                    if before.is_none() {
+                        if let Some(after) = after {
+                            changed.push((entry.destination.clone(), after.metric, after.seqno));
+                        }
+                    }
+                }
+                RouteUpdateOutcome::Retracted => {
+                    // Propagate the retraction downstream: the
+                    // route is gone here too, so neighbors must
+                    // drop their copy.
+                    if before.is_some() {
+                        changed.push((
+                            entry.destination.clone(),
+                            INFINITY_METRIC,
+                            entry.seqno as i64,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed.is_empty() {
+            let _ = self.advertise_entries(changed);
+        }
+        ReceiveStatus::RouteUpdate
     }
 
     // -- sending -------------------------------------------------------
@@ -774,8 +1635,11 @@ impl MeshNode {
         match marker.as_str() {
             "RMP-BEACON" => self.handle_beacon(frame),
             "RMP-FRAG" => self.handle_fragment(frame),
+            // Route updates (SPEC section 4.7): signed route
+            // advertisements from a direct neighbor, never relayed.
+            "RMP-ROUTE" => self.handle_route_update(frame),
             _ if marker.starts_with("RMP-") => {
-                // ACK/rotation/revocation/route: not handled here.
+                // ACK/rotation/revocation: not handled here.
                 ReceiveStatus::Dropped
             }
             _ => self.receive_packet_bytes(frame),
@@ -1558,5 +2422,615 @@ mod tests {
         // a fresh window.
         b_clock.set(T0 + RATE_LIMIT_BLOCK_MS + 1_000);
         assert_eq!(b.receive(&frames[31]), ReceiveStatus::Delivered);
+    }
+
+    // -- distance-vector routing (SPEC section 4.7) --------------------
+    // Simulation only, like the rest: frames are captured and
+    // handed to the next node by the test; no radio is involved.
+
+    fn drain(frames: &Frames) -> Vec<Vec<u8>> {
+        frames.borrow_mut().drain(..).collect()
+    }
+
+    // `from` beacons once and the frame is delivered to `to`, which
+    // learns `from` as a direct neighbor.
+    fn beacon_to(from: &mut MeshNode, from_frames: &Frames, to: &mut MeshNode) {
+        from.send_beacon().unwrap();
+        let frames = drain(from_frames);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(to.receive(&frames[0]), ReceiveStatus::Beacon);
+    }
+
+    // A signed route-update frame from `signer` with the given
+    // (destination, metric, seqno) entries, sorted as the Python
+    // reference signs them.
+    fn signed_route_frame(signer: &MeshNode, entries: Vec<(&str, i64, i64)>) -> Vec<u8> {
+        let mut entries: Vec<RouteEntry> = entries
+            .into_iter()
+            .map(|(destination, metric, seqno)| RouteEntry {
+                destination: destination.to_string(),
+                metric: metric as i128,
+                seqno: seqno as i128,
+            })
+            .collect();
+        entries.sort_by(|a, b| a.destination.cmp(&b.destination));
+        let mut update = RouteUpdate {
+            signer_pubkey: signer.signing_pubkey.to_vec(),
+            entries,
+            signature: vec![0u8; 64],
+        };
+        let signing_bytes = update.signing_bytes().unwrap();
+        update.signature = signer.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        encode_route_update(&update).unwrap()
+    }
+
+    fn frame_entries(frame: &[u8]) -> Vec<(String, i128, i128)> {
+        assert!(frame.len() <= MAX_ROUTE_UPDATE_BYTES, "frame fits LoRa");
+        let update = crate::decode_route_update(frame).unwrap();
+        assert!(update.entries.len() <= MAX_ROUTES_PER_UPDATE);
+        update
+            .entries
+            .into_iter()
+            .map(|e| (e.destination, e.metric, e.seqno))
+            .collect()
+    }
+
+    #[test]
+    fn routes_learn_direct_and_indirect_triggered_propagates() {
+        // A — B — C line: A and C are not neighbors.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (mut c, c_frames, _) = capturing_node("C", 3);
+        beacon_to(&mut b, &b_frames, &mut a);
+        beacon_to(&mut c, &c_frames, &mut b);
+        // C advertises its own route; B learns it direct and, the
+        // route being new, triggered-advertises it at once.
+        assert_eq!(c.advertise_routes().unwrap(), 1);
+        let frames = drain(&c_frames);
+        assert_eq!(frame_entries(&frames[0]), vec![(c.node_id.clone(), 0, 1)]);
+        assert_eq!(b.receive(&frames[0]), ReceiveStatus::RouteUpdate);
+        let route = b.route_to(&c.node_id).unwrap();
+        assert_eq!(
+            (route.next_hop.as_str(), route.metric),
+            (c.node_id.as_str(), 256)
+        );
+        let triggered = drain(&b_frames);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(
+            frame_entries(&triggered[0]),
+            vec![(c.node_id.clone(), 256, 1)]
+        );
+        // A learns C via B from B's triggered update, and triggered-
+        // advertises the new route onward in turn.
+        assert_eq!(a.receive(&triggered[0]), ReceiveStatus::RouteUpdate);
+        let route = a.route_to(&c.node_id).unwrap();
+        assert_eq!(
+            (route.next_hop.as_str(), route.metric),
+            (b.node_id.as_str(), 512)
+        );
+        let triggered = drain(&a_frames);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(
+            frame_entries(&triggered[0]),
+            vec![(c.node_id.clone(), 512, 1)]
+        );
+        // B's periodic advertisement teaches A the direct route to B
+        // itself; the C entry is a same-metric refresh, no change.
+        assert_eq!(b.advertise_routes().unwrap(), 1);
+        let frames = drain(&b_frames);
+        assert_eq!(a.receive(&frames[0]), ReceiveStatus::RouteUpdate);
+        let route = a.route_to(&b.node_id).unwrap();
+        assert_eq!(
+            (route.next_hop.as_str(), route.metric),
+            (b.node_id.as_str(), 256)
+        );
+        assert_eq!(a.route_to(&c.node_id).unwrap().metric, 512);
+        // A never routes to itself.
+        assert_eq!(a.route_to(&a.node_id.clone()), None);
+    }
+
+    #[test]
+    fn advertise_chunks_table_into_lora_frames() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        beacon_to(&mut b, &b_frames, &mut a);
+        assert_eq!(a.own_seqno(), 1);
+        // Five destinations learned via B, two entries per frame.
+        let dests: Vec<String> = (1..=5).map(|i| format!("{i:02x}").repeat(32)).collect();
+        for chunk in dests.chunks(2) {
+            let entries: Vec<(&str, i64, i64)> = chunk.iter().map(|d| (d.as_str(), 0, 1)).collect();
+            assert_eq!(
+                a.receive(&signed_route_frame(&b, entries)),
+                ReceiveStatus::RouteUpdate
+            );
+        }
+        assert_eq!(a.routes().len(), 5);
+        drain(&a_frames); // triggered updates
+                          // Own route plus five known: six entries, three frames.
+        assert_eq!(a.advertise_routes().unwrap(), 3);
+        let frames = drain(&a_frames);
+        assert_eq!(frames.len(), 3);
+        let mut advertised: Vec<(String, i128, i128)> =
+            frames.iter().flat_map(|f| frame_entries(f)).collect();
+        advertised.sort();
+        assert_eq!(advertised.len(), 6);
+        assert!(advertised.contains(&(a.node_id.clone(), 0, 1)));
+        for dest in &dests {
+            assert!(advertised.contains(&(dest.clone(), 256, 1)));
+        }
+    }
+
+    #[test]
+    fn feasibility_condition_rejects_worse_and_stale() {
+        let own = "11".repeat(32);
+        let dest = "dd".repeat(32);
+        let hop_b = "bb".repeat(32);
+        let hop_c = "cc".repeat(32);
+        let mut table = RouteTable::new(
+            own.clone(),
+            ROUTE_EXPIRY_MS,
+            MAX_ROUTES,
+            MAX_SEEN_DESTINATIONS,
+        );
+        let update = |table: &mut RouteTable, hop: &str, seqno: i128, metric: i128, cost: i64| {
+            table.update(&dest, hop, seqno, metric, cost, T0)
+        };
+        assert_eq!(
+            update(&mut table, &hop_b, 1, 256, 256),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(table.lookup(&dest, T0).unwrap().metric, 512);
+        // Metric increase for the same sequence number: rejected,
+        // so metrics can never count upward around a loop.
+        assert_eq!(
+            update(&mut table, &hop_b, 1, 512, 256),
+            RouteUpdateOutcome::Rejected
+        );
+        // Equal metric via another hop is not an improvement.
+        assert_eq!(
+            update(&mut table, &hop_c, 1, 256, 256),
+            RouteUpdateOutcome::Rejected
+        );
+        // Strictly lower metric for the same generation wins.
+        assert_eq!(
+            update(&mut table, &hop_c, 1, 0, 256),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(table.lookup(&dest, T0).unwrap().next_hop, hop_c);
+        // Refresh at the same advertised metric re-costs when only
+        // the measured link cost moved (degrading, then recovering).
+        assert_eq!(
+            update(&mut table, &hop_c, 1, 0, 512),
+            RouteUpdateOutcome::Refreshed
+        );
+        assert_eq!(table.lookup(&dest, T0).unwrap().metric, 512);
+        // But a higher metric advertised by the neighbor is still
+        // rejected, even from the current next hop.
+        assert_eq!(
+            update(&mut table, &hop_c, 1, 256, 512),
+            RouteUpdateOutcome::Rejected
+        );
+        // The link recovering is a strictly lower metric again.
+        assert_eq!(
+            update(&mut table, &hop_c, 1, 0, 256),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(table.lookup(&dest, T0).unwrap().metric, 256);
+        // The identical advertisement again is a plain refresh.
+        assert_eq!(
+            update(&mut table, &hop_c, 1, 0, 256),
+            RouteUpdateOutcome::Refreshed
+        );
+        // A newer generation wins even with a worse metric; the old
+        // generation is then stale.
+        assert_eq!(
+            update(&mut table, &hop_b, 2, 4096, 256),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(table.lookup(&dest, T0).unwrap().metric, 4352);
+        assert_eq!(
+            update(&mut table, &hop_c, 1, 0, 256),
+            RouteUpdateOutcome::Rejected
+        );
+        // Malformed entries and self-routes are rejected.
+        for (d, hop, seqno, metric, cost) in [
+            (dest.as_str(), hop_b.as_str(), 0, 0, 256),
+            (dest.as_str(), hop_b.as_str(), 3, -1, 256),
+            (dest.as_str(), hop_b.as_str(), 3, 65_536, 256),
+            (dest.as_str(), hop_b.as_str(), 3, 0, 0),
+            (dest.as_str(), hop_b.as_str(), 3, 0, MAX_LINK_COST + 1),
+            (own.as_str(), hop_b.as_str(), 1, 0, 256),
+            (dest.as_str(), own.as_str(), 3, 0, 256),
+        ] {
+            assert_eq!(
+                table.update(d, hop, seqno, metric, cost, T0),
+                RouteUpdateOutcome::Rejected
+            );
+        }
+        // Route and source entry expire together; the destination
+        // is then re-learnable from scratch.
+        assert_eq!(table.lookup(&dest, T0 + ROUTE_EXPIRY_MS + 1), None);
+        assert_eq!(table.seen_seqno(&dest, T0 + ROUTE_EXPIRY_MS + 1), None);
+        assert_eq!(
+            table.update(&dest, &hop_b, 1, 0, 256, T0 + ROUTE_EXPIRY_MS + 1),
+            RouteUpdateOutcome::Accepted
+        );
+    }
+
+    #[test]
+    fn retraction_only_via_sender_stale_finite_rejected() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (mut d, d_frames, _) = capturing_node("D", 4);
+        let c = plain_node("C", 3);
+        beacon_to(&mut b, &b_frames, &mut a);
+        beacon_to(&mut d, &d_frames, &mut a);
+        a.receive(&signed_route_frame(&b, vec![(&c.node_id, 0, 1)]));
+        assert!(a.route_to(&c.node_id).is_some());
+        drain(&a_frames);
+        // D's retraction concerns the path through D, not A's route
+        // via B: the route survives and nothing is advertised.
+        a.receive(&signed_route_frame(
+            &d,
+            vec![(&c.node_id, INFINITY_METRIC, 1)],
+        ));
+        assert!(a.route_to(&c.node_id).is_some());
+        assert!(drain(&a_frames).is_empty());
+        // B's retraction removes the route and is propagated
+        // downstream as a triggered retraction.
+        a.receive(&signed_route_frame(
+            &b,
+            vec![(&c.node_id, INFINITY_METRIC, 1)],
+        ));
+        assert_eq!(a.route_to(&c.node_id), None);
+        let triggered = drain(&a_frames);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(
+            frame_entries(&triggered[0]),
+            vec![(c.node_id.clone(), INFINITY_METRIC as i128, 1)]
+        );
+        // A stale finite advertisement from the same generation
+        // must not resurrect the retracted route.
+        a.receive(&signed_route_frame(&b, vec![(&c.node_id, 0, 1)]));
+        assert_eq!(a.route_to(&c.node_id), None);
+        assert!(drain(&a_frames).is_empty());
+        // A newer generation is genuinely newer information.
+        a.receive(&signed_route_frame(&b, vec![(&c.node_id, 0, 2)]));
+        assert_eq!(a.route_to(&c.node_id).unwrap().metric, 256);
+        drain(&a_frames);
+        // A retraction from an older generation is stale.
+        a.receive(&signed_route_frame(
+            &b,
+            vec![(&c.node_id, INFINITY_METRIC, 1)],
+        ));
+        assert!(a.route_to(&c.node_id).is_some());
+    }
+
+    #[test]
+    fn stranger_forged_and_malformed_updates_ignored() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let stranger = plain_node("S", 9);
+        let c = plain_node("C", 3);
+        let d = plain_node("D", 4);
+        beacon_to(&mut b, &b_frames, &mut a);
+        // A stranger (no beacon heard) cannot inject routes, even
+        // correctly signed with its own key.
+        a.receive(&signed_route_frame(&stranger, vec![(&c.node_id, 0, 1)]));
+        // A forged frame naming the neighbor: signature tampered.
+        let mut forged = signed_route_frame(&b, vec![(&c.node_id, 0, 1)]);
+        let inside = forged.len() - 10;
+        forged[inside] ^= 0xff;
+        a.receive(&forged);
+        // More than 2 entries does not fit LoRa: whole frame ignored.
+        a.receive(&signed_route_frame(
+            &b,
+            vec![
+                (&c.node_id, 0, 1),
+                (&d.node_id, 0, 1),
+                (&stranger.node_id, 0, 1),
+            ],
+        ));
+        // A destination listed twice: whole frame ignored.
+        a.receive(&signed_route_frame(
+            &b,
+            vec![(&c.node_id, 0, 1), (&c.node_id, 256, 1)],
+        ));
+        // One entry out of range poisons the frame, valid entry too.
+        a.receive(&signed_route_frame(
+            &b,
+            vec![(&c.node_id, 0, 1), (&d.node_id, INFINITY_METRIC + 1, 1)],
+        ));
+        // A route to self via a neighbor is never stored.
+        a.receive(&signed_route_frame(&b, vec![(&a.node_id.clone(), 0, 1)]));
+        assert!(a.routes().is_empty());
+        assert!(drain(&a_frames).is_empty()); // nothing triggered, nothing relayed
+    }
+
+    #[test]
+    fn neighbor_expiry_retracts_routes_route_expiry_is_silent() {
+        let (mut a, a_frames, a_clock) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let c = plain_node("C", 3);
+        beacon_to(&mut b, &b_frames, &mut a);
+        // The route is learned 60 s after the beacon, so it would
+        // outlive the neighbor: pruning the neighbor at 91 s must
+        // drop it and advertise a one-shot retraction with the
+        // route's own sequence number.
+        a_clock.set(T0 + 60_000);
+        a.receive(&signed_route_frame(&b, vec![(&c.node_id, 0, 7)]));
+        assert!(a.route_to(&c.node_id).is_some());
+        drain(&a_frames);
+        a_clock.set(T0 + NEIGHBOR_EXPIRY_MS + 1_000);
+        assert_eq!(a.prune_neighbors(), vec![b.node_id.clone()]);
+        assert_eq!(a.route_to(&c.node_id), None);
+        let frames = drain(&a_frames);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frame_entries(&frames[0]),
+            vec![(c.node_id.clone(), INFINITY_METRIC as i128, 7)]
+        );
+        // Route expiry alone is silent: no retraction traffic.
+        let (mut a2, a2_frames, a2_clock) = capturing_node("A2", 5);
+        let (mut b2, b2_frames, _) = capturing_node("B2", 6);
+        beacon_to(&mut b2, &b2_frames, &mut a2);
+        a2.receive(&signed_route_frame(&b2, vec![(&c.node_id, 0, 1)]));
+        drain(&a2_frames);
+        a2_clock.set(T0 + ROUTE_EXPIRY_MS + 1_000);
+        assert!(a2.routes().is_empty());
+        assert!(drain(&a2_frames).is_empty());
+    }
+
+    #[test]
+    fn route_and_source_table_caps() {
+        let own = "11".repeat(32);
+        let hop = "bb".repeat(32);
+        let dest = |i: u8| format!("{i:02x}").repeat(32);
+        // Route cap: new destinations ignored when full, existing
+        // routes never evicted and still improvable.
+        let mut table = RouteTable::new(own.clone(), ROUTE_EXPIRY_MS, 2, 10);
+        assert_eq!(
+            table.update(&dest(1), &hop, 1, 256, 256, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(
+            table.update(&dest(2), &hop, 1, 0, 256, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(
+            table.update(&dest(3), &hop, 1, 0, 256, T0),
+            RouteUpdateOutcome::Rejected
+        );
+        assert_eq!(
+            table.update(&dest(1), &hop, 1, 0, 256, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(table.len(), 2);
+        // Source cap: entries backing live routes are never
+        // evicted, so a third destination cannot even be stored,
+        // and a retraction that cannot be remembered is ignored.
+        let mut table = RouteTable::new(own, ROUTE_EXPIRY_MS, 10, 2);
+        assert_eq!(
+            table.update(&dest(1), &hop, 1, 0, 256, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(
+            table.update(&dest(2), &hop, 1, 0, 256, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(
+            table.update(&dest(3), &hop, 1, 0, 256, T0),
+            RouteUpdateOutcome::Rejected
+        );
+        assert_eq!(
+            table.update(&dest(4), &hop, 1, INFINITY_METRIC as i128, 256, T0),
+            RouteUpdateOutcome::Ignored
+        );
+        assert_eq!(table.seen_seqno(&dest(4), T0), None);
+        // Once dest(1)'s route is retracted, its source entry is
+        // the evictable one: dest(4)'s retraction is remembered
+        // (and blocks a stale finite advertisement), at the price
+        // of forgetting dest(1)'s generation.
+        assert_eq!(
+            table.update(&dest(1), &hop, 1, INFINITY_METRIC as i128, 256, T0),
+            RouteUpdateOutcome::Retracted
+        );
+        assert_eq!(
+            table.update(&dest(4), &hop, 1, INFINITY_METRIC as i128, 256, T0),
+            RouteUpdateOutcome::Ignored
+        );
+        assert_eq!(table.seen_seqno(&dest(4), T0), Some(1));
+        assert_eq!(table.seen_seqno(&dest(1), T0), None);
+        assert_eq!(
+            table.update(&dest(4), &hop, 1, 0, 256, T0),
+            RouteUpdateOutcome::Rejected
+        );
+        assert_eq!(
+            table.update(&dest(1), &hop, 1, 0, 256, T0),
+            RouteUpdateOutcome::Accepted
+        );
+    }
+
+    #[test]
+    fn triggered_updates_damped_better_path_rides_periodic() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (mut d, d_frames, _) = capturing_node("D", 4);
+        let c = plain_node("C", 3);
+        let e = plain_node("E", 5);
+        beacon_to(&mut b, &b_frames, &mut a);
+        beacon_to(&mut d, &d_frames, &mut a);
+        // New route: triggered at once.
+        a.receive(&signed_route_frame(&b, vec![(&c.node_id, 256, 1)]));
+        assert_eq!(drain(&a_frames).len(), 1);
+        // A better path to a known destination: no triggered
+        // update, it rides the next periodic advertisement.
+        a.receive(&signed_route_frame(&d, vec![(&c.node_id, 0, 1)]));
+        assert_eq!(a.route_to(&c.node_id).unwrap().next_hop, d.node_id);
+        assert!(drain(&a_frames).is_empty());
+        // A refresh triggers nothing either.
+        a.receive(&signed_route_frame(&d, vec![(&c.node_id, 0, 1)]));
+        assert!(drain(&a_frames).is_empty());
+        // A new destination triggers with only the changed entry.
+        a.receive(&signed_route_frame(&d, vec![(&e.node_id, 0, 1)]));
+        let triggered = drain(&a_frames);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(
+            frame_entries(&triggered[0]),
+            vec![(e.node_id.clone(), 256, 1)]
+        );
+        // A retraction triggers too.
+        a.receive(&signed_route_frame(
+            &d,
+            vec![(&e.node_id, INFINITY_METRIC, 1)],
+        ));
+        let triggered = drain(&a_frames);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(
+            frame_entries(&triggered[0]),
+            vec![(e.node_id.clone(), INFINITY_METRIC as i128, 1)]
+        );
+    }
+
+    #[test]
+    fn etx_link_cost_from_beacon_reception() {
+        assert_eq!(link_cost_for_quality(None), Some(LINK_COST));
+        assert_eq!(link_cost_for_quality(Some(1.0)), Some(256));
+        assert_eq!(link_cost_for_quality(Some(0.5)), Some(512));
+        assert_eq!(link_cost_for_quality(Some(1.0 / 16.0)), Some(MAX_LINK_COST));
+        assert_eq!(link_cost_for_quality(Some(0.0)), Some(MAX_LINK_COST));
+        assert_eq!(link_cost_for_quality(Some(1.5)), None);
+        assert_eq!(link_cost_for_quality(Some(-0.1)), None);
+        // B's beacons 1 and 3 arrive, 2 is lost: ratio 2/3, so the
+        // link costs ceil(256 / (2/3)) = 384 and the direct route
+        // to B is stored at that metric, not 256.
+        let (mut a, _, a_clock) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        b.send_beacon().unwrap();
+        b.send_beacon().unwrap();
+        b.send_beacon().unwrap();
+        let beacons = drain(&b_frames);
+        assert_eq!(a.receive(&beacons[0]), ReceiveStatus::Beacon);
+        a_clock.set(T0 + 1_000); // past the 0.5 s accepted-beacon gap
+        assert_eq!(a.receive(&beacons[2]), ReceiveStatus::Beacon);
+        let quality = a.link_quality(&b.node_id).unwrap();
+        assert!((quality - 2.0 / 3.0).abs() < 1e-9);
+        a.receive(&signed_route_frame(&b, vec![(&b.node_id.clone(), 0, 1)]));
+        assert_eq!(a.route_to(&b.node_id).unwrap().metric, 384);
+    }
+
+    #[test]
+    fn directed_routed_send_flood_fallbacks() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let c = plain_node("C", 3);
+        let x = plain_node("X", 8);
+        beacon_to(&mut b, &b_frames, &mut a);
+        a.receive(&signed_route_frame(&b, vec![(&c.node_id, 0, 1)]));
+        drain(&a_frames);
+        type Directed = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+        let directed: Directed = Rc::new(RefCell::new(Vec::new()));
+        let captured = directed.clone();
+        a.transmit_to = Some(Box::new(move |target, frame| {
+            captured
+                .borrow_mut()
+                .push((target.to_string(), frame.to_vec()));
+            true
+        }));
+        // Routed unicast goes directed to the next hop only.
+        a.send_text(&c.node_id, "routed", Encryption::Plain)
+            .unwrap();
+        assert_eq!(directed.borrow().len(), 1);
+        assert_eq!(directed.borrow()[0].0, b.node_id);
+        assert!(drain(&a_frames).is_empty());
+        assert!(a.pending().is_empty());
+        // Broadcast/SOS still floods, never directed.
+        a.send_sos("help").unwrap();
+        assert_eq!(directed.borrow().len(), 1);
+        assert_eq!(drain(&a_frames).len(), 1);
+        // No route: floods.
+        a.send_text(&x.node_id, "unknown", Encryption::Plain)
+            .unwrap();
+        assert_eq!(directed.borrow().len(), 1);
+        assert_eq!(drain(&a_frames).len(), 1);
+        // Directed refused: floods as fallback.
+        let captured = directed.clone();
+        a.transmit_to = Some(Box::new(move |target, frame| {
+            captured
+                .borrow_mut()
+                .push((target.to_string(), frame.to_vec()));
+            false
+        }));
+        a.send_text(&c.node_id, "fallback", Encryption::Plain)
+            .unwrap();
+        assert_eq!(directed.borrow().len(), 2);
+        assert_eq!(drain(&a_frames).len(), 1);
+        assert!(a.pending().is_empty());
+        // Directed refused and flood reaches nobody: the packet is
+        // stored for store-and-forward, as before routing existed.
+        a.transmit = Some(Box::new(|_| 0));
+        a.send_text(&c.node_id, "queued", Encryption::Plain)
+            .unwrap();
+        assert_eq!(a.pending().len(), 1);
+        // No directed callback at all: floods.
+        let captured = a_frames.clone();
+        a.transmit = Some(Box::new(move |frame| {
+            captured.borrow_mut().push(frame.to_vec());
+            1
+        }));
+        a.transmit_to = None;
+        a.send_text(&c.node_id, "plain flood", Encryption::Plain)
+            .unwrap();
+        assert_eq!(drain(&a_frames).len(), 1);
+    }
+
+    #[test]
+    fn relay_routes_directed_failed_directed_restarts_ttl() {
+        // A originates to C; R relays with a route to C via N.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut r, r_frames, _) = capturing_node("R", 6);
+        let (mut n, n_frames, _) = capturing_node("N", 7);
+        let c = plain_node("C", 3);
+        beacon_to(&mut n, &n_frames, &mut r);
+        r.receive(&signed_route_frame(&n, vec![(&c.node_id, 0, 1)]));
+        drain(&r_frames);
+        type Directed = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+        let directed: Directed = Rc::new(RefCell::new(Vec::new()));
+        let captured = directed.clone();
+        r.transmit_to = Some(Box::new(move |target, frame| {
+            captured
+                .borrow_mut()
+                .push((target.to_string(), frame.to_vec()));
+            true
+        }));
+        a.send_text(&c.node_id, "via R", Encryption::Plain).unwrap();
+        let frame = drain(&a_frames).remove(0);
+        assert_eq!(r.receive(&frame), ReceiveStatus::Relayed);
+        assert_eq!(directed.borrow().len(), 1);
+        assert_eq!(directed.borrow()[0].0, n.node_id);
+        assert_eq!(
+            Packet::from_bytes(&directed.borrow()[0].1).unwrap().ttl,
+            DEFAULT_TTL - 1
+        );
+        assert!(drain(&r_frames).is_empty());
+        // The next packet arrives with TTL 3 and the directed send
+        // is refused: the flood fallback restarts the TTL to 5, so
+        // hops spent toward the dead next hop do not count against
+        // the detour — and the copy coming back is a duplicate.
+        let captured = directed.clone();
+        r.transmit_to = Some(Box::new(move |target, frame| {
+            captured
+                .borrow_mut()
+                .push((target.to_string(), frame.to_vec()));
+            false
+        }));
+        a.send_text(&c.node_id, "detour", Encryption::Plain)
+            .unwrap();
+        let frame = drain(&a_frames).remove(0);
+        assert_eq!(r.receive(&with_ttl(&frame, 3)), ReceiveStatus::Relayed);
+        let flooded = drain(&r_frames);
+        assert_eq!(flooded.len(), 1);
+        assert_eq!(Packet::from_bytes(&flooded[0]).unwrap().ttl, DEFAULT_TTL);
+        assert_eq!(r.receive(&flooded[0]), ReceiveStatus::Duplicate);
     }
 }
