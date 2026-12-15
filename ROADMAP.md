@@ -758,6 +758,31 @@ limiting against DoS; no PKI/automatic key exchange.
   are atomic under the channel lock, and only the current
   generation acts. Still never run on a phone — inference from
   the WifiP2pManager contract, not a phone measurement.
+* **Stale BLE advertising/scan callbacks (Dec/2026):** the
+  advertise and scan callbacks name nothing that identifies the
+  start they answer, and one shared callback object served
+  every generation, so a report from an advertisement or scan
+  window a Bluetooth toggle, STOP or beacon-change restart
+  already replaced was indistinguishable from the replacement's
+  own once the restart made `running` true again — the running
+  guard alone could not tell them apart: a stale advertising
+  failure marked the healthy new advertisement failed, cleared
+  its beacon and burned a retry attempt (a stale
+  permanent-cause failure reported advertising dead with no
+  retry at all, this phone invisible to BLE discovery for the
+  rest of the test); a stale success cleared the new
+  advertisement's failure flag and attempt budget before its
+  own answer arrived; a stale scan failure wrote a scan
+  warning beside a working window; a stale scan result
+  delivered a dead window's beacon and connected to a peer it
+  had seen. Each issued advertising start and scan window now
+  gets its own callback carrying its generation, current only
+  once the start is issued under its lock and invalidated on
+  stop, on failure (claimed, so a duplicate failure reports
+  once) and, for scan, when the duty cycle closes the window;
+  only the current generation acts. Still never run on a
+  phone — inference from the advertiser/scanner contracts,
+  not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

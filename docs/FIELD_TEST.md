@@ -8,8 +8,38 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 22:16 -03 from the
-> current source, including the stale GATT server callback fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 23:22 -03 from the
+> current source, including the stale BLE advertising/scan
+> callback fix
+> (the advertise and scan callbacks name nothing that identifies
+> the start they answer, and one shared callback served every
+> generation, so a report from an advertisement or scan window
+> replaced by a Bluetooth toggle, STOP or beacon-change restart
+> could act on the replacement after the restart: a stale
+> advertising failure marked the healthy new advertisement
+> failed and burned a retry — a stale permanent-cause failure
+> left this phone invisible to BLE discovery with no retry at
+> all — a stale success cleared the new advertisement's failure
+> flag, a stale scan failure warned beside a working window,
+> and a stale scan result connected to a peer a dead window had
+> seen. Each issued start and scan window now carries its own
+> generation and only the current one acts. If, after toggling
+> Bluetooth off and on mid-test, an advertising or scan warning
+> from before the toggle stands beside a working radio — record
+> the timing: that is this fix failing. Inference from the
+> advertiser/scanner contracts, not a phone measurement), the
+> stale Wi-Fi Direct channel disconnect fix
+> (onChannelDisconnected names no channel, and one shared
+> listener served every channel generation, so a disconnect for
+> a channel already replaced by a Wi-Fi toggle or STOP
+> force-reinitialized the healthy replacement, wrote a group
+> warning beside the recovered radio and scheduled a reconnect
+> the formed group did not need. Each initialized channel now
+> carries its own generation and only the current one acts. If
+> a formed group drops right after a Wi-Fi toggle for no
+> visible reason — record the timing: that is this fix failing.
+> Inference from the WifiP2pManager contract, not a phone
+> measurement), the stale GATT server callback fix
 > (only the service-added answer was identity-guarded; every other
 > GATT server report — disconnect, MTU, notification-sent, writes —
 > names only the peer device, and one shared callback served every

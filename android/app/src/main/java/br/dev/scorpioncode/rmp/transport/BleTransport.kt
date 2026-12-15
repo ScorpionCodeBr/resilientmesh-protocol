@@ -205,6 +205,53 @@ class BleTransport(
     @Volatile
     private var desiredBeacon: ByteArray? = null
 
+    // Which advertising / scan generation may act through its
+    // callback. Both callbacks are asynchronous and name nothing
+    // that identifies the start they answer, so with one shared
+    // callback object a report from an advertisement or scan
+    // window a Bluetooth toggle, STOP or beacon-change restart
+    // already replaced was indistinguishable from the
+    // replacement's own once the restart made `running` true
+    // again — the running guard alone cannot tell them apart. A
+    // stale advertising failure marked the healthy new
+    // advertisement failed, cleared its beacon and burned a
+    // retry attempt (a stale permanent-cause failure reported
+    // advertising dead with no retry at all); a stale success
+    // cleared the new advertisement's failure flag and attempt
+    // budget before its own answer arrived; a stale scan
+    // failure wrote a scan warning beside a working window,
+    // and a stale scan result delivered a dead window's beacon
+    // and connected to a peer it had seen. Each issued start
+    // therefore gets its own callback carrying its generation,
+    // current only once the start is issued and invalidated on
+    // stop, on failure and (scan) when the window closes; only
+    // the current generation acts. Guarded by the matching
+    // lock, which also serializes issuing a start against
+    // invalidating it in stopInternal. Inference from the
+    // advertiser/scanner contracts, not a phone measurement.
+    private val advertiseLock = Any()
+    private var nextAdvertiseGeneration = 0
+    private var currentAdvertiseGeneration = 0
+    private var currentAdvertiseCallback: AdvertiseCallback? = null
+    private val scanLock = Any()
+    private var nextScanGeneration = 0
+    private var currentScanGeneration = 0
+    private var currentScanCallback: ScanCallback? = null
+
+    /** True while [generation] is the live advertisement's. */
+    private fun isCurrentAdvertiseGeneration(generation: Int): Boolean =
+        synchronized(advertiseLock) {
+            running && generation != 0 &&
+                generation == currentAdvertiseGeneration
+        }
+
+    /** True while [generation] is the live scan window's. */
+    private fun isCurrentScanGeneration(generation: Int): Boolean =
+        synchronized(scanLock) {
+            running && generation != 0 &&
+                generation == currentScanGeneration
+        }
+
     // Peers we connected to as a GATT client (central), keyed by
     // address. Each link owns the queue of GATT operations for that
     // connection (see ClientLink): the Android GATT client allows
@@ -419,16 +466,24 @@ class BleTransport(
         report?.invoke()
     }
 
-    private val advertiseCallback = object : AdvertiseCallback() {
+    // One callback per issued advertising start, carrying that
+    // start's generation (see currentAdvertiseGeneration): only
+    // the current generation's reports may act.
+    private fun advertiseCallback(
+        generation: Int,
+    ): AdvertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
             // A success arriving after Bluetooth was switched off
             // (or the mesh stopped) describes an advertisement
             // that no longer exists: acting on it would clear the
             // failure flag and warning of whatever came next.
-            // The restart re-issues advertising and its own
-            // callback reports the outcome. Inference from the
-            // advertiser contract, not a phone measurement.
-            if (!running) return
+            // The same holds for a success from an advertisement
+            // a restart already replaced, arriving once `running`
+            // is true again. The restart re-issues advertising
+            // and its own callback reports the outcome. Inference
+            // from the advertiser contract, not a phone
+            // measurement.
+            if (!isCurrentAdvertiseGeneration(generation)) return
             Log.i(TAG, "BLE advertising started.")
             if (advertiseFailed) {
                 // Recovery clears the stale error, like the scan
@@ -465,7 +520,9 @@ class BleTransport(
             // advertiser contract, not a phone measurement.
             val retryable = errorCode != ADVERTISE_FAILED_DATA_TOO_LARGE &&
                 errorCode != ADVERTISE_FAILED_FEATURE_UNSUPPORTED
-            advertisingFailed("BLE advertising failed: $reason.", retryable)
+            advertisingFailed(
+                "BLE advertising failed: $reason.", retryable, generation,
+            )
         }
     }
 
@@ -487,11 +544,34 @@ class BleTransport(
      * test (the same hole the Wi-Fi Direct channel listener
      * and the GATT service-added callback already guard). A
      * subsystem still broken after the restart re-reports
-     * itself then. Inference from the code, not a phone
-     * measurement.
+     * itself then. A failure naming a [generation] that is no
+     * longer current is dropped the same way: it describes an
+     * advertisement a restart already replaced, and acting on
+     * it would mark the healthy replacement failed. The
+     * current generation is claimed (invalidated) here, so a
+     * duplicate failure for the same dead advertisement is
+     * dropped instead of burning another retry attempt.
+     * Synchronous reports with no advertiser to issue on name
+     * no generation and claim nothing: advertising is already
+     * down on those paths (the failure that scheduled the
+     * retry or pause claimed its generation), and claiming
+     * whatever stands could silence a live advertisement's
+     * callback. A throwing start names its own generation.
+     * Inference from the code, not a phone measurement.
      */
-    private fun advertisingFailed(message: String, retryable: Boolean) {
-        if (!running) return
+    private fun advertisingFailed(
+        message: String,
+        retryable: Boolean,
+        generation: Int? = null,
+    ) {
+        synchronized(advertiseLock) {
+            if (!running) return
+            if (generation != null) {
+                if (generation != currentAdvertiseGeneration) return
+                currentAdvertiseGeneration = 0
+                currentAdvertiseCallback = null
+            }
+        }
         advertiseFailed = true
         lastBeacon = null
         if (!retryable) {
@@ -676,12 +756,18 @@ class BleTransport(
         }
     }
 
-    private val scanCallback = object : ScanCallback() {
+    // One callback per issued scan window, carrying that
+    // window's generation (see currentScanGeneration): only
+    // the current generation's reports may act.
+    private fun scanCallback(generation: Int): ScanCallback =
+        object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            // Late result after Bluetooth off / STOP: the peer
-            // it names belongs to a radio that is down (see
-            // advertisingFailed).
-            if (!running) return
+            // Late result after Bluetooth off / STOP, or from a
+            // window the duty cycle already closed: the peer it
+            // names belongs to a radio (or window) that is down
+            // (see advertisingFailed). The next window re-sees a
+            // peer still in range.
+            if (!isCurrentScanGeneration(generation)) return
             val device = result.device ?: return
             // Tiny frames arrive in the scan response service data.
             val beacon = result.scanRecord?.getServiceData(SERVICE_PARCEL_UUID)
@@ -707,8 +793,24 @@ class BleTransport(
             // A failure arriving after Bluetooth off / STOP is
             // dropped instead (see advertisingFailed): the
             // whole-radio warning is the record, and the restart
-            // re-reports a scanner still broken.
-            if (!running) return
+            // re-reports a scanner still broken. So is a failure
+            // from a window a restart already replaced, arriving
+            // once `running` is true again: it would write a
+            // scan warning beside the working window, cleared
+            // only by a later window's clean start. The current
+            // generation is claimed here, so a duplicate failure
+            // for the same dead window reports once; the duty
+            // timer still stops this window's callback and opens
+            // the next.
+            synchronized(scanLock) {
+                if (!running ||
+                    generation != currentScanGeneration
+                ) {
+                    return
+                }
+                currentScanGeneration = 0
+                currentScanCallback = null
+            }
             scanStartFailed = true
             onError(
                 "scan",
@@ -1628,13 +1730,37 @@ class BleTransport(
         workerThread?.quitSafely()
         workerThread = null
         worker = null
+        // Invalidate both discovery generations before stopping
+        // them, under their locks: a late report from the
+        // advertisement or scan window just stopped must not
+        // act on its replacement once a restart makes `running`
+        // true again (see currentAdvertiseGeneration). The
+        // captured callbacks are the ones actually issued, so
+        // they are the ones stopped.
+        val stoppedAdvertiseCallback = synchronized(advertiseLock) {
+            val callback = currentAdvertiseCallback
+            currentAdvertiseGeneration = 0
+            currentAdvertiseCallback = null
+            callback
+        }
+        val stoppedScanCallback = synchronized(scanLock) {
+            val callback = currentScanCallback
+            currentScanGeneration = 0
+            currentScanCallback = null
+            callback
+        }
         try {
-            adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback)
+            if (stoppedAdvertiseCallback != null) {
+                adapter?.bluetoothLeAdvertiser
+                    ?.stopAdvertising(stoppedAdvertiseCallback)
+            }
         } catch (_: Exception) {
             // Already stopped or Bluetooth died; stop() must not throw.
         }
         try {
-            adapter?.bluetoothLeScanner?.stopScan(scanCallback)
+            if (stoppedScanCallback != null) {
+                adapter?.bluetoothLeScanner?.stopScan(stoppedScanCallback)
+            }
         } catch (_: Exception) {
         }
         clientLinks.values.forEach { link ->
@@ -1995,6 +2121,10 @@ class BleTransport(
         beacon: ByteArray?,
     ): Boolean {
         desiredBeacon = beacon?.copyOf()
+        // Settings/data building can throw too (a beacon over
+        // the scan-response limit): that failure names no
+        // generation, like the other synchronous reports.
+        var generation: Int? = null
         return try {
         // ADVERTISE_MODE_LOW_POWER + TX_POWER_MEDIUM: a mesh node
         // advertises for hours, so range is traded for battery. The
@@ -2026,21 +2156,43 @@ class BleTransport(
                 }
             }
             .build()
-            try {
-                advertiser.stopAdvertising(advertiseCallback)
-            } catch (_: Exception) {
+            // Claim this start's generation and issue it under
+            // advertiseLock, so stopInternal's invalidation
+            // either runs first (this start then sees the
+            // transport down and issues nothing — a broadcast
+            // that checked `running` before a STOP must not
+            // resurrect advertising on a stopped mesh) or after
+            // (and stops the callback captured here). The
+            // previous advertisement is stopped by its own
+            // callback, and its late reports are stale from the
+            // claim on. Only an issued request marks the beacon
+            // announced.
+            synchronized(advertiseLock) {
+                if (!running) return false
+                val previous = currentAdvertiseCallback
+                val claimed = ++nextAdvertiseGeneration
+                generation = claimed
+                val callback = advertiseCallback(claimed)
+                currentAdvertiseGeneration = claimed
+                currentAdvertiseCallback = callback
+                try {
+                    if (previous != null) {
+                        advertiser.stopAdvertising(previous)
+                    }
+                } catch (_: Exception) {
+                }
+                advertiser.startAdvertising(
+                    settings, advertiseData, scanResponse, callback
+                )
+                lastBeacon = beacon?.copyOf()
             }
-            advertiser.startAdvertising(
-                settings, advertiseData, scanResponse, advertiseCallback
-            )
-            // Only an issued request marks the beacon announced.
-            lastBeacon = beacon?.copyOf()
             true
         } catch (e: Exception) {
             advertisingFailed(
                 "BLE advertising could not start: " +
                     "${e.message ?: e.toString()}.",
                 retryable = true,
+                generation = generation,
             )
             false
         }
@@ -2064,8 +2216,24 @@ class BleTransport(
             .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
             .setNumOfMatches(ScanSettings.MATCH_NUM_ONE_ADVERTISEMENT)
             .build()
+        // Claim this window's generation and issue it under
+        // scanLock, like startAdvertising: stopInternal's
+        // invalidation either runs first (this window then sees
+        // the transport down and issues nothing) or after (and
+        // stops the callback captured there). A previous
+        // window's late reports are stale from the claim on.
+        var generation = 0
+        val callback: ScanCallback
         try {
-            scanner.startScan(listOf(filter), settings, scanCallback)
+            callback = synchronized(scanLock) {
+                if (!running) return
+                generation = ++nextScanGeneration
+                val claimed = scanCallback(generation)
+                currentScanGeneration = generation
+                currentScanCallback = claimed
+                scanner.startScan(listOf(filter), settings, claimed)
+                claimed
+            }
         } catch (e: Exception) {
             // A throwing startScan (permission revoked mid-test, the
             // Bluetooth stack busy or restarting) used to return
@@ -2081,6 +2249,24 @@ class BleTransport(
             // toggle restarts through startInternal with a fresh
             // scanner. Inference from the scanner contract, not a
             // phone measurement.
+            // Claim the failed window's generation first: if
+            // Bluetooth went off (or STOP landed) while startScan
+            // was throwing, stopInternal already invalidated it
+            // and put the whole-radio warning up — reporting
+            // beside it, and scheduling a retry on a dead worker,
+            // would strand a scan warning the restart never
+            // clears (its first clean window sees no failure
+            // flag). The restart re-reports a scanner still
+            // broken.
+            synchronized(scanLock) {
+                if (!running ||
+                    generation != currentScanGeneration
+                ) {
+                    return
+                }
+                currentScanGeneration = 0
+                currentScanCallback = null
+            }
             scanStartFailed = true
             onError(
                 "scan",
@@ -2093,7 +2279,11 @@ class BleTransport(
             )
             return
         }
-        if (scanStartFailed) {
+        // Only a window still current reports recovery: a stop
+        // landing while startScan issued already reset the
+        // failure flag, and a recovery beside the whole-radio
+        // warning would clear nothing and misrecord the toggle.
+        if (scanStartFailed && isCurrentScanGeneration(generation)) {
             scanStartFailed = false
             onStatus("scan", "BLE scan restarted.")
         }
@@ -2101,11 +2291,22 @@ class BleTransport(
         // battery (the radio is the expensive part), and Android 7+
         // throttles apps that start/stop scans more than 5 times in
         // 30 seconds — one start per 30-second cycle stays under it.
+        // The timer stops this window's own callback and closes
+        // its generation (only if still current — a failure or
+        // stop may have claimed it, and a replacement window
+        // must not be closed by this timer), so results arriving
+        // during the rest are stale and dropped.
         worker?.postDelayed(
             {
                 if (!running) return@postDelayed
+                synchronized(scanLock) {
+                    if (generation == currentScanGeneration) {
+                        currentScanGeneration = 0
+                        currentScanCallback = null
+                    }
+                }
                 try {
-                    scanner.stopScan(scanCallback)
+                    scanner.stopScan(callback)
                 } catch (_: Exception) {
                 }
                 worker?.postDelayed({ startScanWindow(scanner) }, SCAN_REST_MS)
