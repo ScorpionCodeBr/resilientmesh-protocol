@@ -1,4 +1,4 @@
-# RMP in Rust — fourth implementation (wire layer, node and transports)
+# RMP in Rust — fourth implementation (wire layer, node, transports, persistence)
 
 An independent implementation of the ResilientMesh Protocol,
 written from `docs/SPEC.md` and the conformance vectors
@@ -20,10 +20,12 @@ right party), and re-encode byte-identically, plus the SPEC 2.2
 negative cases. Unit tests in `src/lib.rs` pin the codecs
 themselves (CBOR integer/float extremes, Python-style float
 spelling, canonical base64, timestamp conversion, strict JSON),
-unit tests in `src/node.rs` pin the node behavior below, and
-unit tests in `src/transport.rs` pin the transports —
-115 Rust tests in total (44 vector and negative-case checks,
-11 codec unit tests, 54 node unit tests, 6 transport tests).
+unit tests in `src/node.rs` pin the node behavior below, unit
+tests in `src/identity.rs`/`src/store.rs` pin the persistence
+formats and semantics, and unit tests in `src/transport.rs` pin
+the transports — 123 Rust tests in total (44 vector and
+negative-case checks, 11 codec unit tests, 57 node unit tests,
+3 identity tests, 2 store tests, 6 transport tests).
 
 ## Wire layer (`src/lib.rs`)
 
@@ -61,12 +63,18 @@ in simulation, mirroring the reference node's core behavior
 (`rmp/node.py`, `rmp/router.py`, `rmp/presence.py`, `rmp/limits.py`,
 `rmp/routing.py`, `rmp/rotation.py`). It started with the
 JavaScript node's scope and now also routes, fragments and ACKs
-reliably, and rotates and revokes keys:
+reliably, rotates and revokes keys, and persists:
 
 - Identity: Ed25519 signing + X25519 encryption keys, generated
   from system randomness (`MeshNode::generate`) or built from fixed
   seeds (`MeshNode::from_seeds`, which the tests use); `node_id` is
-  the SHA-256 of the signing public key.
+  the SHA-256 of the signing public key. With
+  `NodeOptions::identity_path` (or an `Identity` object, the
+  Python Node's shape) the identity persists in the reference's
+  file format — two PKCS#8 PEM blocks, mode 0600, atomic
+  temp+rename save, a corrupt file errors instead of silently
+  minting a new `node_id`, and `rotate_identity()` re-saves the
+  current identity over the file (see `src/identity.rs`).
 - Transport can be the caller's — set `node.transmit` to a callback that
   broadcasts one frame to the neighbors in range and returns how
   many it reached (0 for nobody), optionally set `node.transmit_to`
@@ -105,10 +113,21 @@ reliably, and rotates and revokes keys:
   text exposed, decrypted when addressed to this node), relayed
   flooded with TTL-1, and a TTL-0 copy is dropped unremembered so a
   later live copy still arrives — the Python router's semantics.
-- Minimal store-and-forward: a send or relay that reaches nobody is
-  queued (cap 500) and retried by `retry_pending()` and when a new
-  neighbor's beacon arrives. Received fragments are reassembled
-  before routing.
+- Store-and-forward: a send or relay that reaches nobody is
+  queued (cap 500, 24 h expiry) and retried by `retry_pending()`
+  and when a new neighbor's beacon arrives, attempts counted
+  before each retry. With `NodeOptions::store_path` (or a
+  `PacketStore` object) the queue persists in the reference's
+  JSON format — keyed by `origin:packet_id`,
+  `{destination, packet, stored_at, attempts}`, oldest evicted
+  when full, a higher-TTL copy replacing the stored one while
+  keeping its stored-at/attempts, a corrupt file starting empty,
+  legacy bare-id keys rekeyed from the packet (see
+  `src/store.rs`). `pending()` is a snapshot of the store and
+  `is_queued()` mirrors the reference. Seen/dedup ids, inbox,
+  neighbors, routes and the key registry are not persisted —
+  exactly what Python does not persist either. Received
+  fragments are reassembled before routing.
 - Fragment-sending and reliable ACKs (SPEC sections 6.5/6.6,
   mirroring `rmp/ack.py`/`rmp/fragment.py`): `send_text_reliable`
   splits a long unicast into LoRa-sized fragments (at most 200
@@ -257,7 +276,9 @@ through `src/bin/interop-harness.rs` (JSON lines, hex frames,
 mirroring `impl-js/interop-harness.mjs`, extended with an
 `advertise_routes` command, a route-table snapshot, a
 directed-outbox, `send_text_reliable`/`poll_reliable` and
-rotation/revocation commands, an optional frame sender and
+rotation/revocation commands, an optional frame sender,
+`set_transmit`/`retry_pending` commands and optional
+identity/store path arguments that wire persistence, and
 `tcp_listen`/`tcp_add_peer`/`tcp_poll` commands that switch the
 node onto the real loopback-TCP transport):
 beacons exchanged and learned both ways, an
@@ -279,7 +300,12 @@ address still delivered through the alias), a Python node
 rotates and revokes and the Rust node follows, forwards the
 flooded frames and drops the revoked origin, and official
 revocations signed by each implementation are applied by the
-other under its trust list. That part is simulation
+other under its trust list, and persistence files cross both
+ways — a Python-written identity PEM and store JSON load in the
+Rust node and its retry delivers the queued packet; a
+Rust-written identity and store, attempt count included, load in
+Python, the signature verifies, and the packet delivers. That
+part is simulation
 — frames handed between processes by the test — not a radio or
 field test; one further test exchanges beacons and encrypted
 texts with a Python node over real loopback TCP sockets, no
@@ -294,19 +320,26 @@ verification), `x25519-dalek` (key exchange, `static_secrets`),
 (`node_id` derivation and HKDF-SHA256), and `getrandom` (identity
 seeds, packet ids, ephemeral secrets, nonces) — no hand-rolled
 cryptography. Everything else — CBOR, JSON, base64, CRC32,
-civil-date conversion — is hand-written in `src/lib.rs`.
+civil-date conversion, and the fixed-shape PKCS#8 PEM wrapping
+and store JSON of the persistence files — is hand-written
+(`src/lib.rs`, `src/identity.rs`, `src/store.rs`), so persistence
+added no dependency.
 `serde_json` is a dev-dependency used only by the tests to read
 the vectors file. Versions are pinned in `Cargo.lock`.
 
 ## What it does not do
 
 Honest limits: no radio (the simulated medium is emulation and
-loopback TCP is same-computer only); no
-persistence (identity, inbox, queue, routes and the key
-registry live in memory, and the own route sequence number
-restarts at 1 with the node, as in Python — a restarted node
-that missed a revocation accepts the revoked key until the
-frame reaches it again). A relay stores a unicast packet only when its
+loopback TCP is same-computer only); one writer per persistence
+file (no locking, as in the reference); inbox, neighbors, routes
+and the key registry live in memory, and the own route sequence
+number restarts at 1 with the node, as in Python — a restarted
+node that missed a revocation accepts the revoked key until the
+frame reaches it again. A store-file save failure keeps the
+in-memory queue and is surfaced by `MeshNode::store_error()`,
+where the Python reference raises from the mutating call (the
+Rust send/receive paths return packets and statuses, not
+errors). A relay stores a unicast packet only when its
 transmission reached nobody (the transmit callback reports a
 count, not which neighbors were reached, where the Python router
 also stores when the destination itself was not reached). It has
@@ -315,5 +348,5 @@ suite, the node unit tests, and the simulated live exchange with
 Python. The full-featured implementations remain the Python
 reference (`rmp/`) and the Kotlin port (`android/core/`); this
 crate is the portable Rust reference implementation (wire layer,
-node and transports) for the v1.0 freeze candidate — external peer review
+node, transports and persistence) for the v1.0 freeze candidate — external peer review
 of the spec is a post-v1.0 limit (SPEC section 14.4).

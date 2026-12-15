@@ -89,9 +89,10 @@ plus a node that started with the same honest scope as
 `impl-js/node.mjs` (below) and now also routes, fragments and
 ACKs reliably, and rotates and revokes keys, depending on
 `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `hkdf`,
-`sha2` and `getrandom` — 115 tests (44 vector and negative-case
-checks mirroring the JavaScript suite, 11 codec unit tests, 54
-node unit tests, 6 transport tests), all passing against the
+`sha2` and `getrandom` — 123 tests (44 vector and negative-case
+checks mirroring the JavaScript suite, 11 codec unit tests, 57
+node unit tests, 3 identity tests, 2 store tests, 6 transport
+tests), all passing against the
 same vectors. It is the portable reference implementation
 for the v1.0 freeze candidate
 (SPEC section 14): external peer review of the spec is a
@@ -151,7 +152,8 @@ one step further: `impl-rs/src/node.rs` is a node of the same
 scope (identity with signing, signed beacons and neighbor/key
 learning, automatic E2EE, controlled-flooding relay,
 deduplication, rate limiting, fragment reassembly on receive,
-minimal store-and-forward) plus distance-vector routing (SPEC
+store-and-forward with identity + queue persistence in the
+reference's PEM/JSON file formats) plus distance-vector routing (SPEC
 section 4.7: feasibility condition, source table, ETX-like link
 costs, signed neighbor-only route updates, damped triggered
 updates, retractions, routed unicast with flood fallback) and
@@ -187,7 +189,11 @@ packet to the retired address still delivered through the
 alias; A rotates and revokes and B follows, forwards the flooded
 frames and drops the revoked origin's packets and beacons;
 official revocations signed by each implementation applied by
-the other under its trust list).
+the other under its trust list, and persistence files crossing
+both ways (a Python-written identity PEM and store JSON load in
+the Rust node and its retry delivers the queued packet; a
+Rust-written identity and store, attempt count included, load in
+Python, the signature verifies, and the packet delivers).
 Where the JavaScript node and the
 Python reference/SPEC differ, the Rust node follows Python/SPEC:
 a restarted node's beacon (lower counter, newer signed
@@ -196,7 +202,8 @@ after the last accepted beacon from the same node are dropped
 before verification (SPEC section 4.4) — the interop test waits
 out that gap before its replay check. Its remaining limits are
 stated in `impl-rs/README.md`: no radio (emulated medium and
-same-computer loopback TCP only), no persistence. One further
+same-computer loopback TCP only), one writer per persistence
+file (no locking). One further
 interop test puts the Rust node on its real loopback-TCP
 transport (`impl-rs/src/transport.rs`, SPEC section 6.1) against
 a Python node's: beacons cross over sockets both ways, each

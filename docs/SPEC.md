@@ -215,10 +215,14 @@ float value; it simply has no JSON spelling.
 * The receiver always verifies: `SHA-256(origin_pubkey) == origin`. If it
   does not match, the packet is a forgery and is discarded.
 * Keys are saved in a PEM file with permission `0600` (only the owner reads
-  it). **Whoever loses the private key loses the identity** — there is no
-  "forgot password" in a decentralized system.
+  it): two concatenated PKCS#8 blocks, signing key first, written
+  atomically (temp file + rename); a corrupt file is an error, never a
+  silently generated fresh identity. **Whoever loses the private key loses
+  the identity** — there is no "forgot password" in a decentralized system.
 
-Implementation: `rmp/identity.py`, `rmp/crypto.py`.
+Implementation: `rmp/identity.py`, `rmp/crypto.py`; the same file format in
+`impl-js/identity.mjs` and `impl-rs/src/identity.rs` — a file written by one
+loads in the others with the same `node_id`.
 
 ---
 
@@ -346,13 +350,15 @@ neighbor sent something (discovery) or via an explicit attempt
   `{destination, packet, stored_at, attempts}` with `stored_at` in
   epoch seconds, rewritten atomically (temp file + rename) on every
   change; a corrupt or unreadable file starts empty. The Python
-  reference (`rmp/store.py`) and the JavaScript node
-  (`impl-js/store.mjs`) read and write this same format — a file
-  from one loads, retries and delivers in the other. Identity
-  persistence is the section 3 PEM file, likewise shared
-  (`rmp/identity.py`, `impl-js/identity.mjs`); inbox, neighbors,
-  routes, seen ids and the key registry are not persisted by
-  either, so a restarted node relearns them.
+  reference (`rmp/store.py`), the JavaScript node
+  (`impl-js/store.mjs`) and the Rust node (`impl-rs/src/store.rs`)
+  read and write this same format — a file from one loads,
+  retries and delivers in the others. Identity persistence is
+  the section 3 PEM file, likewise shared (`rmp/identity.py`,
+  `impl-js/identity.mjs`, `impl-rs/src/identity.rs`); inbox,
+  neighbors, routes, seen ids and the key registry are not
+  persisted by any of them, so a restarted node relearns them.
+  One writer per file: there is no locking.
 * This is **not** guaranteed delivery: it is "try again later". For
   fragmented unicast packets, `send_text_reliable` adds ACKs and
   retransmission on top (section 6.6) and stores the packet when it
@@ -1679,8 +1685,8 @@ rmp/
   broadcast.py   authenticated official channel
   presence.py    signed presence beacons + neighbor table + automatic E2EE (v0.5)
   cli.py         command line (keygen, demo, node)
-impl-js/               third implementation (JavaScript, Node stdlib): wire layer passing the conformance vectors + an independent node (beacons, E2EE, flooding, distance-vector routing, fragmentation/reliable ACKs, rotation/revocation, store-and-forward, emulated medium and real loopback TCP) interoperating live with the Python reference in simulation — docs/INTEROP.md
-impl-rs/               fourth implementation (Rust): wire layer + node with routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, interoperating live with the Python reference — docs/INTEROP.md
+impl-js/               third implementation (JavaScript, Node stdlib): wire layer passing the conformance vectors + an independent node (beacons, E2EE, flooding, distance-vector routing, fragmentation/reliable ACKs, rotation/revocation, store-and-forward, emulated medium and real loopback TCP, identity + queue persistence in the reference file formats) interoperating live with the Python reference in simulation — docs/INTEROP.md
+impl-rs/               fourth implementation (Rust): wire layer + node with routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference file formats, interoperating live with the Python reference — docs/INTEROP.md
 android/               Kotlin `:core` port (byte-identical wire format) + Android app with BLE/Wi-Fi Direct transports (compiles; never run on a phone)
 scripts/demo_mesh.py   mesh demonstration (10 scenarios)
 scripts/scale_sim.py   routing-at-scale simulation (v0.7) — flooding cost vs shortest path, routed mode
@@ -2028,7 +2034,7 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
 | Kotlin (`android/core/`) | Full core node, byte-identical wire format; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 287 `:core` tests, `VectorsTest`, debug APK build |
 | JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 45 vector/negative checks, 49 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP; no radio, no persistence | 115 Rust tests, live exchange with Python in simulation and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 123 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

@@ -145,7 +145,7 @@ android/        Android app (v0.6.0) — Kotlin, real radios; the APK
   app/           BLE + Wi-Fi Direct transports, foreground MeshService,
                  one-screen UI (neighbors, inbox, send, SOS)
 impl-js/         JavaScript wire layer + node (vectors + live interop in simulation)
-impl-rs/         Rust wire layer + full node (routing, ACKs, rotation, emulated medium, real loopback TCP)
+impl-rs/         Rust wire layer + full node (routing, ACKs, rotation, emulated medium, real loopback TCP, identity + queue persistence)
 ```
 
 **Full specification:** [`docs/SPEC.md`](docs/SPEC.md) — packet

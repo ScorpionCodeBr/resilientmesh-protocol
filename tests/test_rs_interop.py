@@ -22,7 +22,11 @@ address still delivered through the alias; a Python node rotates
 and revokes and the Rust node follows, forwards the flooded
 frames, and drops the revoked origin's packets; official
 revocations signed by each implementation are applied by the
-other under its trust list).
+other under its trust list), and persistence files crossing both
+ways (a Python-written identity PEM and store JSON load in the
+Rust node and its retry delivers the queued packet; a
+Rust-written identity and store, attempt count included, load in
+Python and deliver).
 
 Simulation only, with one exception: the last test exchanges frames
 with the Rust node over real loopback TCP sockets (still no radio).
@@ -43,6 +47,7 @@ from pathlib import Path
 
 import pytest
 
+from rmp import crypto
 from rmp.ack import decode_ack, is_ack
 from rmp.broadcast import OfficialChannel
 from rmp.fragment import decode_fragment, is_fragment
@@ -57,6 +62,7 @@ from rmp.rotation import (
     is_rotation,
 )
 from rmp.routing import decode_route_update
+from rmp.store import PacketStore
 from rmp.transports import SimulatedMedium, TransportProfile
 
 # Lossless Wi-Fi, as in tests/conftest.py, so the Python nodes'
@@ -106,9 +112,11 @@ class RsNode:
     command. Every response carries the node's snapshot and the
     frames it transmitted while handling the command."""
 
-    def __init__(self, name: str = "B"):
+    def __init__(self, name: str = "B", identity_path=None, store_path=None):
         self._proc = subprocess.Popen(
-            [str(harness_binary()), name],
+            [str(harness_binary()), name,
+             str(identity_path) if identity_path else "-",
+             str(store_path) if store_path else "-"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -152,8 +160,8 @@ class RsNode:
 
 
 @contextmanager
-def rs_node(name: str = "B"):
-    node = RsNode(name)
+def rs_node(name: str = "B", identity_path=None, store_path=None):
+    node = RsNode(name, identity_path=identity_path, store_path=store_path)
     try:
         yield node
     finally:
@@ -883,3 +891,76 @@ def test_rs_and_python_talk_over_real_loopback_tcp():
             assert a.decrypt_text(a.inbox[-1]) == "rust to python over tcp"
         finally:
             a.stop_tcp()
+
+
+def test_rs_node_loads_python_identity_and_store_files(tmp_path):
+    """Persistence files cross implementations: an identity PEM and
+    a store JSON written by Python load in the Rust node — same
+    node_id, same X25519 key, queued packet retried and delivered
+    to a Python node, store file emptied by the delivery."""
+    a = Node(Identity.generate("A"))
+    c = Node(Identity.generate("C"))
+    b_identity = Identity.generate("B")
+    identity_path = tmp_path / "identity.pem"
+    store_path = tmp_path / "store.json"
+    b_identity.save(identity_path)
+    packet = a.send_text(c.node_id, "stored by Python, delivered by Rust",
+                         encrypt_to=c.identity.encryption_public_key_bytes)
+    PacketStore(path=store_path).add(packet)
+    with rs_node("B", identity_path=identity_path,
+                 store_path=store_path) as b:
+        assert b.node_id == b_identity.node_id
+        assert b.encryption_pubkey == b_identity.encryption_public_key_bytes
+        assert b.command({"cmd": "info"})["pending"] == 1
+        retried = b.command({"cmd": "retry_pending"})
+        assert retried["sent"] == [packet.packet_id]
+        assert retried["pending"] == 0
+        assert len(retried["outbox"]) == 1
+        frame = bytes.fromhex(retried["outbox"][0])
+        # A relay copy: one hop spent on the retry.
+        assert Packet.from_bytes(frame).ttl == packet.ttl - 1
+        assert c.receive(frame) == "delivered"
+        received = next(p for p in c.inbox if p.packet_id == packet.packet_id)
+        assert c.decrypt_text(received) == "stored by Python, delivered by Rust"
+    assert PacketStore(path=store_path).all_pending() == []
+    assert json.loads(store_path.read_text(encoding="utf-8")) == {}
+
+
+def test_python_loads_rs_identity_and_store_files(tmp_path):
+    """The other direction: the Rust node generates and saves its
+    identity, queues a packet with nobody in range and counts a
+    failed retry attempt; Python then loads both files — same
+    node_id and key, the packet pending with attempts == 1, its
+    signature verifying, delivered to its Python destination."""
+    c = Node(Identity.generate("C"))
+    identity_path = tmp_path / "identity.pem"
+    store_path = tmp_path / "store.json"
+    with rs_node("B", identity_path=identity_path,
+                 store_path=store_path) as b:
+        rs_node_id = b.node_id
+        rs_encryption_pubkey = b.encryption_pubkey
+        b.command({"cmd": "set_transmit", "reached": 0})
+        sent = b.command(
+            {"cmd": "send_text", "destination": c.node_id,
+             "text": "stored by Rust, delivered by Python",
+             "recipient_enc_key":
+                 c.identity.encryption_public_key_bytes.hex()}
+        )
+        assert sent["outbox"] == []
+        assert sent["pending"] == 1
+        retried = b.command({"cmd": "retry_pending"})
+        assert retried["sent"] == []  # still nobody in range
+        assert retried["pending"] == 1
+    identity = Identity.load(identity_path)
+    assert identity.node_id == rs_node_id
+    assert identity.encryption_public_key_bytes == rs_encryption_pubkey
+    on_disk = json.loads(store_path.read_text(encoding="utf-8"))
+    entry = on_disk[f"{rs_node_id}:{sent['packet_id']}"]
+    assert entry["destination"] == c.node_id
+    assert entry["attempts"] == 1
+    pending = PacketStore(path=store_path).pending_for(c.node_id)
+    assert [p.packet_id for p in pending] == [sent["packet_id"]]
+    assert pending[0].verify(crypto.verify_signature)
+    assert c.receive(pending[0].to_cbor()) == "delivered"
+    received = next(p for p in c.inbox if p.packet_id == sent["packet_id"])
+    assert c.decrypt_text(received) == "stored by Rust, delivered by Python"

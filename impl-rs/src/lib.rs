@@ -15,22 +15,29 @@
 //! automatic E2EE, controlled-flooding relay, per-origin rate
 //! limiting, fragmentation on send and reassembly on receive,
 //! signed bitmap ACKs with selective retransmission, distance-
-//! vector routing, key rotation and revocation, and minimal
+//! vector routing, key rotation and revocation, and
 //! store-and-forward — plus transports ([`transport`]): the
 //! emulated simulated medium and a real loopback-TCP transport,
-//! mirroring `rmp/transports.py`. It has no radio, and no
-//! persistence.
+//! mirroring `rmp/transports.py`, and persistence ([`identity`],
+//! [`store`]): the identity as two PKCS#8 PEM blocks and the
+//! store-and-forward queue as JSON, in the Python reference's file
+//! formats, so a file written by one implementation loads in the
+//! other. It has no radio.
 //! Nothing here has ever run on a phone; the evidence is the
 //! conformance-vector suite, the node unit tests, and the live
 //! exchange with the Python reference in `tests/test_rs_interop.py`
 //! (`cargo test`, simulation only).
 
+pub mod identity;
 pub mod node;
+pub mod store;
 pub mod transport;
 
+pub use identity::{load_or_create_identity, Identity};
 pub use node::{
     DeliveryResult, KeyRegistry, MeshNode, ReliableOptions, RevocationOutcome, RotationOutcome,
 };
+pub use store::{PacketStore, DEFAULT_MAX_AGE_SECONDS, DEFAULT_MAX_PACKETS};
 pub use transport::{
     profile_by_name, Delivery, DeliveryRecord, LoopbackTcpTransport, SimulatedMedium, TcpNodeLink,
     Transmission, TransportProfile, BLE, LOOPBACK, LORA, MAX_TCP_CONNECTIONS, MAX_TCP_FRAME_BYTES,
@@ -1551,8 +1558,16 @@ impl Packet {
             Ok(t) => t,
             Err(_) => return fail("JSON packet is not valid UTF-8"),
         };
-        let obj = parse_json_strict(text)?;
-        let entries = match &obj {
+        Packet::from_dict(&parse_json_strict(text)?)
+    }
+
+    /// Rebuild a packet from its JSON dict form ([`Packet::to_dict`]),
+    /// with the same exact-type rules as the JSON wire encoding —
+    /// this is how a stored packet comes back from the
+    /// store-and-forward file ([`crate::store`]), whose packet dict
+    /// is the Python reference's `Packet.to_dict` shape.
+    pub fn from_dict(obj: &Value) -> Result<Packet> {
+        let entries = match obj {
             Value::Map(entries) => entries,
             _ => return fail("JSON packet is not an object"),
         };
@@ -1694,31 +1709,38 @@ impl Packet {
         encode_cbor(&map)
     }
 
+    /// The packet as a JSON-ready dict (bytes become base64), the
+    /// Python reference's `Packet.to_dict` shape — what the
+    /// store-and-forward file holds ([`crate::store`]). The payload
+    /// keeps its exact [`Value`] types, so a float payload value
+    /// stays a float and a big integer stays exact: the signature
+    /// covers that spelling.
+    pub fn to_dict(&self) -> Value {
+        text_map(vec![
+            ("type", Value::Text(self.packet_type.clone())),
+            ("packet_id", Value::Text(self.packet_id.clone())),
+            ("origin", Value::Text(self.origin.clone())),
+            (
+                "origin_pubkey",
+                Value::Text(encode_base64(&self.origin_pubkey)),
+            ),
+            ("destination", Value::Text(self.destination.clone())),
+            ("timestamp", Value::Text(self.timestamp.clone())),
+            ("payload", self.payload.clone()),
+            ("version", Value::Int(1)),
+            ("ttl", Value::Int(self.ttl as i128)),
+            (
+                "signature",
+                match &self.signature {
+                    Some(sig) => Value::Text(encode_base64(sig)),
+                    None => Value::Null,
+                },
+            ),
+        ])
+    }
+
     pub fn to_json(&self) -> Result<String> {
-        canonical_json(
-            &text_map(vec![
-                ("version", Value::Int(1)),
-                ("type", Value::Text(self.packet_type.clone())),
-                ("packet_id", Value::Text(self.packet_id.clone())),
-                ("origin", Value::Text(self.origin.clone())),
-                (
-                    "origin_pubkey",
-                    Value::Text(encode_base64(&self.origin_pubkey)),
-                ),
-                ("destination", Value::Text(self.destination.clone())),
-                ("ttl", Value::Int(self.ttl as i128)),
-                ("timestamp", Value::Text(self.timestamp.clone())),
-                ("payload", self.payload.clone()),
-                (
-                    "signature",
-                    match &self.signature {
-                        Some(sig) => Value::Text(encode_base64(sig)),
-                        None => Value::Null,
-                    },
-                ),
-            ]),
-            true,
-        )
+        canonical_json(&self.to_dict(), true)
     }
 }
 

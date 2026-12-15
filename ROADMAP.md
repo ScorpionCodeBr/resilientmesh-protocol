@@ -1717,6 +1717,35 @@ limiting against DoS; no PKI/automatic key exchange.
   cannot name the delivering neighbor, so its ACKs flood, as in
   the reference. That closes the last recorded JavaScript
   parity gap.
+* **Persistence in the Rust node (Dec/2026):**
+  `impl-rs/src/identity.rs` and `impl-rs/src/store.rs` mirror
+  `rmp/identity.py` and `rmp/store.py`, file formats included: the
+  identity is two PKCS#8 PEM blocks (mode 0600, atomic
+  temp+rename, corrupt file errors instead of silently minting a
+  new `node_id`, rotation re-saves the current identity), and the
+  store-and-forward queue is the reference's JSON object keyed by
+  `origin:packet_id` (`{destination, packet, stored_at, attempts}`,
+  24 h expiry, 500-packet cap with oldest evicted, higher-TTL
+  copy replaces keeping stored-at/attempts, attempts counted
+  before each retry, corrupt file starts empty, legacy bare-id
+  keys rekeyed). The node takes `identity_path`/`store_path` or
+  `Identity`/`PacketStore` objects in `NodeOptions` (the Python
+  Node's shape) and stays in-memory without them; `pending()` is
+  now a snapshot of the store and `is_queued()` mirrors the
+  reference. Seen/dedup ids, inbox, neighbors, routes and the
+  key registry are not persisted — exactly what Python does not
+  persist either. The PKCS#8 PEM wrapping and the store JSON are
+  hand-written over the wire layer's base64/JSON, so persistence
+  added no dependency. The interop suite proves the files both
+  ways (Python-written identity + store load in Rust and the
+  queued packet delivers; Rust-written identity + store, attempt
+  count included, load in Python, the signature verifies, and
+  the packet delivers) — simulation, never a radio (123 Rust
+  tests, 354 Python tests). Honest limits: no radio, one writer
+  per file (no locking), and a store-file save failure keeps the
+  in-memory queue and surfaces through `store_error()` where the
+  reference raises. That closes the last recorded Rust parity
+  gap.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

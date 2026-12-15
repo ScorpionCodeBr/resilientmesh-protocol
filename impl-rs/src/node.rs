@@ -7,8 +7,8 @@
 //! with them in simulation: signed presence beacons, neighbor
 //! discovery with the X25519 key for automatic end-to-end
 //! encryption, controlled-flooding relay with deduplication,
-//! per-origin rate limiting, fragment reassembly on receive, a
-//! minimal in-memory store-and-forward queue, and distance-vector
+//! per-origin rate limiting, fragment reassembly on receive,
+//! store-and-forward, and distance-vector
 //! routing (SPEC section 4.7, mirroring `rmp/routing.py`): signed
 //! route-update frames from direct neighbors only, Babel's
 //! feasibility condition, ETX-like link costs from the beacon
@@ -81,11 +81,23 @@
 //! remaining rounds (and the give-up) with `poll_reliable` after
 //! feeding received ACK frames to `receive`/`receive_from`.
 //!
-//! Honest limits of this round: no persistence (identity, inbox,
-//! queue, routes, ACK tables and the key registry live in memory;
-//! the own route sequence number restarts at 1 with the node, as
-//! in Python, and a restarted node that missed a revocation
-//! accepts the revoked key until the frame reaches it again).
+//! Persistence mirrors the Python reference's file formats
+//! ([`crate::identity`], [`crate::store`]): pass
+//! `NodeOptions::identity_path` and/or `store_path` (or an
+//! `Identity` / `PacketStore` object, as the Python Node takes)
+//! and the identity (two PKCS#8 PEM blocks, mode 0600) and the
+//! store-and-forward queue (JSON keyed by `origin:packet_id`, 24 h
+//! expiry, 500-packet cap) survive a restart — a file written by
+//! Python loads here and vice versa. Without paths both live in
+//! memory, as before. What does NOT persist, here or in the
+//! reference: inbox, neighbors, route table, seen/dedup ids, ACK
+//! tables and the rotation/revocation registry — a restarted
+//! node relearns them from beacons and frames, the own route
+//! sequence number restarts at 1, and a revocation it applied (or
+//! suffered) before the restart must be heard again. One writer
+//! per file: there is no locking, here or in the reference.
+//!
+//! Honest limits of this round: no radio (see above).
 //! Two limits are inherited from the Python reference unchanged:
 //! fragments carry no origin, so a revoked node's fragments still
 //! cost reassembly slots until the reassembled packet is dropped
@@ -101,13 +113,16 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit};
-use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
+
+use crate::identity::{load_or_create_identity, Identity};
+use crate::store::{PacketStore, DEFAULT_MAX_AGE_SECONDS};
 
 use crate::{
     decode_ack, decode_base64_canonical, decode_beacon, decode_cbor, decode_fragment,
@@ -126,7 +141,7 @@ pub const MAX_FUTURE_SKEW_MS: i64 = 300_000;
 /// Minimum gap between accepted beacons from one node (SPEC 4.4).
 pub const MIN_BEACON_GAP_MS: i64 = 500;
 pub const MAX_INBOX_MESSAGES: usize = 1_000;
-pub const MAX_PENDING_PACKETS: usize = 500;
+pub const MAX_PENDING_PACKETS: usize = crate::store::DEFAULT_MAX_PACKETS;
 pub const MAX_SEEN_PACKETS: usize = 10_000;
 // Per-origin packet budget (SPEC section 4.5): 30 valid packets per
 // minute, then a 5-minute block, as in rmp/limits.py.
@@ -320,10 +335,13 @@ pub struct InboxEntry {
     pub text: Option<String>,
 }
 
-/// One store-and-forward queue entry. `relay` distinguishes a
-/// packet this node originated (retried at its original TTL) from
-/// one it was relaying (retried with one hop spent, as it would
-/// have gone out).
+/// One store-and-forward queue entry, as [`MeshNode::pending`]
+/// snapshots it. `relay` distinguishes a packet this node
+/// originated (retried at its stored TTL) from one it was
+/// relaying (retried with one hop spent, as it would have gone
+/// out); it is derived from the packet's origin, not stored — a
+/// packet whose origin is this node (current id or a retired
+/// alias) was originated here.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingEntry {
     pub packet: Packet,
@@ -446,11 +464,16 @@ impl ReliableState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct NodeOptions {
     pub name: String,
     pub max_neighbors: usize,
     pub max_inbox: usize,
+    /// Store-and-forward cap for a queue this node creates
+    /// (`store_path` or in memory). With a `PacketStore` object
+    /// passed as `store`, the cap belongs on the store: setting
+    /// this away from the default then is an error, as in the
+    /// JavaScript node.
     pub max_pending: usize,
     pub max_routes: usize,
     pub max_seen_destinations: usize,
@@ -472,6 +495,31 @@ pub struct NodeOptions {
     pub max_revocations: usize,
     /// Learned X25519 contact keys kept (see `MAX_CONTACT_KEYS`).
     pub max_contact_keys: usize,
+    /// A caller-owned identity object, as the Python Node takes
+    /// (the caller owns saving it; rotation then replaces the
+    /// node's identity and nothing is written). Mutually exclusive
+    /// with `identity_path`, and with the seeds of
+    /// `MeshNode::from_seeds`.
+    pub identity: Option<Identity>,
+    /// PEM identity file ([`crate::identity`]): loaded when it
+    /// exists (an invalid file errors, never a silent fresh
+    /// identity), generated and saved on first run;
+    /// `rotate_identity()` saves the new identity over it, so a
+    /// restart comes back as the current address, not the retired
+    /// one.
+    pub identity_path: Option<PathBuf>,
+    /// A caller-owned store-and-forward queue, as the Python Node
+    /// takes (its own caps and clock govern direct use of it).
+    /// Mutually exclusive with `store_path`.
+    pub store: Option<PacketStore>,
+    /// JSON store-and-forward file ([`crate::store`]): loaded when
+    /// it exists (corrupt/unreadable starts empty), rewritten
+    /// atomically on every queue change.
+    pub store_path: Option<PathBuf>,
+    /// Queue expiry for a store this node creates (default 24 h,
+    /// as in `rmp/store.py`). Belongs on the `PacketStore` when
+    /// one is passed as `store`.
+    pub store_max_age_seconds: Option<f64>,
 }
 
 impl Default for NodeOptions {
@@ -488,6 +536,11 @@ impl Default for NodeOptions {
             max_rotations: DEFAULT_MAX_ROTATIONS,
             max_revocations: DEFAULT_MAX_REVOCATIONS,
             max_contact_keys: MAX_CONTACT_KEYS,
+            identity: None,
+            identity_path: None,
+            store: None,
+            store_path: None,
+            store_max_age_seconds: None,
         }
     }
 }
@@ -1343,14 +1396,16 @@ pub struct MeshNode {
     pub transmit_to: Option<TransmitToFn>,
     pub on_message: Option<OnMessageFn>,
 
-    signing_key: SigningKey,
-    encryption_secret: StaticSecret,
-    signing_pubkey: [u8; 32],
-    encryption_pubkey: [u8; 32],
+    identity: Identity,
+    // Where the identity persists, when the node was built with
+    // `NodeOptions::identity_path`; rotation re-saves over it.
+    identity_path: Option<PathBuf>,
+    // The store-and-forward queue: persistent when built with a
+    // store path/object, in memory otherwise.
+    store: PacketStore,
 
     max_neighbors: usize,
     max_inbox: usize,
-    max_pending: usize,
     max_frame_bytes: usize,
     max_last_ack_sent: usize,
     max_contact_keys: usize,
@@ -1361,8 +1416,6 @@ pub struct MeshNode {
     // Oldest first; refreshing a neighbor moves it to the newest
     // place, so the cap and expiry judge the longest-silent first.
     neighbors: Vec<Neighbor>,
-    pending: Vec<PendingEntry>,
-    pending_dropped: usize,
 
     beacon_counter: u64,
     // (origin, packet_id) -> best TTL processed, or None if the
@@ -1447,20 +1500,50 @@ pub struct MeshNode {
 }
 
 impl MeshNode {
-    /// A node with a fresh random identity (Ed25519 signing seed and
-    /// X25519 encryption seed from the system randomness source).
-    pub fn generate(options: NodeOptions) -> NodeResult<MeshNode> {
-        MeshNode::from_seeds(options, random_bytes::<32>()?, random_bytes::<32>()?)
+    /// A node with a fresh random identity (Ed25519 signing seed
+    /// and X25519 encryption seed from the system randomness
+    /// source) — or, with the persistence options, the identity
+    /// from `options.identity` / `options.identity_path` (loaded,
+    /// or generated and saved on first run; an invalid file
+    /// errors instead of silently minting a new `node_id`) and
+    /// the queue from `options.store` / `options.store_path`.
+    /// Without them, identity and queue live in memory only.
+    /// Loaded queue packets are retried by the usual triggers (a
+    /// new neighbor's beacon, `retry_pending()`); constructing
+    /// the node transmits nothing.
+    pub fn generate(mut options: NodeOptions) -> NodeResult<MeshNode> {
+        MeshNode::validate_options(&options)?;
+        let identity_path = options.identity_path.clone();
+        let identity = match (options.identity.take(), &identity_path) {
+            (Some(identity), _) => identity,
+            (None, Some(path)) => load_or_create_identity(path, options.name.clone())
+                .map_err(|e| NodeError(e.to_string()))?,
+            (None, None) => {
+                Identity::generate(options.name.clone()).map_err(|e| NodeError(e.to_string()))?
+            }
+        };
+        MeshNode::build(options, identity, identity_path)
     }
 
     /// A node from fixed identity seeds: the Ed25519 signing seed
     /// and the X25519 encryption secret. Deterministic, which the
-    /// tests use; nothing is persisted either way.
+    /// tests use. The queue options still apply (`store` /
+    /// `store_path` persist the queue); `identity` /
+    /// `identity_path` conflict with the seeds and are an error.
     pub fn from_seeds(
         options: NodeOptions,
         signing_seed: [u8; 32],
         encryption_seed: [u8; 32],
     ) -> NodeResult<MeshNode> {
+        MeshNode::validate_options(&options)?;
+        if options.identity.is_some() || options.identity_path.is_some() {
+            return fail("pass identity/identity_path or seeds, not both");
+        }
+        let identity = Identity::from_seeds(options.name.clone(), signing_seed, encryption_seed);
+        MeshNode::build(options, identity, None)
+    }
+
+    fn validate_options(options: &NodeOptions) -> NodeResult<()> {
         for (what, cap) in [
             ("max_neighbors", options.max_neighbors),
             ("max_inbox", options.max_inbox),
@@ -1477,13 +1560,65 @@ impl MeshNode {
                 return fail(format!("{what} must be a positive integer"));
             }
         }
-        let signing_key = SigningKey::from_bytes(&signing_seed);
-        let signing_pubkey = *signing_key.verifying_key().as_bytes();
-        let encryption_secret = StaticSecret::from(encryption_seed);
-        let encryption_pubkey = *X25519PublicKey::from(&encryption_secret).as_bytes();
-        let node_id = node_id_from_public_key(&signing_pubkey);
+        if options.identity.is_some() && options.identity_path.is_some() {
+            return fail("pass identity or identity_path, not both");
+        }
+        if options.store.is_some() && options.store_path.is_some() {
+            return fail("pass store or store_path, not both");
+        }
+        if let Some(path) = &options.identity_path {
+            if path.as_os_str().is_empty() {
+                return fail("identity_path must be a non-empty path");
+            }
+        }
+        if let Some(path) = &options.store_path {
+            if path.as_os_str().is_empty() {
+                return fail("store_path must be a non-empty path");
+            }
+        }
+        if let Some(max_age) = options.store_max_age_seconds {
+            if !(max_age > 0.0) {
+                return fail("store_max_age_seconds must be a positive number");
+            }
+        }
+        if options.store.is_some()
+            && (options.max_pending != MAX_PENDING_PACKETS
+                || options.store_max_age_seconds.is_some())
+        {
+            return fail(
+                "max_pending/store_max_age_seconds belong on the PacketStore passed as store",
+            );
+        }
+        Ok(())
+    }
+
+    fn build(
+        mut options: NodeOptions,
+        mut identity: Identity,
+        identity_path: Option<PathBuf>,
+    ) -> NodeResult<MeshNode> {
+        // The name option wins over the identity's nickname, and
+        // the two are kept in sync (the JavaScript node's shape).
+        let name = if options.name.is_empty() {
+            identity.name.clone()
+        } else {
+            options.name.clone()
+        };
+        identity.name = name.clone();
+        let node_id = identity.node_id();
+        let store = match options.store.take() {
+            Some(store) => store,
+            None => PacketStore::with_limits(
+                options.store_path.take(),
+                options
+                    .store_max_age_seconds
+                    .unwrap_or(DEFAULT_MAX_AGE_SECONDS),
+                options.max_pending,
+            )
+            .map_err(|e| NodeError(e.to_string()))?,
+        };
         Ok(MeshNode {
-            name: options.name,
+            name,
             routes: RouteTable::new(
                 node_id.clone(),
                 ROUTE_EXPIRY_MS,
@@ -1494,13 +1629,11 @@ impl MeshNode {
             transmit: None,
             transmit_to: None,
             on_message: None,
-            signing_key,
-            encryption_secret,
-            signing_pubkey,
-            encryption_pubkey,
+            identity,
+            identity_path,
+            store,
             max_neighbors: options.max_neighbors,
             max_inbox: options.max_inbox,
-            max_pending: options.max_pending,
             max_frame_bytes: options.max_frame_bytes,
             max_last_ack_sent: options.max_last_ack_sent,
             max_contact_keys: options.max_contact_keys,
@@ -1513,8 +1646,6 @@ impl MeshNode {
             inbox: VecDeque::new(),
             inbox_dropped: 0,
             neighbors: Vec::new(),
-            pending: Vec::new(),
-            pending_dropped: 0,
             beacon_counter: 0,
             seen: HashMap::new(),
             seen_order: VecDeque::new(),
@@ -1553,11 +1684,47 @@ impl MeshNode {
     // -- identity ------------------------------------------------------
 
     pub fn signing_pubkey(&self) -> [u8; 32] {
-        self.signing_pubkey
+        self.identity.signing_pubkey()
     }
 
     pub fn encryption_pubkey(&self) -> [u8; 32] {
-        self.encryption_pubkey
+        self.identity.encryption_pubkey()
+    }
+
+    /// This node's current identity (replaced by
+    /// `rotate_identity()`; with an `identity_path` the file is
+    /// re-saved on rotation, with an identity object the caller
+    /// owns saving the current one).
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    /// Where the identity persists, when built with
+    /// `NodeOptions::identity_path`.
+    pub fn identity_path(&self) -> Option<&Path> {
+        self.identity_path.as_deref()
+    }
+
+    /// The store-and-forward queue. Direct operations on it use
+    /// the store's own clock; the node's queueing and retry use
+    /// the node's clock.
+    pub fn store(&self) -> &PacketStore {
+        &self.store
+    }
+
+    pub fn store_mut(&mut self) -> &mut PacketStore {
+        &mut self.store
+    }
+
+    /// The last store-file save failure, if any. Queue changes
+    /// still apply in memory when the file cannot be written —
+    /// the node's send/receive paths return packets and statuses,
+    /// not errors, where the Python reference raises — so the
+    /// failure is surfaced here instead of vanishing; only a
+    /// restart would lose the un-saved queue. Cleared by the next
+    /// successful save.
+    pub fn store_error(&self) -> Option<&str> {
+        self.store.last_save_error()
     }
 
     pub fn short_id(&self) -> &str {
@@ -1678,8 +1845,14 @@ impl MeshNode {
     /// like a restarted node). The old encryption secret is
     /// dropped with the old identity, as in Python: a packet
     /// encrypted to the old key and addressed to the retired
-    /// address is delivered but no longer readable here.
-    /// Returns the announcement that was broadcast.
+    /// address is delivered but no longer readable here. With an
+    /// `identity_path`, the new identity is saved over the file
+    /// before the announcement goes out, so a restart comes back
+    /// as the current address (the alias itself is not persisted,
+    /// as in the reference); a save failure errors with the
+    /// rotation applied locally but not yet announced, as in the
+    /// JavaScript node. Returns the announcement that was
+    /// broadcast.
     pub fn rotate_identity(&mut self) -> NodeResult<Rotation> {
         if self.revoked_self {
             return fail("cannot rotate a revoked identity");
@@ -1687,28 +1860,20 @@ impl MeshNode {
         // A rotation to the same key is not a rotation; regenerate
         // in the astronomically unlikely case the fresh seed
         // reproduces the current key.
-        let (new_signing_key, new_signing_pubkey, new_encryption_secret, new_encryption_pubkey) = loop {
-            let signing_key = SigningKey::from_bytes(&random_bytes::<32>()?);
-            let signing_pubkey = *signing_key.verifying_key().as_bytes();
-            if signing_pubkey == self.signing_pubkey {
-                continue;
+        let new_identity = loop {
+            let identity =
+                Identity::generate(self.name.clone()).map_err(|e| NodeError(e.to_string()))?;
+            if identity.signing_pubkey() != self.identity.signing_pubkey() {
+                break identity;
             }
-            let encryption_secret = StaticSecret::from(random_bytes::<32>()?);
-            let encryption_pubkey = *X25519PublicKey::from(&encryption_secret).as_bytes();
-            break (
-                signing_key,
-                signing_pubkey,
-                encryption_secret,
-                encryption_pubkey,
-            );
         };
         let now_ms = self.now_ms();
         let mut announcement = Rotation {
             old_node_id: self.node_id.clone(),
-            new_node_id: node_id_from_public_key(&new_signing_pubkey),
-            old_pubkey: self.signing_pubkey.to_vec(),
-            new_pubkey: new_signing_pubkey.to_vec(),
-            new_enc_pubkey: new_encryption_pubkey.to_vec(),
+            new_node_id: new_identity.node_id(),
+            old_pubkey: self.identity.signing_pubkey().to_vec(),
+            new_pubkey: new_identity.signing_pubkey().to_vec(),
+            new_enc_pubkey: new_identity.encryption_pubkey().to_vec(),
             timestamp_us: now_ms as i128 * 1000,
             ttl: MAX_KEY_FRAME_TTL,
             signature: vec![0u8; 64],
@@ -1716,7 +1881,7 @@ impl MeshNode {
         let signing_bytes = announcement
             .signing_bytes()
             .map_err(|e| NodeError(e.to_string()))?;
-        announcement.signature = self.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        announcement.signature = self.identity.sign(&signing_bytes).to_vec();
         if self.key_registry.apply_rotation(&announcement, now_ms) != RotationOutcome::Applied {
             return fail("own rotation was rejected by the registry");
         }
@@ -1728,14 +1893,26 @@ impl MeshNode {
         // The retired address is still this node, never a neighbor.
         self.neighbors.retain(|info| info.node_id != old_node_id);
         self.contact_keys.retain(|(id, _)| id != &old_node_id);
-        self.signing_key = new_signing_key;
-        self.signing_pubkey = new_signing_pubkey;
-        self.encryption_secret = new_encryption_secret;
-        self.encryption_pubkey = new_encryption_pubkey;
+        self.identity = new_identity;
         self.node_id = new_node_id.clone();
         // The route table moves to the new address too: updates
         // about the old address are still ignored as self-routes.
         self.routes.reidentify(new_node_id);
+        // With an identity_path, the file must name the CURRENT
+        // identity: saved before the announcement goes out, so a
+        // restart after a crash here comes back as the new
+        // address (peers that missed the announcement still reach
+        // the retired one only while this process keeps it as an
+        // alias — the alias itself is not persisted, as in the
+        // reference). A save failure errors with the rotation
+        // applied locally but not yet announced; the caller
+        // decides whether to retry the announcement by
+        // re-beaconing from the new identity.
+        if let Some(path) = self.identity_path.clone() {
+            self.identity
+                .save(&path)
+                .map_err(|e| NodeError(e.to_string()))?;
+        }
         self.beacon_counter = 0;
         self.rotation_history.push(announcement.clone());
         self.remember_seen_rotation((
@@ -1760,7 +1937,7 @@ impl MeshNode {
         let mut revocation = Revocation {
             node_id: node_id_from_public_key(&revoked_pubkey),
             pubkey: revoked_pubkey.to_vec(),
-            revoker_pubkey: self.signing_pubkey.to_vec(),
+            revoker_pubkey: self.identity.signing_pubkey().to_vec(),
             reason: reason.chars().take(MAX_REASON_LEN).collect(),
             timestamp_us: now_ms as i128 * 1000,
             ttl: MAX_KEY_FRAME_TTL,
@@ -1769,7 +1946,7 @@ impl MeshNode {
         let signing_bytes = revocation
             .signing_bytes()
             .map_err(|e| NodeError(e.to_string()))?;
-        revocation.signature = self.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        revocation.signature = self.identity.sign(&signing_bytes).to_vec();
         Ok(revocation)
     }
 
@@ -1783,7 +1960,7 @@ impl MeshNode {
         if self.revoked_self {
             return fail("identity already revoked");
         }
-        let revocation = self.create_revocation(self.signing_pubkey, reason)?;
+        let revocation = self.create_revocation(self.identity.signing_pubkey(), reason)?;
         let now_ms = self.now_ms();
         if self.key_registry.apply_revocation(&revocation, &[], now_ms)
             != RevocationOutcome::Applied
@@ -1791,7 +1968,7 @@ impl MeshNode {
             return fail("own revocation was rejected by the registry");
         }
         self.trusted_official_keys
-            .retain(|key| key != &self.signing_pubkey);
+            .retain(|key| key != &self.identity.signing_pubkey());
         self.revoked_self = true;
         self.remember_seen_revocation(revocation.node_id.clone());
         let frame = encode_revocation(&revocation).map_err(|e| NodeError(e.to_string()))?;
@@ -1817,7 +1994,7 @@ impl MeshNode {
         revoked_pubkey: [u8; 32],
         reason: &str,
     ) -> NodeResult<Revocation> {
-        if revoked_pubkey == self.signing_pubkey {
+        if revoked_pubkey == self.identity.signing_pubkey() {
             return self.revoke_self(reason);
         }
         if self.revoked_self {
@@ -1826,8 +2003,8 @@ impl MeshNode {
         let revocation = self.create_revocation(revoked_pubkey, reason)?;
         let now_ms = self.now_ms();
         let mut trusted = self.trusted_official_keys.clone();
-        if !trusted.contains(&self.signing_pubkey) {
-            trusted.push(self.signing_pubkey);
+        if !trusted.contains(&self.identity.signing_pubkey()) {
+            trusted.push(self.identity.signing_pubkey());
         }
         let outcome = self
             .key_registry
@@ -1886,12 +2063,36 @@ impl MeshNode {
         &self.neighbors
     }
 
-    pub fn pending(&self) -> &[PendingEntry] {
-        &self.pending
+    /// Snapshot of the store-and-forward queue, oldest first.
+    /// Reading prunes expired entries (and rewrites the store
+    /// file when it does), as the reference's `len()` does.
+    pub fn pending(&mut self) -> Vec<PendingEntry> {
+        let now_seconds = self.now_ms() as f64 / 1000.0;
+        self.store
+            .snapshot_at(now_seconds)
+            .into_iter()
+            .map(|packet| PendingEntry {
+                relay: packet.origin != self.node_id && !self.old_node_ids.contains(&packet.origin),
+                packet,
+            })
+            .collect()
     }
 
+    /// Queued packets evicted to make room (oldest first) since
+    /// this node was created. Expiry does not count here.
     pub fn pending_dropped(&self) -> usize {
-        self.pending_dropped
+        self.store.evicted
+    }
+
+    /// True while `packet_id` sits in this node's
+    /// store-and-forward queue as this node's own packet: the
+    /// send reached nobody, so it has NOT left this node yet and
+    /// will be retried when a neighbor appears. Another origin's
+    /// stored packet reusing the id is not this send
+    /// (`rmp/node.py` `is_queued`). Like the reference's
+    /// `contains`, this does not prune expired entries first.
+    pub fn is_queued(&self, packet_id: &str) -> bool {
+        self.store.contains(packet_id, Some(&self.node_id))
     }
 
     /// All live routes, sorted by destination (expired routes are
@@ -2160,8 +2361,8 @@ impl MeshNode {
         self.beacon_counter += 1;
         let mut beacon = Beacon {
             node_id: self.node_id.clone(),
-            signing_pubkey: self.signing_pubkey.to_vec(),
-            encryption_pubkey: self.encryption_pubkey.to_vec(),
+            signing_pubkey: self.identity.signing_pubkey().to_vec(),
+            encryption_pubkey: self.identity.encryption_pubkey().to_vec(),
             counter: self.beacon_counter as i128,
             timestamp_us: self.now_ms() as i128 * 1000,
             name: self.name.chars().take(MAX_BEACON_NAME_LEN).collect(),
@@ -2172,7 +2373,7 @@ impl MeshNode {
         let signing_bytes = beacon
             .signing_bytes()
             .map_err(|e| NodeError(e.to_string()))?;
-        beacon.signature = self.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        beacon.signature = self.identity.sign(&signing_bytes).to_vec();
         let frame = encode_beacon(&beacon).map_err(|e| NodeError(e.to_string()))?;
         self.transmit_frame(&frame);
         Ok(frame)
@@ -2443,7 +2644,7 @@ impl MeshNode {
             let mut sorted: Vec<(String, i64, i64)> = chunk.to_vec();
             sorted.sort_by(|a, b| a.0.cmp(&b.0));
             let mut update = RouteUpdate {
-                signer_pubkey: self.signing_pubkey.to_vec(),
+                signer_pubkey: self.identity.signing_pubkey().to_vec(),
                 entries: sorted
                     .into_iter()
                     .map(|(destination, metric, seqno)| RouteEntry {
@@ -2457,7 +2658,7 @@ impl MeshNode {
             let signing_bytes = update
                 .signing_bytes()
                 .map_err(|e| NodeError(e.to_string()))?;
-            update.signature = self.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+            update.signature = self.identity.sign(&signing_bytes).to_vec();
             let frame = encode_route_update(&update).map_err(|e| NodeError(e.to_string()))?;
             self.transmit_frame(&frame);
             frames += 1;
@@ -2597,7 +2798,7 @@ impl MeshNode {
             packet_type: packet_type.to_string(),
             packet_id: to_hex(&random_bytes::<16>()?),
             origin: self.node_id.clone(),
-            origin_pubkey: self.signing_pubkey.to_vec(),
+            origin_pubkey: self.identity.signing_pubkey().to_vec(),
             destination: self.key_registry.resolve(destination),
             ttl: DEFAULT_TTL,
             timestamp: micros_to_iso(self.now_ms() as i128 * 1000),
@@ -2607,7 +2808,7 @@ impl MeshNode {
         let signing_bytes = packet
             .signing_bytes()
             .map_err(|e| NodeError(e.to_string()))?;
-        packet.signature = Some(self.signing_key.sign(&signing_bytes).to_bytes().to_vec());
+        packet.signature = Some(self.identity.sign(&signing_bytes).to_vec());
         Ok(packet)
     }
 
@@ -2647,7 +2848,7 @@ impl MeshNode {
         self.note_sent(&packet.packet_id, &packet.destination);
         self.remember(&packet.origin, &packet.packet_id, None);
         if self.transmit_packet(&packet) == 0 {
-            self.queue_pending(packet.clone(), false);
+            self.queue_pending(packet.clone());
         }
         packet
     }
@@ -2805,11 +3006,11 @@ impl MeshNode {
             .position(|state| state.packet.packet_id == packet.packet_id)
         {
             let replaced = self.ack_tracker.remove(pos);
-            self.queue_pending(replaced.packet, false);
+            self.queue_pending(replaced.packet);
         }
         while self.ack_tracker.len() >= MAX_TRACKED_PACKETS {
             let evicted = self.ack_tracker.remove(0);
-            self.queue_pending(evicted.packet, false);
+            self.queue_pending(evicted.packet);
         }
         let now_ms = self.now_ms();
         self.ack_tracker.push(ReliableState {
@@ -2877,7 +3078,7 @@ impl MeshNode {
         let missing = state.missing();
         if missing.is_empty() || state.attempts >= state.max_attempts {
             let state = self.ack_tracker.remove(pos);
-            let stored = self.queue_pending(state.packet.clone(), false);
+            let stored = self.queue_pending(state.packet.clone());
             let note = if missing.is_empty() {
                 format!(
                     "gave up after {} attempts; every fragment was \
@@ -2946,7 +3147,8 @@ impl MeshNode {
             return fail("encrypted TEXT envelope has invalid field lengths");
         }
         let shared = self
-            .encryption_secret
+            .identity
+            .encryption_secret()
             .diffie_hellman(&X25519PublicKey::from(ephemeral));
         if !shared.was_contributory() {
             return fail("ephemeral X25519 public key is a low-order point");
@@ -3253,11 +3455,11 @@ impl MeshNode {
         else {
             return;
         };
-        ack.signer_pubkey = self.signing_pubkey.to_vec();
+        ack.signer_pubkey = self.identity.signing_pubkey().to_vec();
         let Ok(signing_bytes) = ack.signing_bytes() else {
             return;
         };
-        ack.signature = self.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        ack.signature = self.identity.sign(&signing_bytes).to_vec();
         self.remember_seen_ack((
             ack.packet_id.clone(),
             ack.bitmap.clone(),
@@ -3618,7 +3820,7 @@ impl MeshNode {
         // Broadcasts are not stored by a relay — the origin stores
         // its own when nobody heard it.
         if !is_broadcast && reached == 0 {
-            self.queue_pending(packet, true);
+            self.queue_pending(packet);
             return ReceiveStatus::Stored;
         }
         ReceiveStatus::Relayed
@@ -3737,52 +3939,57 @@ impl MeshNode {
 
     // -- store-and-forward ---------------------------------------------
 
-    // Queue a packet for store-and-forward. Returns whether the
-    // packet is queued afterwards (already queued counts: it is
-    // stored either way).
-    fn queue_pending(&mut self, packet: Packet, relay: bool) -> bool {
-        if self
-            .pending
-            .iter()
-            .any(|e| e.packet.origin == packet.origin && e.packet.packet_id == packet.packet_id)
-        {
-            return true;
-        }
+    // Queue a packet in store-and-forward (the store's cap,
+    // expiry and higher-TTL replacement, JSON persistence when a
+    // path was given). Returns whether the packet is queued
+    // afterwards (already queued counts: it is stored either
+    // way). A save failure keeps the in-memory entry and is
+    // recorded for `store_error()`, where the reference raises.
+    fn queue_pending(&mut self, packet: Packet) -> bool {
         let packet_id = packet.packet_id.clone();
         let origin = packet.origin.clone();
-        self.pending.push(PendingEntry { packet, relay });
-        while self.pending.len() > self.max_pending {
-            self.pending.remove(0); // oldest forgotten first, and counted
-            self.pending_dropped += 1;
-        }
-        self.pending
-            .iter()
-            .any(|e| e.packet.origin == origin && e.packet.packet_id == packet_id)
+        let now_seconds = self.now_ms() as f64 / 1000.0;
+        let _ = self.store.add_at(packet, now_seconds);
+        self.store.contains(&packet_id, Some(&origin))
     }
 
     /// Retry every stored packet (called when a new neighbor's
     /// beacon arrives, and callable directly). Originated packets
-    /// go out at their original TTL; relayed packets go out with
-    /// one hop spent, as they would have. Returns the packet_ids
-    /// that reached at least one neighbor; the rest stay queued.
+    /// go out at their stored TTL; relayed packets go out with
+    /// one hop spent, as they would have. Each attempt is counted
+    /// in the store before transmitting (and persisted), as the
+    /// reference's router marks it; a packet that reaches at
+    /// least one neighbor leaves the store. Returns the
+    /// packet_ids that reached at least one neighbor; the rest
+    /// stay queued.
     pub fn retry_pending(&mut self) -> Vec<String> {
         if self.retrying {
             return Vec::new();
         }
         self.retrying = true;
         let mut sent = Vec::new();
-        let mut index = 0;
-        while index < self.pending.len() {
-            let entry = self.pending[index].clone();
-            let mut packet = entry.packet.clone();
-            if entry.relay {
-                packet.ttl -= 1;
+        let now_seconds = self.now_ms() as f64 / 1000.0;
+        for packet in self.store.snapshot_at(now_seconds) {
+            let relay =
+                packet.origin != self.node_id && !self.old_node_ids.contains(&packet.origin);
+            if relay && packet.ttl <= 0 {
+                // A relay copy with no hops left can never deliver
+                // (only a hand-edited store file can hold one; the
+                // router drops TTL-0 copies unstored). Drop it
+                // instead of retrying a dead packet until expiry.
+                let _ = self.store.remove(&packet.packet_id, Some(&packet.origin));
+                continue;
             }
-            if self.transmit_packet(&packet) > 0 {
-                self.pending.remove(index);
-                sent.push(entry.packet.packet_id);
-            } else {
-                index += 1;
+            let mut outgoing = packet.clone();
+            if relay {
+                outgoing.ttl -= 1;
+            }
+            let _ = self
+                .store
+                .mark_attempt(&packet.packet_id, Some(&packet.origin));
+            if self.transmit_packet(&outgoing) > 0 {
+                let _ = self.store.remove(&packet.packet_id, Some(&packet.origin));
+                sent.push(packet.packet_id);
             }
         }
         self.retrying = false;
@@ -4370,12 +4577,8 @@ mod tests {
         ttl: i32,
     ) -> Vec<u8> {
         let mut ack = Ack::new(packet_id.to_string(), total, received, ttl).unwrap();
-        ack.signer_pubkey = signer.signing_pubkey.to_vec();
-        ack.signature = signer
-            .signing_key
-            .sign(&ack.signing_bytes().unwrap())
-            .to_bytes()
-            .to_vec();
+        ack.signer_pubkey = signer.signing_pubkey().to_vec();
+        ack.signature = signer.identity.sign(&ack.signing_bytes().unwrap()).to_vec();
         crate::encode_ack(&ack).unwrap()
     }
 
@@ -4413,12 +4616,12 @@ mod tests {
             .collect();
         entries.sort_by(|a, b| a.destination.cmp(&b.destination));
         let mut update = RouteUpdate {
-            signer_pubkey: signer.signing_pubkey.to_vec(),
+            signer_pubkey: signer.signing_pubkey().to_vec(),
             entries,
             signature: vec![0u8; 64],
         };
         let signing_bytes = update.signing_bytes().unwrap();
-        update.signature = signer.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        update.signature = signer.identity.sign(&signing_bytes).to_vec();
         encode_route_update(&update).unwrap()
     }
 
@@ -5699,15 +5902,15 @@ mod tests {
         let mut announcement = Rotation {
             old_node_id: old.node_id.clone(),
             new_node_id: new.node_id.clone(),
-            old_pubkey: old.signing_pubkey.to_vec(),
-            new_pubkey: new.signing_pubkey.to_vec(),
-            new_enc_pubkey: new.encryption_pubkey.to_vec(),
+            old_pubkey: old.signing_pubkey().to_vec(),
+            new_pubkey: new.signing_pubkey().to_vec(),
+            new_enc_pubkey: new.encryption_pubkey().to_vec(),
             timestamp_us: now_ms as i128 * 1000,
             ttl: MAX_KEY_FRAME_TTL,
             signature: vec![0u8; 64],
         };
         let signing_bytes = announcement.signing_bytes().unwrap();
-        announcement.signature = old.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        announcement.signature = old.identity.sign(&signing_bytes).to_vec();
         announcement
     }
 
@@ -5718,15 +5921,15 @@ mod tests {
     fn make_revocation_at(signer: &MeshNode, revoked: &MeshNode, now_ms: i64) -> Revocation {
         let mut revocation = Revocation {
             node_id: revoked.node_id.clone(),
-            pubkey: revoked.signing_pubkey.to_vec(),
-            revoker_pubkey: signer.signing_pubkey.to_vec(),
+            pubkey: revoked.signing_pubkey().to_vec(),
+            revoker_pubkey: signer.signing_pubkey().to_vec(),
             reason: "compromised".to_string(),
             timestamp_us: now_ms as i128 * 1000,
             ttl: MAX_KEY_FRAME_TTL,
             signature: vec![0u8; 64],
         };
         let signing_bytes = revocation.signing_bytes().unwrap();
-        revocation.signature = signer.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        revocation.signature = signer.identity.sign(&signing_bytes).to_vec();
         revocation
     }
 
@@ -5738,7 +5941,7 @@ mod tests {
             packet_type: "TEXT".to_string(),
             packet_id: format!("{id:032x}"),
             origin: from.node_id.clone(),
-            origin_pubkey: from.signing_pubkey.to_vec(),
+            origin_pubkey: from.signing_pubkey().to_vec(),
             destination: destination.to_string(),
             ttl: DEFAULT_TTL,
             timestamp: micros_to_iso(T0 as i128 * 1000),
@@ -5749,7 +5952,7 @@ mod tests {
             signature: None,
         };
         let signing_bytes = packet.signing_bytes().unwrap();
-        packet.signature = Some(from.signing_key.sign(&signing_bytes).to_bytes().to_vec());
+        packet.signature = Some(from.identity.sign(&signing_bytes).to_vec());
         packet.to_cbor().unwrap()
     }
 
@@ -5827,12 +6030,12 @@ mod tests {
         );
         assert!(!registry.is_revoked(&victim.node_id));
         assert_eq!(
-            registry.apply_revocation(&by_official, &[official.signing_pubkey], T0),
+            registry.apply_revocation(&by_official, &[official.signing_pubkey()], T0),
             RevocationOutcome::Applied
         );
         assert!(registry.is_revoked(&victim.node_id));
         assert_eq!(
-            registry.apply_revocation(&by_official, &[official.signing_pubkey], T0),
+            registry.apply_revocation(&by_official, &[official.signing_pubkey()], T0),
             RevocationOutcome::Duplicate
         );
         // A revoked key cannot rotate away from its revocation.
@@ -6100,15 +6303,15 @@ mod tests {
         // re-accepted as a neighbor.
         let mut beacon = Beacon {
             node_id: b.node_id.clone(),
-            signing_pubkey: b.signing_pubkey.to_vec(),
-            encryption_pubkey: b.encryption_pubkey.to_vec(),
+            signing_pubkey: b.signing_pubkey().to_vec(),
+            encryption_pubkey: b.encryption_pubkey().to_vec(),
             counter: 99,
             timestamp_us: T0 as i128 * 1000,
             name: "B".to_string(),
             signature: vec![0u8; 64],
         };
         let signing_bytes = beacon.signing_bytes().unwrap();
-        beacon.signature = b.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        beacon.signature = b.identity.sign(&signing_bytes).to_vec();
         assert_eq!(
             a.receive(&encode_beacon(&beacon).unwrap()),
             ReceiveStatus::Beacon
@@ -6327,5 +6530,189 @@ mod tests {
         assert!(advertised
             .iter()
             .all(|(destination, _, _)| destination != &old_b));
+    }
+
+    // -- persistence (identity.rs, store.rs) -------------------------
+    // Files live in a fresh temp directory per test and are
+    // removed after; the cross-language file compatibility
+    // (Python writes, Rust loads and vice versa) is proved in
+    // tests/test_rs_interop.py.
+
+    fn persistence_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rmp-rs-node-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn persistence_identity_and_queued_packet_survive_restart() {
+        let dir = persistence_temp_dir("restart");
+        let identity_path = dir.join("identity.pem");
+        let store_path = dir.join("store.json");
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let mut first = MeshNode::generate(NodeOptions {
+            identity_path: Some(identity_path.clone()),
+            store_path: Some(store_path.clone()),
+            ..NodeOptions::named("A")
+        })
+        .unwrap();
+        // First run generated and saved the identity: two PEM
+        // blocks, owner-only permissions (pinned in identity.rs),
+        // never printed here.
+        let pem = std::fs::read_to_string(&identity_path).unwrap();
+        assert_eq!(pem.matches("-----BEGIN PRIVATE KEY-----").count(), 2);
+        // No transmit callback: nobody in range, the send queues.
+        let packet = first
+            .send_text(
+                &b.node_id.clone(),
+                "queued across restart",
+                Encryption::Auto,
+            )
+            .unwrap();
+        assert_eq!(first.pending().len(), 1);
+        assert!(first.is_queued(&packet.packet_id));
+        // The store file is the reference's JSON shape, keyed by
+        // origin:packet_id with destination/packet/stored_at/attempts.
+        let on_disk: Value =
+            crate::parse_json_strict(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
+        let entry = on_disk
+            .get_text_key(&format!("{}:{}", first.node_id, packet.packet_id))
+            .unwrap();
+        assert_eq!(
+            entry.get_text_key("destination"),
+            Some(&Value::Text(b.node_id.clone()))
+        );
+        assert_eq!(entry.get_text_key("attempts"), Some(&Value::Int(0)));
+        // Restart: same files, same identity, queue intact — and
+        // constructing the node transmits nothing on its own.
+        let mut second = MeshNode::generate(NodeOptions {
+            identity_path: Some(identity_path.clone()),
+            store_path: Some(store_path.clone()),
+            ..NodeOptions::named("A")
+        })
+        .unwrap();
+        assert_eq!(second.node_id, first.node_id);
+        assert_eq!(second.encryption_pubkey(), first.encryption_pubkey());
+        assert_eq!(second.pending().len(), 1);
+        assert!(!second.pending()[0].relay); // originated here
+        assert!(b.inbox().is_empty());
+        // A failed retry counts the attempt in the store file
+        // before transmitting, as the reference's router marks it.
+        assert_eq!(second.retry_pending(), Vec::<String>::new());
+        let on_disk: Value =
+            crate::parse_json_strict(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
+        let entry = on_disk
+            .get_text_key(&format!("{}:{}", second.node_id, packet.packet_id))
+            .unwrap();
+        assert_eq!(entry.get_text_key("attempts"), Some(&Value::Int(1)));
+        // The neighbor appears: its beacon triggers the retry.
+        let frames: Frames = Rc::new(RefCell::new(Vec::new()));
+        let captured = frames.clone();
+        second.transmit = Some(Box::new(move |frame| {
+            captured.borrow_mut().push(frame.to_vec());
+            1
+        }));
+        b.send_beacon().unwrap();
+        let beacon = drain(&b_frames).pop().unwrap();
+        assert_eq!(second.receive(&beacon), ReceiveStatus::Beacon);
+        let retried = drain(&frames);
+        assert_eq!(retried.len(), 1);
+        assert_eq!(b.receive(&retried[0]), ReceiveStatus::Delivered);
+        assert_eq!(
+            b.inbox().iter().map(|e| e.text.clone()).collect::<Vec<_>>(),
+            vec![Some("queued across restart".to_string())]
+        );
+        assert_eq!(second.pending().len(), 0);
+        assert!(!second.is_queued(&packet.packet_id));
+        assert_eq!(std::fs::read_to_string(&store_path).unwrap(), "{}");
+        // The object form wires the same way (the Python Node's
+        // shape): caller-owned Identity and PacketStore.
+        let identity = Identity::generate("C").unwrap();
+        let object_store_path = dir.join("object-store.json");
+        let mut c = MeshNode::generate(NodeOptions {
+            identity: Some(identity),
+            store: Some(PacketStore::open(object_store_path.clone())),
+            ..NodeOptions::named("C")
+        })
+        .unwrap();
+        c.send_text(&b.node_id.clone(), "queued via objects", Encryption::Auto)
+            .unwrap();
+        assert_eq!(PacketStore::open(object_store_path).len().unwrap(), 1);
+        let conflict = MeshNode::generate(NodeOptions {
+            identity: Some(Identity::generate("C").unwrap()),
+            identity_path: Some(identity_path.clone()),
+            ..NodeOptions::named("C")
+        });
+        assert!(conflict.is_err());
+        let conflict = MeshNode::generate(NodeOptions {
+            store: Some(PacketStore::in_memory()),
+            max_pending: 2,
+            ..NodeOptions::named("C")
+        });
+        assert!(conflict.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_corrupt_store_starts_empty_corrupt_identity_errors() {
+        let dir = persistence_temp_dir("corrupt");
+        let store_path = dir.join("store.json");
+        std::fs::write(&store_path, "this is not json {{{").unwrap();
+        let b = plain_node("B", 2);
+        // A corrupt queue file must not crash the node: it starts
+        // empty and the next queue change rewrites the file.
+        let mut a = MeshNode::generate(NodeOptions {
+            store_path: Some(store_path.clone()),
+            ..NodeOptions::named("A")
+        })
+        .unwrap();
+        assert_eq!(a.pending().len(), 0);
+        a.send_text(&b.node_id.clone(), "after corruption", Encryption::Auto)
+            .unwrap();
+        assert_eq!(a.pending().len(), 1);
+        assert_eq!(PacketStore::open(store_path).len().unwrap(), 1);
+        // A corrupt identity file is the opposite: loading errors
+        // and the file is left untouched — silently generating a
+        // fresh identity would change the node_id without a word.
+        let identity_path = dir.join("identity.pem");
+        std::fs::write(&identity_path, "not a pem file\n").unwrap();
+        let error = MeshNode::generate(NodeOptions {
+            identity_path: Some(identity_path.clone()),
+            ..NodeOptions::named("A")
+        })
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("invalid identity"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&identity_path).unwrap(),
+            "not a pem file\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_rotation_saves_new_identity_over_file() {
+        let dir = persistence_temp_dir("rotation");
+        let identity_path = dir.join("identity.pem");
+        let mut first = MeshNode::generate(NodeOptions {
+            identity_path: Some(identity_path.clone()),
+            ..NodeOptions::named("A")
+        })
+        .unwrap();
+        let old_id = first.node_id.clone();
+        first.rotate_identity().unwrap();
+        assert_ne!(first.node_id, old_id);
+        // A restart comes back as the current address, not the
+        // retired one the file used to name.
+        let second = MeshNode::generate(NodeOptions {
+            identity_path: Some(identity_path),
+            ..NodeOptions::named("A")
+        })
+        .unwrap();
+        assert_eq!(second.node_id, first.node_id);
+        assert_eq!(second.encryption_pubkey(), first.encryption_pubkey());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

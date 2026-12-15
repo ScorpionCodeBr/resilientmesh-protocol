@@ -1,0 +1,703 @@
+//! ResilientMesh Protocol (RMP) — Rust store-and-forward queue
+//! with JSON persistence (SPEC section 4.3).
+//!
+//! Mirrors `rmp/store.py` `PacketStore`, including the on-disk
+//! format: one JSON object keyed by `origin:packet_id` (a
+//! `packet_id` is only unique per origin), each value
+//! `{destination, packet, stored_at, attempts}` with `packet` the
+//! packet's JSON dict ([`Packet::to_dict`]) and `stored_at` in
+//! epoch seconds. A store file written by the Python reference
+//! (or by `impl-js/store.mjs`) loads here and one written here
+//! loads in Python — proved both ways by
+//! `tests/test_rs_interop.py`. Loading rekeys from the stored
+//! packet itself, so a file written before the key carried the
+//! origin (bare `packet_id` keys) still loads.
+//!
+//! Semantics, as in the reference: entries expire after
+//! `max_age_seconds` (24 h default) and the queue holds at most
+//! `max_packets` (500 default), oldest evicted first; expiry is
+//! lazy (pruned on add/pending_for/all_pending/destinations/len,
+//! not on load or contains). A copy of a stored packet with more
+//! TTL left replaces the stored one, keeping the original
+//! `stored_at` and attempt count; a copy with as much or less
+//! changes nothing. A corrupt or unreadable file starts empty
+//! instead of crashing the node (and the next save rewrites it);
+//! an entry that is not a well-formed stored packet is dropped on
+//! load rather than crashing a later retry — the one place this
+//! is stricter than the reference, which keeps such an entry
+//! until it is touched (the JavaScript store does the same). The
+//! stored `destination` is likewise taken from the packet itself
+//! on load and on a higher-TTL replacement, where the reference
+//! keeps the entry's original field. Saves are atomic (temp file
+//! + rename, the reference's `.tmp` sibling name), rewritten on
+//! every change: simple and robust at this scale, no locking —
+//! one writer at a time, as in Python.
+//!
+//! This is NOT a guaranteed mailbox: stored packets expire and
+//! the oldest are discarded when full. "Try again later" beats
+//! "lose the message"; nobody should count on delivery without an
+//! ACK.
+//!
+//! JSON reading and writing reuse the wire layer's strict parser
+//! and canonical encoder, so this module needs no dependency of
+//! its own. One consequence: a file spelling `NaN`/`Infinity` or
+//! repeating a key — which Python's `json` tolerates — reads as
+//! corrupt here and starts empty, as in the JavaScript store.
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::{canonical_json, parse_json_strict, Packet, Value};
+
+pub const DEFAULT_MAX_AGE_SECONDS: f64 = 24.0 * 3600.0;
+pub const DEFAULT_MAX_PACKETS: usize = 500;
+
+struct Entry {
+    destination: String,
+    packet: Packet,
+    stored_at: f64, // epoch seconds, as the reference writes it
+    attempts: u64,
+}
+
+/// Queue of packets awaiting retransmission, with optional JSON
+/// persistence. In memory only when no path is given (the
+/// default), exactly as the reference's `PacketStore()`.
+pub struct PacketStore {
+    path: Option<PathBuf>,
+    max_age_seconds: f64,
+    max_packets: usize,
+    // Millisecond wall clock, like the node's; `stored_at` is
+    // written in epoch seconds, as Python writes it.
+    now_ms: Box<dyn FnMut() -> i64>,
+    // `origin:packet_id` -> entry, oldest (insertion) first.
+    entries: Vec<(String, Entry)>,
+    /// Packets evicted to make room since this store was created
+    /// (the node's `pending_dropped` reads this). Expiry is not an
+    /// eviction and does not count here.
+    pub evicted: usize,
+    // The last save failure, if any. The reference raises it from
+    // the mutating call (and so do this store's methods), but the
+    // node's receive/send paths return statuses, not errors, so
+    // the failure is also recorded here for the node to surface
+    // (`MeshNode::store_error`) instead of vanishing. Cleared by
+    // the next successful save.
+    last_save_error: Option<String>,
+}
+
+impl fmt::Debug for PacketStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PacketStore")
+            .field("path", &self.path)
+            .field("entries", &self.entries.len())
+            .field("max_age_seconds", &self.max_age_seconds)
+            .field("max_packets", &self.max_packets)
+            .finish()
+    }
+}
+
+impl Default for PacketStore {
+    fn default() -> PacketStore {
+        PacketStore::in_memory()
+    }
+}
+
+impl PacketStore {
+    /// An in-memory-only queue with the reference defaults
+    /// (24 h expiry, 500 packets).
+    pub fn in_memory() -> PacketStore {
+        PacketStore::with_limits(None, DEFAULT_MAX_AGE_SECONDS, DEFAULT_MAX_PACKETS)
+            .expect("the defaults are valid")
+    }
+
+    /// A queue persisted to `path` (loaded when it exists;
+    /// corrupt or unreadable starts empty) with the reference
+    /// defaults.
+    pub fn open(path: impl Into<PathBuf>) -> PacketStore {
+        PacketStore::with_limits(
+            Some(path.into()),
+            DEFAULT_MAX_AGE_SECONDS,
+            DEFAULT_MAX_PACKETS,
+        )
+        .expect("the defaults are valid")
+    }
+
+    /// A queue with explicit limits. `path` is the JSON file, or
+    /// `None` for in memory only. Errors when `max_age_seconds` is
+    /// not positive or `max_packets` is zero (the JavaScript
+    /// store's validation; the reference accepts any values).
+    pub fn with_limits(
+        path: Option<PathBuf>,
+        max_age_seconds: f64,
+        max_packets: usize,
+    ) -> io::Result<PacketStore> {
+        if !(max_age_seconds > 0.0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_age_seconds must be a positive number",
+            ));
+        }
+        if max_packets < 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_packets must be a positive integer",
+            ));
+        }
+        let mut store = PacketStore {
+            path,
+            max_age_seconds,
+            max_packets,
+            now_ms: Box::new(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0)
+            }),
+            entries: Vec::new(),
+            evicted: 0,
+            last_save_error: None,
+        };
+        if store.path.is_some() {
+            store.load();
+        }
+        Ok(store)
+    }
+
+    /// Replace the millisecond wall clock (tests inject a fixed or
+    /// manually advanced one; expiry and `stored_at` read it). The
+    /// node passes its own clock to the operations it drives, so
+    /// this governs direct use of the store.
+    pub fn set_clock(&mut self, now_ms: impl FnMut() -> i64 + 'static) {
+        self.now_ms = Box::new(now_ms);
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn max_age_seconds(&self) -> f64 {
+        self.max_age_seconds
+    }
+
+    pub fn max_packets(&self) -> usize {
+        self.max_packets
+    }
+
+    /// The last save failure, if the file could not be written
+    /// (the in-memory queue still holds the packets; only a
+    /// restart would lose them).
+    pub fn last_save_error(&self) -> Option<&str> {
+        self.last_save_error.as_deref()
+    }
+
+    fn now_seconds(&mut self) -> f64 {
+        (self.now_ms)() as f64 / 1000.0
+    }
+
+    // -- persistence ----------------------------------------------------
+
+    fn load(&mut self) {
+        let Some(path) = &self.path else { return };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            // Corrupted or unreadable file: start empty instead of
+            // crashing the node (the next save rewrites the file).
+            return;
+        };
+        let Ok(data) = parse_json_strict(&text) else {
+            return;
+        };
+        let Value::Map(file_entries) = data else {
+            return; // not a store file: empty
+        };
+        for (_key, entry) in &file_entries {
+            // Rekey from the stored packet itself: files written
+            // before the key carried the origin used the bare
+            // packet_id, and the packet dict names its origin. The
+            // packet is validated with the wire layer's exact-type
+            // rules; an entry that is not a stored packet (bad
+            // packet, no stored_at, negative attempts) is dropped
+            // here, not left to crash a retry.
+            let Some(stored_at) = entry
+                .get_text_key("stored_at")
+                .and_then(|value| match value {
+                    Value::Int(v) => Some(*v as f64),
+                    Value::Float(v) if v.is_finite() => Some(*v),
+                    _ => None,
+                })
+            else {
+                continue;
+            };
+            let Some(attempts) = entry
+                .get_text_key("attempts")
+                .and_then(|value| match value {
+                    Value::Int(v) => u64::try_from(*v).ok(),
+                    _ => None,
+                })
+            else {
+                continue;
+            };
+            let Some(packet_value) = entry.get_text_key("packet") else {
+                continue;
+            };
+            let Ok(packet) = Packet::from_dict(packet_value) else {
+                continue;
+            };
+            let key = format!("{}:{}", packet.origin, packet.packet_id);
+            let loaded = Entry {
+                destination: packet.destination.clone(),
+                packet,
+                stored_at,
+                attempts,
+            };
+            // A repeated rekeyed entry overwrites in place, keeping
+            // the first insertion position (the reference's dict).
+            match self.entries.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, existing)) => *existing = loaded,
+                None => self.entries.push((key, loaded)),
+            }
+        }
+    }
+
+    fn save(&mut self) -> io::Result<()> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+        let result = self.write_file(&path);
+        match &result {
+            Ok(()) => self.last_save_error = None,
+            Err(error) => self.last_save_error = Some(error.to_string()),
+        }
+        result
+    }
+
+    fn write_file(&self, path: &Path) -> io::Result<()> {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        std::fs::create_dir_all(&parent)?;
+        let entries = Value::Map(
+            self.entries
+                .iter()
+                .map(|(key, entry)| {
+                    (
+                        Value::Text(key.clone()),
+                        Value::Map(vec![
+                            (
+                                Value::Text("destination".to_string()),
+                                Value::Text(entry.destination.clone()),
+                            ),
+                            (Value::Text("packet".to_string()), entry.packet.to_dict()),
+                            (
+                                Value::Text("stored_at".to_string()),
+                                Value::Float(entry.stored_at),
+                            ),
+                            (
+                                Value::Text("attempts".to_string()),
+                                Value::Int(entry.attempts as i128),
+                            ),
+                        ]),
+                    )
+                })
+                .collect(),
+        );
+        // canonical_json spells the same JSON object Python's
+        // json.dumps writes (sorted keys here; Python preserves
+        // insertion order — both load either).
+        let text = canonical_json(&entries, true)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        // The reference's temp name: the path with its suffix
+        // replaced by ".tmp" (store.json -> store.tmp), renamed
+        // over the target so a crash never leaves a half file.
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)
+    }
+
+    // -- operations -----------------------------------------------------
+
+    /// Store a packet to try delivering later. Returns true when
+    /// the store changed: a new packet, or a stored packet
+    /// replaced by a better (higher-TTL) copy — keeping the
+    /// original `stored_at` and attempt count, since the expiry
+    /// runs from when the packet was first stored and retries
+    /// already made still count. Returns false when nothing
+    /// changed (already stored with as much or more TTL left). A
+    /// packet from a different origin reusing the same
+    /// `packet_id` is a different packet: its own entry, neither
+    /// replacing nor blocked by this one. A save failure errors
+    /// after the in-memory change, as in the reference.
+    pub fn add(&mut self, packet: Packet) -> io::Result<bool> {
+        let now = self.now_seconds();
+        self.add_at(packet, now)
+    }
+
+    pub(crate) fn add_at(&mut self, packet: Packet, now_seconds: f64) -> io::Result<bool> {
+        self.prune_at(now_seconds)?;
+        let key = format!("{}:{}", packet.origin, packet.packet_id);
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            if packet.ttl <= existing.packet.ttl {
+                return Ok(false);
+            }
+            existing.destination = packet.destination.clone();
+            existing.packet = packet;
+            self.save()?;
+            return Ok(true);
+        }
+        if self.entries.len() >= self.max_packets {
+            self.evict_oldest();
+        }
+        self.entries.push((
+            key,
+            Entry {
+                destination: packet.destination.clone(),
+                packet,
+                stored_at: now_seconds,
+                attempts: 0,
+            },
+        ));
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Stored packets for a destination, oldest first (insertion
+    /// order, as in the reference).
+    pub fn pending_for(&mut self, destination: &str) -> io::Result<Vec<Packet>> {
+        let now = self.now_seconds();
+        self.pending_for_at(destination, now)
+    }
+
+    pub(crate) fn pending_for_at(
+        &mut self,
+        destination: &str,
+        now_seconds: f64,
+    ) -> io::Result<Vec<Packet>> {
+        self.prune_at(now_seconds)?;
+        Ok(self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.destination == destination)
+            .map(|(_, entry)| entry.packet.clone())
+            .collect())
+    }
+
+    /// All stored packets, any destination, oldest first.
+    pub fn all_pending(&mut self) -> io::Result<Vec<Packet>> {
+        let now = self.now_seconds();
+        self.all_pending_at(now)
+    }
+
+    pub(crate) fn all_pending_at(&mut self, now_seconds: f64) -> io::Result<Vec<Packet>> {
+        self.prune_at(now_seconds)?;
+        Ok(self
+            .entries
+            .iter()
+            .map(|(_, entry)| entry.packet.clone())
+            .collect())
+    }
+
+    // The node's pending snapshot: prune expired entries (a save
+    // failure there is recorded in `last_save_error`, not raised —
+    // the node's snapshot API returns packets, not errors) and
+    // clone what remains, oldest first.
+    pub(crate) fn snapshot_at(&mut self, now_seconds: f64) -> Vec<Packet> {
+        let _ = self.prune_at(now_seconds);
+        self.entries
+            .iter()
+            .map(|(_, entry)| entry.packet.clone())
+            .collect()
+    }
+
+    fn keys_for(&self, packet_id: &str, origin: Option<&str>) -> Vec<String> {
+        match origin {
+            Some(origin) => {
+                let key = format!("{origin}:{packet_id}");
+                if self.entries.iter().any(|(k, _)| *k == key) {
+                    vec![key]
+                } else {
+                    Vec::new()
+                }
+            }
+            None => self
+                .entries
+                .iter()
+                .map(|(k, _)| k.clone())
+                .filter(|key| key.rsplit(':').next() == Some(packet_id))
+                .collect(),
+        }
+    }
+
+    /// Record that we tried to deliver this packet once more.
+    /// With `origin`, only that origin's packet; without, every
+    /// stored packet carrying this id (callers that know the
+    /// packet pass its origin — see the node's retry).
+    pub fn mark_attempt(&mut self, packet_id: &str, origin: Option<&str>) -> io::Result<()> {
+        let keys = self.keys_for(packet_id, origin);
+        for key in &keys {
+            if let Some((_, entry)) = self.entries.iter_mut().find(|(k, _)| k == key) {
+                entry.attempts = entry.attempts.saturating_add(1);
+            }
+        }
+        if !keys.is_empty() {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Remove a packet (delivered, or we gave up on it). With
+    /// `origin`, only that origin's packet — delivering one
+    /// origin's packet must not drop another origin's packet that
+    /// reuses the id; without, every stored packet carrying this
+    /// id.
+    pub fn remove(&mut self, packet_id: &str, origin: Option<&str>) -> io::Result<bool> {
+        let keys = self.keys_for(packet_id, origin);
+        if keys.is_empty() {
+            return Ok(false);
+        }
+        self.entries.retain(|(k, _)| !keys.contains(k));
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Number of stored packets (expired ones pruned first, as
+    /// the reference's `__len__` does).
+    pub fn len(&mut self) -> io::Result<usize> {
+        let now = self.now_seconds();
+        self.len_at(now)
+    }
+
+    pub(crate) fn len_at(&mut self, now_seconds: f64) -> io::Result<usize> {
+        self.prune_at(now_seconds)?;
+        Ok(self.entries.len())
+    }
+
+    pub fn is_empty(&mut self) -> io::Result<bool> {
+        Ok(self.len()? == 0)
+    }
+
+    /// True when the packet from `origin` with this id is stored
+    /// (another origin's packet reusing the id does not count).
+    /// Without `origin`, any origin's packet with this id counts.
+    /// Like the reference, this does not prune expired entries
+    /// first.
+    pub fn contains(&self, packet_id: &str, origin: Option<&str>) -> bool {
+        !self.keys_for(packet_id, origin).is_empty()
+    }
+
+    /// Destinations with packets awaiting delivery.
+    pub fn destinations(&mut self) -> io::Result<Vec<String>> {
+        let now = self.now_seconds();
+        self.prune_at(now)?;
+        let mut destinations: Vec<String> = Vec::new();
+        for (_, entry) in &self.entries {
+            if !destinations.contains(&entry.destination) {
+                destinations.push(entry.destination.clone());
+            }
+        }
+        Ok(destinations)
+    }
+
+    // -- cleanup --------------------------------------------------------
+
+    fn prune_at(&mut self, now_seconds: f64) -> io::Result<()> {
+        let before = self.entries.len();
+        let max_age = self.max_age_seconds;
+        self.entries
+            .retain(|(_, entry)| now_seconds - entry.stored_at <= max_age);
+        if self.entries.len() != before {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn evict_oldest(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        // Oldest by stored_at; ties keep the earliest inserted
+        // (the reference's min over insertion order).
+        let mut oldest = 0;
+        for (index, (_, entry)) in self.entries.iter().enumerate() {
+            if entry.stored_at < self.entries[oldest].1.stored_at {
+                oldest = index;
+            }
+        }
+        self.entries.remove(oldest);
+        self.evicted += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn packet(origin: &str, packet_id: &str, ttl: i32) -> Packet {
+        Packet {
+            packet_type: "TEXT".to_string(),
+            packet_id: packet_id.to_string(),
+            origin: origin.to_string(),
+            origin_pubkey: vec![1; 32],
+            destination: "dest".to_string(),
+            ttl,
+            timestamp: "2026-12-15T00:00:00+00:00".to_string(),
+            payload: Value::Map(vec![(
+                Value::Text("text".to_string()),
+                Value::Text("hi".to_string()),
+            )]),
+            signature: Some(vec![2; 64]),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rmp-rs-store-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cap_eviction_expiry_attempts_higher_ttl_replacement() {
+        let dir = temp_dir("semantics");
+        let now_ms = Rc::new(Cell::new(1_700_000_000_000i64));
+        let clock = {
+            let now_ms = now_ms.clone();
+            move || now_ms.get()
+        };
+        let packets: Vec<Packet> = (0..3)
+            .map(|i| packet("origin-a", &format!("id-{i}"), 5))
+            .collect();
+        // Cap: the oldest packet is evicted first, and counted.
+        let mut capped =
+            PacketStore::with_limits(Some(dir.join("capped.json")), 3600.0, 2).unwrap();
+        capped.set_clock(clock.clone());
+        for packet in &packets {
+            assert!(capped.add(packet.clone()).unwrap());
+        }
+        assert_eq!(capped.len().unwrap(), 2);
+        assert_eq!(capped.evicted, 1);
+        assert!(!capped.contains("id-0", Some("origin-a")));
+        assert!(capped.contains("id-2", Some("origin-a")));
+
+        // A better-TTL copy replaces the stored one, keeping the
+        // original stored_at and attempt count; an equal or worse
+        // copy changes nothing. Another origin reusing the
+        // packet_id is a different packet with its own entry.
+        let path = dir.join("store.json");
+        let mut store = PacketStore::with_limits(Some(path.clone()), 60.0, 500).unwrap();
+        store.set_clock(clock);
+        let detour = packet("origin-a", "id-0", 3);
+        assert!(store.add(detour.clone()).unwrap());
+        store.mark_attempt("id-0", Some("origin-a")).unwrap();
+        now_ms.set(now_ms.get() + 10_000);
+        assert!(store.add(packets[0].clone()).unwrap()); // TTL 5 beats TTL 3
+        assert!(!store.add(packets[0].clone()).unwrap()); // equal: no change
+        assert!(!store.add(detour).unwrap()); // worse: no change
+        let on_disk: Value = parse_json_strict(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = on_disk.get_text_key("origin-a:id-0").unwrap();
+        assert_eq!(
+            entry.get_text_key("packet").unwrap().get_text_key("ttl"),
+            Some(&Value::Int(5))
+        );
+        assert_eq!(entry.get_text_key("attempts"), Some(&Value::Int(1)));
+        // First stored, kept (epoch seconds, float spelling).
+        assert_eq!(
+            entry.get_text_key("stored_at"),
+            Some(&Value::Float(1_700_000_000.0))
+        );
+        let impostor = packet("origin-b", "id-0", 5);
+        assert!(store.add(impostor).unwrap());
+        assert_eq!(store.len().unwrap(), 2);
+        assert!(store.remove("id-0", Some("origin-a")).unwrap());
+        assert!(store.contains("id-0", Some("origin-b")));
+        // Expiry runs from stored_at on the store's clock: past
+        // max_age_seconds the packet is pruned, file included.
+        // (contains does not prune, as in the reference.)
+        now_ms.set(now_ms.get() + 61_000);
+        assert!(store.contains("id-0", Some("origin-b")));
+        assert_eq!(store.len().unwrap(), 0);
+        assert_eq!(store.all_pending().unwrap(), Vec::<Packet>::new());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_file_starts_empty_legacy_keys_rekeyed_malformed_dropped() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("store.json");
+        std::fs::write(&path, "this is not json {{{").unwrap();
+        let mut store = PacketStore::open(path.clone());
+        assert_eq!(store.len().unwrap(), 0);
+        // The next queue change rewrites the file.
+        assert!(store.add(packet("origin-a", "id-1", 5)).unwrap());
+        assert_eq!(PacketStore::open(path.clone()).len().unwrap(), 1);
+
+        // Malformed entries are dropped on load, a legacy bare
+        // packet_id key is rekeyed from the stored packet, and the
+        // attempt count survives.
+        let stored = packet("origin-a", "id-1", 5);
+        let now_seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let file = Value::Map(vec![
+            (
+                Value::Text("id-1".to_string()), // legacy bare-id key
+                Value::Map(vec![
+                    (
+                        Value::Text("destination".to_string()),
+                        Value::Text("dest".to_string()),
+                    ),
+                    (Value::Text("packet".to_string()), stored.to_dict()),
+                    (
+                        Value::Text("stored_at".to_string()),
+                        Value::Float(now_seconds),
+                    ),
+                    (Value::Text("attempts".to_string()), Value::Int(2)),
+                ]),
+            ),
+            (Value::Text("junk".to_string()), Value::Int(42)),
+            (
+                Value::Text("broken".to_string()),
+                Value::Map(vec![
+                    (
+                        Value::Text("packet".to_string()),
+                        Value::Map(vec![(Value::Text("nope".to_string()), Value::Bool(true))]),
+                    ),
+                    (
+                        Value::Text("stored_at".to_string()),
+                        Value::Float(now_seconds),
+                    ),
+                    (Value::Text("attempts".to_string()), Value::Int(0)),
+                ]),
+            ),
+            (
+                Value::Text("negative".to_string()),
+                Value::Map(vec![
+                    (
+                        Value::Text("destination".to_string()),
+                        Value::Text("dest".to_string()),
+                    ),
+                    (Value::Text("packet".to_string()), stored.to_dict()),
+                    (
+                        Value::Text("stored_at".to_string()),
+                        Value::Float(now_seconds),
+                    ),
+                    (Value::Text("attempts".to_string()), Value::Int(-1)),
+                ]),
+            ),
+        ]);
+        std::fs::write(&path, canonical_json(&file, true).unwrap()).unwrap();
+        let mut reloaded = PacketStore::open(path.clone());
+        assert_eq!(reloaded.len().unwrap(), 1);
+        assert!(reloaded.contains("id-1", Some("origin-a")));
+        reloaded.mark_attempt("id-1", Some("origin-a")).unwrap();
+        let on_disk: Value = parse_json_strict(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = on_disk.get_text_key("origin-a:id-1").unwrap();
+        assert_eq!(entry.get_text_key("attempts"), Some(&Value::Int(3)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

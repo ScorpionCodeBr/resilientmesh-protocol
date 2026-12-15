@@ -20,6 +20,8 @@
 //!    "max_attempts":3,"ack_wait_ms":0}
 //!   {"cmd":"poll_reliable","packet_id":"<hex>"}
 //!   {"cmd":"send_sos","text":"..."}
+//!   {"cmd":"set_transmit","reached":0}  (nobody in range: sends queue)
+//!   {"cmd":"retry_pending"}  (retry the store-and-forward queue)
 //!   {"cmd":"rotate_identity"}
 //!   {"cmd":"revoke_self","reason":"compromised"}
 //!   {"cmd":"revoke_other","pubkey":"<hex>","reason":"abuse"}
@@ -57,14 +59,22 @@
 //! back along the fragments' return path. The transmit callback reports one neighbor
 //! reached (the driver is the medium), so originated packets are
 //! handed to the driver instead of being queued, and the directed
-//! callback always hands its frame to the driver. This is
+//! callback always hands its frame to the driver. set_transmit
+//! with reached 0 simulates nobody in range: originated packets
+//! queue in store-and-forward instead of landing in the outbox.
+//! Usage: interop-harness [name] [identityPath] [storePath] — the
+//! optional paths wire persistence (identity.rs/store.rs); "-"
+//! skips one. That is how the Python suite proves a store or
+//! identity file written by one implementation loads in the
+//! other. This is
 //! simulation plumbing for tests, not a transport. JSON parsing/serialization reuse the wire
 //! layer's strict parser and canonical encoder, so the harness
 //! needs no dependency of its own.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, Write};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Duration;
@@ -197,10 +207,18 @@ fn required_text<'a>(command: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 
 fn main() -> ExitCode {
-    let name = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "rs-node".to_string());
-    let mut node = match MeshNode::generate(NodeOptions::named(name)) {
+    let mut args = std::env::args().skip(1);
+    let name = args.next().unwrap_or_else(|| "rs-node".to_string());
+    let path_arg = |value: Option<String>| match value {
+        Some(value) if value != "-" => Some(PathBuf::from(value)),
+        _ => None,
+    };
+    let options = NodeOptions {
+        identity_path: path_arg(args.next()),
+        store_path: path_arg(args.next()),
+        ..NodeOptions::named(name)
+    };
+    let mut node = match MeshNode::generate(options) {
         Ok(node) => node,
         Err(error) => {
             eprintln!("cannot create node: {error}");
@@ -208,18 +226,27 @@ fn main() -> ExitCode {
         }
     };
     let outbox: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let transmit_reached: Rc<Cell<usize>> = Rc::new(Cell::new(1));
     let captured = outbox.clone();
+    let reached = transmit_reached.clone();
     node.transmit = Some(Box::new(move |frame| {
-        captured.borrow_mut().push(to_hex(frame));
-        1
+        if reached.get() > 0 {
+            captured.borrow_mut().push(to_hex(frame));
+        }
+        reached.get()
     }));
     let directed_outbox: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
     let captured = directed_outbox.clone();
+    let reached = transmit_reached.clone();
     node.transmit_to = Some(Box::new(move |target, frame| {
-        captured
-            .borrow_mut()
-            .push((target.to_string(), to_hex(frame)));
-        true
+        if reached.get() > 0 {
+            captured
+                .borrow_mut()
+                .push((target.to_string(), to_hex(frame)));
+            true
+        } else {
+            false
+        }
     }));
 
     let mut tcp_link: Option<TcpNodeLink> = None;
@@ -236,7 +263,13 @@ fn main() -> ExitCode {
         outbox.borrow_mut().clear();
         directed_outbox.borrow_mut().clear();
         let mut quit = false;
-        let extra: Vec<(&str, Value)> = match handle(&mut node, &mut tcp_link, &line, &mut quit) {
+        let extra: Vec<(&str, Value)> = match handle(
+            &mut node,
+            &mut tcp_link,
+            &transmit_reached,
+            &line,
+            &mut quit,
+        ) {
             Ok(extra) => extra,
             Err(error) => vec![("error", Value::Text(error))],
         };
@@ -316,6 +349,7 @@ fn delivery_fields(result: &DeliveryResult) -> Vec<(&'static str, Value)> {
 fn handle(
     node: &mut MeshNode,
     tcp_link: &mut Option<TcpNodeLink>,
+    transmit_reached: &Rc<Cell<usize>>,
     line: &str,
     quit: &mut bool,
 ) -> Result<Vec<(&'static str, Value)>, String> {
@@ -412,6 +446,24 @@ fn handle(
             Ok(vec![
                 ("status", Value::Text("sent".to_string())),
                 ("packet_id", Value::Text(packet.packet_id)),
+            ])
+        }
+        "set_transmit" => {
+            let reached = optional_int(&command, "reached")?
+                .ok_or_else(|| "command is missing integer field reached".to_string())?;
+            let reached = usize::try_from(reached)
+                .map_err(|_| "reached must be a non-negative integer".to_string())?;
+            transmit_reached.set(reached);
+            Ok(vec![("status", Value::Text("set".to_string()))])
+        }
+        "retry_pending" => {
+            let sent = node.retry_pending();
+            Ok(vec![
+                ("status", Value::Text("retried".to_string())),
+                (
+                    "sent",
+                    Value::Array(sent.into_iter().map(Value::Text).collect()),
+                ),
             ])
         }
         "rotate_identity" => {

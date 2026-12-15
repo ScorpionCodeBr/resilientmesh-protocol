@@ -2,7 +2,7 @@
 name = "rmp-wire"
 version = "0.1.0"
 edition = "2021"
-description = "ResilientMesh Protocol (RMP) wire layer, node and transports: canonical CBOR/JSON packets, signed frames, beacons, E2EE, routing, simulated medium and loopback TCP"
+description = "ResilientMesh Protocol (RMP) wire layer, node, transports and persistence: canonical CBOR/JSON packets, signed frames, beacons, E2EE, routing, simulated medium, loopback TCP, identity PEM and store-and-forward JSON in the reference file formats"
 license = "MIT"
 
 [dependencies]
