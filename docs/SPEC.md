@@ -576,6 +576,17 @@ Rules:
   are kept; when full, the oldest entry is forgotten first.
   Forgetting a rotation only means "resolve stops here": packets
   addressed to the old id still reach the node through its alias.
+* **Flood deduplication is written only for accepted frames.** A
+  rotation/revocation is remembered as "seen" only once the
+  registry applies it (or it duplicates one already recorded).
+  Remembering first let a forged revocation naming the victim —
+  the revoked `node_id` is public — pre-poison the seen set, so
+  the genuine revocation of a compromised key read as a duplicate
+  and was never applied or flooded; a forged rotation copy racing
+  ahead of the genuine announcement did the same. A rejected frame
+  (forged, untrusted revoker, future-dated) is forgotten at once,
+  at the price of one verification per forged copy — the same
+  price packets already pay (section 4.5).
 * **What it does NOT solve:** a stolen key can be rotated by the
   thief before the owner revokes it — the race is decided by arrival
   order, and the honest defense is to revoke a stolen key, not to

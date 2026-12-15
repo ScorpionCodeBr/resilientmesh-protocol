@@ -1236,8 +1236,16 @@ class MeshNode(
         }
         val key = announcement.oldNodeId to announcement.newNodeId
         if (key in seenRotations) return
+        // Remembered for flood deduplication only once the registry
+        // accepts it (applied, or a duplicate already recorded):
+        // remembering first let a forged copy racing ahead of the
+        // genuine announcement poison the seen set, so the genuine
+        // rotation was dropped as a duplicate and never applied or
+        // flooded here. A rejected frame is forgotten at once.
+        val result = keyRegistry.applyRotation(announcement)
+        if (result != "applied" && result != "duplicate") return
         rememberRotation(key)
-        if (keyRegistry.applyRotation(announcement) != "applied") return
+        if (result != "applied") return
         // The announcement carries the new X25519 key: peers encrypt
         // to it immediately, even if they never saw the node's new
         // beacon. The old address's key is dropped with the move.
@@ -1267,8 +1275,16 @@ class MeshNode(
             return
         }
         if (revocation.nodeId in seenRevocations) return
+        // Remembered only once the registry accepts it, like
+        // rotations above: the revoked nodeId is public, so
+        // remembering first let anyone pre-poison the seen set with
+        // a forged revocation naming the victim -- the genuine
+        // revocation of a compromised key then read as a duplicate
+        // and was never applied or flooded here.
+        val result = keyRegistry.applyRevocation(revocation, trustedOfficialKeyBytes())
+        if (result != "applied" && result != "duplicate") return
         rememberRevocation(revocation.nodeId)
-        if (keyRegistry.applyRevocation(revocation, trustedOfficialKeyBytes()) != "applied") return
+        if (result != "applied") return
         neighbors.remove(revocation.nodeId)
         heardNeighbors.remove(revocation.nodeId)
         contactKeys.remove(revocation.nodeId)

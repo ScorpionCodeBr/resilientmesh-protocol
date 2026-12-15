@@ -8,8 +8,19 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 04:59 -03 from the
-> current source, including the per-origin packet rate limiter
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 05:44 -03 from the
+> current source, including the forged rotation/revocation fix
+> (both handlers wrote the flood seen-set before verification, so
+> a forged revocation naming the victim -- the revoked node_id is
+> public -- pre-poisoned it and the genuine revocation of a
+> compromised key read as a duplicate, never applied or flooded;
+> a forged rotation copy racing ahead of the genuine announcement
+> did the same. Frames are now remembered only once the registry
+> accepts them. The 2-phone test sends no rotation or revocation,
+> so this should be invisible -- if a phone ever stops accepting
+> packets from the other without a revocation being sent, record
+> it: that is this area failing. Inference from the code, not a
+> phone measurement), the per-origin packet rate limiter
 > (the Kotlin core had none — the Python reference limited valid
 > packets to 30/minute per origin since v0.7, but the phones
 > accepted every valid packet, so one flooding or stuck-retry peer
@@ -1177,14 +1188,15 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 7,553,768 bytes,
-> md5 `179939d3d4d694d836abf3be5690bf2d`,
-> sha256 `9e6bc8ec923d8c63aaedc900086486b3d20e51125293880a25d3a68697061a06`.
-> Verified before the rebuild: 302 Python tests and 270 Kotlin
+> 7,553,852 bytes,
+> md5 `b1f736db34f9a79a9fb289d08b961c3e`,
+> sha256 `9cf082dad077e5f18feda7e2c985a0754ba05c28e72588e7624e889bd7ec67c2`.
+> Verified before the rebuild: 304 Python tests and 272 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-15 04:16 build predates
-> the per-origin packet rate limiter; the 2026-12-14 23:43 build predates
+> Do not use an older APK copy (the 2026-12-15 04:59 build predates
+> the forged rotation/revocation fix; the 2026-12-15 04:16 build
+> predates the per-origin packet rate limiter; the 2026-12-14 23:43 build predates
 > the field-test screen push-off, inbox cap, partial-ACK bitmap
 > cap, route source-table cap, packet-heard neighbor expiry/cap,
 > contact-key cap and Wi-Fi Direct relay-client cap fixes; the

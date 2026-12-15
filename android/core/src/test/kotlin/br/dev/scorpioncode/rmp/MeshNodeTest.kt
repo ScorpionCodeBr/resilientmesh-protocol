@@ -1142,6 +1142,44 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `forged rotation does not block the genuine one`() {
+        // The flood seen-set was written before verification, so a
+        // forged copy (same old/new ids, garbage signature) racing
+        // ahead of the genuine announcement poisoned it: the genuine
+        // frame read as a duplicate and was never applied here.
+        val node = MeshNode(identity = Identity.generate("node"))
+        val old = Identity.generate("old")
+        val new = Identity.generate("new")
+        val genuine = RotationAnnouncement.create(old, new)
+        val forged = genuine.copy(signature = ByteArray(64))
+        assertEquals("rotation", node.receive(forged.toBytes()))
+        assertNull(node.keyRegistry.rotationFor(old.nodeId))
+        assertEquals("rotation", node.receive(genuine.toBytes()))
+        assertEquals(new.nodeId, node.keyRegistry.rotationFor(old.nodeId))
+    }
+
+    @Test
+    fun `forged revocation does not block the genuine one`() {
+        // Same hole, worse: the revoked nodeId is public, so anyone
+        // could pre-poison the seen-set with a forged revocation
+        // naming the victim and the genuine revocation of a
+        // compromised key would never apply here. An untrusted
+        // revoker's frame must not block it either.
+        val node = MeshNode(identity = Identity.generate("node"))
+        val victim = Identity.generate("victim")
+        val genuine = Revocation.create(victim, victim.publicKeyBytes)
+        val forged = genuine.copy(signature = ByteArray(64))
+        assertEquals("revocation", node.receive(forged.toBytes()))
+        assertFalse(node.keyRegistry.isRevoked(victim.nodeId))
+        val stranger = Identity.generate("stranger")
+        val untrusted = Revocation.create(stranger, victim.publicKeyBytes)
+        assertEquals("revocation", node.receive(untrusted.toBytes()))
+        assertFalse(node.keyRegistry.isRevoked(victim.nodeId))
+        assertEquals("revocation", node.receive(genuine.toBytes()))
+        assertTrue(node.keyRegistry.isRevoked(victim.nodeId))
+    }
+
+    @Test
     fun `rotation keeps e2ee working`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "bob")

@@ -1276,6 +1276,18 @@ class Node:
         address to the new one (so automatic E2EE keeps working), and
         a rotated *official* key moves the trust with it: the old
         official key stops being official, the new one takes over.
+
+        The frame is remembered for flood deduplication only once
+        the registry accepts it (applied, or a duplicate of a
+        rotation already recorded): remembering it first let a
+        forged copy racing ahead of the genuine announcement —
+        same old and new ids, garbage signature — poison the
+        seen set, so the genuine rotation was dropped as a
+        duplicate and never applied or flooded here. A rejected
+        frame (forged, future-dated, revoked origin) is forgotten
+        at once, so the genuine frame still applies when it
+        arrives; the price is one verification per forged copy,
+        the same price packets already pay (SPEC section 4.5).
         """
         try:
             announcement = RotationAnnouncement.from_bytes(raw)
@@ -1284,8 +1296,11 @@ class Node:
         key = (announcement.old_node_id, announcement.new_node_id)
         if key in self._seen_rotations:
             return
+        result = self.key_registry.apply_rotation(announcement)
+        if result not in ("applied", "duplicate"):
+            return
         self._remember_rotation(key)
-        if self.key_registry.apply_rotation(announcement) != "applied":
+        if result != "applied":
             return
         # The announcement carries the new X25519 key: peers encrypt
         # to it immediately, even if they never saw the node's new
@@ -1313,6 +1328,17 @@ class Node:
         A revocation of this node's own key (only possible if the
         signer holds this node's private key, or an official key
         revoked it) stops this node from sending, like `revoke_self`.
+
+        Remembered for flood deduplication only once the registry
+        accepts it (applied, or a duplicate of a revocation
+        already recorded), like rotations above: the revoked
+        node_id is public, so remembering first let anyone
+        pre-poison the seen set with a forged revocation naming
+        the victim — the genuine revocation of a compromised key
+        then read as a duplicate and was never applied or flooded
+        here, and the compromised key kept working. A rejected
+        frame (forged, untrusted revoker, future-dated) is
+        forgotten at once.
         """
         try:
             revocation = Revocation.from_bytes(raw)
@@ -1320,13 +1346,13 @@ class Node:
             return
         if revocation.node_id in self._seen_revocations:
             return
+        result = self.key_registry.apply_revocation(
+            revocation, self.trusted_official_keys
+        )
+        if result not in ("applied", "duplicate"):
+            return
         self._remember_revocation(revocation.node_id)
-        if (
-            self.key_registry.apply_revocation(
-                revocation, self.trusted_official_keys
-            )
-            != "applied"
-        ):
+        if result != "applied":
             return
         self.neighbors.discard(revocation.node_id)
         self._heard_neighbors.pop(revocation.node_id, None)

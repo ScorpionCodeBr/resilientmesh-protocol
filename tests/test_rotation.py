@@ -467,3 +467,42 @@ def test_contact_keys_are_capped_and_neighbors_survive_rotation_flood():
     assert node.known_encryption_key(neighbor.node_id) is not None
     with pytest.raises(ValueError):
         make_node("C", max_contact_keys=0)
+
+
+def test_forged_rotation_does_not_block_the_genuine_one():
+    """The flood seen-set was written before verification, so a
+    forged copy of a rotation (same old/new ids, garbage signature)
+    racing ahead of the genuine announcement poisoned it: the
+    genuine frame read as a duplicate and was never applied or
+    flooded here. A rejected frame is now forgotten at once."""
+    node = make_node("N")
+    old, new = Identity.generate("A"), Identity.generate("A")
+    genuine = _rotation(old, new)
+    forged = replace(genuine, signature=b"\x00" * 64)
+    assert node.receive(forged.to_bytes()) == "rotation"
+    assert node.key_registry.rotation_for(old.node_id) is None
+    assert node.receive(genuine.to_bytes()) == "rotation"
+    assert node.key_registry.rotation_for(old.node_id) == new.node_id
+    # And the genuine frame is still deduplicated afterwards.
+    assert node.receive(genuine.to_bytes()) == "rotation"
+    assert node.key_registry.rotation_for(old.node_id) == new.node_id
+
+
+def test_forged_revocation_does_not_block_the_genuine_one():
+    """Same hole, worse: the revoked node_id is public, so anyone
+    could pre-poison the seen-set with a forged revocation naming
+    the victim and the genuine revocation of a compromised key
+    would never apply here — the compromised key kept working.
+    An untrusted revoker's frame must not block it either."""
+    node = make_node("N")
+    victim = Identity.generate("V")
+    genuine = _revocation(victim, victim.public_key_bytes)
+    forged = replace(genuine, signature=b"\x00" * 64)
+    assert node.receive(forged.to_bytes()) == "revocation"
+    assert not node.key_registry.is_revoked(victim.node_id)
+    stranger = Identity.generate("S")
+    untrusted = _revocation(stranger, victim.public_key_bytes)
+    assert node.receive(untrusted.to_bytes()) == "revocation"
+    assert not node.key_registry.is_revoked(victim.node_id)
+    assert node.receive(genuine.to_bytes()) == "revocation"
+    assert node.key_registry.is_revoked(victim.node_id)

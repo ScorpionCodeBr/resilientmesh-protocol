@@ -961,6 +961,19 @@ limiting against DoS; no PKI/automatic key exchange.
   querying an untracked origin's count no longer creates an
   entry that evicts somebody. Still never run on a phone —
   inference from the code, not a phone measurement.
+* **Forged rotation/revocation cannot block the genuine frame
+  (Dec/2026):** both handlers wrote the flood seen-set before
+  verification, so a forged revocation naming the victim (the
+  revoked `node_id` is public) pre-poisoned it and the genuine
+  revocation of a compromised key read as a duplicate — never
+  applied or flooded, the compromised key kept working
+  (reproduced in both implementations); a forged rotation copy
+  racing ahead of the genuine announcement did the same. Frames
+  are now remembered only once the registry accepts them
+  (applied, or a duplicate already recorded); a rejected frame
+  is forgotten at once, at the price of one verification per
+  forged copy. Still never run on a phone — inference from the
+  code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 
