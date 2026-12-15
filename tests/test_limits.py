@@ -119,8 +119,9 @@ def test_limits_are_per_origin():
 
 
 def test_tracked_senders_are_bounded():
-    """The limiter forgets the oldest-tracked origin when full, so a
-    flood of fake identities cannot grow memory without limit."""
+    """The limiter forgets the least recently active origin when
+    full, so a flood of fake identities cannot grow memory without
+    limit."""
     limiter = RateLimiter(
         max_packets=10, window_s=60, block_s=60, max_tracked_senders=2
     )
@@ -133,6 +134,61 @@ def test_tracked_senders_are_bounded():
     assert limiter.packets_in_window("alice") == 0
 
 
+def test_sybil_flood_cannot_evict_a_blocked_flooder():
+    """Eviction used to take the earliest-tracked origin whatever it
+    was doing, so a few one-packet fake identities evicted a flooder
+    inside its block and erased the block — a fresh budget for the
+    price of a few Sybils. A blocked origin is now evicted only when
+    every tracked origin is blocked."""
+    clock = FakeClock()
+    limiter = RateLimiter(
+        max_packets=2, window_s=60, block_s=300,
+        max_tracked_senders=3, clock=clock,
+    )
+    assert limiter.check("flooder") == "ok"
+    assert limiter.check("flooder") == "ok"
+    assert limiter.check("flooder") == "rate-limited"
+    for i in range(10):
+        clock.advance(1)
+        assert limiter.check(f"sybil-{i}") == "ok"
+    assert limiter.is_blocked("flooder")
+    assert limiter.check("flooder") == "blocked"
+    assert len(limiter) == 3
+
+
+def test_active_sender_is_not_evicted_before_an_idle_one():
+    """An origin still sending keeps its spent budget: eviction
+    forgets the least recently active origin, not the one whose
+    first packet arrived earliest."""
+    clock = FakeClock()
+    limiter = RateLimiter(
+        max_packets=10, window_s=60, block_s=60,
+        max_tracked_senders=2, clock=clock,
+    )
+    limiter.check("alice")
+    limiter.check("bob")
+    for _ in range(5):
+        clock.advance(1)
+        limiter.check("alice")
+    limiter.check("carol")  # evicts bob (idle), not alice (active)
+    assert limiter.packets_in_window("alice") == 6
+    assert limiter.packets_in_window("bob") == 0
+
+
+def test_querying_an_untracked_origin_evicts_nobody():
+    """packets_in_window is a query: asking about an origin the
+    limiter does not track must not create an entry — creating one
+    evicted a tracked origin (and its block) just for looking."""
+    limiter = RateLimiter(
+        max_packets=1, window_s=60, block_s=60, max_tracked_senders=1
+    )
+    limiter.check("alice")
+    assert limiter.check("alice") == "rate-limited"
+    assert limiter.packets_in_window("mallory") == 0
+    assert limiter.is_blocked("alice")
+    assert len(limiter) == 1
+
+
 def test_invalid_parameters_rejected():
     """A limiter that allows zero packets, or a non-positive window,
     makes no sense — fail loudly at construction."""
@@ -142,6 +198,8 @@ def test_invalid_parameters_rejected():
         RateLimiter(window_s=0)
     with pytest.raises(ValueError):
         RateLimiter(block_s=-1)
+    with pytest.raises(ValueError):
+        RateLimiter(max_tracked_senders=0)
 
 
 # -- integration tests: the router enforces the limit ---------------------

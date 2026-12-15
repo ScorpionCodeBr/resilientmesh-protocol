@@ -31,9 +31,14 @@ Design decisions (read before changing this file):
   a node that misbehaved once (a bug, a stuck retry loop) is usable
   again after the cooldown, with a fresh window.
 * **Bounded memory.** At most `max_tracked_senders` origins are
-  tracked; when the table fills, the oldest-tracked origin is
-  forgotten first. A Sybil flood (many fake identities) is NOT
-  stopped by this — nothing in v0.7 is; see SPEC section 10.
+  tracked; when the table fills, the least recently active origin
+  that is not currently blocked is forgotten first, so a Sybil
+  flood (many fake identities, one packet each) cannot evict a
+  blocked flooder and erase its block, nor the spent budget of an
+  origin that is still sending. Only when every tracked origin is
+  blocked is the least recently active blocked one forgotten —
+  memory stays bounded either way. A Sybil flood is NOT stopped
+  by this — nothing in v0.7 is; see SPEC section 10.
 * **Monotonic clock, injectable for tests** — same pattern as
   `NeighborTable` in `rmp/presence.py`.
 """
@@ -51,7 +56,7 @@ DEFAULT_WINDOW_S = 60.0
 DEFAULT_BLOCK_S = 300.0
 #: How many distinct origins the limiter tracks. Bounded so a flood
 #: from many fake identities cannot grow memory without limit
-#: (oldest-tracked origin forgotten first).
+#: (least recently active unblocked origin forgotten first).
 DEFAULT_MAX_TRACKED_SENDERS = 1_024
 
 
@@ -76,6 +81,10 @@ class RateLimiter:
             raise ValueError(f"window_s must be > 0, got {window_s}")
         if block_s < 0:
             raise ValueError(f"block_s must be >= 0, got {block_s}")
+        if max_tracked_senders < 1:
+            raise ValueError(
+                f"max_tracked_senders must be >= 1, got {max_tracked_senders}"
+            )
         self.max_packets = max_packets
         self.window_s = window_s
         self.block_s = block_s
@@ -103,8 +112,13 @@ class RateLimiter:
         now = self._clock() if now is None else now
         with self._lock:
             if self._is_blocked_locked(origin, now):
+                # A blocked origin that keeps trying is still
+                # active: refresh its place so a Sybil flood cannot
+                # evict it and erase the block (see _evict_locked).
+                self._touch_locked(origin)
                 return "blocked"
             arrivals = self._prune_locked(origin, now)
+            self._touch_locked(origin)
             if len(arrivals) >= self.max_packets:
                 self._blocked_until[origin] = now + self.block_s
                 return "rate-limited"
@@ -123,9 +137,15 @@ class RateLimiter:
             return self._blocked_until.get(origin)
 
     def packets_in_window(self, origin: str, now: float | None = None) -> int:
-        """How many packets from `origin` are inside the current window."""
+        """How many packets from `origin` are inside the current window.
+
+        A pure query: asking about an untracked origin must not
+        create an entry for it — creating one could evict a tracked
+        origin (and its block) just because somebody looked."""
         now = self._clock() if now is None else now
         with self._lock:
+            if origin not in self._arrivals:
+                return 0
             return len(self._prune_locked(origin, now))
 
     def __len__(self) -> int:
@@ -144,19 +164,55 @@ class RateLimiter:
         del self._blocked_until[origin]
         return False
 
+    def _touch_locked(self, origin: str) -> None:
+        """Move `origin` to the newest place in the table.
+
+        The table is insertion-ordered and eviction takes from the
+        front, so an origin that is still sending (or still trying
+        while blocked) must not keep the place of its first packet:
+        with first-seen order, a Sybil flood of one-packet
+        identities evicted the earliest-tracked origin whatever it
+        was doing — including a flooder inside its block, whose
+        block was erased with the entry, and an active sender,
+        whose spent budget reset to zero."""
+        arrivals = self._arrivals.pop(origin, None)
+        if arrivals is not None:
+            self._arrivals[origin] = arrivals
+
+    def _evict_locked(self, now: float) -> None:
+        """Forget one tracked origin to make room for a new one.
+
+        The victim is the least recently active origin that is not
+        currently blocked. A block is the limiter's whole answer to
+        a flooder; letting new identities evict it would hand the
+        flooder a fresh budget for the price of a few fake
+        identities. Only when every tracked origin is blocked is
+        the least recently active of them forgotten, so memory
+        stays bounded either way."""
+        victim = None
+        for candidate in self._arrivals:
+            until = self._blocked_until.get(candidate)
+            if until is None or now >= until:
+                victim = candidate
+                break
+        if victim is None:
+            victim = next(iter(self._arrivals))
+        del self._arrivals[victim]
+        self._blocked_until.pop(victim, None)
+
     def _prune_locked(self, origin: str, now: float) -> list[float]:
         """Arrivals of `origin` still inside the window (old ones dropped).
 
-        Creates the entry for a new origin, and forgets the
-        oldest-tracked origin when the table is full.
+        Creates the entry for a new origin, forgetting one tracked
+        origin when the table is full (see `_evict_locked`). The
+        caller refreshes a known origin's place (see
+        `_touch_locked`); a mere query does not.
         """
         cutoff = now - self.window_s
         arrivals = self._arrivals.get(origin)
         if arrivals is None:
             if len(self._arrivals) >= self.max_tracked_senders:
-                oldest = next(iter(self._arrivals))
-                del self._arrivals[oldest]
-                self._blocked_until.pop(oldest, None)
+                self._evict_locked(now)
             arrivals = self._arrivals[origin] = []
         else:
             arrivals[:] = [t for t in arrivals if t > cutoff]

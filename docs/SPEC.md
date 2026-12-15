@@ -493,7 +493,11 @@ Rules:
   paying off. The block is temporary: a node that misbehaved once (a
   bug, a stuck retry loop) works again after the cooldown.
 * **Bounded memory.** At most 1,024 origins are tracked; when the
-  table fills, the oldest-tracked origin is forgotten first.
+  table fills, the least recently active origin that is not
+  currently blocked is forgotten first, so a Sybil flood cannot
+  evict a blocked flooder and erase its block (only when every
+  tracked origin is blocked is the least recently active blocked
+  one forgotten).
 * **What it does NOT stop:** a Sybil flood (many fake identities,
   each under its own budget), and a flood of invalid packets (see
   above). Those remain open — section 10.
@@ -505,7 +509,11 @@ reassembler already caps simultaneous reassemblies and total bytes
 packets accepted for relay.
 
 Implementation: `rmp/limits.py` (`RateLimiter`), `rmp/router.py`
-(the check), `rmp/node.py` (optional `rate_limiter` parameter).
+(the check), `rmp/node.py` (optional `rate_limiter` parameter);
+`Limits.kt` (`RateLimiter`) and the `Router` in `MeshNode.kt` in the
+Kotlin core (the Android port had no limiter until Dec/2026 — the
+field-test phones accepted every valid packet; the two
+implementations now agree, eviction rule included).
 
 Measured (demo scenario 7, simulated Wi-Fi): a node flooding 12
 messages through a relay with a budget of 5 per minute delivers

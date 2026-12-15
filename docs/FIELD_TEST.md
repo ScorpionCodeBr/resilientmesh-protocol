@@ -8,8 +8,20 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 04:16 -03 from the
-> current source, including the Wi-Fi Direct relay-client cap
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 04:59 -03 from the
+> current source, including the per-origin packet rate limiter
+> (the Kotlin core had none — the Python reference limited valid
+> packets to 30/minute per origin since v0.7, but the phones
+> accepted every valid packet, so one flooding or stuck-retry peer
+> could fill the inbox, the store-and-forward queue and every
+> relay path without bound; the limiter now runs in the Android
+> core too, after signature verification, with a 5-minute block on
+> crossing, and a Sybil flood cannot evict a blocked flooder and
+> erase its block. In the 2-phone test nobody should reach
+> 30 messages in a minute — if ordinary sends start being dropped
+> while the other phone is sending at a human pace, record the
+> counts and timing: that is this fix failing. Inference from the
+> code, not a phone measurement), the Wi-Fi Direct relay-client cap
 > (the group owner's relay server accepted clients without bound
 > and its socket listens on every interface, so anything that can
 > reach the phone could open connections indefinitely, each
@@ -1165,13 +1177,14 @@
 > it on the status line if the lock cannot be held; the price is
 > battery, which test 8 measures. Inference from the Android
 > power-management contract, not a phone measurement) —
-> 7,702,564 bytes,
-> md5 `30ac922099d744b47e50f5629058f9bb`,
-> sha256 `1328ef1794cf26cb89116ddf38158c6b7e91e38505088bd5d14a2d4b020b5f17`.
-> Verified before the rebuild: 299 Python tests and 261 Kotlin
+> 7,553,768 bytes,
+> md5 `179939d3d4d694d836abf3be5690bf2d`,
+> sha256 `9e6bc8ec923d8c63aaedc900086486b3d20e51125293880a25d3a68697061a06`.
+> Verified before the rebuild: 302 Python tests and 270 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-14 23:43 build predates
+> Do not use an older APK copy (the 2026-12-15 04:16 build predates
+> the per-origin packet rate limiter; the 2026-12-14 23:43 build predates
 > the field-test screen push-off, inbox cap, partial-ACK bitmap
 > cap, route source-table cap, packet-heard neighbor expiry/cap,
 > contact-key cap and Wi-Fi Direct relay-client cap fixes; the

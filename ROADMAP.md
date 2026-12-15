@@ -941,6 +941,26 @@ limiting against DoS; no PKI/automatic key exchange.
   what each of those fixes looks like failing in the test, and
   `android/BUILD.md`'s verified counts/APK facts match. Docs
   only; still never run on a phone.
+* **Per-origin packet rate limiter in the Kotlin core
+  (Dec/2026):** the Python reference limited valid packets to
+  30/minute per origin since v0.7 (SPEC section 4.5), but the
+  Android core — the code the field-test phones run — had no
+  limiter at all, so one flooding or stuck-retry peer could fill
+  the inbox, the store-and-forward queue and every relay path
+  without bound (each table is capped, the intake was not).
+  `Limits.kt` ports the limiter and the router enforces it after
+  signature verification (forged packets never consume a budget;
+  a better-TTL copy is not charged twice), with the 5-minute
+  block on crossing. The same batch fixes the eviction both
+  implementations share: the tracked-sender table evicted the
+  earliest-tracked origin whatever it was doing, so a few
+  one-packet Sybil identities evicted a flooder inside its block
+  and erased the block (reproduced), and an active sender's spent
+  budget reset the same way; eviction now forgets the least
+  recently active origin that is not currently blocked, and
+  querying an untracked origin's count no longer creates an
+  entry that evicts somebody. Still never run on a phone —
+  inference from the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 
@@ -1088,8 +1108,9 @@ limiting against DoS; no PKI/automatic key exchange.
   section 6.6 and `docs/ROUTING_AT_SCALE.md`.
 * **Real LoRa** (external module via USB/Bluetooth or dedicated radio):
   text messages over kilometers, using the compact encoding from v0.2.
-* **Basic DoS defenses:** ✅ done in the Python reference (Dec/2026,
-  144 tests) — per-node rate limiting (30 valid packets/minute per
+* **Basic DoS defenses:** ✅ done in the Python reference and the
+  Kotlin port (Dec/2026; the Kotlin limiter arrived with the
+  field-test hardening above) — per-node rate limiting (30 valid packets/minute per
   origin by default, 5-minute block on crossing; forged packets fail
   verification first and never consume a budget), dropping packets
   from abusive senders, and the store-and-forward queue was already

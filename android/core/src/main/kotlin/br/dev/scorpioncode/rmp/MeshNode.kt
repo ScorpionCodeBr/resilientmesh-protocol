@@ -127,6 +127,10 @@ class MeshNode(
     val maxLastAckSent: Int = MAX_LAST_ACK_SENT,
     val maxHeardNeighbors: Int = MAX_HEARD_NEIGHBORS,
     val maxContactKeys: Int = MAX_CONTACT_KEYS,
+    // Per-origin packet rate limiter (SPEC, section 4.5); injected
+    // for tests (a limiter sharing the test clock). The Python
+    // reference has the same parameter.
+    rateLimiter: RateLimiter? = null,
 ) {
     init {
         require(maxInboxMessages >= 1) {
@@ -317,6 +321,7 @@ class MeshNode(
         deliverFn = ::deliver,
         transmitFn = ::transmit,
         store = this.store,
+        rateLimiter = rateLimiter ?: RateLimiter(),
     )
 
     // Distance-vector routes (v0.7, see Routing.kt): destination ->
@@ -1814,6 +1819,8 @@ class Router(
     private val deliverFn: (RmpPacket) -> Unit,
     private val transmitFn: (RmpPacket) -> Set<String>,
     val store: PacketStore? = null,
+    // Per-origin DoS defense (SPEC, section 4.5 — see Limits.kt).
+    val rateLimiter: RateLimiter = RateLimiter(),
 ) {
     private val seen = ArrayDeque<String>()
     private val seenSet = HashSet<String>()
@@ -1844,6 +1851,8 @@ class Router(
     /**
      * Process a received packet. Returns what was done: "duplicate"
      * (already seen with as many or more hops left), "invalid",
+     * "rate_limited" (the origin crossed its packet budget — the
+     * DoS defense, SPEC section 4.5; dropped, not relayed),
      * "delivered", "relayed", "stored", "dropped" (TTL exhausted — a
      * TTL-0 copy is dropped without being remembered, so a later live
      * copy of the same packet is still processed).
@@ -1869,10 +1878,26 @@ class Router(
         if (Crypto.nodeIdFromPublicKey(packet.originPubkey) != packet.origin) return "invalid"
         if (!packet.verify()) return "invalid"
 
+        // 2b. Per-origin rate limit (DoS defense, SPEC section 4.5 —
+        // see Limits.kt). Only validly signed packets reach this
+        // point, so the origin is trustworthy — a forged packet fails
+        // verification first and never counts against (or for)
+        // anyone's budget. A packet over the limit is dropped
+        // silently: no delivery, no relay, no store-and-forward, no
+        // reply. A copy that only improves the TTL of a packet
+        // already processed is not charged again: the origin already
+        // paid for this packet once. This check was missing in the
+        // Kotlin core — the Python reference had it since v0.7, so
+        // the field-test phones accepted a flooding peer's packets
+        // without bound.
+        val alreadySeen = packet.packetId in seenSet
+        if (!alreadySeen && rateLimiter.check(packet.origin) != "ok") {
+            return "rate_limited"
+        }
+
         // From here the packet is processed: record the best TTL and
         // remember it, so a worse copy is a duplicate and a better copy
         // is processed again (but the application still gets it once).
-        val alreadySeen = packet.packetId in seenSet
         bestTtl[packet.packetId] = packet.ttl
         remember(packet.packetId)
 
