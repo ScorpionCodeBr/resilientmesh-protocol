@@ -8,10 +8,20 @@
     android:orientation="vertical"
     android:padding="16dp">
 
+    <!-- maxHeight + scrollbars: the status carries one warning per
+         failed radio subsystem, and several standing at once (BLE
+         advertising + scan + Wi-Fi Direct group + relay) would
+         otherwise grow this wrap_content view past the screen and
+         push the send controls off the bottom — the same failure
+         the capped neighbor listing guards against. The full text
+         stays reachable by scrolling inside the view (MainActivity
+         sets the movement method); nothing is truncated. -->
     <TextView
         android:id="@+id/status_text"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:maxHeight="180dp"
+        android:scrollbars="vertical"
         android:text="Mesh stopped."
         android:textStyle="bold" />
 

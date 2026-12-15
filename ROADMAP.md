@@ -799,6 +799,20 @@ limiting against DoS; no PKI/automatic key exchange.
   being mistaken for stale. Still never run on a phone —
   inference from the GATT client contract, not a phone
   measurement.
+* **Field-test screen cannot be pushed off itself (Dec/2026):**
+  the neighbor listing was uncapped `wrap_content` above the
+  weighted inbox, but the neighbor table legitimately holds up
+  to 256 entries — a crowded room, or forged beacons filling
+  the table, grew the listing past the screen and pushed the
+  destination spinner, message input and SEND/SOS buttons off
+  the bottom, so the tester could not send at all; several
+  standing radio warnings did the same through the status
+  view. The listing now shows 8 neighbors plus an "… and N
+  more" line (full count on the status line, every neighbor
+  still selectable in the spinner), and the status view is
+  height-capped and scrollable instead of clipped. Still
+  never run on a phone — inference from the layout, not a
+  phone measurement.
 
 ## v0.7 — LoRa and scale
 

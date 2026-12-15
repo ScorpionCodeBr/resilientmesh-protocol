@@ -144,6 +144,12 @@ class MainActivity : AppCompatActivity() {
         sosButton = findViewById(R.id.sos_button)
         startStopButton = findViewById(R.id.start_stop_button)
 
+        // The status view is height-capped in the layout so several
+        // standing radio warnings cannot push the send controls off
+        // screen; the movement method is what makes the capped view
+        // actually scrollable instead of just clipped.
+        statusView.movementMethod =
+            android.text.method.ScrollingMovementMethod.getInstance()
         sendButton.setOnClickListener { sendMessage() }
         sosButton.setOnClickListener { sendSos() }
         startStopButton.setOnClickListener { toggleMesh() }
@@ -427,8 +433,27 @@ class MainActivity : AppCompatActivity() {
         neighborsView.text = if (neighbors.isEmpty()) {
             "No neighbors discovered yet.\nBeacons arrive every ~30 s."
         } else {
-            neighbors.joinToString("\n") {
+            // Cap the listing: the neighbor table legitimately
+            // holds up to 256 entries (DEFAULT_MAX_NEIGHBORS), and
+            // this TextView is wrap_content above the weighted
+            // inbox — an uncapped list (a crowded room, or forged
+            // beacons filling the table) grows past the screen and
+            // pushes the destination spinner, the message input
+            // and the SEND/SOS buttons off the bottom, so the
+            // tester cannot send at all. The full count stays on
+            // the status line and every neighbor stays selectable
+            // in the spinner; only the listing is capped, like the
+            // inbox listing below. Inference from the layout, not
+            // a phone measurement.
+            val shown = neighbors.take(MAX_NEIGHBORS_SHOWN)
+            val lines = shown.joinToString("\n") {
                 "${it.name.ifEmpty { "node" }} — ${it.nodeId.take(12)}… (beacon #${it.counter})"
+            }
+            if (neighbors.size > shown.size) {
+                lines + "\n… and ${neighbors.size - shown.size} more " +
+                    "(all selectable above the message box)"
+            } else {
+                lines
             }
         }
 
@@ -471,5 +496,11 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val REFRESH_MS = 2000L
+
+        // Neighbors listed on screen before the "… and N more"
+        // line (see refresh): enough for the two-or-three-phone
+        // test with room to spare, small enough that the send
+        // controls stay on screen however full the table gets.
+        private const val MAX_NEIGHBORS_SHOWN = 8
     }
 }
