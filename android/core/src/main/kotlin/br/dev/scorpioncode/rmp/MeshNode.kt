@@ -29,7 +29,7 @@ package br.dev.scorpioncode.rmp
 // arrive mid-send.
 // ---------------------------------------------------------------------------
 
-/** How many completed fragmented packets a node remembers (to answer a late duplicate fragment with a full ACK). */
+/** How many completed fragmented packets a node remembers (to answer a late duplicate fragment with a full ACK). Each entry holds one SHA-256 per fragment chunk, so the table costs at most 256 x 128 x 32 bytes of hashes in the worst case. */
 const val MAX_COMPLETED_FRAGMENTS = 256
 
 /** How many distinct rotation announcements a node remembers (to forward each one once). */
@@ -276,13 +276,21 @@ class MeshNode(
     private val seenAcks = LinkedHashMap<Triple<String, String, String>, Unit>()
 
     // Fragmented packets already completed and delivered here, as
-    // packet_id -> total fragments. A late duplicate fragment
-    // addressed to this node (the sender never saw our "complete"
-    // ACK) gets a full ACK back instead of starting a new
-    // reassembly. A fragment with the same id addressed elsewhere
-    // is a different packet passing through: it is reassembled and
-    // relayed, never answered from this table.
-    private val completedFragments = LinkedHashMap<String, Int>()
+    // (packet_id, total) -> the SHA-256 of each chunk, in index
+    // order. A late duplicate fragment addressed to this node (the
+    // sender never saw our "complete" ACK) gets a full ACK back
+    // instead of starting a new reassembly — but only when its
+    // chunk really is a chunk of the completed packet. The id
+    // alone does not prove that: an id is only unique per origin,
+    // so another origin's packet reusing it, addressed here, is a
+    // different packet. Answering its fragments from this table
+    // swallowed them all and signed a complete ACK for a message
+    // never delivered (same fragment count), or answered with the
+    // wrong total so the sender reported failure for a reachable
+    // destination (different count). A fragment with the same id
+    // addressed elsewhere is a different packet passing through:
+    // it is reassembled and relayed, never answered from this table.
+    private val completedFragments = LinkedHashMap<Pair<String, Int>, List<ByteArray>>()
 
     // Last bitmap ACKed per (packet_id, total), so a duplicate
     // fragment does not trigger a repeat ACK with the same
@@ -1512,8 +1520,14 @@ class MeshNode(
 
     // -- fragments (v0.4 ACKs) ------------------------------------------------
 
-    private fun rememberCompleted(packetId: String, total: Int) {
-        completedFragments[packetId] = total
+    private fun rememberCompleted(packetId: String, total: Int, chunks: List<ByteArray>) {
+        // Only the chunk hashes are kept: they are what lets
+        // handleFragment tell a duplicate of this packet from a
+        // different packet reusing its id.
+        completedFragments.remove(packetId to total)
+        completedFragments[packetId to total] = chunks.map {
+            java.security.MessageDigest.getInstance("SHA-256").digest(it)
+        }
         while (completedFragments.size > MAX_COMPLETED_FRAGMENTS) {
             completedFragments.remove(completedFragments.keys.first())
         }
@@ -1560,25 +1574,52 @@ class MeshNode(
         // reported failure for a delivered message. The breadcrumb
         // is recorded below, only once a reassembly completes and
         // verifies (see `rememberBreadcrumb`).
-        // This node already has this packet: the fragment is a
+        // This node may already have this packet: the fragment is a
         // resend whose "complete" ACK was lost. Answer with a full
         // ACK instead of starting a new reassembly — but only when
-        // the fragment is addressed here. The same id addressed
+        // the fragment is addressed here AND its chunk is really a
+        // chunk of the completed packet. The same id addressed
         // elsewhere is a different packet passing through (an id is
         // only unique per origin): answering it from this table
         // signed a complete ACK this node had no right to sign and
         // swallowed every fragment, so the packet was never
-        // reassembled or relayed onward.
-        val completedTotal = if (fragment.destination == nodeId) {
-            synchronized(lock) { completedFragments[fragment.packetId] }
-        } else {
-            null
+        // reassembled or relayed onward. The same id addressed
+        // here, from another origin, is a different packet too: its
+        // chunks differ, so it falls through to reassembly —
+        // answering it signed a complete ACK for a message never
+        // delivered when the fragment count happened to match, and
+        // answered with the completed packet's total, which the
+        // sender's tracker rightly ignored, when it did not. A
+        // mismatching chunk also drops the entry: a different
+        // packet with this id is arriving, and a later chunk that
+        // happens to match the completed packet's (the same text at
+        // the same position) must not draw a complete ACK
+        // mid-stream and swallow that fragment. A genuine duplicate
+        // arriving after that reassembles and is confirmed by the
+        // router's duplicate decision below.
+        if (fragment.destination == nodeId) {
+            val chunkHashes = synchronized(lock) {
+                completedFragments[fragment.packetId to fragment.total]
+            }
+            if (chunkHashes != null) {
+                val hash = java.security.MessageDigest
+                    .getInstance("SHA-256").digest(fragment.data)
+                if (fragment.index < chunkHashes.size &&
+                    hash.contentEquals(chunkHashes[fragment.index])
+                ) {
+                    sendAck(
+                        Ack(fragment.packetId, fragment.total, (0 until fragment.total).toSet()),
+                        nextHop = fromNode,
+                    )
+                    return "fragment"
+                }
+                synchronized(lock) {
+                    completedFragments.remove(fragment.packetId to fragment.total)
+                }
+            }
         }
-        if (completedTotal != null) {
-            sendAck(Ack(fragment.packetId, completedTotal, (0 until completedTotal).toSet()), nextHop = fromNode)
-            return "fragment"
-        }
-        val completed = reassembler.add(raw)
+        val completedWithChunks = reassembler.addWithChunks(raw)
+        val completed = completedWithChunks?.first
         if (completed == null) {
             // Partial: if this fragment is for us, ACK what we hold —
             // but only when the bitmap changed, so a duplicate
@@ -1683,7 +1724,7 @@ class MeshNode(
             // happened.
             val result = handlePacket(packet, fromNode)
             if (result == "delivered" || result == "duplicate") {
-                rememberCompleted(packet.packetId, fragment.total)
+                rememberCompleted(packet.packetId, fragment.total, completedWithChunks!!.second)
                 sendAck(Ack(packet.packetId, fragment.total, (0 until fragment.total).toSet()), nextHop = fromNode)
             } else {
                 sendResetAck(fragment, fromNode)

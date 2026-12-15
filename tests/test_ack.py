@@ -912,7 +912,7 @@ def test_completed_id_does_not_swallow_fragment_for_other_destination():
     medium.set_position(b.node_id, 60, 0)
     medium.set_position(c.node_id, 120, 0)
     packet_id = "ab" * 16
-    b._remember_completed(packet_id, 6)
+    b._remember_completed(packet_id, 6, (b"hello",) + (b"",) * 5)
     counts = _track_ack_methods(medium)
     fragment = encode_fragment(
         Fragment(packet_id, 0, 6, b"hello", destination=c.node_id, ttl=5)
@@ -928,6 +928,55 @@ def test_completed_id_does_not_swallow_fragment_for_other_destination():
     )
     assert b.receive(fragment, from_node=a.node_id) == "fragment"
     assert counts["unicast"] + counts["broadcast"] >= 1
+
+
+def test_completed_id_does_not_swallow_other_origins_packet_here():
+    """A completed id answers only duplicates of the completed packet.
+
+    A completed packet X addressed to D. C then sent D a different
+    packet reusing X (an id is only unique per origin): with the
+    same fragment count, D answered every fragment from its
+    completed table and C reported delivery of a message D never
+    received; with a different count, D answered with the completed
+    packet's total, C's tracker ignored those ACKs, and C reported
+    failure for a reachable destination. The completed entry now
+    holds the chunk hashes, so C's fragments reassemble and deliver
+    like any other packet — and a genuine duplicate of A's packet
+    still draws the full ACK afterwards.
+    """
+    from rmp.packet import Packet
+
+    for text2 in (TEXT_500.replace("Emergency", "Bravo    "), "Bravo " * 200):
+        medium = SimulatedMedium(seed=11)
+        a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+        c = make_node("C", medium=medium, profiles=[LORA_LOSSLESS])
+        d = make_node("D", medium=medium, profiles=[LORA_LOSSLESS])
+        for node, x in ((a, 0), (d, 60), (c, 120)):
+            medium.set_position(node.node_id, x, 0)
+        packet_id = "ab" * 16
+
+        def packet_from(node, text):
+            packet = Packet(
+                type=PacketType.TEXT,
+                origin=node.node_id,
+                origin_pubkey=node.identity.public_key_bytes,
+                destination=d.node_id,
+                payload={"encrypted": False, "text": text},
+                packet_id=packet_id,
+            )
+            return packet.sign(node.identity.sign)
+
+        first = packet_from(a, TEXT_500)
+        assert a.send_reliable(first, ack_wait_s=0).delivered
+        assert [p.payload["text"] for p in d.inbox] == [TEXT_500]
+        # C's different packet reusing the id delivers for real.
+        second = packet_from(c, text2)
+        assert c.send_reliable(second, ack_wait_s=0).delivered
+        assert [p.payload["text"] for p in d.inbox] == [TEXT_500, text2]
+        # A genuine duplicate resend of A's packet (its complete ACK
+        # was "lost") is still confirmed, and delivered exactly once.
+        assert a.send_reliable(first, ack_wait_s=0).delivered
+        assert [p.payload["text"] for p in d.inbox] == [TEXT_500, text2]
 
 
 # ---------------------------------------------------------------------------
@@ -1109,4 +1158,4 @@ def test_rate_limited_completion_is_not_acked_as_delivered():
     assert result2.stored  # kept for a later retry, not silently lost
     assert pkt2.packet_id in a.store
     assert len(b.inbox) == 1  # never delivered, and never claimed to be
-    assert pkt2.packet_id not in b._completed_fragments
+    assert all(key[0] != pkt2.packet_id for key in b._completed_fragments)

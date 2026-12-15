@@ -2063,6 +2063,49 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `completed id does not swallow other origin packet here`() {
+        // Alice completed packet X addressed to Dave. Carol then sent
+        // Dave a different packet reusing X (an id is only unique per
+        // origin): with the same fragment count, Dave answered every
+        // fragment from its completed table and Carol reported
+        // delivery of a message Dave never received; with a different
+        // count, Dave answered with the completed packet's total,
+        // Carol's tracker ignored those ACKs, and Carol reported
+        // failure for a reachable destination. The completed entry
+        // now holds the chunk hashes, so Carol's fragments
+        // reassemble and deliver like any other packet — and a
+        // genuine duplicate of Alice's packet still draws the full
+        // ACK afterwards. Mirrors
+        // test_completed_id_does_not_swallow_other_origins_packet_here
+        // in the Python reference.
+        val text = "abcdefghij".repeat(50) // 500 chars, 6 fragments
+        for (text2 in listOf("klmnopqrst".repeat(50), "Bravo ".repeat(200))) {
+            val medium = FakeMedium()
+            val clock = FakeClockMs()
+            val alice = routedLoraNode("alice", medium, clock, "dave")
+            val carol = routedLoraNode("carol", medium, clock, "dave")
+            val dave = routedLoraNode("dave", medium, clock, "alice", "carol")
+            val packetId = "ab".repeat(16)
+            fun packetFrom(node: MeshNode, body: String) = RmpPacket(
+                PacketType.TEXT, node.nodeId, node.identity.publicKeyBytes,
+                dave.nodeId,
+                linkedMapOf<String, JsonValue>("encrypted" to false, "text" to body),
+                packetId = packetId,
+            ).sign { node.identity.sign(it) }
+            val first = packetFrom(alice, text)
+            assertTrue(alice.sendReliable(first, ackWaitS = 0.0).delivered)
+            assertEquals(listOf(text), dave.inbox.map { it.payload["text"] })
+            val second = packetFrom(carol, text2)
+            assertTrue(carol.sendReliable(second, ackWaitS = 0.0).delivered)
+            assertEquals(listOf(text, text2), dave.inbox.map { it.payload["text"] })
+            // A genuine duplicate resend of Alice's packet is still
+            // confirmed, and delivered exactly once.
+            assertTrue(alice.sendReliable(first, ackWaitS = 0.0).delivered)
+            assertEquals(listOf(text, text2), dave.inbox.map { it.payload["text"] })
+        }
+    }
+
+    @Test
     fun `forged ack at a relay does not block the genuine ack`() {
         // The relay does not know the destination, so it cannot
         // verify the ACK against it — but remembering under

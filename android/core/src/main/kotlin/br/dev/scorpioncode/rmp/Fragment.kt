@@ -308,7 +308,20 @@ class FragmentReassembler(
     private val partials = LinkedHashMap<PartialKey, Partial>()
 
     @Synchronized
-    fun add(raw: ByteArray): ByteArray? {
+    fun add(raw: ByteArray): ByteArray? = addWithChunks(raw)?.first
+
+    /**
+     * Like [add], but a completion also returns the chunks it was
+     * reassembled from, in index order. The node hashes them into
+     * its completed-fragment table, so a late fragment is answered
+     * as a duplicate only when its chunk is really a chunk of the
+     * packet that completed — a different packet reusing the same
+     * packet_id (an id is only unique per origin) carries different
+     * chunks and must reassemble, not draw a complete ACK for a
+     * delivery that never happened.
+     */
+    @Synchronized
+    fun addWithChunks(raw: ByteArray): Pair<ByteArray, List<ByteArray>>? {
         val fragment = try {
             decodeFragment(raw)
         } catch (e: IllegalArgumentException) {
@@ -336,14 +349,14 @@ class FragmentReassembler(
         partial.chunks[fragment.index] = fragment.data
         if (!partial.isComplete()) return null
         partials.remove(key)
-        val out = ByteArray(partial.chunks.values.sumOf { it.size })
+        val chunks = (0 until partial.total).map { partial.chunks[it]!! }
+        val out = ByteArray(chunks.sumOf { it.size })
         var offset = 0
-        for (i in 0 until partial.total) {
-            val chunk = partial.chunks[i]!!
+        for (chunk in chunks) {
             chunk.copyInto(out, offset)
             offset += chunk.size
         }
-        return out
+        return out to chunks
     }
 
     /** Discard incomplete reassemblies older than the timeout. Returns how many were discarded. */

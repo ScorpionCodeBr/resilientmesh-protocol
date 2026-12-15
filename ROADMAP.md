@@ -1089,6 +1089,22 @@ limiting against DoS; no PKI/automatic key exchange.
   key -- and the snapshot a destination ACKs from names its own
   destination. Still never run on a phone — inference from the
   code, not a phone measurement.
+* **Completed id answers only its own packet (Dec/2026):** the
+  destination's completed-fragment table keyed on `packet_id`
+  alone, but an id is only unique per origin. A different packet
+  reusing a completed id, addressed to the same destination, had
+  every fragment answered from that table and swallowed: with the
+  same fragment count the sender reported delivery of a message
+  the destination never received, and with a different count the
+  destination answered with the completed packet's total, which
+  the sender's tracker ignored, so it reported failure for a
+  reachable destination (both reproduced). Both implementations
+  now key the table by (`packet_id`, total) and store the SHA-256
+  of each completed chunk: a late fragment draws the complete ACK
+  only when its chunk is really a chunk of the completed packet,
+  and a mismatching chunk drops the entry and reassembles like
+  any other packet. Still never run on a phone — inference from
+  the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

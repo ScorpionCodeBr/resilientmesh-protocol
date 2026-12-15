@@ -8,8 +8,21 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 09:23 -03 from the
-> current source, including the destination-aware reassembly fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 10:08 -03 from the
+> current source, including the completed-id fix (the destination's
+> completed-fragment table keyed on packet_id alone, but an id is
+> only unique per origin: a different packet reusing a completed
+> id, addressed to the same destination, had every fragment
+> answered from that table and swallowed -- with the same fragment
+> count the sender reported delivery of a message never received,
+> and with a different count it reported failure for a reachable
+> destination. The table now keys on (packet_id, total) and holds
+> each completed chunk's SHA-256, so only a real duplicate draws
+> the complete ACK. The 2-phone test reuses no ids, so this should
+> be invisible -- if a long message ever reports delivered but
+> never arrived, or failure while the other phone is in range,
+> record it: that is this area failing. Inference from the code,
+> not a phone measurement), the destination-aware reassembly fix
 > (the reassembler keyed its partials by packet_id, TTL and total
 > alone, but an id is only unique per origin: two packets reusing
 > one id for different destinations, interleaving at a relay,
@@ -1278,9 +1291,9 @@
 > or duplicate packet is confirmed, anything else draws the
 > empty-bitmap reset. Inference from the code, not a phone
 > measurement) —
-> 7,822,196 bytes,
+> 7,823,688 bytes,
 > md5 `ae3c39070cd75a8b4de2ad9519d869c8`,
-> sha256 `7acfdb668884877c33228259320321cb7d804767b59e07138212cebf7aea10e6`.
+> sha256 `e1f03e6da457083906cc72e54f1634d210dab5abeeb81b09e40779fe6675c77e`.
 > Verified before the rebuild: 313 Python tests and 280 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.

@@ -16,6 +16,7 @@ two terminals can talk for real). In v0.6, real radio transports
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import threading
 import time
@@ -81,7 +82,9 @@ from rmp.transports import (
 
 #: How many completed fragmented packets a node remembers (to answer
 #: a late duplicate fragment with a full ACK instead of starting a
-#: pointless new reassembly — see `_handle_fragment`).
+#: pointless new reassembly — see `_handle_fragment`). Each entry
+#: holds one SHA-256 per fragment chunk, so the table costs at most
+#: 256 x 128 x 32 bytes of hashes in the worst case.
 MAX_COMPLETED_FRAGMENTS = 256
 
 
@@ -373,13 +376,22 @@ class Node:
         # relayed, not eaten here.
         self._sent_packet_ids: dict[str, set[str]] = {}
         # Fragmented packets already completed and delivered here,
-        # as packet_id -> total fragments. A late duplicate fragment
-        # addressed to this node (the sender never saw our
-        # "complete" ACK) gets a full ACK back instead of starting a
-        # new reassembly. A fragment with the same id addressed
-        # elsewhere is a different packet passing through: it is
-        # reassembled and relayed, never answered from this table.
-        self._completed_fragments: dict[str, int] = {}
+        # as (packet_id, total) -> the SHA-256 of each chunk, in
+        # index order. A late duplicate fragment addressed to this
+        # node (the sender never saw our "complete" ACK) gets a full
+        # ACK back instead of starting a new reassembly — but only
+        # when its chunk really is a chunk of the completed packet.
+        # The id alone does not prove that: an id is only unique per
+        # origin, so another origin's packet reusing it, addressed
+        # here, is a different packet. Answering its fragments from
+        # this table swallowed them all and signed a complete ACK
+        # for a message never delivered (same fragment count), or
+        # answered with the wrong total so the sender reported
+        # failure for a reachable destination (different count).
+        # A fragment with the same id addressed elsewhere is a
+        # different packet passing through: it is reassembled and
+        # relayed, never answered from this table.
+        self._completed_fragments: dict[tuple[str, int], tuple[bytes, ...]] = {}
         # Last bitmap ACKed per (packet_id, total), so a duplicate
         # fragment does not trigger a repeat ACK with the same
         # information. Bounded (see MAX_LAST_ACK_SENT) and dropped
@@ -1571,11 +1583,18 @@ class Node:
 
     # -- fragments (v0.4 ACKs) ------------------------------------------------
 
-    def _remember_completed(self, packet_id: str, total: int) -> None:
+    def _remember_completed(
+        self, packet_id: str, total: int, chunks: tuple[bytes, ...]
+    ) -> None:
         """Remember a completed fragmented packet (bounded), so a late
         duplicate fragment gets a full ACK back instead of starting a
-        pointless new reassembly."""
-        self._completed_fragments[packet_id] = total
+        pointless new reassembly. Only the chunk hashes are kept:
+        they are what lets `_handle_fragment` tell a duplicate of
+        this packet from a different packet reusing its id."""
+        self._completed_fragments.pop((packet_id, total), None)
+        self._completed_fragments[(packet_id, total)] = tuple(
+            hashlib.sha256(chunk).digest() for chunk in chunks
+        )
         while len(self._completed_fragments) > MAX_COMPLETED_FRAGMENTS:
             self._completed_fragments.pop(next(iter(self._completed_fragments)))
 
@@ -1623,31 +1642,57 @@ class Node:
         # reported failure for a delivered message. The breadcrumb
         # is recorded below, only once a reassembly completes and
         # verifies (see `_remember_breadcrumb`).
-        # This node already has this packet: the fragment is a
+        # This node may already have this packet: the fragment is a
         # resend whose "complete" ACK was lost. Answer with a full
         # ACK instead of starting a new reassembly — but only when
-        # the fragment is addressed here. The same id addressed
+        # the fragment is addressed here AND its chunk is really a
+        # chunk of the completed packet. The same id addressed
         # elsewhere is a different packet passing through (an id is
         # only unique per origin): answering it from this table
         # signed a complete ACK this node had no right to sign and
         # swallowed every fragment, so the packet was never
-        # reassembled or relayed onward.
-        if (
-            fragment.destination == self.node_id
-            and fragment.packet_id in self._completed_fragments
-        ):
-            # Answer with the total recorded at completion, never the
-            # total this (unauthenticated) fragment claims: a forged
-            # fragment naming a completed packet could otherwise make
-            # this node sign a complete ACK for a fragment count the
-            # sender never sent.
-            total = self._completed_fragments[fragment.packet_id]
-            self._send_ack(
-                Ack(fragment.packet_id, total, frozenset(range(total))),
-                next_hop=from_node,
+        # reassembled or relayed onward. The same id addressed
+        # here, from another origin, is a different packet too:
+        # its chunks differ, so it falls through to reassembly —
+        # answering it signed a complete ACK for a message never
+        # delivered when the fragment count happened to match, and
+        # answered with the completed packet's total, which the
+        # sender's tracker rightly ignored, when it did not. A
+        # mismatching chunk also drops the entry: a different
+        # packet with this id is arriving, and a later chunk that
+        # happens to match the completed packet's (the same text
+        # at the same position) must not draw a complete ACK
+        # mid-stream and swallow that fragment. A genuine duplicate
+        # arriving after that reassembles and is confirmed by the
+        # router's duplicate decision below.
+        if fragment.destination == self.node_id:
+            chunk_hashes = self._completed_fragments.get(
+                (fragment.packet_id, fragment.total)
             )
-            return "fragment"
-        completed = self._reassembler.add(raw)
+            if chunk_hashes is not None:
+                if (
+                    fragment.index < len(chunk_hashes)
+                    and hashlib.sha256(fragment.data).digest()
+                    == chunk_hashes[fragment.index]
+                ):
+                    self._send_ack(
+                        Ack(
+                            fragment.packet_id,
+                            fragment.total,
+                            frozenset(range(fragment.total)),
+                        ),
+                        next_hop=from_node,
+                    )
+                    return "fragment"
+                del self._completed_fragments[
+                    (fragment.packet_id, fragment.total)
+                ]
+        completed_with_chunks = self._reassembler.add_with_chunks(raw)
+        completed = (
+            completed_with_chunks[0]
+            if completed_with_chunks is not None
+            else None
+        )
         if completed is None:
             # Partial: if this fragment is for us, ACK what we hold
             # — but only when the bitmap changed, so a duplicate
@@ -1771,7 +1816,11 @@ class Node:
             # happened.
             result = self._handle_packet(packet, from_node)
             if result in ("delivered", "duplicate"):
-                self._remember_completed(packet.packet_id, fragment.total)
+                self._remember_completed(
+                    packet.packet_id,
+                    fragment.total,
+                    completed_with_chunks[1],
+                )
                 self._send_ack(
                     Ack(
                         packet.packet_id,

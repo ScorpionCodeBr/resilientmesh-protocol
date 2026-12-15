@@ -1226,7 +1226,18 @@ fits a LoRa frame:
    passing through (an id is only unique per origin, section 4),
    and answering it from the completion table signed a complete
    ACK the relay had no right to sign and swallowed every
-   fragment, so the packet was never reassembled or relayed.
+   fragment, so the packet was never reassembled or relayed. It
+   also answers only duplicates of the packet that completed: the
+   table is keyed by (`packet_id`, total) and holds the SHA-256 of
+   each completed chunk, and a fragment draws the full ACK only
+   when its chunk matches. The same id addressed here from another
+   origin is a different packet — answering it signed a complete
+   ACK for a message never delivered when the fragment count
+   matched, and answered with the wrong total, which the sender
+   rightly ignored, when it did not. A mismatching chunk drops
+   the entry, so a later chunk that happens to match cannot draw
+   a complete ACK mid-stream; a genuine duplicate after that
+   reassembles and is confirmed by deduplication.
 3. **ACKs route back along the fragments' return path (v0.7).** An
    ACK is not a packet and carries no route to consult — a relay
    does not know the packet's origin. Instead, every node remembers,

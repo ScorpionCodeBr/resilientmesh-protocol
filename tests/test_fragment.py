@@ -534,7 +534,7 @@ def test_dead_version_does_not_poison_live_version():
     for frag in dead:
         b.receive(frag, via="lora", from_node=a.node_id)
     assert b.inbox == []
-    assert pkt.packet_id not in b._completed_fragments
+    assert all(key[0] != pkt.packet_id for key in b._completed_fragments)
     # The live version still delivers, exactly once.
     for frag in live[:-1]:
         assert b.receive(frag, via="lora", from_node=a.node_id) == "fragment"

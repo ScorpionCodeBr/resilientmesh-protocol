@@ -456,6 +456,20 @@ class FragmentReassembler:
         reassembly simply stays incomplete until the good copy arrives
         (or it expires).
         """
+        completed = self.add_with_chunks(raw)
+        return completed[0] if completed is not None else None
+
+    def add_with_chunks(
+        self, raw: bytes
+    ) -> tuple[bytes, tuple[bytes, ...]] | None:
+        """Like ``add``, but a completion also returns the chunks it
+        was reassembled from, in index order. The node hashes them
+        into its completed-fragment table, so a late fragment is
+        answered as a duplicate only when its chunk is really a
+        chunk of the packet that completed — a different packet
+        reusing the same packet_id (an id is only unique per
+        origin) carries different chunks and must reassemble, not
+        draw a complete ACK for a delivery that never happened."""
         try:
             fragment = decode_fragment(raw)
         except ValueError:
@@ -496,7 +510,8 @@ class FragmentReassembler:
                 return None
             # Complete: join in order and forget the reassembly.
             del self._partials[key]
-            return b"".join(partial.chunks[i] for i in range(partial.total))
+            chunks = tuple(partial.chunks[i] for i in range(partial.total))
+            return b"".join(chunks), chunks
 
     # -- expiry and inspection ----------------------------------------------
 
