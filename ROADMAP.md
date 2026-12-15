@@ -813,6 +813,19 @@ limiting against DoS; no PKI/automatic key exchange.
   height-capped and scrollable instead of clipped. Still
   never run on a phone — inference from the layout, not a
   phone measurement.
+* **Inbox cap (Dec/2026):** every other table in the node is
+  capped — neighbors, routes, seen ids, sent ids — but the inbox
+  was not: a long field test, or many fake identities each
+  staying under the per-origin rate limit (30/min), grew it
+  without bound, and the field-test screen copies it every 2 s,
+  so memory and the copy both grew for the whole run. Both
+  implementations now keep the newest 1,000 delivered messages,
+  drop the oldest past the cap and count the drops
+  (`inbox_dropped` / `inboxDropped`); the status line names the
+  dropped count so a shortened history is never read as the
+  whole record, and `on_message` still fires for every delivery.
+  Still never run on a phone — inference from the code, not a
+  phone measurement.
 
 ## v0.7 — LoRa and scale
 

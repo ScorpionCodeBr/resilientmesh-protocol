@@ -52,6 +52,20 @@ const val MAX_ACK_BREADCRUMBS = 256
  * means a very late ACK is forwarded once, like any relayed ACK. */
 const val MAX_SENT_PACKETS = 1000
 
+/** How many delivered messages the inbox keeps (see `deliver`).
+ * Every other table in the node is capped — neighbors, routes, seen
+ * ids, sent ids — but the inbox was not: a long field test, or many
+ * fake identities each staying under the per-origin rate limit
+ * (30/min), grew it without bound, and the field-test screen copies
+ * it every 2 s, so memory and the copy both grew for the whole run.
+ * Past the cap the oldest message is dropped and counted in
+ * `inboxDropped`, so the record can say messages were dropped
+ * instead of silently showing a shorter history. The newest are
+ * kept: in an emergency the latest SOS matters most, and
+ * `onMessage` still fires for every delivery, so an application
+ * that persists messages loses nothing. */
+const val MAX_INBOX_MESSAGES = 1000
+
 class MeshNode(
     // var, not val: key rotation (v0.7, see `rotateIdentity`) swaps
     // the whole identity for a fresh one.
@@ -63,7 +77,14 @@ class MeshNode(
     // Injected for tests (a table sharing the test clock); the
     // Python reference has the same parameter.
     routeTable: RouteTable? = null,
+    val maxInboxMessages: Int = MAX_INBOX_MESSAGES,
 ) {
+    init {
+        require(maxInboxMessages >= 1) {
+            "maxInboxMessages must be >= 1, got $maxInboxMessages"
+        }
+    }
+
     val nodeId: String get() = identity.nodeId
     val shortId: String get() = identity.shortId
 
@@ -87,6 +108,14 @@ class MeshNode(
      */
     val inbox: List<RmpPacket>
         get() = synchronized(lock) { inboxBacking.toList() }
+
+    /** Delivered messages dropped because the inbox was full
+     * (oldest first — see [MAX_INBOX_MESSAGES]). Written under the
+     * node lock on radio threads; volatile so the field-test screen
+     * reads the current count. */
+    @Volatile
+    var inboxDropped: Int = 0
+        private set
 
     /** Nodes we have heard something from (kept in sync with [presence]). */
     val neighbors = mutableSetOf<String>()
@@ -1340,7 +1369,16 @@ class MeshNode(
     }
 
     private fun deliver(packet: RmpPacket) {
-        synchronized(lock) { inboxBacking.add(packet) }
+        // The inbox is capped (MAX_INBOX_MESSAGES): past the cap
+        // the oldest message is dropped and counted, never the new
+        // one — and onMessage fires either way.
+        synchronized(lock) {
+            inboxBacking.add(packet)
+            while (inboxBacking.size > maxInboxMessages) {
+                inboxBacking.removeAt(0)
+                inboxDropped += 1
+            }
+        }
         onMessage?.invoke(packet)
     }
 

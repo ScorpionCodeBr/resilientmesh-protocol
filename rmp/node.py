@@ -107,6 +107,20 @@ MAX_ACK_BREADCRUMBS = 256
 #: like any relayed ACK.
 MAX_SENT_PACKETS = 1_000
 
+#: How many delivered messages the inbox keeps (see `_deliver`).
+#: Every other table in the node is capped — neighbors, routes,
+#: seen ids, sent ids — but the inbox was not: a long field test, or
+#: many fake identities each staying under the per-origin rate limit
+#: (30/min), grew it without bound, and the field-test screen copies
+#: it every 2 s, so memory and the copy both grew for the whole run.
+#: Past the cap the oldest message is dropped and counted in
+#: `inbox_dropped`, so the record can say messages were dropped
+#: instead of silently showing a shorter history. The newest are
+#: kept: in an emergency the latest SOS matters most, and
+#: `on_message` still fires for every delivery, so an application
+#: that persists messages loses nothing.
+MAX_INBOX_MESSAGES = 1_000
+
 
 def _encode_for_profile(packet: Packet, profile, json_raw: bytes) -> bytes:
     """The wire bytes for `packet` on one transport profile.
@@ -140,7 +154,12 @@ class Node:
         rate_limiter: RateLimiter | None = None,
         key_registry: KeyRegistry | None = None,
         route_table: RouteTable | None = None,
+        max_inbox_messages: int = MAX_INBOX_MESSAGES,
     ):
+        if max_inbox_messages < 1:
+            raise ValueError(
+                f"max_inbox_messages must be >= 1, got {max_inbox_messages}"
+            )
         self.identity = identity
         self.medium = medium
         # Simulated transports active on this node (default: Wi-Fi Direct).
@@ -148,6 +167,10 @@ class Node:
         self.store = store if store is not None else PacketStore()
         self.on_message = on_message
         self.inbox: list[Packet] = []  # messages delivered to this node
+        self.max_inbox_messages = max_inbox_messages
+        # Delivered messages dropped because the inbox was full
+        # (oldest first — see MAX_INBOX_MESSAGES).
+        self.inbox_dropped = 0
         self.neighbors: set[str] = set()  # nodes we have heard something from
         # Neighbors discovered by signed presence beacon (v0.5, see
         # presence.py): direct radio range, with expiry. `neighbors`
@@ -1408,8 +1431,16 @@ class Node:
         return self._handle_packet(packet, from_node)
 
     def _deliver(self, packet: Packet) -> None:
-        """Local delivery: store in the inbox and notify the application."""
+        """Local delivery: store in the inbox and notify the application.
+
+        The inbox is capped (MAX_INBOX_MESSAGES): past the cap the
+        oldest message is dropped and counted, never the new one —
+        and `on_message` fires either way.
+        """
         self.inbox.append(packet)
+        while len(self.inbox) > self.max_inbox_messages:
+            self.inbox.pop(0)
+            self.inbox_dropped += 1
         if self.on_message:
             self.on_message(packet)
 

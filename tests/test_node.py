@@ -6,7 +6,8 @@ import pytest
 
 from rmp import crypto
 from rmp.identity import Identity
-from rmp.node import Node
+from rmp.node import MAX_INBOX_MESSAGES, Node
+from rmp.transports import SimulatedMedium
 from rmp.packet import PacketType
 from scripts.demo_mesh import run_demo
 from tests.conftest import make_chain, make_node
@@ -96,3 +97,27 @@ def test_no_sem_transporte_nao_quebra():
     pkt = node.send_text("nobody", "hi?")
     assert pkt.packet_id is not None
     assert node.inbox == []
+
+
+def test_inbox_tem_teto_e_conta_descartes():
+    """The inbox was the one uncapped table in the node: a long test
+    (or many fake identities under the per-origin rate limit) grew
+    it without bound, and the field-test screen copies it every 2 s.
+    Past the cap the oldest are dropped and counted; the newest stay,
+    and on_message still fires for every delivery."""
+    assert MAX_INBOX_MESSAGES == 1_000
+    medium = SimulatedMedium(seed=1)
+    delivered = []
+    a = make_node("A", medium=medium)
+    b = make_node(
+        "B", medium=medium, max_inbox_messages=3,
+        on_message=lambda pkt: delivered.append(pkt.packet_id),
+    )
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 10, 0)
+    sent = [a.send_text(b.node_id, f"msg {i}") for i in range(5)]
+    assert [p.packet_id for p in b.inbox] == [p.packet_id for p in sent[2:]]
+    assert b.inbox_dropped == 2
+    assert delivered == [p.packet_id for p in sent]
+    with pytest.raises(ValueError):
+        make_node("C", max_inbox_messages=0)

@@ -380,7 +380,17 @@ class MainActivity : AppCompatActivity() {
         val inbox = node.inbox
         val neighbors = node.presence.all()
         statusView.text = "Node ${node.shortId} — ${node.nodeId.take(8)}…\n" +
-            "Inbox: ${inbox.size} messages — neighbors: ${neighbors.size}" +
+            "Inbox: ${inbox.size} messages" +
+            // The inbox keeps the newest 1,000 delivered messages;
+            // past that the oldest are dropped and counted. Say so
+            // on the status line, or a long (or flooded) test reads
+            // a silently shortened history as the whole record.
+            if (node.inboxDropped > 0) {
+                " (${node.inboxDropped} oldest dropped — inbox full)"
+            } else {
+                ""
+            } +
+            " — neighbors: ${neighbors.size}" +
             // Queued = stored here, reached nobody yet. Showing the
             // count lets the tester record "sent too early, queued,
             // delivered on discovery" instead of guessing.

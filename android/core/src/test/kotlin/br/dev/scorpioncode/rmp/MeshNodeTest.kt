@@ -2042,4 +2042,37 @@ class MeshNodeTest {
         assertEquals(1, alice.store.size())
         assertTrue(packet.packetId in alice.store)
     }
+
+    @Test
+    fun `inbox is capped oldest first and drops are counted`() {
+        // The inbox was the one uncapped table in the node: a long
+        // test (or many fake identities under the per-origin rate
+        // limit) grew it without bound, and the field-test screen
+        // copies it every 2 s. Past the cap the oldest are dropped
+        // and counted; the newest stay, and onMessage still fires
+        // for every delivery.
+        assertEquals(1000, MAX_INBOX_MESSAGES)
+        val medium = FakeMedium()
+        val delivered = mutableListOf<String>()
+        val alice = MeshNode(
+            identity = Identity.generate("alice"),
+            transports = listOf(FakeTransport("wifi-direct", 1_000_000, medium, "alice")),
+        )
+        val bob = MeshNode(
+            identity = Identity.generate("bob"),
+            transports = listOf(FakeTransport("wifi-direct", 1_000_000, medium, "bob")),
+            onMessage = { delivered.add(it.packetId) },
+            maxInboxMessages = 3,
+        )
+        medium.link("alice", "bob")
+        val sent = (0 until 5).map { alice.sendText(bob.nodeId, "msg $it") }
+        assertEquals(sent.drop(2).map { it.packetId }, bob.inbox.map { it.packetId })
+        assertEquals(2, bob.inboxDropped)
+        assertEquals(sent.map { it.packetId }, delivered)
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxInboxMessages = 0)
+        }
+        alice.stop()
+        bob.stop()
+    }
 }
