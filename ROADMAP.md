@@ -1246,10 +1246,25 @@ limiting against DoS; no PKI/automatic key exchange.
   at 50 (v0.8 measurement; it was 14.6×, 38.5× and 67× before
   fragment versioning made the flood more expensive). Breadcrumbs
   help the flooded mode too (its ACKs fell from 287–790 to 90–145
-  per message). Known limit: on Android the
-  transports do not yet report who sent a frame, so ACKs still flood
-  there until they do (`RmpTransport.startWithSender`). See SPEC
-  section 6.6 and `docs/ROUTING_AT_SCALE.md`.
+  per message). The Android half landed in Dec/2026: the real BLE
+  and Wi-Fi Direct transports now report the immediate peer as an
+  opaque handle (device address / socket remote address) and send
+  directed to one handle, and the node binds handle to node_id
+  only from an accepted presence beacon (256-entry cap, expiring
+  with the neighbor, stale entries dropped on rebind), so routed
+  packets, routed fragments and breadcrumb ACKs go directed on
+  Android instead of flooding — with the same flood fallback when
+  no binding exists yet or the radio refuses. 6 new Kotlin `:core`
+  tests (287 total, 314 Python tests) cover it with a fake
+  peer-handle transport. Residual limits: a multi-client Wi-Fi
+  Direct group's relayed beacons all arrive on the group owner's
+  socket, so that handle rebinds to the latest sender and other
+  directed sends flood until their next beacon (delivery
+  preserved); a replayed genuine beacon arriving first binds the
+  replaying handle until the node's next beacon. Inference from
+  the code and the GATT/socket contracts, not a phone
+  measurement. See SPEC section 6.6 and
+  `docs/ROUTING_AT_SCALE.md`.
 * **Real LoRa** (external module via USB/Bluetooth or dedicated radio):
   text messages over kilometers, using the compact encoding from v0.2.
 * **Basic DoS defenses:** ✅ done in the Python reference and the

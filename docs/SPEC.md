@@ -822,10 +822,16 @@ Implementation: `rmp/routing.py` (`RouteTable`, `RouteUpdate`,
 `_transmit`), `rmp/transports.py`
 (`SimulatedMedium.transmit_to`). The Kotlin port mirrors the table,
 the frame (byte-identical — cross-language vectors), and the node
-wiring (`Routing.kt`, `MeshNode.kt`); a transport that cannot address
-one peer (`RmpTransport.supportsUnicast == false`, the default for
-the real BLE / Wi-Fi Direct transports) broadcasts instead, and the
-node counts the delivery as a broadcast. One port difference: the
+wiring (`Routing.kt`, `MeshNode.kt`). A transport that knows node
+identities addresses one peer by node_id
+(`RmpTransport.supportsUnicast`); a real radio cannot — it knows
+only the immediate peer's radio address — so the BLE and Wi-Fi
+Direct transports report that address as an opaque *peer handle*
+and send directed to one handle (`RmpTransport.reportsPeerHandles`
+/ `unicastToPeer`), and the node binds handle to node_id itself,
+only from a verified presence beacon that arrived on that handle
+(section 6.6). A transport that can do neither broadcasts instead,
+and the node counts the delivery as a broadcast. One port difference: the
 Kotlin transport API cannot report recipients, so after a failed
 unicast the flood fallback does **not** count the failed next hop
 as reached — the packet is stored rather than silently lost, and a
@@ -1285,10 +1291,40 @@ fits a LoRa frame:
    routed long message now costs one transmission per ACK per hop —
    the same as its fragments (10.2, 13.8 and 16.2 ACK transmissions
    per delivered message at 10, 25 and 50 nodes, against 213–525
-   when ACKs still flooded). On Android, the transports do not yet
-   report who sent a frame (they know a radio peer address, not a
-   node_id), so ACKs still flood there until they do — see
-   `RmpTransport.startWithSender`.
+   when ACKs still flooded). On Android the same wiring now runs
+   over peer handles: the BLE transport reports the immediate
+   peer's device address with each GATT write/notification, the
+   Wi-Fi Direct transport reports the immediate socket peer (for a
+   frame the group owner relayed, that peer is the group owner —
+   the correct next hop back), and the node binds a handle to a
+   node_id only when a presence beacon arriving on that handle is
+   accepted (signature verified, not a replay): a forged beacon,
+   a forged fragment, or any other unverified frame binds nothing,
+   so it cannot divert directed traffic to its sender. Breadcrumbs
+   and routes stay in node_id terms; only the last step resolves
+   the target node_id to its bound (transport, handle) and sends
+   directed there — on BLE a write on that peer's client link
+   and/or a notification to that subscriber, on Wi-Fi Direct that
+   client's socket queue (group owner) or the uplink socket
+   (client). The binding table is bounded (256) and expires on
+   the neighbor silence horizon (90 s); a handle that beacons as a
+   different node, or a node that beacons from a new handle on the
+   same transport, drops the stale entry. With no binding yet
+   (no accepted beacon from that peer on that transport), an
+   expired binding, or a directed send the radio refuses, the
+   ACK — like a routed packet — falls back to flooding exactly as
+   before. Two residual limits, stated plainly: in a Wi-Fi Direct
+   group with several clients, every relayed beacon reaches a
+   client on the group owner's socket, so that one handle rebinds
+   to the latest beacon's sender and directed sends to the other
+   nodes flood until their next beacon (delivery is preserved —
+   a client's flood also rides the uplink and the group owner
+   relays it); and a beacon is a signed broadcast, so a replayed
+   genuine beacon that arrives before the genuine one is accepted
+   like any first beacon and binds the replaying handle until the
+   node's next beacon (higher counter) rebinds it. Inference from
+   the code and the transport contracts, not a phone measurement:
+   no phone has run this yet.
 4. **The sender gives up cleanly.** Up to 3 attempts (first try +
    2 resends), with exponential backoff between rounds (0.2 s,
    doubled each round; deployments over real LoRa hops should raise
@@ -1689,11 +1725,30 @@ docs/SPEC.md           this document
   to 29–61 per message). 5 new Python tests (223 total) and 3 new
   Kotlin tests (197 `:core` total); the Kotlin port mirrors the
   breadcrumb table, the origin-stop set and the node wiring
-  (`MeshNode.kt`, `RmpTransport.startWithSender` — the real BLE /
-  Wi-Fi Direct transports do not yet report who sent a frame, so
-  ACKs still flood on Android until they do). Demo scenario 11 now
-  shows 18 ACK transmissions for the routed message (6 ACKs × 3
-  hops), against 54 before.
+  (`MeshNode.kt`, `RmpTransport.startWithSender`). Demo scenario 11
+  now shows 18 ACK transmissions for the routed message (6 ACKs ×
+  3 hops), against 54 before. The Android half of this — the real
+  transports reporting who sent a frame — landed in the
+  peer-handle batch below.
+* **Directed sends on Android (peer handles)** (`Transport.kt`,
+  `MeshNode.kt`, `BleTransport.kt`, `WifiDirectTransport.kt`,
+  section 6.6): the real BLE / Wi-Fi Direct transports report the
+  immediate peer as an opaque handle (device address / socket
+  remote address) and send directed to one handle; the node binds
+  handle to node_id only from an accepted presence beacon
+  (bounded at 256, expiring with the neighbor, stale entries
+  dropped on rebind), so routed packets, routed fragments and
+  breadcrumb ACKs go directed on Android instead of flooding,
+  with the same flood fallback when no binding exists or the
+  radio refuses. The Python reference already reports node_ids
+  and is unchanged. 6 new Kotlin `:core` tests (287 total; 314
+  Python tests, demo scenarios all passing) with a fake
+  peer-handle transport: binding only from a verified beacon
+  (forged beacon/fragment bind nothing), routed unicast and
+  breadcrumb ACK directed to the bound peer only, unbound target
+  and directed failure flooding, rebind/expiry/cap. Inference
+  from the code and the GATT/socket contracts, not a phone
+  measurement.
 * **Routing at scale: evaluation** (`scripts/scale_sim.py`,
   `docs/ROUTING_AT_SCALE.md`, section 4.1): measured controlled
   flooding on jittered grids of 10–200 nodes with the real router

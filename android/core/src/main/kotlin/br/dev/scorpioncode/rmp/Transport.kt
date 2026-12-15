@@ -33,15 +33,18 @@ interface RmpTransport {
 
     /**
      * Start the radio with a sender-aware callback: [onReceive] gets
-     * each frame plus the node_id of the node that sent it, when the
-     * transport knows it (v0.7, routed ACKs — the node records which
-     * neighbor first sent it each fragment, so ACKs route back along
-     * the fragments' return path instead of flooding). The default
-     * implementation delegates to [start] with a null sender: a
-     * transport that cannot report senders (the real BLE / Wi-Fi
-     * Direct transports — they know a radio peer address, not a
-     * node_id) behaves exactly as before, and ACKs flood there until
-     * the transport learns to report the sender (see SPEC 6.6).
+     * each frame plus who sent it, when the transport knows it
+     * (v0.7, routed ACKs — the node records which neighbor first
+     * sent it each fragment, so ACKs route back along the
+     * fragments' return path instead of flooding). What the sender
+     * string means depends on [reportsPeerHandles]: a node_id for a
+     * transport that knows node identities (the simulated medium /
+     * test fakes, like the Python reference), or an opaque peer
+     * handle — a radio address — for a real radio, which knows the
+     * immediate peer but no node_id. The default implementation
+     * delegates to [start] with a null sender: a transport that
+     * cannot report senders behaves exactly as before, and ACKs
+     * flood there (see SPEC 6.6).
      */
     fun startWithSender(onReceive: (ByteArray, String?) -> Unit) {
         start { data -> onReceive(data, null) }
@@ -75,10 +78,12 @@ interface RmpTransport {
     fun broadcast(data: ByteArray): Boolean
 
     /**
-     * True when this transport can address one peer directly
-     * (v0.7, distance-vector routing). A transport that cannot —
-     * the default — sends [unicast] as a broadcast instead, and the
-     * node counts the delivery as a broadcast (all neighbors).
+     * True when this transport can address one peer directly by
+     * node_id (v0.7, distance-vector routing). A transport that
+     * cannot — the default — sends [unicast] as a broadcast
+     * instead, and the node counts the delivery as a broadcast
+     * (all neighbors). Real radios do not set this: they address
+     * peers by handle instead (see [reportsPeerHandles]).
      */
     val supportsUnicast: Boolean
         get() = false
@@ -88,8 +93,32 @@ interface RmpTransport {
      * a routed packet goes to its next hop, not to everyone in
      * range). Returns true when the frame was handed to the radio
      * for that peer. The default implementation broadcasts (see
-     * [supportsUnicast]): real BLE / Wi-Fi Direct transports
-     * override this with a directed frame.
+     * [supportsUnicast]).
      */
     fun unicast(data: ByteArray, targetNodeId: String): Boolean = broadcast(data)
+
+    /**
+     * True when the sender string in [startWithSender] is an opaque
+     * peer handle (a radio address: a BLE device address, a socket
+     * peer) rather than a node_id, and [unicastToPeer] can address
+     * that handle directly. The transport stays frame-agnostic: it
+     * never learns which node_id a handle belongs to. The node
+     * binds handle to node_id itself, and only from a verified
+     * presence beacon that arrived on that handle, so a forged
+     * frame cannot plant a binding (see MeshNode and SPEC 6.6).
+     */
+    val reportsPeerHandles: Boolean
+        get() = false
+
+    /**
+     * Send [data] to the one peer named by [peerHandle] — a handle
+     * this transport previously reported as a sender — and to
+     * nobody else. Returns true when the frame was handed to the
+     * radio for that peer; false when no such peer is currently
+     * reachable on this transport (no link, no socket, frame too
+     * large for that link), so the node falls back to flooding.
+     * Only meaningful when [reportsPeerHandles] is true; the
+     * default refuses.
+     */
+    fun unicastToPeer(data: ByteArray, peerHandle: String): Boolean = false
 }

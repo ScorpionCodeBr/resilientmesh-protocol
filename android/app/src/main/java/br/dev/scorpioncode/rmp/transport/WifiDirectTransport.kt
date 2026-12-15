@@ -95,6 +95,15 @@ class WifiDirectTransport(
     // while the other radio carries the mesh.
     override val retriesFailedStart: Boolean = true
 
+    // Sender strings are peer handles — the immediate socket
+    // peer's remote address — never a node_id, which this
+    // transport cannot know. The node binds handle to node_id
+    // from a verified beacon and directs routed packets and ACKs
+    // back through unicastToPeer (see Transport.kt, SPEC 6.6).
+    // For a frame the group owner relayed, the immediate peer is
+    // the group owner: that is the correct next hop back.
+    override val reportsPeerHandles: Boolean = true
+
     private val appContext: Context = context.applicationContext
     private val manager: WifiP2pManager? =
         appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
@@ -137,7 +146,7 @@ class WifiDirectTransport(
     private var currentChannelGeneration = 0
 
     @Volatile
-    private var onReceive: ((ByteArray) -> Unit)? = null
+    private var onReceive: ((ByteArray, String?) -> Unit)? = null
 
     @Volatile
     private var running = false
@@ -550,7 +559,7 @@ class WifiDirectTransport(
     @Volatile
     private var frameWarningStanding = false
 
-    private fun deliverFrame(frame: ByteArray) {
+    private fun deliverFrame(frame: ByteArray, peerHandle: String?) {
         // A frame read just before Wi-Fi was switched off (or
         // the mesh stopped) is stale: delivering it would hand
         // the node traffic from a radio that is down, and a
@@ -558,7 +567,7 @@ class WifiDirectTransport(
         // the whole-radio one that superseded it.
         if (!running) return
         try {
-            onReceive?.invoke(frame)
+            onReceive?.invoke(frame, peerHandle)
             if (frameWarningStanding) {
                 frameWarningStanding = false
                 onStatus(
@@ -815,8 +824,12 @@ class WifiDirectTransport(
      * a group it joins that group instead of creating its own, so two
      * phones meeting do not end up as two rival groups of one.
      */
-    @SuppressLint("MissingPermission")
     override fun start(onReceive: (ByteArray) -> Unit) {
+        startWithSender { data, _ -> onReceive(data) }
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun startWithSender(onReceive: (ByteArray, String?) -> Unit) {
         // Under restartLock, like attemptRestart and stop(): a
         // broadcast-driven restart retry from before a STOP must
         // not race this start into two rival workers.
@@ -1163,6 +1176,48 @@ class WifiDirectTransport(
                 return false
             }
             true
+        }
+    }
+
+    /**
+     * Send [data] to the one peer named by [peerHandle] (its
+     * socket remote address, as reported with received frames)
+     * and to nobody else: as group owner, only that client's
+     * socket writer queue; as a client, only the uplink socket
+     * when [peerHandle] is the group owner at its other end.
+     * Returns false when no such socket exists — radio down, no
+     * group, that client gone, a different group owner — so the
+     * node falls back to flooding (whose broadcast also owns the
+     * restart/reconnect retries, so this method attempts none).
+     * A frame queued on the socket's writer counts as handed
+     * off, like broadcast; a full queue or a closed socket
+     * refuses, and the dead client entry is dropped exactly as
+     * broadcast drops it. Inference from the socket contract,
+     * not a phone measurement.
+     */
+    override fun unicastToPeer(data: ByteArray, peerHandle: String): Boolean {
+        if (!running || !grouped) return false
+        if (data.size > maxPayloadBytes) return false
+        return if (isGroupOwner) {
+            val socket = clientSockets[peerHandle] ?: return false
+            if (writeFrame(socket, data)) {
+                true
+            } else {
+                // Remove only this socket's entry, like broadcast:
+                // a replacement may already hold the key.
+                clientSockets.remove(peerHandle, socket)
+                closeQuietly(socket)
+                false
+            }
+        } else {
+            val socket = uplinkSocket ?: return false
+            if (socket.isClosed ||
+                socket.remoteSocketAddress?.toString() != peerHandle
+            ) {
+                false
+            } else {
+                writeFrame(socket, data)
+            }
         }
     }
 
@@ -2260,7 +2315,7 @@ class WifiDirectTransport(
                 // client. The sender already has the frame, so it is
                 // excluded — otherwise it would receive its own frame
                 // back and the protocol layer would see a duplicate.
-                deliverFrame(frame)
+                deliverFrame(frame, key)
                 // The group may have dropped while this frame was
                 // being read: relaying it now would write a
                 // dead group's frame to whatever clients the map
@@ -2377,7 +2432,10 @@ class WifiDirectTransport(
                     val input = DataInputStream(connected.getInputStream())
                     while (running && !connected.isClosed) {
                         val frame = readFrame(input) ?: break
-                        deliverFrame(frame)
+                        deliverFrame(
+                            frame,
+                            connected.remoteSocketAddress?.toString(),
+                        )
                     }
                 }
             } catch (_: SocketTimeoutException) {

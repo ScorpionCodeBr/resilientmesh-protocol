@@ -126,6 +126,18 @@ const val MAX_HEARD_NEIGHBORS = 256
  * Mirrors `MAX_CONTACT_KEYS` in the Python reference. */
 const val MAX_CONTACT_KEYS = 1024
 
+/** How many peer-handle bindings a node remembers (see
+ * `bindPeer`): (transport, radio handle) -> node_id, learned only
+ * from a verified presence beacon that arrived on that handle.
+ * Real radios report an opaque handle (a BLE device address, a
+ * socket peer), never a node_id, so this table is what lets a
+ * routed packet or an ACK be directed at the next hop on Android
+ * instead of flooding. Bounded like the neighbor table it mirrors
+ * (256) and expiring on the same silence horizon: a binding whose
+ * beacon stopped arriving is forgotten with the neighbor, and a
+ * missing binding is harmless — the send floods, as before. */
+const val MAX_PEER_BINDINGS = 256
+
 class MeshNode(
     // var, not val: key rotation (v0.7, see `rotateIdentity`) swaps
     // the whole identity for a fresh one.
@@ -141,6 +153,7 @@ class MeshNode(
     val maxLastAckSent: Int = MAX_LAST_ACK_SENT,
     val maxHeardNeighbors: Int = MAX_HEARD_NEIGHBORS,
     val maxContactKeys: Int = MAX_CONTACT_KEYS,
+    val maxPeerBindings: Int = MAX_PEER_BINDINGS,
     // Per-origin packet rate limiter (SPEC, section 4.5); injected
     // for tests (a limiter sharing the test clock). The Python
     // reference has the same parameter.
@@ -158,6 +171,9 @@ class MeshNode(
         }
         require(maxContactKeys >= 1) {
             "maxContactKeys must be >= 1, got $maxContactKeys"
+        }
+        require(maxPeerBindings >= 1) {
+            "maxPeerBindings must be >= 1, got $maxPeerBindings"
         }
     }
 
@@ -222,6 +238,28 @@ class MeshNode(
     /** Learned contact keys currently remembered (diagnostics/tests). */
     internal val contactKeyCount: Int
         get() = synchronized(lock) { contactKeys.size }
+
+    // Peer-handle bindings (see MAX_PEER_BINDINGS): one entry per
+    // (transport index, handle), insertion-ordered for
+    // oldest-first eviction. The transport is named by its index
+    // in [transports], not by name: two transports could share a
+    // name, and the same handle string on two radios is two
+    // different peers. Guarded by the node lock.
+    private data class PeerBinding(
+        val transportIndex: Int,
+        val handle: String,
+        val nodeId: String,
+        val lastSeenMs: Long,
+    )
+
+    private val peerBindings = LinkedHashMap<Pair<Int, String>, PeerBinding>()
+
+    /** Peer-handle bindings currently remembered (diagnostics/tests). */
+    internal val peerBindingCount: Int
+        get() = synchronized(lock) {
+            prunePeerBindingsLocked(presence.now())
+            peerBindings.size
+        }
 
     // Counter of the beacons this node sent (starts at 1, strictly
     // increasing; restarts at 1 if the node restarts).
@@ -379,8 +417,11 @@ class MeshNode(
         // Wire every transport's onReceive to receive(): a frame that
         // arrives on any radio is handed to this node. The
         // sender-aware start reports who sent each frame when the
-        // transport knows it (v0.7, routed ACKs); a transport that
-        // cannot report senders passes null, and ACKs flood there.
+        // transport knows it (v0.7, routed ACKs): a node_id from a
+        // transport that knows identities, an opaque peer handle
+        // from a real radio (resolved through the binding table,
+        // see `receiveFromTransport`), or null from a transport
+        // that cannot report senders — ACKs flood there.
         //
         // One transport failing to start must not kill the others:
         // on a phone whose BLE cannot advertise (a permanent hardware
@@ -395,9 +436,15 @@ class MeshNode(
         val failures = mutableListOf<String>()
         var started = 0
         var firstFailure: Exception? = null
-        for (transport in transports) {
+        for ((index, transport) in transports.withIndex()) {
             try {
-                transport.startWithSender { raw, from -> receive(raw, from) }
+                transport.startWithSender { raw, from ->
+                    if (transport.reportsPeerHandles) {
+                        receiveFromTransport(index, raw, from)
+                    } else {
+                        receive(raw, from)
+                    }
+                }
                 started += 1
             } catch (e: Exception) {
                 if (firstFailure == null) firstFailure = e
@@ -471,6 +518,7 @@ class MeshNode(
             heardNeighbors.remove(oldIdentity.nodeId)
             presence.remove(oldIdentity.nodeId)
             contactKeys.remove(oldIdentity.nodeId)
+            removePeerBindingsFor(oldIdentity.nodeId)
             router.addAlias(oldIdentity.nodeId)
             identity = newIdentity
             router.nodeId = newIdentity.nodeId
@@ -522,6 +570,7 @@ class MeshNode(
                 heardNeighbors.remove(nodeId)
                 contactKeys.remove(nodeId)
                 presence.remove(nodeId)
+                removePeerBindingsFor(nodeId)
                 // Routes via the blocked node are dropped silently
                 // (a local decision: no retraction is advertised).
                 routes.removeVia(nodeId)
@@ -729,7 +778,10 @@ class MeshNode(
                 attemptsUsed = attempt
                 val missing = ackTracker.missing(packet.packetId)
                 if (missing.isEmpty()) break
-                transmitFragments(lora, fragments, missing, packet.destination)
+                transmitFragments(
+                    transports.indexOfFirst { it === lora },
+                    lora, fragments, missing, packet.destination,
+                )
                 fragmentsSent += missing.size
                 if (ackTracker.isComplete(packet.packetId)) break
                 // Wait for ACKs before the next round. No pause after
@@ -757,7 +809,7 @@ class MeshNode(
     }
 
     /** Transmit only the selected fragments on one transport. */
-    private fun transmitFragments(transport: RmpTransport, fragments: List<ByteArray>, indices: List<Int>, destination: String) {
+    private fun transmitFragments(transportIndex: Int, transport: RmpTransport, fragments: List<ByteArray>, indices: List<Int>, destination: String) {
         // Routed fragments (v0.7): when a route to `destination` is
         // known, each fragment is unicast to the next hop instead of
         // broadcast; a fragment whose next hop is unreachable falls
@@ -767,8 +819,8 @@ class MeshNode(
         // v0.7 — see `handleAck` and SPEC section 6.6).
         val route = routeTo(destination)
         for (index in indices) {
-            if (route != null && transport.supportsUnicast) {
-                if (unicastSafely(transport, fragments[index], route.nextHop)) continue
+            if (route != null && canDirect(transport)) {
+                if (directedSend(transportIndex, transport, fragments[index], route.nextHop)) continue
             }
             broadcastSafely(transport, fragments[index])
         }
@@ -837,14 +889,44 @@ class MeshNode(
      * needs `receive` to hand the router a packet to transmit
      * instead of transmitting mid-handle, and is a separate task.
      */
-    fun receive(raw: ByteArray, fromNode: String? = null): String {
+    fun receive(raw: ByteArray, fromNode: String? = null): String =
+        receiveInternal(raw, fromNode, transportIndex = null, peerHandle = null)
+
+    /**
+     * A frame arrived on a peer-handle transport (a real radio):
+     * [peerHandle] is the immediate peer's radio address, not a
+     * node_id. It is resolved to a node_id only through a binding
+     * learned from that peer's verified beacon (see `bindPeer`);
+     * an unbound handle resolves to null, so the frame is handled
+     * exactly like one from an unknown sender and the handle string
+     * never leaks into neighbor, breadcrumb or route state. A
+     * beacon frame additionally carries the handle into
+     * [handleBeacon], which binds it if — and only if — the beacon
+     * is accepted.
+     */
+    private fun receiveFromTransport(transportIndex: Int, raw: ByteArray, peerHandle: String?): String =
+        receiveInternal(raw, fromNode = null, transportIndex = transportIndex, peerHandle = peerHandle)
+
+    private fun receiveInternal(
+        raw: ByteArray,
+        fromNode: String?,
+        transportIndex: Int?,
+        peerHandle: String?,
+    ): String {
         var routeChanged: List<RouteEntry> = emptyList()
         val result = synchronized(lock) {
+            // Resolve the radio handle inside the lock, against the
+            // binding table as it stands when the frame is handled.
+            val sender = fromNode ?: if (transportIndex != null && peerHandle != null) {
+                resolvePeerHandle(transportIndex, peerHandle)
+            } else {
+                null
+            }
             if (isAck(raw)) {
                 handleAck(raw)
                 "ack"
             } else if (isBeacon(raw)) {
-                handleBeacon(raw)
+                handleBeacon(raw, transportIndex, peerHandle)
                 "beacon"
             } else if (isRouteUpdate(raw)) {
                 routeChanged = handleRouteUpdate(raw)
@@ -856,14 +938,14 @@ class MeshNode(
                 handleRevocation(raw)
                 "revocation"
             } else if (isFragment(raw)) {
-                handleFragment(raw, fromNode)
+                handleFragment(raw, sender)
             } else {
                 val packet = try {
                     RmpPacket.fromBytes(raw)
                 } catch (e: IllegalArgumentException) {
                     null
                 }
-                if (packet == null) "invalid" else handlePacket(packet, fromNode)
+                if (packet == null) "invalid" else handlePacket(packet, sender)
             }
         }
         // Triggered updates are advertised AFTER releasing the lock
@@ -926,9 +1008,10 @@ class MeshNode(
         // trigger store-and-forward retries naming any victim, and
         // a relayed copy of this node's own packet recorded this
         // node as its own neighbor. Record the sender the transport
-        // reports (the Python reference's rule); where the
-        // transport cannot report one (the Android radios today),
-        // only an unrelayed packet — full TTL, signature verified,
+        // reports (the Python reference's rule — on Android, the
+        // node_id a verified beacon bound to the radio handle the
+        // frame arrived on); where no sender is known, only an
+        // unrelayed packet — full TTL, signature verified,
         // origin consistent with its key — proves its origin is the
         // direct sender. A flood-fallback copy with a restarted TTL
         // can still pass that check for a relayed origin; it is at
@@ -1064,10 +1147,12 @@ class MeshNode(
                 heardNeighbors.remove(nodeId)
                 if (nodeId !in removed) removed.add(nodeId)
             }
+            prunePeerBindingsLocked(current)
             for (nodeId in removed) {
                 neighbors.remove(nodeId)
                 heardNeighbors.remove(nodeId)
                 contactKeys.remove(nodeId)
+                removePeerBindingsFor(nodeId)
                 for (route in routes.removeVia(nodeId)) {
                     retracted.add(RouteEntry(route.destination, INFINITY_METRIC, route.seqno))
                 }
@@ -1080,7 +1165,11 @@ class MeshNode(
     /** The X25519 public key learned from `nodeId`'s beacon, or null when the node was never discovered (or has expired). */
     fun knownEncryptionKey(nodeId: String): ByteArray? = synchronized(lock) { contactKeys[nodeId] }
 
-    private fun handleBeacon(raw: ByteArray) {
+    private fun handleBeacon(
+        raw: ByteArray,
+        transportIndex: Int? = null,
+        peerHandle: String? = null,
+    ) {
         val beacon = try {
             Beacon.fromBytes(raw)
         } catch (e: IllegalArgumentException) {
@@ -1122,6 +1211,18 @@ class MeshNode(
             // The presence table governs this neighbor's expiry now.
             heardNeighbors.remove(beacon.nodeId)
             rememberContactKey(beacon.nodeId, beacon.encryptionPubkey)
+            // Bind the radio handle this beacon arrived on to the
+            // beacon's node_id — only here, on an accepted (hence
+            // signature-verified, non-replayed) beacon, and before
+            // the new-neighbor retries below, so a queued packet
+            // retried by this beacon can already go directed. A
+            // forged, replayed, rate-limited or future-dated beacon
+            // returned above and binds nothing; no other frame type
+            // binds either, so an unverified frame cannot plant a
+            // binding and divert directed traffic to its sender.
+            if (transportIndex != null && peerHandle != null) {
+                bindPeer(transportIndex, peerHandle, beacon.nodeId)
+            }
             fresh
         }
         if (isNew) {
@@ -1290,6 +1391,11 @@ class MeshNode(
         // to it immediately, even if they never saw the node's new
         // beacon. The old address's key is dropped with the move.
         contactKeys.remove(announcement.oldNodeId)
+        // The old address's handle binding is stale; the new
+        // address binds from its own next beacon. The announcement
+        // itself binds nothing: it floods, so the handle it arrived
+        // on may be a relay's, not the rotated node's.
+        removePeerBindingsFor(announcement.oldNodeId)
         rememberContactKey(announcement.newNodeId, announcement.newEncPubkey)
         if (announcement.oldPubkey.toHex() in trustedOfficialKeys) {
             trustedOfficialKeys.remove(announcement.oldPubkey.toHex())
@@ -1329,6 +1435,7 @@ class MeshNode(
         heardNeighbors.remove(revocation.nodeId)
         contactKeys.remove(revocation.nodeId)
         presence.remove(revocation.nodeId)
+        removePeerBindingsFor(revocation.nodeId)
         // Routes via the revoked node are dropped (silently: the
         // revocation itself already floods, and it says nothing about
         // routes — the next periodic advertisement simply omits them).
@@ -1365,6 +1472,112 @@ class MeshNode(
     private fun unicastSafely(transport: RmpTransport, raw: ByteArray, targetNodeId: String): Boolean =
         runCatching { transport.unicast(raw, targetNodeId) }.getOrDefault(false)
 
+    // -- peer-handle bindings (Android radios) ------------------------------
+    //
+    // A real radio reports who sent a frame as an opaque handle and
+    // can send to one handle directly, but it never knows a
+    // node_id. The node owns the mapping, learned only from an
+    // accepted presence beacon (see handleBeacon): the beacon's
+    // signature proves the node_id, and the handle it arrived on
+    // is the immediate peer that sent it, so directed traffic for
+    // that node_id goes back to that peer. Everything above this
+    // layer — breadcrumbs, routes, ACK next hops — keeps working
+    // in node_id terms; only the last step resolves a node_id to
+    // (transport, handle). No binding, or a directed send the
+    // radio refuses, falls back to flooding exactly as before.
+
+    /** Forget bindings silent longer than the neighbor expiry. Caller holds the node lock. */
+    private fun prunePeerBindingsLocked(now: Long) {
+        val expired = peerBindings.values
+            .filter { now - it.lastSeenMs > presence.expiryMs }
+            .map { it.transportIndex to it.handle }
+        for (key in expired) peerBindings.remove(key)
+    }
+
+    /**
+     * Bind [handle] on transport [transportIndex] to [nodeId],
+     * refreshing an existing binding. One handle names one node
+     * and one node has one handle per transport: a handle that
+     * beacons as a different node (the radio address was reused,
+     * or the phone behind it rotated) drops its old node, and a
+     * node that beacons from a new handle on the same transport
+     * (a new radio address) drops its old handle — either stale
+     * entry would direct traffic at a peer that no longer answers
+     * for that node_id, where the flood fallback never fires.
+     * The same node may still hold one binding per transport
+     * (BLE and Wi-Fi Direct at once). Past the cap the
+     * least-recently refreshed binding is forgotten first; its
+     * next beacon re-teaches it. Caller holds the node lock.
+     */
+    private fun bindPeer(transportIndex: Int, handle: String, nodeId: String) {
+        if (handle.isEmpty() || nodeId == this.nodeId) return
+        val now = presence.now()
+        prunePeerBindingsLocked(now)
+        val stale = peerBindings.values.filter {
+            (it.transportIndex == transportIndex && it.handle == handle) ||
+                (it.transportIndex == transportIndex && it.nodeId == nodeId)
+        }.map { it.transportIndex to it.handle }
+        for (key in stale) peerBindings.remove(key)
+        peerBindings[transportIndex to handle] =
+            PeerBinding(transportIndex, handle, nodeId, now)
+        while (peerBindings.size > maxPeerBindings) {
+            peerBindings.remove(peerBindings.keys.first())
+        }
+    }
+
+    /** The node_id bound to [handle] on one transport, or null. Caller holds the node lock. */
+    private fun resolvePeerHandle(transportIndex: Int, handle: String): String? {
+        prunePeerBindingsLocked(presence.now())
+        return peerBindings[transportIndex to handle]?.nodeId
+    }
+
+    /** The handle bound to [nodeId] on one transport, or null. */
+    private fun peerHandleFor(transportIndex: Int, nodeId: String): String? =
+        synchronized(lock) {
+            prunePeerBindingsLocked(presence.now())
+            peerBindings.values.firstOrNull {
+                it.transportIndex == transportIndex && it.nodeId == nodeId
+            }?.handle
+        }
+
+    /** Forget every binding for [nodeId] (revoked, rotated away, expired). Caller holds the node lock, or takes it here. */
+    private fun removePeerBindingsFor(nodeId: String) {
+        synchronized(lock) {
+            val keys = peerBindings.values
+                .filter { it.nodeId == nodeId }
+                .map { it.transportIndex to it.handle }
+            for (key in keys) peerBindings.remove(key)
+        }
+    }
+
+    /** True when [transport] can address one peer directly, by node_id or by bound handle. */
+    private fun canDirect(transport: RmpTransport): Boolean =
+        transport.supportsUnicast || transport.reportsPeerHandles
+
+    /**
+     * Send [raw] to [targetNodeId] on one transport only: by
+     * node_id where the transport knows identities, else by the
+     * handle a verified beacon bound to that node_id on this
+     * transport. False when the transport cannot direct, no
+     * binding exists, or the radio refuses — the caller floods.
+     * The binding lookup releases the node lock before the radio
+     * call, like every other transmission here.
+     */
+    private fun directedSend(
+        transportIndex: Int,
+        transport: RmpTransport,
+        raw: ByteArray,
+        targetNodeId: String,
+    ): Boolean {
+        if (transport.reportsPeerHandles) {
+            val handle = peerHandleFor(transportIndex, targetNodeId) ?: return false
+            return runCatching { transport.unicastToPeer(raw, handle) }
+                .getOrDefault(false)
+        }
+        if (!transport.supportsUnicast) return false
+        return unicastSafely(transport, raw, targetNodeId)
+    }
+
     /** Transmit raw bytes (an ACK frame or a beacon) on all transports that can carry them. */
     private fun broadcastRaw(raw: ByteArray) {
         for (transport in transports) {
@@ -1376,18 +1589,19 @@ class MeshNode(
     /**
      * Transmit raw bytes (an ACK frame) to one node only, on the
      * transports that can carry them and support directed
-     * transmission. Returns true when at least one transport handed
+     * transmission (by node_id, or by the handle bound to that
+     * node_id). Returns true when at least one transport handed
      * the frame to the radio for that peer. A transport without
-     * directed transmission is skipped here (it would broadcast
-     * instead — see `RmpTransport.unicast`); the caller falls back
-     * to flooding when nothing was reached.
+     * directed transmission — or without a binding for the target
+     * — is skipped here (it would broadcast instead); the caller
+     * falls back to flooding when nothing was reached.
      */
     private fun unicastRaw(raw: ByteArray, targetNodeId: String): Boolean {
         var reached = false
-        for (transport in transports) {
+        for ((index, transport) in transports.withIndex()) {
             if (raw.size > transport.maxPayloadBytes) continue
-            if (!transport.supportsUnicast) continue
-            if (unicastSafely(transport, raw, targetNodeId)) reached = true
+            if (!canDirect(transport)) continue
+            if (directedSend(index, transport, raw, targetNodeId)) reached = true
         }
         return reached
     }
@@ -1831,8 +2045,11 @@ class MeshNode(
      * TTL 5 still caps how far a flood can reach from the origin.
      * Broadcasts, SOS and packets with no known route
      * flood exactly as before. A transport without directed
-     * transmission (see `RmpTransport.supportsUnicast`) broadcasts,
-     * and `reached` is the neighbors as before.
+     * transmission broadcasts, and `reached` is the neighbors as
+     * before. A peer-handle transport (a real radio) directs by
+     * the handle bound to the next hop's node_id; with no binding
+     * the directed send fails and the flood fallback above runs
+     * unchanged.
      *
      * One asymmetry the caller should know: after a failed unicast
      * the flood fallback may or may not have reached the next hop —
@@ -1847,13 +2064,13 @@ class MeshNode(
     fun transmit(packet: RmpPacket): Set<String> {
         val reached = HashSet<String>()
         val route = routeFor(packet)
-        for (transport in transports) {
+        for ((transportIndex, transport) in transports.withIndex()) {
             val isLoraLike = transport.maxPayloadBytes <= MAX_FRAGMENT_BYTES
             var raw = encodeForTransport(packet, transport)
             val fragmented = isLoraLike && raw.size > transport.maxPayloadBytes
             var fallbackNextHop: String? = null
-            if (route != null && !fragmented && transport.supportsUnicast) {
-                if (unicastSafely(transport, raw, route.nextHop)) {
+            if (route != null && !fragmented && canDirect(transport)) {
+                if (directedSend(transportIndex, transport, raw, route.nextHop)) {
                     reached.add(route.nextHop)
                     continue // delivered to the next hop: next transport
                 }
@@ -1889,8 +2106,8 @@ class MeshNode(
                 var anyUnicastOk = false
                 var anyBroadcastOk = false
                 for (frag in fragmentBytes(raw, packet.packetId, transport.maxPayloadBytes, destination = packet.destination, ttl = packet.ttl)) {
-                    if (route != null && transport.supportsUnicast) {
-                        if (unicastSafely(transport, frag, route.nextHop)) {
+                    if (route != null && canDirect(transport)) {
+                        if (directedSend(transportIndex, transport, frag, route.nextHop)) {
                             anyUnicastOk = true
                             continue
                         }

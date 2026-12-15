@@ -8,8 +8,22 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 10:08 -03 from the
-> current source, including the completed-id fix (the destination's
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 10:38 -03 from the
+> current source, including the peer-handle directed-send change
+> (the BLE and Wi-Fi Direct transports now report the immediate
+> peer — device address / socket remote address — with each frame
+> and can send directed to that peer; the node binds that handle
+> to a node_id only from an accepted presence beacon, so routed
+> packets and ACKs go directed on Android instead of flooding,
+> falling back to flooding when no binding exists yet or the
+> radio refuses. The 2-phone test sends no fragmented reliable
+> message, so no ACKs flow; a short unicast may now ride a
+> directed BLE write/notification or a single Wi-Fi Direct socket
+> instead of every link, which should be invisible on screen —
+> if a message that used to arrive stops arriving while the
+> neighbor is listed, record it: that is this area failing.
+> Inference from the code, not a phone measurement), the
+> completed-id fix (the destination's
 > completed-fragment table keyed on packet_id alone, but an id is
 > only unique per origin: a different packet reusing a completed
 > id, addressed to the same destination, had every fragment
@@ -1291,13 +1305,14 @@
 > or duplicate packet is confirmed, anything else draws the
 > empty-bitmap reset. Inference from the code, not a phone
 > measurement) —
-> 7,823,688 bytes,
-> md5 `ae3c39070cd75a8b4de2ad9519d869c8`,
-> sha256 `e1f03e6da457083906cc72e54f1634d210dab5abeeb81b09e40779fe6675c77e`.
-> Verified before the rebuild: 313 Python tests and 280 Kotlin
+> 7,832,548 bytes,
+> md5 `9d45581e007cfb49961d25d521f1b8b8`,
+> sha256 `c622dd26107a1d950d1813ed6269fa74696c22d6db86fceacb7c17240694cba8`.
+> Verified before the rebuild: 314 Python tests and 287 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-15 08:57 build predates
+> Do not use an older APK copy (the 2026-12-15 10:08 build predates
+> the peer-handle directed-send change; the 2026-12-15 08:57 build predates
 > the destination-aware reassembly fix; the 2026-12-15 07:57 build predates
 > the destination-aware ACK/fragment tables fix; the 2026-12-15
 > 07:36 build predates the packet-id-reuse fix; the 2026-12-15 07:20 build predates

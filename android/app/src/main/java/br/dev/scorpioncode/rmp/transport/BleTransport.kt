@@ -104,13 +104,20 @@ class BleTransport(
     // while the other radio carries the mesh.
     override val retriesFailedStart: Boolean = true
 
+    // Sender strings are peer handles — the immediate peer's
+    // Bluetooth device address — never a node_id, which this
+    // transport cannot know. The node binds handle to node_id
+    // from a verified beacon and directs routed packets and ACKs
+    // back through unicastToPeer (see Transport.kt, SPEC 6.6).
+    override val reportsPeerHandles: Boolean = true
+
     private val appContext: Context = context.applicationContext
     private val bluetoothManager: BluetoothManager? =
         appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     private val adapter: BluetoothAdapter? = bluetoothManager?.adapter
 
     @Volatile
-    private var onReceive: ((ByteArray) -> Unit)? = null
+    private var onReceive: ((ByteArray, String?) -> Unit)? = null
 
     @Volatile
     private var running = false
@@ -729,7 +736,7 @@ class BleTransport(
         }
     }
 
-    private fun deliverFrame(frame: ByteArray) {
+    private fun deliverFrame(frame: ByteArray, peerHandle: String?) {
         // A frame arriving after Bluetooth was switched off (or
         // the mesh stopped) is stale: delivering it would hand
         // the node traffic from a radio that is down, and a
@@ -737,7 +744,7 @@ class BleTransport(
         // the whole-radio one that superseded it.
         if (!running) return
         try {
-            onReceive?.invoke(frame)
+            onReceive?.invoke(frame, peerHandle)
             if (frameWarningStanding) {
                 frameWarningStanding = false
                 onStatus("frame", "BLE frames are being handled again.")
@@ -772,7 +779,7 @@ class BleTransport(
             // Tiny frames arrive in the scan response service data.
             val beacon = result.scanRecord?.getServiceData(SERVICE_PARCEL_UUID)
             if (beacon != null && beacon.isNotEmpty()) {
-                deliverFrame(beacon.copyOf())
+                deliverFrame(beacon.copyOf(), device.address)
             }
             // A peer advertising our service is a mesh peer: connect
             // as a GATT client so full frames can flow both ways.
@@ -1009,7 +1016,7 @@ class BleTransport(
             // frame is delivered exactly as received; the protocol
             // layer above decides what it means.
             if (characteristic.uuid == FRAME_CHARACTERISTIC_UUID) {
-                deliverFrame(value.copyOf())
+                deliverFrame(value.copyOf(), device.address)
             }
             if (responseNeeded) {
                 // VERIFY IN ANDROID STUDIO: sendResponse signature on
@@ -1521,7 +1528,7 @@ class BleTransport(
             if (characteristic.uuid == FRAME_CHARACTERISTIC_UUID &&
                 clientLinks[gatt.device.address]?.gatt === gatt
             ) {
-                deliverFrame(value.copyOf())
+                deliverFrame(value.copyOf(), gatt.device.address)
             }
         }
 
@@ -1539,7 +1546,9 @@ class BleTransport(
             if (characteristic.uuid == FRAME_CHARACTERISTIC_UUID &&
                 clientLinks[gatt.device.address]?.gatt === gatt
             ) {
-                characteristic.value?.let { deliverFrame(it.copyOf()) }
+                characteristic.value?.let {
+                    deliverFrame(it.copyOf(), gatt.device.address)
+                }
             }
         }
     }
@@ -1577,8 +1586,12 @@ class BleTransport(
      * a runtime permission is missing. Safe to call twice: the second
      * call is a no-op.
      */
-    @SuppressLint("MissingPermission")
     override fun start(onReceive: (ByteArray) -> Unit) {
+        startWithSender { data, _ -> onReceive(data) }
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun startWithSender(onReceive: (ByteArray, String?) -> Unit) {
         // Under restartLock, like attemptRestart and stop(): a
         // broadcast-driven restart retry from before a STOP must
         // not race this start into two rival workers.
@@ -2005,6 +2018,48 @@ class BleTransport(
             val mtu = peerMtu[address] ?: DEFAULT_MTU
             if (data.size > mtu - ATT_HEADER_BYTES) continue
             if (enqueueClientWrite(address, link, data)) {
+                handedOff = true
+            }
+        }
+        return handedOff
+    }
+
+    /**
+     * Send [data] to the one peer named by [peerHandle] (its
+     * Bluetooth device address, as reported with received frames)
+     * and to nobody else: a write on that peer's client link
+     * and/or a notification to that subscriber, whichever exist,
+     * through the same bounded queues and MTU checks as
+     * [broadcast]. Returns false when neither path exists — no
+     * link, no subscription, frame too large for that peer's MTU,
+     * radio down — so the node falls back to flooding (whose
+     * broadcast also owns the restart retries, so this method
+     * attempts none). A queued frame counts as handed off, like
+     * broadcast; the queue machinery drops it if the link dies
+     * before it drains. Inference from the GATT contract, not a
+     * phone measurement.
+     */
+    override fun unicastToPeer(data: ByteArray, peerHandle: String): Boolean {
+        if (!running) return false
+        if (data.size > maxPayloadBytes) return false
+        var handedOff = false
+        val subscriber = subscribers[peerHandle]
+        if (subscriber != null &&
+            serverCharacteristic != null && gattServer != null
+        ) {
+            val mtu = serverMtu[peerHandle] ?: DEFAULT_MTU
+            if (data.size <= mtu - ATT_HEADER_BYTES &&
+                enqueueNotify(subscriber, data)
+            ) {
+                handedOff = true
+            }
+        }
+        val link = clientLinks[peerHandle]
+        if (link != null) {
+            val mtu = peerMtu[peerHandle] ?: DEFAULT_MTU
+            if (data.size <= mtu - ATT_HEADER_BYTES &&
+                enqueueClientWrite(peerHandle, link, data)
+            ) {
                 handedOff = true
             }
         }

@@ -6,7 +6,7 @@
 > was installed on this machine (platform 34, build-tools 34.0.0,
 > platform-tools, cmdline-tools under `~/.toolchain/android-sdk/`;
 > Gradle 8.5 under `~/.toolchain/gradle-8.5/`). What *was* compiled
-> and tested here is the `:core` module (pure Kotlin/JVM, 281 tests
+> and tested here is the `:core` module (pure Kotlin/JVM, 287 tests
 > — see below) plus the full `:app` module (BLE + Wi-Fi Direct + UI).
 > The `:app` module is written against the Android SDK 34 APIs and
 > still carries `VERIFY IN ANDROID STUDIO` markers where a signature
@@ -18,10 +18,10 @@
 > VM's sandbox proxy/loopback quirks — see the script's comments):
 >
 > ```bash
-> ~/workspace/.toolchain/build-rmp.sh :app:assembleDebug
+> ~/workspace/.toolchain/build-rmp.sh :core:test :app:assembleDebug
 > # APK: android/app/build/outputs/apk/debug/app-debug.apk
-> # Verified 2026-12-15: BUILD SUCCESSFUL, 7,823,688 bytes,
-> # sha256 e1f03e6da457083906cc72e54f1634d210dab5abeeb81b09e40779fe6675c77e,
+> # Verified 2026-12-15: BUILD SUCCESSFUL, 7,832,548 bytes,
+> # sha256 c622dd26107a1d950d1813ed6269fa74696c22d6db86fceacb7c17240694cba8,
 > # package br.dev.scorpioncode.rmp 0.6.0, minSdk 33, targetSdk 34,
 > # apksigner v2 verified, launchable MainActivity.
 > ```
@@ -68,8 +68,11 @@ java -jar junit-platform-console-standalone-1.10.2.jar \
 
 In Android Studio the same tests run as the `:core` unit tests
 (`./gradlew :core:test`). They also run here via the Gradle build
-(see the one-command rebuild above): verified 2026-12-15, 281 tests,
-0 failures — up from 221 on 2026-12-09 (field-test hardening:
+(see the one-command rebuild above): verified 2026-12-15, 287 tests,
+0 failures — 281 plus 6 peer-handle binding tests (directed sends
+on the real radios: binding only from a verified beacon, routed
+unicast and breadcrumb ACK directed to the bound peer, flood
+fallback, rebind/expiry/cap); before that, up from 221 on 2026-12-09 (field-test hardening:
 table caps, neighbor/contact-key expiry, relay-client cap);
 before that, 221 tests, 0 failures — 220 with the v0.8 store-staleness
 fix (PacketStore keeps the best-TTL copy) and 221 with the v0.8
@@ -117,7 +120,7 @@ android/
   settings.gradle.kts / build.gradle.kts / gradle.properties
   gradle/wrapper/gradle-wrapper.properties   (Gradle 8.5)
   core/            pure Kotlin/JVM port of rmp/ (packet, CBOR, crypto,
-                   fragment, ACK, presence, limits, MeshNode) + 281 tests
+                   fragment, ACK, presence, limits, MeshNode) + 287 tests
   core/README.md   wire-format contract (read before touching :core)
   app/             Android app: BLE + Wi-Fi Direct transports,
                    foreground MeshService, one-screen UI
