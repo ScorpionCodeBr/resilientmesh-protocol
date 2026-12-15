@@ -22,7 +22,10 @@
 //! to a callback that sends one frame to a single named neighbor
 //! (the directed send routed unicast uses; without it, or when it
 //! refuses, unicast floods as before), and feeds every received
-//! frame to `node.receive(frame)`. There is no radio here and no claim about
+//! frame to `node.receive(frame)` — or `node.receive_from(frame,
+//! Some(sender_id))` when the transport knows which neighbor
+//! handed it over, which is what lets ACKs travel back along the
+//! fragments' return path instead of flooding. There is no radio here and no claim about
 //! radio behavior: frames crossing between nodes in the tests are
 //! simulation, not a field test. Unlike the JavaScript node there
 //! is no in-memory link helper: Rust's ownership rules make the
@@ -48,37 +51,59 @@
 //! status vocabulary (`invalid`/`dropped` for a rejected beacon),
 //! where Python's `Node.receive` returns `"beacon"` either way.
 //!
-//! Honest limits of this round: no sending-side fragmentation (so
-//! no routed fragments either) and no reliable/bitmap ACKs, no key
-//! rotation or revocation handling (so no retired-address aliases
-//! in the route table's self set, and a revoked neighbor's route
-//! updates are not filtered the way the Python node filters them),
-//! no persistence (identity, inbox, queue and routes live in
-//! memory; the own route sequence number restarts at 1 with the
-//! node, as in Python), and fragment reassembly inherits the wire
-//! layer's minimal reassembler (no partial caps or expiry).
-//! Unsupported signed frames (ACK, rotation, revocation) are
-//! dropped, not relayed. Route updates are never relayed either:
+//! Fragmentation and reliable delivery follow the Python
+//! reference: a packet that does not fit the frame cap
+//! (`NodeOptions::max_frame_bytes`, unbounded by default so the
+//! historical whole-packet behavior is preserved;
+//! `send_text_reliable` always fragments at the 200-byte LoRa cap)
+//! is split into fragments carrying the destination and the TTL
+//! version, the destination answers with signed bitmap ACKs
+//! (partial bitmaps claim held bytes only; a complete ACK is sent
+//! only after the reassembled packet verifies and is actually
+//! delivered, and a poisoned reassembly draws a signed
+//! empty-bitmap reset instead), the sender resends only missing
+//! fragments, and ACKs route back along the fragments' return
+//! path (breadcrumbs recorded only from a verified reassembly)
+//! with a flood fallback. One deliberate API difference from
+//! Python: the transmit callback cannot re-enter this node, so
+//! ACKs cannot arrive while `send_text_reliable` is transmitting
+//! the way they do on the Python simulated medium. The reliable
+//! send is therefore non-blocking — it transmits the first round,
+//! returns a pending `DeliveryResult`, and the caller drives the
+//! remaining rounds (and the give-up) with `poll_reliable` after
+//! feeding received ACK frames to `receive`/`receive_from`.
+//!
+//! Honest limits of this round: no key rotation or revocation
+//! handling (so no retired-address aliases in the route table's
+//! self set, a revoked neighbor's route updates are not filtered
+//! the way the Python node filters them, and a packet from a
+//! revoked origin is not dropped before routing), and no
+//! persistence (identity, inbox, queue, routes and ACK tables
+//! live in memory; the own route sequence number restarts at 1
+//! with the node, as in Python). Unsupported signed frames
+//! (rotation, revocation) are dropped, not relayed. Route updates are never relayed either:
 //! each node advertises its own table, so an update travels one
 //! hop. As in Python, a route update is authenticated to the
 //! neighbor that sent it, not to the route's origin, so a lying
 //! neighbor can blackhole routed traffic (packets stay end-to-end
 //! signed, so it cannot forge or read them).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit};
 use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
 use crate::{
-    decode_base64_canonical, decode_beacon, decode_cbor, decode_route_update, encode_base64,
-    encode_beacon, encode_route_update, micros_to_iso, node_id_from_public_key, to_hex, Beacon,
-    FragmentReassembler, Packet, RouteEntry, RouteUpdate, Value,
+    decode_ack, decode_base64_canonical, decode_beacon, decode_cbor, decode_fragment,
+    decode_route_update, encode_ack, encode_base64, encode_beacon, encode_fragment,
+    encode_route_update, fragment_bytes, micros_to_iso, needs_fragmentation,
+    node_id_from_public_key, to_hex, Ack, Beacon, FragmentReassembler, Packet, RouteEntry,
+    RouteUpdate, Value, MAX_ACK_TTL, MAX_FRAGMENT_BYTES,
 };
 
 pub const DEFAULT_TTL: i32 = 5;
@@ -124,6 +149,18 @@ pub const MAX_SEEN_DESTINATIONS: usize = 1_024;
 pub const MAX_ROUTES_PER_UPDATE: usize = 2;
 /// Largest frame a route update may occupy (the LoRa frame size).
 pub const MAX_ROUTE_UPDATE_BYTES: usize = 200;
+// Fragment ACKs and retransmission (SPEC section 6.6, rmp/ack.py
+// and rmp/node.py): every table below is bounded, oldest entries
+// evicted first, so a flood of fragments or ACKs cannot grow
+// memory without limit.
+pub const DEFAULT_MAX_ATTEMPTS: usize = 3;
+pub const DEFAULT_ACK_WAIT_MS: i64 = 200;
+pub const MAX_TRACKED_PACKETS: usize = 64;
+pub const MAX_SEEN_ACKS: usize = 1_000;
+pub const MAX_ACK_BREADCRUMBS: usize = 256;
+pub const MAX_SENT_PACKETS: usize = 1_000;
+pub const MAX_COMPLETED_FRAGMENTS: usize = 256;
+pub const MAX_LAST_ACK_SENT: usize = 256;
 
 const E2EE_INFO: &[u8] = b"rmp-v1-e2ee";
 
@@ -168,6 +205,7 @@ pub enum ReceiveStatus {
     Beacon,
     Fragment,
     RouteUpdate,
+    Ack,
 }
 
 impl ReceiveStatus {
@@ -183,6 +221,7 @@ impl ReceiveStatus {
             ReceiveStatus::Beacon => "beacon",
             ReceiveStatus::Fragment => "fragment",
             ReceiveStatus::RouteUpdate => "route-update",
+            ReceiveStatus::Ack => "ack",
         }
     }
 }
@@ -240,6 +279,109 @@ pub enum Encryption<'a> {
     To(&'a [u8; 32]),
 }
 
+/// The outcome of a reliable send (`MeshNode::send_text_reliable`
+/// / `send_reliable` / `poll_reliable`), mirroring
+/// `rmp/ack.py DeliveryResult`. `delivered` is true only when a
+/// single complete signed ACK from the destination arrived — the
+/// destination sends one only after the reassembled packet
+/// verified and was delivered, so this is the delivery signal,
+/// never the union of partial bitmaps. When false, `missing`
+/// lists the fragments still unconfirmed and `stored` says
+/// whether the packet was kept in store-and-forward. A result
+/// with a non-empty `note` saying it is awaiting ACKs is pending:
+/// drive it with `poll_reliable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryResult {
+    pub packet_id: String,
+    pub delivered: bool,
+    /// Rounds actually transmitted (1 = first try only; 0 = sent
+    /// best-effort without fragments to retransmit).
+    pub attempts: usize,
+    /// Fragments transmitted across all attempts.
+    pub fragments_sent: usize,
+    pub missing: Vec<usize>,
+    pub stored: bool,
+    pub note: String,
+}
+
+/// How a reliable send retries: at most `max_attempts` rounds
+/// (first try plus resends of only the missing fragments), waiting
+/// `ack_wait_ms` for ACKs after the first round, doubled each
+/// round (the Python reference's defaults: 3 attempts, 0.2 s).
+/// Deployments over real LoRa hops should raise the wait — one hop
+/// takes 0.5-2 s (inference from the Python reference, not a radio
+/// measurement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReliableOptions {
+    pub max_attempts: usize,
+    pub ack_wait_ms: i64,
+}
+
+impl Default for ReliableOptions {
+    fn default() -> ReliableOptions {
+        ReliableOptions {
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            ack_wait_ms: DEFAULT_ACK_WAIT_MS,
+        }
+    }
+}
+
+// (packet_id, total) -> SHA-256 of each completed chunk.
+type CompletedFragments = Vec<((String, usize), Vec<[u8; 32]>)>;
+
+// Sender-side state of one reliable send in flight: the packet
+// (kept for store-and-forward on give-up), its fragment frames,
+// and what the destination has confirmed. `complete` is set only
+// by a single complete ACK; partial bitmaps only grow `received`,
+// and an empty-bitmap reset clears both.
+struct ReliableState {
+    packet: Packet,
+    fragments: Vec<Vec<u8>>,
+    destination: String,
+    total: usize,
+    received: BTreeSet<usize>,
+    complete: bool,
+    attempts: usize,
+    fragments_sent: usize,
+    max_attempts: usize,
+    ack_wait_ms: i64,
+    last_attempt_ms: i64,
+}
+
+impl ReliableState {
+    fn missing(&self) -> Vec<usize> {
+        (0..self.total)
+            .filter(|index| !self.received.contains(index))
+            .collect()
+    }
+
+    fn result(&self, delivered: bool, stored: bool, note: String) -> DeliveryResult {
+        DeliveryResult {
+            packet_id: self.packet.packet_id.clone(),
+            delivered,
+            attempts: self.attempts,
+            fragments_sent: self.fragments_sent,
+            missing: if delivered {
+                Vec::new()
+            } else {
+                self.missing()
+            },
+            stored,
+            note,
+        }
+    }
+
+    fn pending_result(&self) -> DeliveryResult {
+        self.result(
+            false,
+            false,
+            "awaiting ACKs: feed received frames to receive/receive_from, \
+             then poll_reliable drives the next round"
+                .to_string(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeOptions {
     pub name: String,
@@ -248,6 +390,18 @@ pub struct NodeOptions {
     pub max_pending: usize,
     pub max_routes: usize,
     pub max_seen_destinations: usize,
+    /// Largest frame the transport carries. A packet whose encoded
+    /// form exceeds it is fragmented on send and on relay (SPEC
+    /// section 6.5), so a relay on a small-frame transport
+    /// re-fragments a long packet it reassembled. The default is
+    /// unbounded, preserving the historical behavior of sending
+    /// every packet whole; set it to 200 for a LoRa-like link.
+    /// `send_text_reliable` fragments at the smaller of this cap
+    /// and the 200-byte LoRa frame either way, because reliable
+    /// delivery is defined over fragments. ACK frames are at most
+    /// ~153 bytes and are not sent when they exceed the cap.
+    pub max_frame_bytes: usize,
+    pub max_last_ack_sent: usize,
 }
 
 impl Default for NodeOptions {
@@ -259,6 +413,8 @@ impl Default for NodeOptions {
             max_pending: MAX_PENDING_PACKETS,
             max_routes: MAX_ROUTES,
             max_seen_destinations: MAX_SEEN_DESTINATIONS,
+            max_frame_bytes: usize::MAX,
+            max_last_ack_sent: MAX_LAST_ACK_SENT,
         }
     }
 }
@@ -834,6 +990,8 @@ pub struct MeshNode {
     max_neighbors: usize,
     max_inbox: usize,
     max_pending: usize,
+    max_frame_bytes: usize,
+    max_last_ack_sent: usize,
     now_ms: Box<dyn FnMut() -> i64>,
 
     inbox: VecDeque<InboxEntry>,
@@ -855,6 +1013,36 @@ pub struct MeshNode {
     last_accepted_beacon: Vec<(String, i64)>,
     reassembler: FragmentReassembler,
     retrying: bool,
+    // Reliable sends in flight, oldest first (bounded by
+    // MAX_TRACKED_PACKETS; an evicted send's packet is queued for
+    // store-and-forward instead of vanishing).
+    ack_tracker: Vec<ReliableState>,
+    // ACKs already forwarded, as (packet_id, bitmap, signer key):
+    // the signer is part of the key, so a forged ACK signed with
+    // an attacker's own key cannot deduplicate-block the genuine
+    // ACK. Oldest first, bounded by MAX_SEEN_ACKS.
+    seen_acks: VecDeque<(String, Vec<u8>, Vec<u8>)>,
+    // Fragment return paths for routed ACKs: (packet_id,
+    // destination) -> the neighbor that delivered the completing
+    // fragment of the first verified reassembly. Bounded by
+    // MAX_ACK_BREADCRUMBS, first verified completion wins.
+    ack_breadcrumbs: Vec<((String, String), String)>,
+    // Packets this node originated: packet_id -> destinations sent
+    // to. An ACK signed by one of those destinations ends here,
+    // even for a best-effort packet with no tracker entry; the
+    // same id signed by a different destination answers another
+    // origin's packet and is relayed. Bounded by MAX_SENT_PACKETS.
+    sent_packet_ids: Vec<(String, Vec<String>)>,
+    // Fragmented packets completed and delivered here:
+    // (packet_id, total) -> SHA-256 of each chunk, in index order,
+    // so a late duplicate fragment draws a full ACK only when its
+    // chunk really is a chunk of the completed packet. Bounded by
+    // MAX_COMPLETED_FRAGMENTS.
+    completed_fragments: CompletedFragments,
+    // Last partial bitmap ACKed per (packet_id, total), so a
+    // duplicate fragment does not trigger a repeat ACK. Bounded
+    // by max_last_ack_sent and dropped on completion.
+    last_ack_sent: Vec<((String, usize), BTreeSet<usize>)>,
     // Distance-vector routes (SPEC section 4.7): destination ->
     // next hop, sequence number, metric. A unicast packet with a
     // known route is sent to its next hop instead of flooded;
@@ -883,6 +1071,8 @@ impl MeshNode {
             ("max_pending", options.max_pending),
             ("max_routes", options.max_routes),
             ("max_seen_destinations", options.max_seen_destinations),
+            ("max_frame_bytes", options.max_frame_bytes),
+            ("max_last_ack_sent", options.max_last_ack_sent),
         ] {
             if cap < 1 {
                 return fail(format!("{what} must be a positive integer"));
@@ -912,6 +1102,8 @@ impl MeshNode {
             max_neighbors: options.max_neighbors,
             max_inbox: options.max_inbox,
             max_pending: options.max_pending,
+            max_frame_bytes: options.max_frame_bytes,
+            max_last_ack_sent: options.max_last_ack_sent,
             now_ms: Box::new(|| {
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -930,6 +1122,12 @@ impl MeshNode {
             last_accepted_beacon: Vec::new(),
             reassembler: FragmentReassembler::new(),
             retrying: false,
+            ack_tracker: Vec::new(),
+            seen_acks: VecDeque::new(),
+            ack_breadcrumbs: Vec::new(),
+            sent_packet_ids: Vec::new(),
+            completed_fragments: Vec::new(),
+            last_ack_sent: Vec::new(),
         })
     }
 
@@ -1085,12 +1283,105 @@ impl MeshNode {
         }
     }
 
+    // Transmit only the selected fragments of `packet`, mirroring
+    // rmp/node.py Node._transmit_fragments: when a route to the
+    // destination is known and a directed callback exists, each
+    // fragment is unicast to the next hop; a fragment whose next
+    // hop refuses falls back to flooding with the fragment's TTL
+    // version restarted to DEFAULT_TTL (a new version, so it never
+    // mixes with the directed one at a reassembler), recording
+    // the relayed TTL before transmitting so a copy of the flood
+    // coming back looks like a duplicate. Without a route the
+    // fragments flood. Returns the largest number of neighbors
+    // any one fragment reached (0 = every fragment reached
+    // nobody), which is what the store-and-forward decision reads.
+    fn transmit_fragments(
+        &mut self,
+        packet: &Packet,
+        fragments: &[Vec<u8>],
+        indices: &[usize],
+    ) -> usize {
+        let route = if self.transmit_to.is_some() {
+            self.route_for(packet)
+        } else {
+            None
+        };
+        let mut reached = 0;
+        for &index in indices {
+            let fragment = &fragments[index];
+            if let Some(route) = &route {
+                if self.transmit_frame_to(&route.next_hop, fragment) {
+                    reached = reached.max(1);
+                    continue;
+                }
+                // Next hop unreachable: flood this fragment with a
+                // restarted TTL version, as the Python reference
+                // does per fragment.
+                let flooded = match decode_fragment(fragment) {
+                    Ok(mut decoded) => {
+                        decoded.ttl = Some(DEFAULT_TTL);
+                        encode_fragment(&decoded).unwrap_or_else(|_| fragment.clone())
+                    }
+                    Err(_) => fragment.clone(),
+                };
+                self.note_relayed_ttl(&packet.origin, &packet.packet_id, DEFAULT_TTL);
+                reached = reached.max(self.transmit_frame(&flooded));
+            } else {
+                reached = reached.max(self.transmit_frame(fragment));
+            }
+        }
+        reached
+    }
+
+    // Whether `packet` can be fragmented at all: the fragment
+    // header carries the packet_id and destination as raw bytes,
+    // so both must be in canonical hex form (the same condition
+    // under which encode_packet chooses CBOR).
+    fn fragmentable(packet: &Packet) -> bool {
+        let lower_hex = |s: &str, len: usize| {
+            s.len() == len
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        lower_hex(&packet.packet_id, 32)
+            && (packet.destination == BROADCAST_DESTINATION || lower_hex(&packet.destination, 64))
+    }
+
     fn transmit_packet(&mut self, packet: &Packet) -> usize {
         let Some(frame) = encode_packet(packet) else {
             // Unencodable in either form: reached nobody, so the
             // caller queues it like any other unreached packet.
             return 0;
         };
+        // Fragmentation (SPEC section 6.5): a packet that does not
+        // fit the frame cap goes as fragments carrying the
+        // destination and this packet version's TTL — for
+        // origination, relay (a relay that reassembled a long
+        // packet re-fragments the forwarded copy, whose TTL is
+        // already decremented) and store-and-forward retries
+        // alike, because the decision lives in the transmit path.
+        // With the default unbounded cap this never triggers. A
+        // packet that cannot be fragmented (non-canonical id or
+        // destination, or more than 128 fragments) goes whole:
+        // the caller's transport decides what to do with an
+        // over-cap frame, as it did before fragmentation existed.
+        if needs_fragmentation(&frame, self.max_frame_bytes) && Self::fragmentable(packet) {
+            let destination = if packet.destination == BROADCAST_DESTINATION {
+                None
+            } else {
+                Some(packet.destination.as_str())
+            };
+            if let Ok(fragments) = fragment_bytes(
+                &frame,
+                &packet.packet_id,
+                self.max_frame_bytes,
+                destination,
+                Some(packet.ttl),
+            ) {
+                let indices: Vec<usize> = (0..fragments.len()).collect();
+                return self.transmit_fragments(packet, &fragments, &indices);
+            }
+        }
         // Distance-vector routing (SPEC section 4.7): a unicast
         // packet with a known route goes directly to its next hop
         // (one transmission per hop) instead of flooded — for
@@ -1507,12 +1798,40 @@ impl MeshNode {
         Ok(packet)
     }
 
-    // Originate a packet: mark it seen before transmitting (a copy
-    // coming back through the mesh is a duplicate), and store it
-    // for store-and-forward when the transmission reached nobody —
+    // Remember that this node originated `packet_id` for
+    // `destination`, so an ACK signed by that destination ends
+    // here even when the packet was sent best-effort and has no
+    // tracker entry (see handle_ack). Bounded, oldest evicted
+    // first; a forgotten packet only means a very late ACK is
+    // forwarded once, which is harmless.
+    fn note_sent(&mut self, packet_id: &str, destination: &str) {
+        match self
+            .sent_packet_ids
+            .iter_mut()
+            .find(|(id, _)| id == packet_id)
+        {
+            Some((_, destinations)) => {
+                if !destinations.iter().any(|d| d == destination) {
+                    destinations.push(destination.to_string());
+                }
+            }
+            None => self
+                .sent_packet_ids
+                .push((packet_id.to_string(), vec![destination.to_string()])),
+        }
+        while self.sent_packet_ids.len() > MAX_SENT_PACKETS {
+            self.sent_packet_ids.remove(0);
+        }
+    }
+
+    // Originate a packet: note it as sent and mark it seen before
+    // transmitting (a copy coming back through the mesh is a
+    // duplicate, and its ACKs end here), and store it for
+    // store-and-forward when the transmission reached nobody —
     // the origin is the one node that knows for certain it went
     // nowhere.
     fn send(&mut self, packet: Packet) -> Packet {
+        self.note_sent(&packet.packet_id, &packet.destination);
         self.remember(&packet.origin, &packet.packet_id, None);
         if self.transmit_packet(&packet) == 0 {
             self.queue_pending(packet.clone(), false);
@@ -1520,9 +1839,7 @@ impl MeshNode {
         packet
     }
 
-    /// Send a text message, encrypted end to end or readable
-    /// according to `encryption` (see [`Encryption`]).
-    pub fn send_text(
+    fn build_text_packet(
         &mut self,
         destination: &str,
         text: &str,
@@ -1546,8 +1863,233 @@ impl MeshNode {
                 ("text", Value::Text(text.to_string())),
             ]),
         };
-        let packet = self.create_packet("TEXT", destination, payload)?;
+        self.create_packet("TEXT", destination, payload)
+    }
+
+    /// Send a text message, encrypted end to end or readable
+    /// according to `encryption` (see [`Encryption`]). Best-effort:
+    /// no ACK, no retransmission — see `send_text_reliable` for
+    /// the reliable variant. With a frame cap set
+    /// (`NodeOptions::max_frame_bytes`) a long text is fragmented
+    /// on send like any other packet.
+    pub fn send_text(
+        &mut self,
+        destination: &str,
+        text: &str,
+        encryption: Encryption,
+    ) -> NodeResult<Packet> {
+        let packet = self.build_text_packet(destination, text, encryption)?;
         Ok(self.send(packet))
+    }
+
+    /// Send a text message with signed bitmap ACKs and selective
+    /// retransmission (SPEC section 6.6), encrypted according to
+    /// `encryption` exactly like `send_text`. Returns the packet
+    /// and a pending `DeliveryResult`: the first round of
+    /// fragments has been transmitted, and the caller drives the
+    /// rest — feed received frames to `receive`/`receive_from`,
+    /// then call `poll_reliable` with the packet_id, which resends
+    /// only the missing fragments after the ACK wait, reports
+    /// delivery on a single complete signed ACK from the
+    /// destination, or gives up after `options.max_attempts`
+    /// rounds, stores the packet in store-and-forward, and reports
+    /// which fragments stayed unconfirmed.
+    ///
+    /// Only fragmented unicast packets take the reliable path. A
+    /// packet that fits one frame, and any broadcast (no single
+    /// receiver to ACK it), is sent best-effort exactly like
+    /// `send_text`, and the result says so (`delivered` false,
+    /// `attempts` 0, a note): there are no fragments to
+    /// retransmit, and nothing to ACK that the sender does not
+    /// already know. A text too long to fragment (over 128
+    /// fragments) is an error and nothing is sent.
+    pub fn send_text_reliable(
+        &mut self,
+        destination: &str,
+        text: &str,
+        encryption: Encryption,
+        options: ReliableOptions,
+    ) -> NodeResult<(Packet, DeliveryResult)> {
+        let packet = self.build_text_packet(destination, text, encryption)?;
+        let result = self.send_reliable(packet.clone(), options)?;
+        Ok((packet, result))
+    }
+
+    /// Reliably send an already built (signed) packet; see
+    /// `send_text_reliable` for the contract. The tracker entry is
+    /// created before the first transmission, so an ACK can never
+    /// arrive for a packet nobody is tracking. The packet is
+    /// fragmented at the smaller of the node's frame cap and the
+    /// 200-byte LoRa frame: reliable delivery is defined over
+    /// fragments, whatever transport the caller wired up.
+    pub fn send_reliable(
+        &mut self,
+        packet: Packet,
+        options: ReliableOptions,
+    ) -> NodeResult<DeliveryResult> {
+        if options.max_attempts < 1 {
+            return fail("max_attempts must be at least 1");
+        }
+        if options.ack_wait_ms < 0 {
+            return fail("ack_wait_ms must not be negative");
+        }
+        let best_effort = |node: &mut MeshNode, packet: Packet, note: &str| {
+            let packet_id = packet.packet_id.clone();
+            node.send(packet);
+            DeliveryResult {
+                packet_id,
+                delivered: false,
+                attempts: 0,
+                fragments_sent: 0,
+                missing: Vec::new(),
+                stored: false,
+                note: note.to_string(),
+            }
+        };
+        if packet.destination == BROADCAST_DESTINATION {
+            return Ok(best_effort(
+                self,
+                packet,
+                "broadcast: sent best-effort, delivery unknown",
+            ));
+        }
+        if !Self::fragmentable(&packet) {
+            return Ok(best_effort(
+                self,
+                packet,
+                "packet_id or destination is not canonical hex: \
+                 sent best-effort, delivery unknown",
+            ));
+        }
+        let frame_cap = self.max_frame_bytes.min(MAX_FRAGMENT_BYTES);
+        let encoded = packet.to_cbor().map_err(|e| NodeError(e.to_string()))?;
+        if !needs_fragmentation(&encoded, frame_cap) {
+            return Ok(best_effort(
+                self,
+                packet,
+                "packet fits one frame: sent best-effort, delivery unknown",
+            ));
+        }
+        let fragments = fragment_bytes(
+            &encoded,
+            &packet.packet_id,
+            frame_cap,
+            Some(&packet.destination),
+            Some(packet.ttl),
+        )
+        .map_err(|e| NodeError(e.to_string()))?;
+        let total = fragments.len();
+        self.note_sent(&packet.packet_id, &packet.destination);
+        self.remember(&packet.origin, &packet.packet_id, None);
+        // A second reliable send reusing a packet_id replaces the
+        // tracked one; the replaced packet is queued for
+        // store-and-forward rather than silently dropped. Past
+        // MAX_TRACKED_PACKETS the oldest tracked send is evicted
+        // the same way, so memory stays bounded.
+        if let Some(pos) = self
+            .ack_tracker
+            .iter()
+            .position(|state| state.packet.packet_id == packet.packet_id)
+        {
+            let replaced = self.ack_tracker.remove(pos);
+            self.queue_pending(replaced.packet, false);
+        }
+        while self.ack_tracker.len() >= MAX_TRACKED_PACKETS {
+            let evicted = self.ack_tracker.remove(0);
+            self.queue_pending(evicted.packet, false);
+        }
+        let now_ms = self.now_ms();
+        self.ack_tracker.push(ReliableState {
+            destination: packet.destination.clone(),
+            packet: packet.clone(),
+            fragments: fragments.clone(),
+            total,
+            received: BTreeSet::new(),
+            complete: false,
+            attempts: 0,
+            fragments_sent: 0,
+            max_attempts: options.max_attempts,
+            ack_wait_ms: options.ack_wait_ms,
+            last_attempt_ms: now_ms,
+        });
+        let indices: Vec<usize> = (0..total).collect();
+        self.transmit_fragments(&packet, &fragments, &indices);
+        let now_ms = self.now_ms();
+        let state = self
+            .ack_tracker
+            .iter_mut()
+            .find(|state| state.packet.packet_id == packet.packet_id)
+            .expect("tracker entry created above");
+        state.attempts = 1;
+        state.fragments_sent = total;
+        state.last_attempt_ms = now_ms;
+        Ok(state.pending_result())
+    }
+
+    /// Drive one reliable send: report delivery when a complete
+    /// signed ACK has arrived, resend only the missing fragments
+    /// when the ACK wait for the current round has elapsed
+    /// (`ack_wait_ms`, doubled each round), and give up — storing
+    /// the packet in store-and-forward and reporting the missing
+    /// fragments — when the attempts are exhausted. Before the
+    /// wait elapses it returns the pending snapshot unchanged, so
+    /// polling early is harmless. Returns `None` when no reliable
+    /// send with this packet_id is tracked (never started, already
+    /// finalized by an earlier poll, or evicted past the tracker
+    /// cap, in which case its packet was queued for retry).
+    ///
+    /// One edge, mirroring the Python sender: if partial bitmaps
+    /// together cover every fragment but no single complete ACK
+    /// arrived (it was lost, or a reset is still in flight), there
+    /// is nothing missing to resend, so after the wait the send
+    /// gives up and stores the packet instead of counting a
+    /// delivery nobody confirmed.
+    pub fn poll_reliable(&mut self, packet_id: &str) -> Option<DeliveryResult> {
+        let pos = self
+            .ack_tracker
+            .iter()
+            .position(|state| state.packet.packet_id == packet_id)?;
+        if self.ack_tracker[pos].complete {
+            let state = self.ack_tracker.remove(pos);
+            return Some(state.result(true, false, String::new()));
+        }
+        let now_ms = self.now_ms();
+        let state = &self.ack_tracker[pos];
+        let wait_ms = state
+            .ack_wait_ms
+            .saturating_mul(1i64 << (state.attempts.saturating_sub(1)).min(20));
+        if now_ms - state.last_attempt_ms < wait_ms {
+            return Some(state.pending_result());
+        }
+        let missing = state.missing();
+        if missing.is_empty() || state.attempts >= state.max_attempts {
+            let state = self.ack_tracker.remove(pos);
+            let stored = self.queue_pending(state.packet.clone(), false);
+            let note = if missing.is_empty() {
+                format!(
+                    "gave up after {} attempts; every fragment was \
+                     confirmed held but no complete ACK arrived",
+                    state.attempts
+                )
+            } else {
+                format!(
+                    "gave up after {} attempts; {} of {} fragments unconfirmed",
+                    state.max_attempts,
+                    missing.len(),
+                    state.total
+                )
+            };
+            return Some(state.result(false, stored, note));
+        }
+        let packet = state.packet.clone();
+        let fragments = state.fragments.clone();
+        self.transmit_fragments(&packet, &fragments, &missing);
+        let now_ms = self.now_ms();
+        let state = &mut self.ack_tracker[pos];
+        state.attempts += 1;
+        state.fragments_sent += missing.len();
+        state.last_attempt_ms = now_ms;
+        Some(state.pending_result())
     }
 
     /// SOS is a broadcast: every node delivers and relays it.
@@ -1614,11 +2156,26 @@ impl MeshNode {
 
     // -- receiving -----------------------------------------------------
 
-    /// Feed one received frame (JSON packet, CBOR packet, beacon or
-    /// fragment). Returns what was done. Malformed or forged frames
-    /// are dropped silently — no reply, so as not to inform an
-    /// attacker.
+    /// Feed one received frame (JSON packet, CBOR packet, beacon,
+    /// fragment, ACK or route update). Returns what was done.
+    /// Malformed or forged frames are dropped silently — no reply,
+    /// so as not to inform an attacker.
     pub fn receive(&mut self, frame: &[u8]) -> ReceiveStatus {
+        self.receive_from(frame, None)
+    }
+
+    /// Like `receive`, with the neighbor that handed this node the
+    /// frame, when the transport knows it. The sender identity is
+    /// what ACK routing needs: the destination sends each ACK back
+    /// to the neighbor that delivered the fragment it answers, and
+    /// a relay records that neighbor as the return path
+    /// (breadcrumb) only once a reassembly completes and verifies
+    /// — never from a lone unauthenticated fragment, whose
+    /// packet_id and destination travel in cleartext and could
+    /// plant the return path at an attacker. Without it, ACKs
+    /// flood, exactly as before routed ACKs existed. It is not
+    /// neighbor discovery: beacons alone teach neighbors and keys.
+    pub fn receive_from(&mut self, frame: &[u8], from: Option<&str>) -> ReceiveStatus {
         if frame.is_empty() {
             return ReceiveStatus::Invalid;
         }
@@ -1634,28 +2191,389 @@ impl MeshNode {
         };
         match marker.as_str() {
             "RMP-BEACON" => self.handle_beacon(frame),
-            "RMP-FRAG" => self.handle_fragment(frame),
+            "RMP-FRAG" => self.handle_fragment(frame, from),
+            // ACK frames (SPEC section 6.6): record them when they
+            // answer a packet this node sent, relay them along the
+            // return path otherwise.
+            "RMP-ACK" => {
+                self.handle_ack(frame);
+                ReceiveStatus::Ack
+            }
             // Route updates (SPEC section 4.7): signed route
             // advertisements from a direct neighbor, never relayed.
             "RMP-ROUTE" => self.handle_route_update(frame),
             _ if marker.starts_with("RMP-") => {
-                // ACK/rotation/revocation: not handled here.
+                // Rotation/revocation: not handled here.
                 ReceiveStatus::Dropped
             }
             _ => self.receive_packet_bytes(frame),
         }
     }
 
-    fn handle_fragment(&mut self, frame: &[u8]) -> ReceiveStatus {
-        match self.reassembler.add(frame) {
-            Ok(Some(completed)) => {
-                // The signature is verified on the reassembled
-                // packet, never on a single fragment.
-                self.receive_packet_bytes(&completed)
-            }
-            Ok(None) => ReceiveStatus::Fragment,
-            Err(_) => ReceiveStatus::Invalid,
+    // -- fragment ACKs (SPEC section 6.6) ------------------------------
+
+    fn remember_seen_ack(&mut self, key: (String, Vec<u8>, Vec<u8>)) {
+        self.seen_acks.push_back(key);
+        while self.seen_acks.len() > MAX_SEEN_ACKS {
+            self.seen_acks.pop_front();
         }
+    }
+
+    // Remember the return path for one fragmented packet:
+    // `from_node` delivered the completing fragment of the first
+    // verified reassembly of `packet_id` addressed to
+    // `destination`, so an ACK for that packet can be unicast
+    // back toward the origin instead of flooded. The destination
+    // is part of the key — an id is only unique per origin, and
+    // the ACK's signer names its destination, so the same id
+    // addressed elsewhere keeps its own return path. First
+    // verified completion wins; a missing entry is harmless — the
+    // ACK falls back to flooding.
+    fn remember_breadcrumb(&mut self, packet_id: &str, destination: &str, from_node: &str) {
+        let key = (packet_id.to_string(), destination.to_string());
+        if !self.ack_breadcrumbs.iter().any(|(k, _)| k == &key) {
+            self.ack_breadcrumbs.push((key, from_node.to_string()));
+            while self.ack_breadcrumbs.len() > MAX_ACK_BREADCRUMBS {
+                self.ack_breadcrumbs.remove(0);
+            }
+        }
+    }
+
+    fn remember_completed(&mut self, packet_id: &str, total: usize, chunks: &[Vec<u8>]) {
+        let key = (packet_id.to_string(), total);
+        self.completed_fragments.retain(|(k, _)| k != &key);
+        self.completed_fragments.push((
+            key,
+            chunks
+                .iter()
+                .map(|chunk| Sha256::digest(chunk).into())
+                .collect(),
+        ));
+        while self.completed_fragments.len() > MAX_COMPLETED_FRAGMENTS {
+            self.completed_fragments.remove(0);
+        }
+    }
+
+    fn remember_last_ack(&mut self, packet_id: &str, total: usize, received: BTreeSet<usize>) {
+        let key = (packet_id.to_string(), total);
+        self.last_ack_sent.retain(|(k, _)| k != &key);
+        self.last_ack_sent.push((key, received));
+        while self.last_ack_sent.len() > self.max_last_ack_sent {
+            self.last_ack_sent.remove(0);
+        }
+    }
+
+    // Transmit one encoded ACK frame: directed to `next_hop` when
+    // given, flooding when the directed send is refused or no next
+    // hop is known, so a dead next hop costs airtime, never
+    // delivery. A frame larger than the frame cap is not sent at
+    // all, as a transport that cannot carry it would refuse it.
+    fn transmit_ack_frame(&mut self, raw: &[u8], next_hop: Option<&str>) {
+        if raw.len() > self.max_frame_bytes {
+            return;
+        }
+        if let Some(next_hop) = next_hop {
+            if self.transmit_frame_to(next_hop, raw) {
+                return;
+            }
+        }
+        self.transmit_frame(raw);
+    }
+
+    // Send an ACK for a fragmented packet (partial, complete or
+    // reset), signed with this node's identity key: only the
+    // destination can produce an ACK the sender trusts. Marked as
+    // seen first, so the copy that comes back through the flood
+    // is not forwarded again by this node.
+    fn send_ack(
+        &mut self,
+        packet_id: &str,
+        total: usize,
+        received: &[usize],
+        next_hop: Option<&str>,
+    ) {
+        let received: Vec<i128> = received.iter().map(|&index| index as i128).collect();
+        let Ok(mut ack) = Ack::new(packet_id.to_string(), total as i128, received, MAX_ACK_TTL)
+        else {
+            return;
+        };
+        ack.signer_pubkey = self.signing_pubkey.to_vec();
+        let Ok(signing_bytes) = ack.signing_bytes() else {
+            return;
+        };
+        ack.signature = self.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        self.remember_seen_ack((
+            ack.packet_id.clone(),
+            ack.bitmap.clone(),
+            ack.signer_pubkey.clone(),
+        ));
+        if let Ok(raw) = encode_ack(&ack) {
+            self.transmit_ack_frame(&raw, next_hop);
+        }
+    }
+
+    // Empty-bitmap ACK: "my reassembly of this packet failed
+    // verification and was discarded — retransmit everything".
+    // Signed like any ACK, so only the real destination can reset
+    // a sender's tracker.
+    fn send_reset_ack(&mut self, packet_id: &str, total: usize, next_hop: Option<&str>) {
+        self.last_ack_sent
+            .retain(|(k, _)| k != &(packet_id.to_string(), total));
+        self.send_ack(packet_id, total, &[], next_hop);
+    }
+
+    // Record an ACK against a tracked reliable send. True only
+    // when it belongs to the tracked packet AND is genuine:
+    // signed by the packet's destination, right fragment count.
+    // Completion needs a single complete ACK — partial bitmaps
+    // only say which unauthenticated fragment bytes the
+    // destination holds, and their union can cover every index
+    // while no version ever verified. An empty bitmap is the
+    // destination's reset: every confirmation is cleared.
+    fn record_ack(state: &mut ReliableState, ack: &Ack) -> bool {
+        if ack.total != state.total as i128 || !ack.verify(&state.destination) {
+            return false;
+        }
+        if ack.received.is_empty() {
+            state.received.clear();
+            state.complete = false;
+        } else if ack.is_complete() {
+            state.received = (0..state.total).collect();
+            state.complete = true;
+        } else {
+            state
+                .received
+                .extend(ack.received.iter().map(|&index| index as usize));
+        }
+        true
+    }
+
+    // An ACK frame arrived: record it if it answers a packet this
+    // node sent reliably, then forward it onward once — unless
+    // this node is its final recipient (it originated the packet)
+    // or its TTL is spent. Verification happens before the ACK is
+    // remembered: a relay verifies the signature against the
+    // signer key in the frame and deduplicates per signer, so a
+    // forged ACK injected mid-path — garbage signature under the
+    // destination's key, or a valid signature under an attacker's
+    // key — cannot poison the deduplication and eat the genuine
+    // ACK. Forwarding follows the breadcrumb return path when one
+    // is recorded, flooding otherwise (and whenever the directed
+    // send is refused).
+    fn handle_ack(&mut self, frame: &[u8]) {
+        let Ok(ack) = decode_ack(frame) else {
+            return; // malformed ACK: ignored silently
+        };
+        if let Some(state) = self
+            .ack_tracker
+            .iter_mut()
+            .find(|state| state.packet.packet_id == ack.packet_id)
+        {
+            if Self::record_ack(state, &ack) {
+                return; // genuine ACK for my packet: it ends here
+            }
+            // Rejected by the tracker: not eaten. An id is only
+            // unique per origin, so this may answer another
+            // origin's packet reusing the id for a different
+            // destination — it falls through to the relay path.
+        }
+        // The ACK's signer is the destination it answers for.
+        let signer_id = node_id_from_public_key(&ack.signer_pubkey);
+        if self
+            .sent_packet_ids
+            .iter()
+            .find(|(id, _)| id == &ack.packet_id)
+            .is_some_and(|(_, destinations)| destinations.contains(&signer_id))
+        {
+            // I originated this packet to that destination
+            // best-effort (or the tracker already rejected the
+            // ACK): it ends here too. The same id signed by a
+            // different destination is relayed below.
+            return;
+        }
+        if !ack.verify_signer() {
+            return; // forged signature: neither remembered nor forwarded
+        }
+        let key = (
+            ack.packet_id.clone(),
+            ack.bitmap.clone(),
+            ack.signer_pubkey.clone(),
+        );
+        if self.seen_acks.contains(&key) {
+            return; // already forwarded this exact ACK
+        }
+        self.remember_seen_ack(key);
+        if ack.ttl <= 1 {
+            return; // last hop: no further forwarding
+        }
+        let Ok(forwarded) = encode_ack(&ack.forwarded()) else {
+            return;
+        };
+        let next_hop = self
+            .ack_breadcrumbs
+            .iter()
+            .find(|((id, destination), _)| id == &ack.packet_id && destination == &signer_id)
+            .map(|(_, neighbor)| neighbor.clone());
+        self.transmit_ack_frame(&forwarded, next_hop.as_deref());
+    }
+
+    // A fragment arrived. Returns Fragment while the packet is
+    // incomplete, or the router's decision once it completes.
+    // The signature is verified on the reassembled packet, never
+    // on a single fragment (fragments carry only a CRC32), and
+    // completion is confirmed to the sender only after
+    // verification and actual delivery — see the branches below.
+    fn handle_fragment(&mut self, frame: &[u8], from: Option<&str>) -> ReceiveStatus {
+        let Ok(fragment) = decode_fragment(frame) else {
+            return ReceiveStatus::Fragment; // corrupt fragment: silently ignored
+        };
+        let total = fragment.total as usize;
+        // No breadcrumb is recorded here: a fragment is
+        // unauthenticated and its packet_id and destination travel
+        // in cleartext, so recording the return path from the
+        // first fragment would let one forged fragment plant that
+        // path at the attacker. It is recorded below, only once a
+        // reassembly completes and verifies.
+        //
+        // This node may already have this packet: the fragment is
+        // a resend whose complete ACK was lost. Answer with a full
+        // ACK instead of starting a new reassembly — but only when
+        // the fragment is addressed here AND its chunk really is a
+        // chunk of the completed packet (the table holds chunk
+        // hashes). The same id addressed elsewhere, or addressed
+        // here from another origin, is a different packet: it
+        // reassembles and relays/delivers on its own. A
+        // mismatching chunk drops the entry, so a later chunk that
+        // happens to match cannot draw a complete ACK mid-stream.
+        if fragment.destination.as_deref() == Some(self.node_id.as_str()) {
+            let key = (fragment.packet_id.clone(), total);
+            if let Some(pos) = self.completed_fragments.iter().position(|(k, _)| k == &key) {
+                let chunk_hash: [u8; 32] = Sha256::digest(&fragment.chunk).into();
+                let index = fragment.index as usize;
+                if self.completed_fragments[pos].1.get(index) == Some(&chunk_hash) {
+                    let all: Vec<usize> = (0..total).collect();
+                    self.send_ack(&fragment.packet_id, total, &all, from);
+                    return ReceiveStatus::Fragment;
+                }
+                self.completed_fragments.remove(pos);
+            }
+        }
+        let now_ms = self.now_ms();
+        let completed = match self.reassembler.add_with_chunks_at(frame, now_ms) {
+            Ok(completed) => completed,
+            Err(_) => return ReceiveStatus::Fragment,
+        };
+        let Some((completed, chunks)) = completed else {
+            // Partial: if this fragment is for us, ACK what we
+            // hold — but only when the bitmap changed, so a
+            // duplicate fragment does not trigger a repeat ACK.
+            // The snapshot is this fragment's exact version and
+            // this destination's partial, and the ACK goes
+            // straight back to the neighbor that delivered the
+            // fragment.
+            if fragment.destination.as_deref() == Some(self.node_id.as_str()) {
+                if let Some((_, received)) = self.reassembler.snapshot_version(
+                    &fragment.packet_id,
+                    fragment.ttl,
+                    total,
+                    Some(&self.node_id),
+                ) {
+                    let last = self
+                        .last_ack_sent
+                        .iter()
+                        .find(|(k, _)| k == &(fragment.packet_id.clone(), total))
+                        .map(|(_, received)| received.clone());
+                    if last.as_ref() != Some(&received) {
+                        let indices: Vec<usize> = received.iter().copied().collect();
+                        self.send_ack(&fragment.packet_id, total, &indices, from);
+                        self.remember_last_ack(&fragment.packet_id, total, received);
+                    }
+                }
+            }
+            return ReceiveStatus::Fragment;
+        };
+        // The packet completed (or failed verification below): the
+        // partial-ACK bitmap has done its job either way.
+        if fragment.destination.as_deref() == Some(self.node_id.as_str()) {
+            self.last_ack_sent
+                .retain(|(k, _)| k != &(fragment.packet_id.clone(), total));
+        }
+        let packet = match Packet::from_bytes(&completed) {
+            Ok(packet) => packet,
+            Err(_) => {
+                // Unparseable reassembly addressed to us: a forged
+                // fragment (valid CRC, wrong bytes) can do this.
+                // Tell the sender to retransmit everything instead
+                // of leaving it to believe the partial bitmaps.
+                if fragment.destination.as_deref() == Some(self.node_id.as_str()) {
+                    self.send_reset_ack(&fragment.packet_id, total, from);
+                }
+                return ReceiveStatus::Invalid;
+            }
+        };
+        let verified = (0 < packet.ttl && packet.ttl <= DEFAULT_TTL)
+            && node_id_from_public_key(&packet.origin_pubkey) == packet.origin
+            && packet.verify();
+        // Routed ACKs: remember the return path, but only now —
+        // the reassembly completed and the packet proves its
+        // origin, so `from` is on a real path back toward that
+        // origin. Recorded before routing, keyed by the packet's
+        // own destination. The destination itself needs no
+        // breadcrumb, a broadcast has no ACK to route, and a
+        // packet this node originated (or tracks reliably for
+        // this destination) needs none either — its ACKs end here.
+        let tracked_destination = self
+            .ack_tracker
+            .iter()
+            .find(|state| state.packet.packet_id == packet.packet_id)
+            .map(|state| state.destination.clone());
+        if let Some(from_node) = from {
+            if from_node != self.node_id
+                && packet.destination != self.node_id
+                && packet.destination != BROADCAST_DESTINATION
+                && packet.origin != self.node_id
+                && verified
+                && tracked_destination.as_deref() != Some(packet.destination.as_str())
+            {
+                self.remember_breadcrumb(&packet.packet_id, &packet.destination, from_node);
+            }
+        }
+        if packet.destination == self.node_id && !verified {
+            // Poisoned reassembly: one forged fragment with the
+            // genuine TTL/total won a slot and the whole packet
+            // fails verification. NEVER ACK or remember this
+            // completion — that would tell the sender "delivered"
+            // for a message dropped here. The signed reset makes
+            // the sender retransmit every fragment. A TTL-0 copy
+            // is a dead version, not a poisoning: no reset, so a
+            // live version in flight is not disturbed, and the
+            // completion is neither remembered nor ACKed, so the
+            // live version is still accepted when it arrives.
+            if packet.ttl > 0 {
+                self.send_reset_ack(&fragment.packet_id, total, from);
+            }
+            return self.handle_packet(packet);
+        }
+        if packet.destination == self.node_id && packet.ttl > 0 {
+            // Route first, then confirm: the sender stops
+            // retransmitting on a complete ACK and counts it as
+            // delivery, so the ACK must mean the packet was
+            // actually delivered here — the router can still drop
+            // a verified packet (the origin crossed its rate-limit
+            // budget). A duplicate was delivered by its first
+            // copy, so it confirms too. Anything else gets the
+            // reset, like a poisoned reassembly.
+            let result = self.handle_packet(packet.clone());
+            if matches!(result, ReceiveStatus::Delivered | ReceiveStatus::Duplicate) {
+                self.remember_completed(&packet.packet_id, total, &chunks);
+                let all: Vec<usize> = (0..total).collect();
+                self.send_ack(&packet.packet_id, total, &all, from);
+            } else {
+                self.send_reset_ack(&fragment.packet_id, total, from);
+            }
+            return result;
+        }
+        self.handle_packet(packet)
     }
 
     fn receive_packet_bytes(&mut self, frame: &[u8]) -> ReceiveStatus {
@@ -1842,19 +2760,27 @@ impl MeshNode {
 
     // -- store-and-forward ---------------------------------------------
 
-    fn queue_pending(&mut self, packet: Packet, relay: bool) {
+    // Queue a packet for store-and-forward. Returns whether the
+    // packet is queued afterwards (already queued counts: it is
+    // stored either way).
+    fn queue_pending(&mut self, packet: Packet, relay: bool) -> bool {
         if self
             .pending
             .iter()
             .any(|e| e.packet.origin == packet.origin && e.packet.packet_id == packet.packet_id)
         {
-            return;
+            return true;
         }
+        let packet_id = packet.packet_id.clone();
+        let origin = packet.origin.clone();
         self.pending.push(PendingEntry { packet, relay });
         while self.pending.len() > self.max_pending {
             self.pending.remove(0); // oldest forgotten first, and counted
             self.pending_dropped += 1;
         }
+        self.pending
+            .iter()
+            .any(|e| e.packet.origin == origin && e.packet.packet_id == packet_id)
     }
 
     /// Retry every stored packet (called when a new neighbor's
@@ -1897,7 +2823,9 @@ impl MeshNode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{encode_cbor, encode_fragment, Fragment};
+    use crate::{
+        decode_ack, decode_fragment, encode_cbor, encode_fragment, fragment_bytes, Ack, Fragment,
+    };
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
@@ -2110,11 +3038,11 @@ mod tests {
         );
         assert_eq!(b.receive(b"not a frame"), ReceiveStatus::Invalid);
         assert_eq!(b.receive(&[]), ReceiveStatus::Invalid);
-        // A signed frame type this node does not handle is dropped,
-        // not relayed.
+        // A malformed ACK is ignored silently, like a forged one:
+        // status ack, no reply, nothing forwarded.
         let ack_frame =
             encode_cbor(&Value::Map(vec![(Value::Int(1), Value::text("RMP-ACK"))])).unwrap();
-        assert_eq!(b.receive(&ack_frame), ReceiveStatus::Dropped);
+        assert_eq!(b.receive(&ack_frame), ReceiveStatus::Ack);
         assert_eq!(b.inbox().len(), 0);
         assert_eq!(b_frames.borrow().len(), 0); // no reply to any of it
     }
@@ -2430,6 +3358,59 @@ mod tests {
 
     fn drain(frames: &Frames) -> Vec<Vec<u8>> {
         frames.borrow_mut().drain(..).collect()
+    }
+
+    type DirectedFrames = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+
+    // Capture directed sends; the returned cell switches whether
+    // the directed transport hands the frame over or refuses it
+    // (next hop out of range), which is what triggers flood
+    // fallbacks.
+    fn directed_capture(node: &mut MeshNode) -> (DirectedFrames, Rc<Cell<bool>>) {
+        let directed: DirectedFrames = Rc::new(RefCell::new(Vec::new()));
+        let captured = directed.clone();
+        let succeeds = Rc::new(Cell::new(true));
+        let flag = succeeds.clone();
+        node.transmit_to = Some(Box::new(move |target, frame| {
+            captured
+                .borrow_mut()
+                .push((target.to_string(), frame.to_vec()));
+            flag.get()
+        }));
+        (directed, succeeds)
+    }
+
+    fn drain_directed(directed: &DirectedFrames) -> Vec<(String, Vec<u8>)> {
+        directed.borrow_mut().drain(..).collect()
+    }
+
+    // A signed ACK frame from `signer`, as its node would send it.
+    fn signed_ack(
+        signer: &MeshNode,
+        packet_id: &str,
+        total: i128,
+        received: Vec<i128>,
+        ttl: i32,
+    ) -> Vec<u8> {
+        let mut ack = Ack::new(packet_id.to_string(), total, received, ttl).unwrap();
+        ack.signer_pubkey = signer.signing_pubkey.to_vec();
+        ack.signature = signer
+            .signing_key
+            .sign(&ack.signing_bytes().unwrap())
+            .to_bytes()
+            .to_vec();
+        crate::encode_ack(&ack).unwrap()
+    }
+
+    fn long_text() -> String {
+        "Emergency: we are stranded at the central square. ".repeat(10)
+    }
+
+    fn reliable_now() -> ReliableOptions {
+        ReliableOptions {
+            max_attempts: 3,
+            ack_wait_ms: 0,
+        }
     }
 
     // `from` beacons once and the frame is delivered to `to`, which
@@ -3032,5 +4013,703 @@ mod tests {
         assert_eq!(flooded.len(), 1);
         assert_eq!(Packet::from_bytes(&flooded[0]).unwrap().ttl, DEFAULT_TTL);
         assert_eq!(r.receive(&flooded[0]), ReceiveStatus::Duplicate);
+    }
+    // -- fragmentation, signed ACKs, retransmission (SPEC 6.5/6.6) --
+    // Simulation only: frames are captured and handed to the next
+    // node by the test, with the delivering neighbor named through
+    // receive_from; no radio is involved.
+
+    #[test]
+    fn reliable_long_text_fragments_acks_and_delivers() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let text = long_text();
+        let (packet, result) = a
+            .send_text_reliable(&b.node_id.clone(), &text, Encryption::Plain, reliable_now())
+            .unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.attempts, 1);
+        let fragments = drain(&a_frames);
+        let total = fragments.len();
+        assert!(total > 1);
+        assert_eq!(result.missing, (0..total).collect::<Vec<_>>());
+        for (index, frame) in fragments.iter().enumerate() {
+            assert!(frame.len() <= MAX_FRAGMENT_BYTES);
+            let fragment = decode_fragment(frame).unwrap();
+            assert_eq!(fragment.packet_id, packet.packet_id);
+            assert_eq!(fragment.index, index as i128);
+            assert_eq!(fragment.total, total as i128);
+            assert_eq!(fragment.destination.as_deref(), Some(b.node_id.as_str()));
+            assert_eq!(fragment.ttl, Some(DEFAULT_TTL));
+        }
+        // First fragment twice: the partial ACK is sent once, when
+        // the bitmap changes — a duplicate triggers no repeat ACK.
+        assert_eq!(
+            b.receive_from(&fragments[0], Some(&a.node_id.clone())),
+            ReceiveStatus::Fragment
+        );
+        let mut ack_frames: Vec<Vec<u8>> = drain_directed(&b_directed)
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect();
+        assert_eq!(ack_frames.len(), 1);
+        assert_eq!(decode_ack(&ack_frames[0]).unwrap().received, vec![0]);
+        assert_eq!(
+            b.receive_from(&fragments[0], Some(&a.node_id.clone())),
+            ReceiveStatus::Fragment
+        );
+        assert!(drain_directed(&b_directed).is_empty());
+        assert!(drain(&b_frames).is_empty());
+        // The rest: partial ACKs, then delivery and a complete ACK.
+        let mut status = ReceiveStatus::Fragment;
+        for frame in &fragments[1..] {
+            status = b.receive_from(frame, Some(&a.node_id.clone()));
+            ack_frames.extend(drain_directed(&b_directed).into_iter().map(|(_, f)| f));
+        }
+        assert_eq!(status, ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some(text.as_str()));
+        assert_eq!(ack_frames.len(), total);
+        let complete = decode_ack(ack_frames.last().unwrap()).unwrap();
+        assert!(complete.is_complete());
+        assert!(complete.verify(&b.node_id));
+        // ACKs end at the origin: nothing is forwarded onward.
+        for ack in &ack_frames {
+            assert_eq!(
+                a.receive_from(ack, Some(&b.node_id.clone())),
+                ReceiveStatus::Ack
+            );
+        }
+        assert!(drain(&a_frames).is_empty());
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 1);
+        assert_eq!(result.fragments_sent, total);
+        assert!(result.missing.is_empty());
+        assert!(!result.stored);
+        assert_eq!(a.poll_reliable(&packet.packet_id), None);
+    }
+
+    #[test]
+    fn selective_retransmission_resends_only_missing() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let (packet, _) = a
+            .send_text_reliable(
+                &b.node_id.clone(),
+                &long_text(),
+                Encryption::Plain,
+                reliable_now(),
+            )
+            .unwrap();
+        let fragments = drain(&a_frames);
+        let total = fragments.len();
+        // Fragment 2 is lost; the partial ACKs say exactly that.
+        for (index, frame) in fragments.iter().enumerate() {
+            if index != 2 {
+                assert_eq!(
+                    b.receive_from(frame, Some(&a.node_id.clone())),
+                    ReceiveStatus::Fragment
+                );
+            }
+        }
+        for (_, ack) in drain_directed(&b_directed) {
+            a.receive_from(&ack, Some(&b.node_id.clone()));
+        }
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.attempts, 2);
+        assert_eq!(result.missing, vec![2]);
+        assert_eq!(result.fragments_sent, total + 1);
+        let resent = drain(&a_frames);
+        assert_eq!(resent.len(), 1);
+        assert_eq!(decode_fragment(&resent[0]).unwrap().index, 2);
+        assert_eq!(
+            b.receive_from(&resent[0], Some(&a.node_id.clone())),
+            ReceiveStatus::Delivered
+        );
+        assert_eq!(b.inbox().len(), 1);
+        for (_, ack) in drain_directed(&b_directed) {
+            a.receive_from(&ack, Some(&b.node_id.clone()));
+        }
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 2);
+    }
+
+    #[test]
+    fn forged_ack_ignored_then_genuine_completes() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let x = plain_node("X", 9);
+        // A long ACK wait: poll snapshots without resending.
+        let options = ReliableOptions {
+            max_attempts: 3,
+            ack_wait_ms: 60_000,
+        };
+        let (packet, _) = a
+            .send_text_reliable(&b.node_id.clone(), &long_text(), Encryption::Plain, options)
+            .unwrap();
+        let fragments = drain(&a_frames);
+        let total = fragments.len() as i128;
+        let all: Vec<i128> = (0..total).collect();
+        // Complete ACK signed by an attacker, complete ACK carrying
+        // the destination's key with a garbage signature, and a
+        // genuine-signed ACK with the wrong fragment count: none
+        // of them confirms anything.
+        let mut garbage =
+            decode_ack(&signed_ack(&b, &packet.packet_id, total, all.clone(), 5)).unwrap();
+        garbage.signature[0] ^= 0xff;
+        for forged in [
+            signed_ack(&x, &packet.packet_id, total, all.clone(), 5),
+            crate::encode_ack(&garbage).unwrap(),
+            signed_ack(&b, &packet.packet_id, total + 1, (0..=total).collect(), 5),
+        ] {
+            assert_eq!(
+                a.receive_from(&forged, Some(&x.node_id.clone())),
+                ReceiveStatus::Ack
+            );
+        }
+        drain(&a_frames); // the attacker's own-key ACK is relayed, not eaten
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.attempts, 1);
+        assert_eq!(result.missing, (0..total as usize).collect::<Vec<_>>());
+        // The genuine fragments and ACKs complete it.
+        for frame in &fragments {
+            b.receive_from(frame, Some(&a.node_id.clone()));
+        }
+        for (_, ack) in drain_directed(&b_directed) {
+            a.receive_from(&ack, Some(&b.node_id.clone()));
+        }
+        assert!(a.poll_reliable(&packet.packet_id).unwrap().delivered);
+    }
+
+    #[test]
+    fn poisoned_fragment_reset_ack_and_retransmission_delivers() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let text = long_text();
+        let (packet, _) = a
+            .send_text_reliable(&b.node_id.clone(), &text, Encryption::Plain, reliable_now())
+            .unwrap();
+        let fragments = drain(&a_frames);
+        let total = fragments.len();
+        // A forged fragment with the genuine id/index/total/TTL
+        // wins slot 0 (CRC32 is not a MAC); the reassembled packet
+        // then fails verification.
+        let genuine0 = decode_fragment(&fragments[0]).unwrap();
+        let poisoned = encode_fragment(&Fragment {
+            chunk: vec![0xaa; genuine0.chunk.len()],
+            ..genuine0
+        })
+        .unwrap();
+        assert_eq!(
+            b.receive_from(&poisoned, Some(&a.node_id.clone())),
+            ReceiveStatus::Fragment
+        );
+        let mut status = ReceiveStatus::Fragment;
+        for frame in &fragments {
+            status = b.receive_from(frame, Some(&a.node_id.clone()));
+        }
+        assert_eq!(status, ReceiveStatus::Invalid);
+        assert_eq!(b.inbox().len(), 0); // never delivered, never ACKed complete
+        let ack_frames: Vec<Vec<u8>> = drain_directed(&b_directed)
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect();
+        let reset = decode_ack(ack_frames.last().unwrap()).unwrap();
+        assert!(reset.received.is_empty());
+        assert!(reset.verify(&b.node_id));
+        assert!(ack_frames
+            .iter()
+            .all(|ack| !decode_ack(ack).unwrap().is_complete()));
+        // Partials then the reset: confirmations clear, so the
+        // next round resends every fragment, and that delivers.
+        for ack in &ack_frames {
+            a.receive_from(ack, Some(&b.node_id.clone()));
+        }
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert_eq!(result.attempts, 2);
+        assert_eq!(result.missing, (0..total).collect::<Vec<_>>());
+        let resent = drain(&a_frames);
+        assert_eq!(resent.len(), total);
+        let mut status = ReceiveStatus::Fragment;
+        for frame in &resent {
+            status = b.receive_from(frame, Some(&a.node_id.clone()));
+        }
+        assert_eq!(status, ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some(text.as_str()));
+        for (_, ack) in drain_directed(&b_directed) {
+            a.receive_from(&ack, Some(&b.node_id.clone()));
+        }
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.fragments_sent, 2 * total);
+    }
+
+    #[test]
+    fn duplicate_fragment_full_ack_exactly_once_delivery() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let (packet, _) = a
+            .send_text_reliable(
+                &b.node_id.clone(),
+                &long_text(),
+                Encryption::Plain,
+                reliable_now(),
+            )
+            .unwrap();
+        let fragments = drain(&a_frames);
+        for frame in &fragments {
+            b.receive_from(frame, Some(&a.node_id.clone()));
+        }
+        let withheld: Vec<Vec<u8>> = drain_directed(&b_directed)
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect();
+        assert_eq!(b.inbox().len(), 1);
+        // The complete ACK was lost, so a fragment is resent: the
+        // remembered completion answers with a full ACK and the
+        // message is still delivered exactly once.
+        assert_eq!(
+            b.receive_from(&fragments[0], Some(&a.node_id.clone())),
+            ReceiveStatus::Fragment
+        );
+        let full: Vec<Vec<u8>> = drain_directed(&b_directed)
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect();
+        assert_eq!(full.len(), 1);
+        assert!(decode_ack(&full[0]).unwrap().is_complete());
+        assert_eq!(b.inbox().len(), 1);
+        for ack in withheld.iter().chain(full.iter()) {
+            a.receive_from(ack, Some(&b.node_id.clone()));
+        }
+        assert!(a.poll_reliable(&packet.packet_id).unwrap().delivered);
+        // A different packet reusing the id, addressed here: its
+        // chunk does not match the completed packet's, so it draws
+        // no complete ACK — it starts its own reassembly.
+        let genuine0 = decode_fragment(&fragments[0]).unwrap();
+        let other = encode_fragment(&Fragment {
+            chunk: vec![0xbb; genuine0.chunk.len()],
+            ..genuine0
+        })
+        .unwrap();
+        assert_eq!(
+            b.receive_from(&other, Some(&a.node_id.clone())),
+            ReceiveStatus::Fragment
+        );
+        let reply: Vec<Vec<u8>> = drain_directed(&b_directed)
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect();
+        assert_eq!(reply.len(), 1);
+        assert_eq!(decode_ack(&reply[0]).unwrap().received, vec![0]);
+        assert_eq!(b.inbox().len(), 1);
+    }
+
+    #[test]
+    fn ack_relay_breadcrumb_directed_and_flood_fallback() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        // The relay's frame cap makes it re-fragment what it
+        // reassembled (SPEC 6.5); the destination ACKs back along
+        // the return path.
+        let relay_options = NodeOptions {
+            max_frame_bytes: MAX_FRAGMENT_BYTES,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, b_frames, _) = capturing_node_with(relay_options, 2);
+        let (b_directed, b_directed_ok) = directed_capture(&mut b);
+        let (mut c, _, _) = capturing_node("C", 3);
+        let (c_directed, _) = directed_capture(&mut c);
+        let text = long_text();
+        let (packet, _) = a
+            .send_text_reliable(&c.node_id.clone(), &text, Encryption::Plain, reliable_now())
+            .unwrap();
+        let fragments = drain(&a_frames);
+        let mut status = ReceiveStatus::Fragment;
+        for frame in &fragments {
+            status = b.receive_from(frame, Some(&a.node_id.clone()));
+        }
+        assert_eq!(status, ReceiveStatus::Relayed);
+        let relayed = drain(&b_frames);
+        assert_eq!(relayed.len(), fragments.len());
+        for frame in &relayed {
+            assert!(frame.len() <= MAX_FRAGMENT_BYTES);
+            let fragment = decode_fragment(frame).unwrap();
+            assert_eq!(fragment.ttl, Some(DEFAULT_TTL - 1));
+            assert_eq!(fragment.destination.as_deref(), Some(c.node_id.as_str()));
+        }
+        for frame in &relayed {
+            c.receive_from(frame, Some(&b.node_id.clone()));
+        }
+        assert_eq!(c.inbox().len(), 1);
+        assert_eq!(c.inbox()[0].text.as_deref(), Some(text.as_str()));
+        let c_acks = drain_directed(&c_directed);
+        assert!(!c_acks.is_empty());
+        assert!(c_acks.iter().all(|(target, _)| target == &b.node_id));
+        assert!(decode_ack(&c_acks.last().unwrap().1).unwrap().is_complete());
+        // First ACK: forwarded directed along the breadcrumb to A,
+        // TTL decremented, no flood.
+        let mut forwarded_to_a: Vec<Vec<u8>> = Vec::new();
+        b.receive_from(&c_acks[0].1, Some(&c.node_id.clone()));
+        let directed = drain_directed(&b_directed);
+        assert_eq!(directed.len(), 1);
+        assert_eq!(directed[0].0, a.node_id);
+        assert_eq!(decode_ack(&directed[0].1).unwrap().ttl, MAX_ACK_TTL - 1);
+        assert!(drain(&b_frames).is_empty());
+        forwarded_to_a.push(directed[0].1.clone());
+        // Second ACK with the directed send refused: flood fallback.
+        b_directed_ok.set(false);
+        b.receive_from(&c_acks[1].1, Some(&c.node_id.clone()));
+        drain_directed(&b_directed);
+        let flooded = drain(&b_frames);
+        assert_eq!(flooded.len(), 1);
+        assert_eq!(decode_ack(&flooded[0]).unwrap().ttl, MAX_ACK_TTL - 1);
+        forwarded_to_a.push(flooded[0].clone());
+        // The rest directed again.
+        b_directed_ok.set(true);
+        for (_, ack) in &c_acks[2..] {
+            b.receive_from(ack, Some(&c.node_id.clone()));
+            for (target, frame) in drain_directed(&b_directed) {
+                assert_eq!(target, a.node_id);
+                forwarded_to_a.push(frame);
+            }
+        }
+        for ack in &forwarded_to_a {
+            a.receive_from(ack, Some(&b.node_id.clone()));
+        }
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 1);
+    }
+
+    #[test]
+    fn ack_relay_without_breadcrumb_floods_and_forgery_cannot_poison_dedup() {
+        let (mut relay, relay_frames, _) = capturing_node("R", 6);
+        let (relay_directed, _) = directed_capture(&mut relay);
+        let destination = plain_node("D", 4);
+        let attacker = plain_node("X", 9);
+        let packet_id = "00".repeat(16);
+        let genuine = signed_ack(&destination, &packet_id, 6, vec![0, 1], MAX_ACK_TTL);
+        // Garbage signature under the destination's key: dropped
+        // unremembered, so it cannot eat the genuine ACK.
+        let mut garbage = decode_ack(&genuine).unwrap();
+        garbage.signature[0] ^= 0xff;
+        assert_eq!(
+            relay.receive(&crate::encode_ack(&garbage).unwrap()),
+            ReceiveStatus::Ack
+        );
+        assert!(drain(&relay_frames).is_empty());
+        // The attacker's own-key ACK is a different deduplication
+        // entry: forwarded once, and it does not block the genuine
+        // ACK either.
+        let forged = signed_ack(&attacker, &packet_id, 6, vec![0, 1], MAX_ACK_TTL);
+        relay.receive(&forged);
+        assert_eq!(drain(&relay_frames).len(), 1);
+        // No breadcrumb: the genuine ACK floods, TTL decremented.
+        relay.receive(&genuine);
+        let flooded = drain(&relay_frames);
+        assert_eq!(flooded.len(), 1);
+        assert_eq!(decode_ack(&flooded[0]).unwrap().ttl, MAX_ACK_TTL - 1);
+        assert!(drain_directed(&relay_directed).is_empty());
+        // The same ACK again is a duplicate; a TTL-1 ACK goes no
+        // further.
+        relay.receive(&genuine);
+        assert!(drain(&relay_frames).is_empty());
+        relay.receive(&signed_ack(&destination, &packet_id, 6, vec![0, 1, 2], 1));
+        assert!(drain(&relay_frames).is_empty());
+    }
+
+    #[test]
+    fn reliable_give_up_stores_packet_and_reports_missing() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let (packet, _) = a
+            .send_text_reliable(
+                &b.node_id.clone(),
+                &long_text(),
+                Encryption::Plain,
+                reliable_now(),
+            )
+            .unwrap();
+        let fragments = drain(&a_frames);
+        let total = fragments.len();
+        // Only fragment 0 is ever confirmed.
+        b.receive_from(&fragments[0], Some(&a.node_id.clone()));
+        for (_, ack) in drain_directed(&b_directed) {
+            a.receive_from(&ack, Some(&b.node_id.clone()));
+        }
+        for attempt in 2..=3 {
+            let result = a.poll_reliable(&packet.packet_id).unwrap();
+            assert!(!result.delivered);
+            assert_eq!(result.attempts, attempt);
+            assert_eq!(result.missing, (1..total).collect::<Vec<_>>());
+            assert_eq!(drain(&a_frames).len(), total - 1);
+        }
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert!(result.stored);
+        assert_eq!(result.attempts, 3);
+        assert_eq!(result.fragments_sent, total + 2 * (total - 1));
+        assert_eq!(result.missing, (1..total).collect::<Vec<_>>());
+        assert!(result.note.contains("gave up after 3 attempts"));
+        assert_eq!(a.pending().len(), 1);
+        assert_eq!(a.pending()[0].packet.packet_id, packet.packet_id);
+        assert_eq!(a.poll_reliable(&packet.packet_id), None);
+    }
+
+    #[test]
+    fn short_packet_reliable_is_best_effort_and_origin_stops_acks() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, _) = capturing_node("B", 2);
+        let x = plain_node("X", 9);
+        let (packet, result) = a
+            .send_text_reliable(
+                &b.node_id.clone(),
+                "short",
+                Encryption::Plain,
+                ReliableOptions::default(),
+            )
+            .unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.attempts, 0);
+        assert!(result.note.contains("fits one frame"));
+        let frames = drain(&a_frames);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(b.receive(&frames[0]), ReceiveStatus::Delivered);
+        // An ACK for the best-effort packet ends at the origin...
+        a.receive(&signed_ack(&b, &packet.packet_id, 1, vec![0], MAX_ACK_TTL));
+        assert!(drain(&a_frames).is_empty());
+        // ...but the same id signed by a different destination is
+        // another origin's packet and is relayed, not eaten.
+        a.receive(&signed_ack(&x, &packet.packet_id, 1, vec![0], MAX_ACK_TTL));
+        assert_eq!(drain(&a_frames).len(), 1);
+        // A broadcast has nobody to ACK it: best-effort, whole.
+        let (_, result) = a
+            .send_text_reliable("*", &long_text(), Encryption::Plain, reliable_now())
+            .unwrap();
+        assert_eq!(result.attempts, 0);
+        assert!(result.note.contains("broadcast"));
+        assert_eq!(drain(&a_frames).len(), 1);
+    }
+
+    #[test]
+    fn routed_fragments_directed_with_per_fragment_flood_fallback() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let c = plain_node("C", 3);
+        beacon_to(&mut b, &b_frames, &mut a);
+        a.receive(&signed_route_frame(&b, vec![(&c.node_id, 0, 1)]));
+        drain(&a_frames);
+        let (a_directed, a_directed_ok) = directed_capture(&mut a);
+        let (_, result) = a
+            .send_text_reliable(
+                &c.node_id.clone(),
+                &long_text(),
+                Encryption::Plain,
+                reliable_now(),
+            )
+            .unwrap();
+        let directed = drain_directed(&a_directed);
+        assert_eq!(directed.len(), result.missing.len());
+        assert!(directed.iter().all(|(target, _)| target == &b.node_id));
+        assert!(directed
+            .iter()
+            .all(|(_, frame)| frame.len() <= MAX_FRAGMENT_BYTES && decode_fragment(frame).is_ok()));
+        assert!(drain(&a_frames).is_empty());
+        // Next hop refuses: every fragment falls back to flooding.
+        a_directed_ok.set(false);
+        let (_, result) = a
+            .send_text_reliable(
+                &c.node_id.clone(),
+                &long_text(),
+                Encryption::Plain,
+                reliable_now(),
+            )
+            .unwrap();
+        assert_eq!(drain_directed(&a_directed).len(), result.missing.len());
+        let flooded = drain(&a_frames);
+        assert_eq!(flooded.len(), result.missing.len());
+        assert!(flooded.iter().all(|frame| decode_fragment(frame).is_ok()));
+    }
+
+    #[test]
+    fn ttl_zero_completion_neither_remembered_nor_acked() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let text = long_text();
+        let packet = a
+            .send_text(&b.node_id.clone(), &text, Encryption::Plain)
+            .unwrap();
+        drain(&a_frames);
+        // The dead TTL-0 version completes first: dropped, not
+        // remembered, and its completion is not ACKed (not even
+        // with a reset).
+        let mut dead = packet.clone();
+        dead.ttl = 0;
+        let dead_fragments = fragment_bytes(
+            &dead.to_cbor().unwrap(),
+            &packet.packet_id,
+            MAX_FRAGMENT_BYTES,
+            Some(&b.node_id),
+            Some(0),
+        )
+        .unwrap();
+        let mut status = ReceiveStatus::Fragment;
+        for frame in &dead_fragments {
+            status = b.receive_from(frame, Some(&a.node_id.clone()));
+        }
+        assert_eq!(status, ReceiveStatus::Dropped);
+        assert_eq!(b.inbox().len(), 0);
+        // Partial ACKs for held bytes may have gone out while the
+        // dead version was arriving, but no complete ACK and no
+        // reset answers its completion.
+        for (_, ack) in drain_directed(&b_directed) {
+            let ack = decode_ack(&ack).unwrap();
+            assert!(!ack.is_complete());
+            assert!(!ack.received.is_empty());
+        }
+        assert!(drain(&b_frames).is_empty());
+        // The live version still delivers and is ACKed complete.
+        let live_fragments = fragment_bytes(
+            &packet.to_cbor().unwrap(),
+            &packet.packet_id,
+            MAX_FRAGMENT_BYTES,
+            Some(&b.node_id),
+            Some(DEFAULT_TTL),
+        )
+        .unwrap();
+        let mut status = ReceiveStatus::Fragment;
+        for frame in &live_fragments {
+            status = b.receive_from(frame, Some(&a.node_id.clone()));
+        }
+        assert_eq!(status, ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 1);
+        let acks = drain_directed(&b_directed);
+        assert!(decode_ack(&acks.last().unwrap().1).unwrap().is_complete());
+    }
+
+    #[test]
+    fn rate_limited_completion_gets_reset_not_complete_ack() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        // Spend A's whole per-origin budget at B.
+        for i in 0..RATE_LIMIT_PACKETS {
+            a.send_text(&b.node_id.clone(), &format!("msg {i}"), Encryption::Plain)
+                .unwrap();
+        }
+        for frame in drain(&a_frames) {
+            assert_eq!(b.receive(&frame), ReceiveStatus::Delivered);
+        }
+        // The long packet verifies but the router drops it: a
+        // reset, never a complete ACK for an undelivered message.
+        let (packet, _) = a
+            .send_text_reliable(
+                &b.node_id.clone(),
+                &long_text(),
+                Encryption::Plain,
+                reliable_now(),
+            )
+            .unwrap();
+        let fragments = drain(&a_frames);
+        let mut status = ReceiveStatus::Fragment;
+        for frame in &fragments {
+            status = b.receive_from(frame, Some(&a.node_id.clone()));
+        }
+        assert_eq!(status, ReceiveStatus::RateLimited);
+        assert_eq!(b.inbox().len(), RATE_LIMIT_PACKETS);
+        let ack_frames: Vec<Vec<u8>> = drain_directed(&b_directed)
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect();
+        assert!(ack_frames
+            .iter()
+            .all(|ack| !decode_ack(ack).unwrap().is_complete()));
+        assert!(decode_ack(ack_frames.last().unwrap())
+            .unwrap()
+            .received
+            .is_empty());
+        for ack in &ack_frames {
+            a.receive_from(ack, Some(&b.node_id.clone()));
+        }
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert_eq!(result.attempts, 2);
+        assert_eq!(result.missing.len(), fragments.len());
+    }
+
+    #[test]
+    fn ack_tables_are_bounded() {
+        let mut node = plain_node("N", 5);
+        let destination = "ab".repeat(32);
+        for i in 0..300 {
+            node.remember_breadcrumb(&format!("{i:032x}"), &destination, "neighbor");
+            node.remember_completed(&format!("{i:032x}"), 1, &[vec![1]]);
+            node.remember_last_ack(&format!("{i:032x}"), 1, BTreeSet::from([0]));
+        }
+        assert_eq!(node.ack_breadcrumbs.len(), MAX_ACK_BREADCRUMBS);
+        assert_eq!(node.completed_fragments.len(), MAX_COMPLETED_FRAGMENTS);
+        assert_eq!(node.last_ack_sent.len(), MAX_LAST_ACK_SENT);
+        for i in 0..1_100 {
+            node.remember_seen_ack((format!("{i:032x}"), vec![1], vec![2; 32]));
+            node.note_sent(&format!("{i:032x}"), &destination);
+        }
+        assert_eq!(node.seen_acks.len(), MAX_SEEN_ACKS);
+        assert_eq!(node.sent_packet_ids.len(), MAX_SENT_PACKETS);
+        // The tracker is bounded too: the 65th reliable send evicts
+        // the oldest, whose packet is queued for store-and-forward.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let b = plain_node("B", 2);
+        for _ in 0..=MAX_TRACKED_PACKETS {
+            a.send_text_reliable(&b.node_id, &long_text(), Encryption::Plain, reliable_now())
+                .unwrap();
+            drain(&a_frames);
+        }
+        assert_eq!(a.ack_tracker.len(), MAX_TRACKED_PACKETS);
+        assert_eq!(a.pending().len(), 1);
+    }
+    #[test]
+    fn long_broadcast_fragments_and_relays_under_frame_cap() {
+        let options = |name: &str| NodeOptions {
+            max_frame_bytes: MAX_FRAGMENT_BYTES,
+            ..NodeOptions::named(name)
+        };
+        let (mut a, a_frames, _) = capturing_node_with(options("A"), 1);
+        let (mut b, b_frames, _) = capturing_node_with(options("B"), 2);
+        let mut c = plain_node("C", 3);
+        let text = long_text();
+        a.send_sos(&text).unwrap();
+        let fragments = drain(&a_frames);
+        assert!(fragments.len() > 1);
+        assert!(fragments.iter().all(|frame| {
+            frame.len() <= MAX_FRAGMENT_BYTES
+                && decode_fragment(frame).unwrap().destination.is_none()
+        }));
+        let mut status = ReceiveStatus::Fragment;
+        for frame in &fragments {
+            status = b.receive_from(frame, Some(&a.node_id.clone()));
+        }
+        assert_eq!(status, ReceiveStatus::Relayed);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some(text.as_str()));
+        // The relay re-fragments the broadcast for the next hop; a
+        // broadcast is never ACKed.
+        let relayed = drain(&b_frames);
+        assert_eq!(relayed.len(), fragments.len());
+        let mut status = ReceiveStatus::Fragment;
+        for frame in &relayed {
+            status = c.receive_from(frame, Some(&b.node_id.clone()));
+        }
+        assert_eq!(status, ReceiveStatus::Relayed);
+        assert_eq!(c.inbox()[0].text.as_deref(), Some(text.as_str()));
     }
 }

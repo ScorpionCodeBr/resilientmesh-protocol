@@ -21,8 +21,8 @@ negative cases. Unit tests in `src/lib.rs` pin the codecs
 themselves (CBOR integer/float extremes, Python-style float
 spelling, canonical base64, timestamp conversion, strict JSON),
 and unit tests in `src/node.rs` pin the node behavior below —
-79 Rust tests in total (44 vector and negative-case checks,
-7 codec unit tests, 28 node unit tests).
+97 Rust tests in total (44 vector and negative-case checks,
+11 codec unit tests, 42 node unit tests).
 
 ## Wire layer (`src/lib.rs`)
 
@@ -44,8 +44,10 @@ and unit tests in `src/node.rs` pin the node behavior below —
   types, canonical base64, canonical-JSON signing bytes, Ed25519
   verification (strict), byte-identical re-encoding in both
   encodings.
-- Link-layer frames: fragments (CRC32-checked, minimal reassembly
-  keyed by packet id, total, destination and TTL), signed bitmap
+- Link-layer frames: fragments (CRC32-checked, created
+  byte-identically to the Python reference and reassembled with
+  its caps — 16 concurrent partials, 1 MB, 60 s expiry, versioned
+  by packet id, total, destination and TTL), signed bitmap
   ACKs (destination-only), presence beacons, key rotation,
   revocation (self or trusted official), route updates
   (signer-only) — each decodes, verifies and re-encodes
@@ -72,7 +74,10 @@ now also routes:
   `node.receive(frame)`, which returns the Python router's status
   vocabulary (`ReceiveStatus`: delivered, relayed, stored,
   duplicate, invalid, dropped, rate-limited, plus
-  beacon/fragment/route-update).
+  beacon/fragment/route-update/ack). Feed frames with
+  `node.receive_from(frame, Some(sender_id))` when the immediate
+  sender is known: ACK breadcrumbs and directed ACK replies use
+  it, exactly as the Python node's `from_node`.
   Unlike the JavaScript node there is no in-memory link helper —
   Rust's ownership rules make its synchronous re-entrant delivery a
   poor fit — so simulation wiring lives in the tests and harness.
@@ -102,6 +107,38 @@ now also routes:
   queued (cap 500) and retried by `retry_pending()` and when a new
   neighbor's beacon arrives. Received fragments are reassembled
   before routing.
+- Fragment-sending and reliable ACKs (SPEC sections 6.5/6.6,
+  mirroring `rmp/ack.py`/`rmp/fragment.py`): `send_text_reliable`
+  splits a long unicast into LoRa-sized fragments (at most 200
+  bytes each), routes each fragment to the next hop with a
+  per-fragment flood fallback, and tracks the destination's signed
+  bitmap ACKs; `poll_reliable(packet_id)` resends only the missing
+  fragments (3 attempts by default, ACK wait doubled per round)
+  and reports delivery only on a single complete ACK signed by
+  the destination — never on a union of partials, and a forged,
+  wrong-destination or wrong-total ACK never completes it. An
+  empty-bitmap reset clears the confirmations; giving up stores
+  the packet for store-and-forward and reports what is missing; a
+  packet that fits one frame is sent best-effort and says so.
+  Reliable rounds are caller-driven rather than a blocking wait,
+  because the transmit callback cannot re-enter the node, so ACKs
+  cannot arrive mid-send as on Python's synchronous medium. On
+  receive, the destination answers partial ACKs only when the
+  bitmap changes, a complete ACK only after the reassembled
+  packet verifies and is actually delivered (a poisoned
+  reassembly draws a signed empty-bitmap reset, never a false
+  complete ACK; a TTL-0 completion is neither remembered nor
+  ACKed), and a late duplicate fragment draws a full ACK only
+  when its chunk hash matches the completed packet. ACKs relay
+  back along breadcrumbs recorded only from verified reassemblies
+  (never from a lone unauthenticated fragment), directed with a
+  flood fallback, deduplicated per signer after verifying the
+  signer, and the origin stops ACKs for packets it sent,
+  best-effort included. All of these tables are bounded at the
+  Python caps. `NodeOptions::max_frame_bytes` (default unlimited,
+  preserving whole-packet behavior) makes origination, relay and
+  retry fragment oversize packets, so a relay re-fragments what
+  it reassembled.
 - Distance-vector routing (SPEC section 4.7, mirroring
   `rmp/routing.py`): a route table (destination → next hop,
   sequence number, metric, 90 s expiry, cap 1,024) with Babel's
@@ -138,16 +175,21 @@ Live exchange with the Python reference is tested by
 `tests/test_rs_interop.py`, which builds and drives this node
 through `src/bin/interop-harness.rs` (JSON lines, hex frames,
 mirroring `impl-js/interop-harness.mjs`, extended with an
-`advertise_routes` command, a route-table snapshot and a
-directed-outbox): beacons exchanged and learned both ways, an
+`advertise_routes` command, a route-table snapshot, a
+directed-outbox, `send_text_reliable`/`poll_reliable` commands and
+an optional frame sender): beacons exchanged and learned both ways, an
 encrypted text relayed Python → Rust → Python and decrypted at
 the far end, a Rust-originated encrypted text decrypted by
 Python, a Python reply read by the Rust node, a Rust SOS
 delivered to both Python nodes, route tables converging both
 ways (Python advertisements teach the Rust node; its
 advertisements and triggered updates teach the Python nodes
-their routes to each other via it), and routed unicast going
-directed to the next hop instead of flooding. That is simulation
+their routes to each other via it), routed unicast going
+directed to the next hop instead of flooding, and a long
+encrypted text sent reliably in both directions — Rust fragments
+answered by Python's signed ACKs until the Rust node reports
+delivery, and Python's reliable sender completed by the Rust
+node's ACKs. That is simulation
 — frames handed between processes by the test — not a radio or
 field test. The Python suite skips cleanly when Cargo is not
 installed.
@@ -166,11 +208,8 @@ the vectors file. Versions are pinned in `Cargo.lock`.
 
 ## What it does not do
 
-Honest limits: no transports and no radio; no sending-side
-fragmentation (so no routed fragments) or reliable/bitmap ACKs
-(received fragments do reassemble, through the wire layer's
-minimal reassembler without partial caps or expiry); no key
-rotation or revocation handling — ACK, rotation and revocation
+Honest limits: no transports and no radio; no key
+rotation or revocation handling — rotation and revocation
 frames are dropped, not relayed, the route table has no
 retired-address aliases, and a revoked neighbor's route updates
 are not filtered the way the Python node filters them; no
@@ -186,5 +225,5 @@ Python. The full-featured implementations remain the Python
 reference (`rmp/`) and the Kotlin port (`android/core/`); this
 crate is the portable Rust reference implementation's wire layer
 and node, not yet the whole v1.0 thing — transports, rotation/
-revocation, fragment-sending and reliable ACKs in Rust, and peer
-review of the frozen spec, are still open.
+revocation in Rust, and peer review of the frozen spec, are
+still open.

@@ -13,7 +13,9 @@ Rust SOS is delivered to Python nodes, and distance-vector routes
 converge both ways (Python advertisements teach the Rust node,
 Rust advertisements teach Python, triggered updates propagate),
 with routed unicast going directed to the next hop instead of
-flooding.
+flooding, and a long text crossing reliably in both directions
+(fragments one way, signed bitmap ACKs back, delivery reported
+by the sender's tracker).
 
 Simulation only: frames are handed between processes by this test,
 no radio is involved. Skipped when Cargo is not installed; the
@@ -32,6 +34,8 @@ from pathlib import Path
 
 import pytest
 
+from rmp.ack import decode_ack, is_ack
+from rmp.fragment import decode_fragment, is_fragment
 from rmp.identity import Identity
 from rmp.node import Node
 from rmp.packet import Packet, PacketType
@@ -108,8 +112,11 @@ class RsNode:
         assert "error" not in response, response
         return response
 
-    def receive(self, frame: bytes) -> dict:
-        return self.command({"cmd": "receive", "frame": frame.hex()})
+    def receive(self, frame: bytes, from_node: str | None = None) -> dict:
+        payload = {"cmd": "receive", "frame": frame.hex()}
+        if from_node is not None:
+            payload["from"] = from_node
+        return self.command(payload)
 
     def close(self) -> None:
         try:
@@ -369,3 +376,141 @@ def test_rs_and_python_route_tables_converge_and_unicast_routes():
         assert c.receive(frame) == "delivered"
         received = next(p for p in c.inbox if p.packet_id == packet.packet_id)
         assert c.decrypt_text(received) == "routed across implementations"
+
+
+# Lossless LoRa, as in tests/test_ack.py: 200-byte frames, so a
+# long text must fragment and its ACKs must fit the same frame.
+LORA_LOSSLESS = TransportProfile(
+    name="lora", range_meters=100.0,
+    latency_min_s=0.0, latency_max_s=0.0,
+    loss_rate=0.0, max_payload_bytes=200,
+)
+
+TEXT_500 = "Emergency: we are stranded at the central square. " * 10
+
+
+class BridgeStub(CaptureStub):
+    """A capture stub that can also bridge synchronously to the
+    Rust node: in bridge mode every frame the Python node sends
+    directed/broadcast to the Rust node's id is handed to the
+    harness at once, and the Rust node's ACK frames are handed
+    straight back to the Python node — so the Python reliable
+    sender's tracker sees the ACKs during its own transmission,
+    exactly as it would with a Python destination on the medium.
+    In capture mode it only records, for the driver to deliver."""
+
+    def __init__(self, node_id: str, rs: RsNode, python_node: Node):
+        super().__init__(node_id)
+        self.rs = rs
+        self.python_node = python_node
+        self.bridge = False
+        self.bridged_acks: list[bytes] = []
+
+    def receive(self, raw: bytes, via: str = "", from_node: str | None = None):
+        if not self.bridge:
+            return super().receive(raw, via=via, from_node=from_node)
+        response = self.rs.receive(raw, from_node=from_node)
+        ack_frames = [bytes.fromhex(frame) for frame in response["outbox"]]
+        ack_frames += [
+            bytes.fromhex(entry["frame"])
+            for entry in response["directed_outbox"]
+        ]
+        for ack in ack_frames:
+            assert is_ack(ack)
+            self.bridged_acks.append(ack)
+            assert self.python_node.receive(ack, from_node=self.rs.node_id) == "ack"
+        return "bridged"
+
+
+def test_rs_reliable_long_text_both_directions():
+    """A (Python, LoRa profile) <-> B (Rust): a 500-character text
+    crosses reliably each way in simulation — fragments of at
+    most 200 bytes, signed bitmap ACKs back, and the sender
+    reporting delivery only on the destination's complete ACK.
+    Rust -> Python is driven frame by frame (the Rust reliable
+    send is non-blocking: first round, then poll_reliable);
+    Python -> Rust runs through the bridge stub so the Python
+    tracker's synchronous ACK flow is the real one."""
+    medium = SimulatedMedium(seed=7)
+    a = Node(Identity.generate("A"), medium=medium, profiles=[LORA_LOSSLESS])
+    with rs_node("B") as b:
+        stub = BridgeStub(b.node_id, b, a)
+        medium.register(stub, 0.0, 0.0)
+        exchange_beacons(b, a)
+        stub.drain()
+
+        # Rust -> Python: fragments out, Python's signed ACKs back,
+        # Rust reports delivered on poll.
+        sent = b.command(
+            {
+                "cmd": "send_text_reliable",
+                "destination": a.node_id,
+                "text": TEXT_500,
+                "ack_wait_ms": 0,
+            }
+        )
+        assert sent["encrypted"] is True  # learned A's key from its beacon
+        assert sent["delivered"] is False  # pending until ACKs arrive
+        assert sent["attempts"] == 1
+        fragments = [bytes.fromhex(frame) for frame in sent["outbox"]]
+        fragments += [
+            bytes.fromhex(entry["frame"]) for entry in sent["directed_outbox"]
+        ]
+        total = len(fragments)
+        assert total > 1
+        assert sent["missing"] == list(range(total))
+        for index, frame in enumerate(fragments):
+            assert len(frame) <= 200
+            assert is_fragment(frame)
+            fragment = decode_fragment(frame)
+            assert fragment.packet_id == sent["packet_id"]
+            assert (fragment.index, fragment.total) == (index, total)
+            assert fragment.destination == a.node_id
+            assert fragment.ttl == 5
+        statuses = [
+            a.receive(frame, from_node=b.node_id) for frame in fragments
+        ]
+        assert statuses[-1] == "delivered"
+        received = next(p for p in a.inbox if p.packet_id == sent["packet_id"])
+        assert a.decrypt_text(received) == TEXT_500
+        # Python ACKed directed to the Rust node (the stub captured
+        # them on the medium): partials, then one complete ACK
+        # signed by A.
+        ack_frames = stub.drain()
+        assert len(ack_frames) == total
+        assert all(is_ack(frame) and len(frame) <= 200 for frame in ack_frames)
+        complete = decode_ack(ack_frames[-1])
+        assert complete.is_complete()
+        assert complete.verify(a.node_id)
+        for ack in ack_frames:
+            response = b.receive(ack, from_node=a.node_id)
+            assert response["status"] == "ack"
+            assert response["outbox"] == []  # origin stops its ACKs
+            assert response["directed_outbox"] == []
+        polled = b.command(
+            {"cmd": "poll_reliable", "packet_id": sent["packet_id"]}
+        )
+        assert polled["delivered"] is True
+        assert polled["attempts"] == 1
+        assert polled["fragments_sent"] == total
+        assert polled["missing"] == []
+        assert polled["stored"] is False
+
+        # Python -> Rust: the bridge stub hands each fragment to
+        # the Rust node and its signed ACKs straight back, so the
+        # Python tracker completes in one attempt.
+        stub.bridge = True
+        packet, result = a.send_text_reliable(
+            b.node_id, TEXT_500, ack_wait_s=0.01
+        )
+        assert result.delivered is True
+        assert result.attempts == 1
+        assert result.missing == []
+        assert stub.bridged_acks
+        assert decode_ack(stub.bridged_acks[-1]).is_complete()
+        assert decode_ack(stub.bridged_acks[-1]).verify(b.node_id)
+        info = b.command({"cmd": "info"})
+        entry = next(
+            e for e in info["inbox"] if e["packet_id"] == packet.packet_id
+        )
+        assert entry["text"] == TEXT_500

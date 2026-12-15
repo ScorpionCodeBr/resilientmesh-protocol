@@ -1456,6 +1456,33 @@ limiting against DoS; no PKI/automatic key exchange.
   portable reference implementation: transports, rotation/
   revocation, fragment-sending and reliable ACKs in Rust, and
   peer review of the frozen spec.
+  **Fragment-sending and reliable ACKs in the Rust node
+  (Dec/2026):** the Rust node now also fragments and ACKs (SPEC
+  sections 6.5/6.6, mirroring `rmp/fragment.py`/`rmp/ack.py`) —
+  byte-identical LoRa fragments (at most 200 bytes, TTL-versioned)
+  routed to the next hop with a per-fragment flood fallback,
+  selective retransmission of only the missing fragments,
+  delivery counted only on a single complete ACK signed by the
+  destination (forged ACKs never complete it; an empty-bitmap
+  reset clears confirmations; giving up stores the packet and
+  reports what is missing), destination partial ACKs on bitmap
+  change, a complete ACK only after verification and actual
+  delivery (a poisoned reassembly draws a signed reset, never a
+  false delivery; a TTL-0 completion is neither remembered nor
+  ACKed), late duplicates answered from chunk hashes, and ACKs
+  relayed back along breadcrumbs recorded only from verified
+  reassemblies, directed with a flood fallback. Reliable rounds
+  are caller-driven (`poll_reliable`) because the transmit
+  callback cannot re-enter the node. The interop suite proves it
+  live in simulation in both directions: a long encrypted text
+  from Rust is answered by Python's signed ACKs until Rust
+  reports delivery, and Python's reliable sender is completed by
+  Rust ACKs (97 Rust tests, 332 Python tests). Honest limits: no
+  transports/radio, no rotation/revocation handling, no
+  persistence — and the exchange is simulation, never a radio.
+  Still open for the portable reference implementation:
+  transports and rotation/revocation in Rust, and peer review of
+  the frozen spec.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days.
 * Documentation for adoption by large messaging platforms and banks.

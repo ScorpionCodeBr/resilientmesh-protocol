@@ -12,9 +12,13 @@
 //!   {"cmd":"info"}
 //!   {"cmd":"beacon"}
 //!   {"cmd":"advertise_routes"}
-//!   {"cmd":"receive","frame":"<hex>"}
+//!   {"cmd":"receive","frame":"<hex>","from":"<node_id, optional>"}
 //!   {"cmd":"send_text","destination":"<node_id>","text":"...",
 //!    "recipient_enc_key":"<hex, optional>"}
+//!   {"cmd":"send_text_reliable","destination":"<node_id>",
+//!    "text":"...","recipient_enc_key":"<hex, optional>",
+//!    "max_attempts":3,"ack_wait_ms":0}
+//!   {"cmd":"poll_reliable","packet_id":"<hex>"}
 //!   {"cmd":"send_sos","text":"..."}
 //!   {"cmd":"quit"}
 //!
@@ -22,7 +26,15 @@
 //! destination/next_hop/metric/seqno) and the frames its directed
 //! transmit callback emitted ("directed_outbox": target + frame),
 //! so the driver can prove a routed unicast went to its next hop
-//! instead of flooding. The transmit callback reports one neighbor
+//! instead of flooding. The reliable send is non-blocking (the
+//! transmit callback cannot re-enter the node): send_text_reliable
+//! transmits the first round of fragments and reports a pending
+//! result, the driver delivers fragments and ACKs, and
+//! poll_reliable drives retransmission rounds and reports the
+//! final outcome; both carry delivered/attempts/fragments_sent/
+//! missing/stored/note. The receive command's optional "from"
+//! names the delivering neighbor, which is what lets ACKs travel
+//! back along the fragments' return path. The transmit callback reports one neighbor
 //! reached (the driver is the medium), so originated packets are
 //! handed to the driver instead of being queued, and the directed
 //! callback always hands its frame to the driver. This is
@@ -35,7 +47,7 @@ use std::io::{BufRead, Write};
 use std::process::ExitCode;
 use std::rc::Rc;
 
-use rmp_wire::node::{Encryption, MeshNode, NodeOptions};
+use rmp_wire::node::{DeliveryResult, Encryption, MeshNode, NodeOptions, ReliableOptions};
 use rmp_wire::{canonical_json, from_hex, parse_json_strict, to_hex, Value};
 
 fn text_map(pairs: Vec<(&str, Value)>) -> Value {
@@ -201,6 +213,55 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn optional_text<'a>(command: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match command.get_text_key(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Text(text)) => Ok(Some(text)),
+        Some(_) => Err(format!("field {key} must be text")),
+    }
+}
+
+fn optional_int(command: &Value, key: &str) -> Result<Option<i128>, String> {
+    match command.get_text_key(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Int(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("field {key} must be an integer")),
+    }
+}
+
+fn explicit_key(command: &Value) -> Result<Option<[u8; 32]>, String> {
+    match optional_text(command, "recipient_enc_key")? {
+        None => Ok(None),
+        Some(hex) => {
+            let bytes = from_hex(hex, "recipient_enc_key").map_err(|e| e.to_string())?;
+            let key: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "recipient_enc_key must be a 32-byte X25519 public key".to_string())?;
+            Ok(Some(key))
+        }
+    }
+}
+
+fn delivery_fields(result: &DeliveryResult) -> Vec<(&'static str, Value)> {
+    vec![
+        ("delivered", Value::Bool(result.delivered)),
+        ("attempts", Value::Int(result.attempts as i128)),
+        ("fragments_sent", Value::Int(result.fragments_sent as i128)),
+        (
+            "missing",
+            Value::Array(
+                result
+                    .missing
+                    .iter()
+                    .map(|index| Value::Int(*index as i128))
+                    .collect(),
+            ),
+        ),
+        ("stored", Value::Bool(result.stored)),
+        ("note", Value::Text(result.note.clone())),
+    ]
+}
+
 fn handle(
     node: &mut MeshNode,
     line: &str,
@@ -224,25 +285,14 @@ fn handle(
         "receive" => {
             let frame_hex = required_text(&command, "frame")?;
             let frame = from_hex(frame_hex, "frame").map_err(|e| e.to_string())?;
-            let status = node.receive(&frame);
+            let from = optional_text(&command, "from")?;
+            let status = node.receive_from(&frame, from);
             Ok(vec![("status", Value::Text(status.as_str().to_string()))])
         }
         "send_text" => {
             let destination = required_text(&command, "destination")?.to_string();
             let text = required_text(&command, "text")?.to_string();
-            let explicit_key = match command.get_text_key("recipient_enc_key") {
-                None | Some(Value::Null) => None,
-                Some(Value::Text(hex)) => {
-                    let bytes = from_hex(hex, "recipient_enc_key").map_err(|e| e.to_string())?;
-                    let key: [u8; 32] = bytes.try_into().map_err(|_| {
-                        "recipient_enc_key must be a 32-byte X25519 public key".to_string()
-                    })?;
-                    Some(key)
-                }
-                Some(_) => {
-                    return Err("recipient_enc_key must be a 32-byte X25519 public key".to_string())
-                }
-            };
+            let explicit_key = explicit_key(&command)?;
             let encryption = match &explicit_key {
                 Some(key) => Encryption::To(key),
                 None => Encryption::Auto,
@@ -256,6 +306,53 @@ fn handle(
                 ("packet_id", Value::Text(packet.packet_id)),
                 ("encrypted", Value::Bool(encrypted)),
             ])
+        }
+        "send_text_reliable" => {
+            let destination = required_text(&command, "destination")?.to_string();
+            let text = required_text(&command, "text")?.to_string();
+            let explicit_key = explicit_key(&command)?;
+            let encryption = match &explicit_key {
+                Some(key) => Encryption::To(key),
+                None => Encryption::Auto,
+            };
+            let mut options = ReliableOptions::default();
+            if let Some(max_attempts) = optional_int(&command, "max_attempts")? {
+                options.max_attempts = usize::try_from(max_attempts)
+                    .map_err(|_| "max_attempts must be a positive integer".to_string())?;
+            }
+            if let Some(ack_wait_ms) = optional_int(&command, "ack_wait_ms")? {
+                options.ack_wait_ms = i64::try_from(ack_wait_ms)
+                    .map_err(|_| "ack_wait_ms must be an integer".to_string())?;
+            }
+            let (packet, result) = node
+                .send_text_reliable(&destination, &text, encryption, options)
+                .map_err(|e| e.to_string())?;
+            let encrypted = packet.payload.get_text_key("encrypted") == Some(&Value::Bool(true));
+            let mut extra = vec![
+                ("status", Value::Text("sent".to_string())),
+                ("packet_id", Value::Text(packet.packet_id)),
+                ("encrypted", Value::Bool(encrypted)),
+            ];
+            extra.extend(delivery_fields(&result));
+            Ok(extra)
+        }
+        "poll_reliable" => {
+            let packet_id = required_text(&command, "packet_id")?.to_string();
+            match node.poll_reliable(&packet_id) {
+                Some(result) => {
+                    let mut extra = vec![
+                        ("status", Value::Text("polled".to_string())),
+                        ("packet_id", Value::Text(result.packet_id.clone())),
+                    ];
+                    extra.extend(delivery_fields(&result));
+                    Ok(extra)
+                }
+                None => Ok(vec![
+                    ("status", Value::Text("unknown".to_string())),
+                    ("packet_id", Value::Text(packet_id)),
+                    ("delivered", Value::Bool(false)),
+                ]),
+            }
         }
         "send_sos" => {
             let text = required_text(&command, "text")?.to_string();

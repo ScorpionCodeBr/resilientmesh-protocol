@@ -13,10 +13,11 @@
 //! byte-identical re-encoding — plus a node ([`node`]) that joins a
 //! mesh in simulation: signed beacons and neighbor discovery,
 //! automatic E2EE, controlled-flooding relay, per-origin rate
-//! limiting, fragment reassembly on receive, minimal
-//! store-and-forward. It has no transports and no radio, no
-//! sending-side fragmentation or reliable ACKs, no routing tables,
-//! no key rotation or revocation handling, and no persistence.
+//! limiting, fragmentation on send and reassembly on receive,
+//! signed bitmap ACKs with selective retransmission, distance-
+//! vector routing, and minimal store-and-forward. It has no
+//! transports and no radio, no key rotation or revocation
+//! handling, and no persistence.
 //! Nothing here has ever run on a phone; the evidence is the
 //! conformance-vector suite, the node unit tests, and the live
 //! exchange with the Python reference in `tests/test_rs_interop.py`
@@ -24,10 +25,11 @@
 
 pub mod node;
 
-pub use node::MeshNode;
+pub use node::{DeliveryResult, MeshNode, ReliableOptions};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -1736,6 +1738,27 @@ pub fn crc32(buf: &[u8]) -> u32 {
     c ^ 0xffffffff
 }
 
+/// Largest frame a fragment may occupy (the LoRa frame size,
+/// SPEC 6.3/6.5).
+pub const MAX_FRAGMENT_BYTES: usize = 200;
+/// Bytes of original packet carried per fragment. The fragment
+/// header (marker, packet_id, index, total, CRC, destination, TTL)
+/// costs ~82 bytes, so 118 bytes of payload keeps every fragment
+/// under 200 bytes; `fragment_bytes` shrinks the chunk and retries
+/// if a fragment ever comes out too large for a smaller frame cap.
+pub const FRAGMENT_PAYLOAD_BYTES: usize = 118;
+/// Hard cap on fragments per packet: 128 x 118 = 15,104 bytes of
+/// encoded packet. Anything larger is a file transfer, not a message.
+pub const MAX_FRAGMENTS_PER_PACKET: usize = 128;
+/// Hard cap on the total size of one reassembled packet (bytes).
+pub const MAX_REASSEMBLED_BYTES: usize = 1_000_000;
+/// Reassembler limits (SPEC 6.5): simultaneous incomplete
+/// reassemblies, total bytes held, and incomplete lifetime.
+pub const MAX_CONCURRENT_REASSEMBLIES: usize = 16;
+pub const REASSEMBLY_TIMEOUT_MS: i64 = 60_000;
+/// Largest TTL a fragment version may carry (the packet TTL bound).
+pub const MAX_FRAGMENT_TTL: i32 = 5;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fragment {
     pub packet_id: String,
@@ -1773,6 +1796,23 @@ pub fn decode_fragment(buf: &[u8]) -> Result<Fragment> {
         Some(v) => Some(require_int32(v, "fragment ttl")?),
         None => None,
     };
+    // Range validation, mirroring rmp/fragment.py decode_fragment:
+    // a fragment outside these bounds is malformed, never coerced
+    // into a reassembly slot.
+    if !(1..=MAX_FRAGMENTS_PER_PACKET as i128).contains(&total) {
+        return fail(format!("fragment total out of range: {total}"));
+    }
+    if index < 0 || index >= total {
+        return fail(format!("fragment index out of range: {index} of {total}"));
+    }
+    if chunk.len() > FRAGMENT_PAYLOAD_BYTES {
+        return fail(format!("fragment chunk too large: {} bytes", chunk.len()));
+    }
+    if let Some(ttl) = ttl {
+        if !(0..=MAX_FRAGMENT_TTL).contains(&ttl) {
+            return fail(format!("fragment TTL out of range: {ttl}"));
+        }
+    }
     Ok(Fragment {
         packet_id,
         index,
@@ -1784,22 +1824,34 @@ pub fn decode_fragment(buf: &[u8]) -> Result<Fragment> {
 }
 
 pub fn encode_fragment(fragment: &Fragment) -> Result<Vec<u8>> {
+    let packet_id = from_hex(&fragment.packet_id, "fragment packet_id")?;
+    if packet_id.len() != 16 {
+        return fail(format!(
+            "fragment packet_id must be 16 bytes, got {}",
+            packet_id.len()
+        ));
+    }
     let mut entries = vec![
         (Value::Int(1), Value::text("RMP-FRAG")),
-        (
-            Value::Int(2),
-            Value::Bytes(from_hex(&fragment.packet_id, "fragment packet_id")?),
-        ),
+        (Value::Int(2), Value::Bytes(packet_id)),
         (Value::Int(3), Value::Int(fragment.index)),
         (Value::Int(4), Value::Int(fragment.total)),
         (Value::Int(5), Value::Bytes(fragment.chunk.clone())),
         (Value::Int(6), Value::Int(crc32(&fragment.chunk) as i128)),
     ];
+    // Broadcast ("*") has no single destination to ACK: omit key 7,
+    // as in rmp/fragment.py encode_fragment.
     if let Some(destination) = &fragment.destination {
-        entries.push((
-            Value::Int(7),
-            Value::Bytes(from_hex(destination, "fragment destination")?),
-        ));
+        if destination != "*" {
+            let destination = from_hex(destination, "fragment destination")?;
+            if destination.len() != 32 {
+                return fail(format!(
+                    "fragment destination must be 32 bytes, got {}",
+                    destination.len()
+                ));
+            }
+            entries.push((Value::Int(7), Value::Bytes(destination)));
+        }
     }
     if let Some(ttl) = fragment.ttl {
         entries.push((Value::Int(8), Value::Int(ttl as i128)));
@@ -1807,43 +1859,285 @@ pub fn encode_fragment(fragment: &Fragment) -> Result<Vec<u8>> {
     encode_cbor(&Value::Map(entries))
 }
 
-/// Minimal reassembly: chunks of one (packet_id, total, destination,
-/// ttl) version, duplicates ignored, out-of-order fine. Caps, expiry
-/// and ACK policy are node behaviour and out of this layer's scope.
-#[derive(Debug, Default)]
+/// True if `data` does not fit in one frame of `max_bytes`.
+pub fn needs_fragmentation(data: &[u8], max_bytes: usize) -> bool {
+    data.len() > max_bytes
+}
+
+/// Split encoded packet `data` into fragment frames of at most
+/// `max_bytes` each, mirroring `rmp/fragment.py fragment_bytes`:
+/// 118-byte payload chunks, the destination written into every
+/// fragment for unicast packets (omitted for broadcasts, so the
+/// destination can ACK a partial reassembly), and `ttl` — the TTL
+/// of the packet version being fragmented — written as key 8 so
+/// the reassembler only mixes fragments of the same version. The
+/// chunk size shrinks by 16 and retries if a fragment ever comes
+/// out too large for `max_bytes`, so the size guarantee holds for
+/// smaller frame caps too (down to a 16-byte chunk; a cap below
+/// the fragment header itself cannot be met and the smallest
+/// fragments are returned anyway, as in the Python reference).
+/// Data that already fits is returned as a single fragment —
+/// callers that only fragment when needed check
+/// `needs_fragmentation` first. Empty data and packets needing
+/// more than `MAX_FRAGMENTS_PER_PACKET` fragments are errors.
+pub fn fragment_bytes(
+    data: &[u8],
+    packet_id: &str,
+    max_bytes: usize,
+    destination: Option<&str>,
+    ttl: Option<i32>,
+) -> Result<Vec<Vec<u8>>> {
+    if data.is_empty() {
+        return fail("cannot fragment empty data");
+    }
+    let mut chunk_size = FRAGMENT_PAYLOAD_BYTES;
+    loop {
+        let chunks: Vec<&[u8]> = data.chunks(chunk_size).collect();
+        let total = chunks.len();
+        if total > MAX_FRAGMENTS_PER_PACKET {
+            return fail(format!(
+                "packet needs {total} fragments, over the limit of {MAX_FRAGMENTS_PER_PACKET}"
+            ));
+        }
+        let mut encoded = Vec::with_capacity(total);
+        for (index, chunk) in chunks.iter().enumerate() {
+            encoded.push(encode_fragment(&Fragment {
+                packet_id: packet_id.to_string(),
+                index: index as i128,
+                total: total as i128,
+                chunk: chunk.to_vec(),
+                destination: destination.map(str::to_string),
+                ttl,
+            })?);
+        }
+        if encoded.iter().all(|frag| frag.len() <= max_bytes) || chunk_size <= 16 {
+            return Ok(encoded);
+        }
+        chunk_size -= 16; // header grew (or the cap is small); retry smaller
+    }
+}
+
+/// One reassembly version: (packet_id, TTL, total, destination).
+type PartialKey = (String, Option<i32>, usize, Option<String>);
+
+/// A completed reassembly: the packet bytes and the chunks they
+/// were joined from, in index order.
+pub type CompletedReassembly = (Vec<u8>, Vec<Vec<u8>>);
+
+struct PartialReassembly {
+    received_at_ms: i64,
+    chunks: HashMap<usize, Vec<u8>>,
+}
+
+/// Fragment reassembly with the SPEC 6.5 limits, mirroring
+/// `rmp/fragment.py FragmentReassembler`: one partial per
+/// (packet_id, TTL, total, destination) version — fragments of
+/// different TTL versions, different fragment counts, or different
+/// destinations never mix (a packet_id is only unique per origin,
+/// and the destination travels in the fragment header; legacy
+/// fragments without key 8 key under TTL `None`). At most
+/// `MAX_CONCURRENT_REASSEMBLIES` incomplete reassemblies and
+/// `MAX_REASSEMBLED_BYTES` held bytes: when full, fragments of a
+/// new packet are ignored and existing reassemblies are never
+/// dropped to make room for a stranger. An incomplete reassembly
+/// older than `REASSEMBLY_TIMEOUT_MS` is discarded. Times are
+/// milliseconds; the `*_at` forms take the caller's clock (the
+/// node passes its own, so tests control expiry), the plain forms
+/// read the system clock.
 pub struct FragmentReassembler {
-    partials: HashMap<(String, i128, Option<String>, Option<i32>), HashMap<i128, Vec<u8>>>,
+    max_concurrent: usize,
+    max_total_bytes: usize,
+    timeout_ms: i64,
+    // (packet_id, ttl, total, destination) -> partial, in arrival
+    // order of the first fragment (expiry scans it).
+    partials: Vec<(PartialKey, PartialReassembly)>,
+}
+
+impl Default for FragmentReassembler {
+    fn default() -> FragmentReassembler {
+        FragmentReassembler::new()
+    }
 }
 
 impl FragmentReassembler {
     pub fn new() -> FragmentReassembler {
-        FragmentReassembler::default()
+        FragmentReassembler::with_limits(
+            MAX_CONCURRENT_REASSEMBLIES,
+            MAX_REASSEMBLED_BYTES,
+            REASSEMBLY_TIMEOUT_MS,
+        )
     }
 
-    /// Feed one fragment frame; returns the reassembled packet bytes
-    /// once every chunk of its version has arrived.
+    pub fn with_limits(
+        max_concurrent: usize,
+        max_total_bytes: usize,
+        timeout_ms: i64,
+    ) -> FragmentReassembler {
+        FragmentReassembler {
+            max_concurrent,
+            max_total_bytes,
+            timeout_ms,
+            partials: Vec::new(),
+        }
+    }
+
+    fn system_now_ms() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    /// Feed one fragment frame; returns the reassembled packet
+    /// bytes once every chunk of its version has arrived, else
+    /// `None` (incomplete, duplicate, or rejected by the limits).
     pub fn add(&mut self, buf: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.add_at(buf, Self::system_now_ms())
+    }
+
+    pub fn add_at(&mut self, buf: &[u8], now_ms: i64) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .add_with_chunks_at(buf, now_ms)?
+            .map(|(completed, _)| completed))
+    }
+
+    /// Like `add`, but a completion also returns the chunks it was
+    /// reassembled from, in index order. The node hashes them into
+    /// its completed-fragment table, so a late fragment is
+    /// answered as a duplicate only when its chunk really is a
+    /// chunk of the packet that completed.
+    pub fn add_with_chunks(&mut self, buf: &[u8]) -> Result<Option<CompletedReassembly>> {
+        self.add_with_chunks_at(buf, Self::system_now_ms())
+    }
+
+    pub fn add_with_chunks_at(
+        &mut self,
+        buf: &[u8],
+        now_ms: i64,
+    ) -> Result<Option<CompletedReassembly>> {
         let fragment = decode_fragment(buf)?;
+        self.expire(now_ms);
+        let total = fragment.total as usize;
+        let index = fragment.index as usize;
         let key = (
             fragment.packet_id.clone(),
-            fragment.total,
-            fragment.destination.clone(),
             fragment.ttl,
+            total,
+            fragment.destination.clone(),
         );
-        let chunks = self.partials.entry(key.clone()).or_default();
-        chunks.entry(fragment.index).or_insert(fragment.chunk);
-        if chunks.len() as i128 != fragment.total {
+        let pos = match self.partials.iter().position(|(k, _)| k == &key) {
+            Some(pos) => pos,
+            None => {
+                // A new packet version: check the room first
+                // (DoS protection).
+                if self.partials.len() >= self.max_concurrent {
+                    return Ok(None);
+                }
+                self.partials.push((
+                    key,
+                    PartialReassembly {
+                        received_at_ms: now_ms,
+                        chunks: HashMap::new(),
+                    },
+                ));
+                self.partials.len() - 1
+            }
+        };
+        if self.partials[pos].1.chunks.contains_key(&index) {
+            return Ok(None); // duplicate fragment: harmless, ignore
+        }
+        let bytes_held: usize = self
+            .partials
+            .iter()
+            .flat_map(|(_, partial)| partial.chunks.values())
+            .map(Vec::len)
+            .sum();
+        if bytes_held + fragment.chunk.len() > self.max_total_bytes {
+            return Ok(None); // would exceed the memory budget: ignore
+        }
+        self.partials[pos].1.chunks.insert(index, fragment.chunk);
+        if self.partials[pos].1.chunks.len() != total {
             return Ok(None);
         }
-        let mut ordered = Vec::new();
-        for i in 0..fragment.total {
-            match chunks.get(&i) {
-                Some(chunk) => ordered.extend_from_slice(chunk),
-                None => return Ok(None),
+        let (_, partial) = self.partials.remove(pos);
+        let chunks: Vec<Vec<u8>> = (0..total)
+            .map(|i| partial.chunks.get(&i).cloned().unwrap_or_default())
+            .collect();
+        let completed: Vec<u8> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect();
+        Ok(Some((completed, chunks)))
+    }
+
+    /// Discard incomplete reassemblies older than the timeout.
+    /// Returns how many were discarded.
+    pub fn expire(&mut self, now_ms: i64) -> usize {
+        let before = self.partials.len();
+        self.partials
+            .retain(|(_, partial)| now_ms - partial.received_at_ms <= self.timeout_ms);
+        before - self.partials.len()
+    }
+
+    /// How many incomplete reassemblies are held right now (one
+    /// per (packet_id, TTL, total, destination) version).
+    pub fn pending_count(&self) -> usize {
+        self.partials.len()
+    }
+
+    /// What has arrived for one exact packet version:
+    /// `(total, {indices})`, or `None` when nothing has arrived
+    /// for it (or it already completed). Used by the ACK sender:
+    /// the destination reports exactly which fragments of the
+    /// version that just arrived it holds, naming its own
+    /// destination so a same-id packet addressed elsewhere cannot
+    /// lend it a bitmap. The Python reference folds this and
+    /// `snapshot_best` into one `snapshot` call; a legacy version
+    /// (TTL `None`) is exact here rather than falling back to the
+    /// best version, so its ACK never describes another version.
+    pub fn snapshot_version(
+        &self,
+        packet_id: &str,
+        ttl: Option<i32>,
+        total: usize,
+        destination: Option<&str>,
+    ) -> Option<(usize, BTreeSet<usize>)> {
+        let key = (
+            packet_id.to_string(),
+            ttl,
+            total,
+            destination.map(str::to_string),
+        );
+        self.partials
+            .iter()
+            .find(|(k, _)| k == &key)
+            .map(|(_, partial)| (total, partial.chunks.keys().copied().collect()))
+    }
+
+    /// The best version held for `packet_id` addressed to
+    /// `destination`: the most fragments received, ties broken
+    /// toward the highest TTL (the version that traveled the
+    /// fewest hops; a legacy partial ranks below any versioned
+    /// one). `None` when nothing has arrived.
+    pub fn snapshot_best(
+        &self,
+        packet_id: &str,
+        destination: Option<&str>,
+    ) -> Option<(usize, BTreeSet<usize>)> {
+        // First best wins on ties, as in the Python reference.
+        let mut best: Option<&(PartialKey, PartialReassembly)> = None;
+        for entry in self
+            .partials
+            .iter()
+            .filter(|((id, _, _, dest), _)| id == packet_id && dest.as_deref() == destination)
+        {
+            let rank = (entry.1.chunks.len(), entry.0 .1.unwrap_or(-1));
+            let best_rank = best.map(|best| (best.1.chunks.len(), best.0 .1.unwrap_or(-1)));
+            if best_rank.is_none_or(|best_rank| rank > best_rank) {
+                best = Some(entry);
             }
         }
-        self.partials.remove(&key);
-        Ok(Some(ordered))
+        best.map(|((_, _, total, _), partial)| (*total, partial.chunks.keys().copied().collect()))
     }
 }
 
@@ -1871,9 +2165,65 @@ fn prefix_signing_bytes(entries: Vec<(i128, Value)>) -> Result<Vec<u8>> {
     encode_cbor(&map)
 }
 
+/// Largest frame an ACK may occupy (the LoRa frame size): a signed
+/// bitmap ACK for the maximum 128 fragments is ~153 bytes.
+pub const MAX_ACK_BYTES: usize = 200;
+/// Hard cap on fragments an ACK can describe (same as fragmentation).
+pub const MAX_ACK_FRAGMENTS: i128 = MAX_FRAGMENTS_PER_PACKET as i128;
+/// Maximum hops an ACK travels (same bound as packet TTL).
+pub const MAX_ACK_TTL: i32 = 5;
+
+/// Received fragment indices -> compact bitmap bytes: bit `i`
+/// (least-significant-bit first within each byte) is set when
+/// fragment `i` is held; `total` decides the length
+/// (`ceil(total / 8)` bytes), mirroring `rmp/ack.py`.
+pub fn bitmap_from_indices(received: &[i128], total: i128) -> Result<Vec<u8>> {
+    if !(1..=MAX_ACK_FRAGMENTS).contains(&total) {
+        return fail(format!("ACK total out of range: {total}"));
+    }
+    let mut bitmap = vec![0u8; (total as usize).div_ceil(8)];
+    for &index in received {
+        if index < 0 || index >= total {
+            return fail(format!(
+                "ACK fragment index out of range: {index} of {total}"
+            ));
+        }
+        bitmap[(index >> 3) as usize] |= 1 << (index & 7);
+    }
+    Ok(bitmap)
+}
+
+/// Bitmap bytes -> received fragment indices. The bitmap must be
+/// exactly `ceil(total / 8)` bytes with no bits set past `total`:
+/// a bitmap claiming fragments that do not exist is malformed.
+pub fn indices_from_bitmap(bitmap: &[u8], total: i128) -> Result<Vec<i128>> {
+    if !(1..=MAX_ACK_FRAGMENTS).contains(&total) {
+        return fail(format!("ACK total out of range: {total}"));
+    }
+    let expected = (total as usize).div_ceil(8);
+    if bitmap.len() != expected {
+        return fail(format!(
+            "ACK bitmap has {} bytes, expected {expected} for {total} fragments",
+            bitmap.len()
+        ));
+    }
+    let excess_bits = bitmap.len() * 8 - total as usize;
+    if excess_bits > 0 && bitmap[bitmap.len() - 1] >> (8 - excess_bits) != 0 {
+        return fail("ACK bitmap has bits set past the fragment count");
+    }
+    let mut received = Vec::new();
+    for index in 0..total {
+        if bitmap[(index >> 3) as usize] & (1 << (index & 7)) != 0 {
+            received.push(index);
+        }
+    }
+    Ok(received)
+}
+
 /// ACK (SPEC 6.6): {1:"RMP-ACK", 2:packet_id, 3:total, 4:bitmap,
 /// 5:ttl, 6:signer_pubkey, 7:signature over keys 1-4}. Only the
-/// packet's destination may ACK it.
+/// packet's destination may ACK it; the TTL is not signed, so
+/// forwarders decrease it without invalidating the signature.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ack {
     pub packet_id: String,
@@ -1886,6 +2236,25 @@ pub struct Ack {
 }
 
 impl Ack {
+    /// An unsigned ACK for `received` of `total` fragments (the
+    /// bitmap is derived). Sign it before encoding: `encode_ack`
+    /// rejects an unsigned ACK, as in the Python reference.
+    pub fn new(packet_id: String, total: i128, received: Vec<i128>, ttl: i32) -> Result<Ack> {
+        let bitmap = bitmap_from_indices(&received, total)?;
+        let mut received = received;
+        received.sort_unstable();
+        received.dedup();
+        Ok(Ack {
+            packet_id,
+            total,
+            bitmap,
+            received,
+            ttl,
+            signer_pubkey: Vec::new(),
+            signature: Vec::new(),
+        })
+    }
+
     pub fn signing_bytes(&self) -> Result<Vec<u8>> {
         prefix_signing_bytes(vec![
             (1, Value::text("RMP-ACK")),
@@ -1895,12 +2264,54 @@ impl Ack {
         ])
     }
 
+    /// True when every fragment is confirmed received.
+    pub fn is_complete(&self) -> bool {
+        self.total >= 1 && self.received.len() as i128 == self.total
+    }
+
+    /// Indices still missing, in order.
+    pub fn missing(&self) -> Vec<i128> {
+        (0..self.total)
+            .filter(|index| !self.received.contains(index))
+            .collect()
+    }
+
+    /// Copy with TTL decreased by 1, ready to forward. The
+    /// signature is preserved: it does not cover the TTL.
+    pub fn forwarded(&self) -> Ack {
+        let mut forwarded = self.clone();
+        forwarded.ttl -= 1;
+        forwarded
+    }
+
+    /// True when this ACK genuinely comes from
+    /// `destination_node_id`: the signer key must hash to the
+    /// destination (an attacker signing with their own key fails)
+    /// and the signature must verify. Never panics on bad lengths.
     pub fn verify(&self, destination_node_id: &str) -> bool {
+        if self.signer_pubkey.len() != 32 || self.signature.len() != 64 {
+            return false;
+        }
         node_id_from_public_key(&self.signer_pubkey) == destination_node_id
             && match self.signing_bytes() {
                 Ok(bytes) => verify_signature(&self.signer_pubkey, &bytes, &self.signature),
                 Err(_) => false,
             }
+    }
+
+    /// True when the signature is valid for the signer key in the
+    /// frame — whoever that signer is. A relay does not know the
+    /// packet's destination, so this is the check it runs before
+    /// remembering or forwarding an ACK: it stops the
+    /// copy-the-destination's-public-key forgery (garbage
+    /// signature, genuine-looking signer) at the relay, while an
+    /// ACK signed with an attacker's own key passes here but is
+    /// deduplicated under that key and still dies at the origin.
+    pub fn verify_signer(&self) -> bool {
+        if self.signer_pubkey.len() != 32 {
+            return false;
+        }
+        self.verify(&node_id_from_public_key(&self.signer_pubkey))
     }
 }
 
@@ -1919,14 +2330,14 @@ pub fn decode_ack(buf: &[u8]) -> Result<Ack> {
     let signer_pubkey =
         require_bytes(map_field(map, 6, "ACK")?, Some(32), "ACK signer_pubkey")?.to_vec();
     let signature = require_bytes(map_field(map, 7, "ACK")?, Some(64), "ACK signature")?.to_vec();
-    // Bits past the bitmap (or past `total`) name nothing received.
-    let mut received = Vec::new();
-    let limit = total.min(bitmap.len() as i128 * 8);
-    for i in 0..limit {
-        if bitmap[(i >> 3) as usize] & (1 << (i & 7)) != 0 {
-            received.push(i);
-        }
+    // Structure validation mirroring rmp/ack.py decode_ack: total
+    // and TTL in range, bitmap exactly the right length with no
+    // bits past `total`. Whether the signature is genuine is
+    // `Ack::verify`'s decision, not the decoder's.
+    if !(0..=MAX_ACK_TTL).contains(&ttl) {
+        return fail(format!("ACK TTL out of range: {ttl}"));
     }
+    let received = indices_from_bitmap(&bitmap, total)?;
     Ok(Ack {
         packet_id,
         total,
@@ -1939,19 +2350,13 @@ pub fn decode_ack(buf: &[u8]) -> Result<Ack> {
 }
 
 pub fn encode_ack(ack: &Ack) -> Result<Vec<u8>> {
-    // The bitmap is rebuilt from `received`, as in the JavaScript
-    // wire layer; a total that would need an absurd bitmap is
-    // malformed rather than an allocation attempt.
-    if ack.total < 0 || ack.total > 100_000_000 {
-        return fail("ACK total is out of range");
+    // ACKs are always signed (SPEC 6.6): an unsigned ACK never
+    // goes on the wire, so a receiver never has to guess whether
+    // to trust one. The bitmap is rebuilt from `received`.
+    if ack.signer_pubkey.len() != 32 || ack.signature.len() != 64 {
+        return fail("ACK must be signed before encoding");
     }
-    let mut bitmap = vec![0u8; (ack.total as usize).div_ceil(8)];
-    for &i in &ack.received {
-        if i < 0 || i >= ack.total {
-            return fail("ACK received index is out of range");
-        }
-        bitmap[(i >> 3) as usize] |= 1 << (i & 7);
-    }
+    let bitmap = bitmap_from_indices(&ack.received, ack.total)?;
     encode_cbor(&Value::Map(vec![
         (Value::Int(1), Value::text("RMP-ACK")),
         (
@@ -2500,5 +2905,244 @@ mod tests {
         ] {
             assert!(parse_json_strict(bad).is_err(), "{bad:?}");
         }
+    }
+    #[test]
+    fn fragment_bytes_splits_like_the_python_reference() {
+        let packet_id = "0123456789abcdef0123456789abcdef";
+        let destination = "ab".repeat(32);
+        let data: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
+        let frames = fragment_bytes(
+            &data,
+            packet_id,
+            MAX_FRAGMENT_BYTES,
+            Some(&destination),
+            Some(5),
+        )
+        .unwrap();
+        // 118-byte payload chunks: 500 bytes take 5 fragments, each
+        // inside a 200-byte LoRa frame, destination and TTL version
+        // carried in every fragment.
+        assert_eq!(frames.len(), 5);
+        let mut joined = Vec::new();
+        for (index, frame) in frames.iter().enumerate() {
+            assert!(frame.len() <= MAX_FRAGMENT_BYTES);
+            let fragment = decode_fragment(frame).unwrap();
+            assert_eq!(fragment.packet_id, packet_id);
+            assert_eq!(fragment.index, index as i128);
+            assert_eq!(fragment.total, 5);
+            assert_eq!(fragment.destination.as_deref(), Some(destination.as_str()));
+            assert_eq!(fragment.ttl, Some(5));
+            joined.extend_from_slice(&fragment.chunk);
+        }
+        assert_eq!(joined, data);
+        // A broadcast fragment omits the destination (nobody ACKs a
+        // broadcast); data that fits is a single fragment.
+        let frames =
+            fragment_bytes(b"short", packet_id, MAX_FRAGMENT_BYTES, Some("*"), None).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(decode_fragment(&frames[0]).unwrap().destination, None);
+        assert!(!needs_fragmentation(b"short", MAX_FRAGMENT_BYTES));
+        assert!(needs_fragmentation(&data, MAX_FRAGMENT_BYTES));
+        // A smaller frame cap shrinks the chunk until frames fit.
+        let frames = fragment_bytes(&data, packet_id, 100, Some(&destination), Some(5)).unwrap();
+        assert!(frames.iter().all(|frame| frame.len() <= 100));
+        // Empty data and over-cap packets are errors, as in Python.
+        assert!(fragment_bytes(b"", packet_id, MAX_FRAGMENT_BYTES, None, None).is_err());
+        let huge = vec![0u8; MAX_FRAGMENTS_PER_PACKET * FRAGMENT_PAYLOAD_BYTES + 1];
+        assert!(fragment_bytes(&huge, packet_id, MAX_FRAGMENT_BYTES, None, None).is_err());
+    }
+
+    #[test]
+    fn decode_fragment_rejects_out_of_range_fields() {
+        let base = Fragment {
+            packet_id: "0123456789abcdef0123456789abcdef".to_string(),
+            index: 0,
+            total: 2,
+            chunk: vec![1, 2, 3],
+            destination: Some("ab".repeat(32)),
+            ttl: Some(5),
+        };
+        assert!(decode_fragment(&encode_fragment(&base).unwrap()).is_ok());
+        for bad in [
+            Fragment {
+                index: 2,
+                ..base.clone()
+            },
+            Fragment {
+                index: -1,
+                ..base.clone()
+            },
+            Fragment {
+                total: 0,
+                ..base.clone()
+            },
+            Fragment {
+                total: MAX_FRAGMENTS_PER_PACKET as i128 + 1,
+                ..base.clone()
+            },
+            Fragment {
+                chunk: vec![0u8; FRAGMENT_PAYLOAD_BYTES + 1],
+                ..base.clone()
+            },
+            Fragment {
+                ttl: Some(6),
+                ..base.clone()
+            },
+            Fragment {
+                ttl: Some(-1),
+                ..base.clone()
+            },
+        ] {
+            assert!(decode_fragment(&encode_fragment(&bad).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn ack_bitmap_round_trip_and_validation() {
+        let bitmap = bitmap_from_indices(&[0, 2, 7, 8, 127], 128).unwrap();
+        assert_eq!(bitmap.len(), 16);
+        assert_eq!(
+            indices_from_bitmap(&bitmap, 128).unwrap(),
+            vec![0, 2, 7, 8, 127]
+        );
+        assert!(bitmap_from_indices(&[6], 6).is_err());
+        assert!(bitmap_from_indices(&[], 0).is_err());
+        assert!(bitmap_from_indices(&[], 129).is_err());
+        assert!(indices_from_bitmap(&[0b1100_0000], 6).is_err()); // bits past total
+        assert!(indices_from_bitmap(&[0, 0], 6).is_err()); // wrong length
+                                                           // An unsigned ACK never encodes; a signed-shaped one (dummy
+                                                           // key/signature bytes) round-trips but verifies for nobody.
+        let mut ack = Ack::new(
+            "0123456789abcdef0123456789abcdef".to_string(),
+            6,
+            vec![0, 1, 3],
+            MAX_ACK_TTL,
+        )
+        .unwrap();
+        assert!(encode_ack(&ack).is_err());
+        assert!(!ack.is_complete());
+        assert_eq!(ack.missing(), vec![2, 4, 5]);
+        ack.signer_pubkey = vec![7u8; 32];
+        ack.signature = vec![9u8; 64];
+        let frame = encode_ack(&ack).unwrap();
+        assert!(frame.len() <= MAX_ACK_BYTES);
+        let decoded = decode_ack(&frame).unwrap();
+        assert_eq!(decoded, ack);
+        assert!(!decoded.verify_signer());
+        assert_eq!(decoded.forwarded().ttl, MAX_ACK_TTL - 1);
+        // Out-of-range total/TTL are malformed on decode.
+        for bad in [
+            Ack {
+                total: 129,
+                bitmap: vec![0u8; 17],
+                ..ack.clone()
+            },
+            Ack {
+                ttl: 6,
+                ..ack.clone()
+            },
+            Ack {
+                ttl: -1,
+                ..ack.clone()
+            },
+        ] {
+            // encode_ack refuses total 129 itself; craft via the
+            // raw map for that case, encode normally for TTL.
+            let frame = match encode_ack(&bad) {
+                Ok(frame) => frame,
+                Err(_) => encode_cbor(&Value::Map(vec![
+                    (Value::Int(1), Value::text("RMP-ACK")),
+                    (
+                        Value::Int(2),
+                        Value::Bytes(from_hex(&bad.packet_id, "x").unwrap()),
+                    ),
+                    (Value::Int(3), Value::Int(bad.total)),
+                    (Value::Int(4), Value::Bytes(bad.bitmap.clone())),
+                    (Value::Int(5), Value::Int(bad.ttl as i128)),
+                    (Value::Int(6), Value::Bytes(bad.signer_pubkey.clone())),
+                    (Value::Int(7), Value::Bytes(bad.signature.clone())),
+                ]))
+                .unwrap(),
+            };
+            assert!(decode_ack(&frame).is_err());
+        }
+    }
+
+    #[test]
+    fn reassembler_limits_expiry_and_snapshots() {
+        let packet_id = "0123456789abcdef0123456789abcdef";
+        let destination = "ab".repeat(32);
+        let frame = |index: i128, total: i128, ttl: Option<i32>| {
+            encode_fragment(&Fragment {
+                packet_id: packet_id.to_string(),
+                index,
+                total,
+                chunk: vec![index as u8; 10],
+                destination: Some(destination.clone()),
+                ttl,
+            })
+            .unwrap()
+        };
+        let mut reassembler = FragmentReassembler::with_limits(2, 25, 60_000);
+        assert_eq!(
+            reassembler.add_at(&frame(0, 3, Some(5)), 1_000).unwrap(),
+            None
+        );
+        // Duplicate fragment: ignored, snapshot unchanged.
+        assert_eq!(
+            reassembler.add_at(&frame(0, 3, Some(5)), 1_000).unwrap(),
+            None
+        );
+        assert_eq!(
+            reassembler.snapshot_version(packet_id, Some(5), 3, Some(&destination)),
+            Some((3, BTreeSet::from([0])))
+        );
+        // A different TTL version is a different partial, and the
+        // byte budget (25) refuses a third 10-byte chunk.
+        assert_eq!(
+            reassembler.add_at(&frame(0, 3, Some(4)), 1_000).unwrap(),
+            None
+        );
+        assert_eq!(reassembler.pending_count(), 2);
+        assert_eq!(
+            reassembler.add_at(&frame(1, 3, Some(5)), 1_000).unwrap(),
+            None
+        );
+        assert_eq!(
+            reassembler.snapshot_best(packet_id, Some(&destination)),
+            Some((3, BTreeSet::from([0])))
+        );
+        // After the timeout both partials expire and the version
+        // can start again.
+        assert_eq!(reassembler.expire(1_000 + 60_001), 2);
+        assert_eq!(reassembler.pending_count(), 0);
+        assert_eq!(
+            reassembler.snapshot_version(packet_id, Some(5), 3, Some(&destination)),
+            None
+        );
+        // Concurrency cap: a third simultaneous reassembly is
+        // ignored while the first two are held.
+        let other = |id: &str| {
+            encode_fragment(&Fragment {
+                packet_id: id.to_string(),
+                index: 0,
+                total: 2,
+                chunk: vec![1],
+                destination: None,
+                ttl: None,
+            })
+            .unwrap()
+        };
+        let mut reassembler = FragmentReassembler::with_limits(2, 1_000_000, 60_000);
+        reassembler
+            .add_at(&other("00".repeat(16).as_str()), 0)
+            .unwrap();
+        reassembler
+            .add_at(&other("11".repeat(16).as_str()), 0)
+            .unwrap();
+        reassembler
+            .add_at(&other("22".repeat(16).as_str()), 0)
+            .unwrap();
+        assert_eq!(reassembler.pending_count(), 2);
     }
 }
