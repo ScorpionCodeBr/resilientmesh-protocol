@@ -1515,6 +1515,33 @@ limiting against DoS; no PKI/automatic key exchange.
   a radio. Still open for the portable reference
   implementation: transports in Rust, and peer review of the
   frozen spec.
+  **Transports in the Rust node (Dec/2026):** `impl-rs/src/
+  transport.rs` mirrors `rmp/transports.py` (SPEC section 6) —
+  the emulated `SimulatedMedium` (same profiles, positions,
+  online/offline, per-pair link loss, delivery/loss records and
+  `path_for`; deliveries returned for the caller to feed in,
+  seeded xorshift deterministic per seed but not Python's
+  sequence — emulation, never a radio) and a **real**
+  loopback-TCP transport (127.0.0.1 only, Python framing:
+  4-byte big-endian length + frame, one connection per send;
+  received-frame cap 10,000,000 bytes, at most 64 concurrent
+  connections, 5 s stall timeout) with `TcpNodeLink` wiring it
+  to a `MeshNode` (broadcast to configured peers, directed to
+  peers registered by node_id, `poll` feeding received frames
+  in; an incoming connection still cannot name its node, SPEC
+  section 6.4). The interop suite proves it over real sockets:
+  Rust and Python beacons cross both ways, each side learns the
+  other's X25519 key, and an encrypted text crosses each way
+  with no frame handed between processes by the test. That
+  exposed a real gap, fixed on the Python side: the Python node
+  dropped non-packet frames arriving over TCP and never sent
+  beacons/ACKs/route updates/rotation/revocation frames there,
+  so TCP-only nodes could not discover keys or ACK a fragmented
+  send; both implementations now carry every frame type over
+  loopback TCP (115 Rust tests, 336 Python tests). Honest
+  limits: no radio (emulated medium, same-computer TCP), no
+  persistence. Still open for the portable reference
+  implementation: peer review of the frozen spec.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days.
 * Documentation for adoption by large messaging platforms and banks.

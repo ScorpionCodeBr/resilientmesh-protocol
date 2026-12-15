@@ -89,13 +89,12 @@ plus a node that started with the same honest scope as
 `impl-js/node.mjs` (below) and now also routes, fragments and
 ACKs reliably, and rotates and revokes keys, depending on
 `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `hkdf`,
-`sha2` and `getrandom` — 109 tests (44 vector and negative-case
+`sha2` and `getrandom` — 115 tests (44 vector and negative-case
 checks mirroring the JavaScript suite, 11 codec unit tests, 54
-node unit tests), all passing against the same vectors. It is
-the portable Rust/Go reference implementation on the v1.0
-roadmap in progress, not the whole thing: there are no Rust
-transports yet, and peer review of the frozen spec is still
-open.
+node unit tests, 6 transport tests), all passing against the
+same vectors. It is the portable Rust/Go reference
+implementation on the v1.0 roadmap in progress, not the whole
+thing: peer review of the frozen spec is still open.
 
 Vectors alone prove a codebase speaks the frame formats, not that a
 node can join a mesh, so the JavaScript implementation also carries
@@ -166,8 +165,16 @@ timestamp) is accepted, and beacons arriving less than 0.5 s
 after the last accepted beacon from the same node are dropped
 before verification (SPEC section 4.4) — the interop test waits
 out that gap before its replay check. Its remaining limits are
-stated in `impl-rs/README.md`: no transports or radio, no
-persistence. The
+stated in `impl-rs/README.md`: no radio (emulated medium and
+same-computer loopback TCP only), no persistence. One further
+interop test puts the Rust node on its real loopback-TCP
+transport (`impl-rs/src/transport.rs`, SPEC section 6.1) against
+a Python node's: beacons cross over sockets both ways, each
+side learns the other's X25519 key, and an encrypted text
+crosses each way with no frame handed between processes by the
+test. That exposed a real gap — Python dropped non-packet
+frames arriving over TCP and never sent beacons/ACKs there —
+now fixed on the Python side. The
 Python suite skips cleanly when Cargo is not installed.
 
 The Python suite consuming the vectors matters as much as the Kotlin

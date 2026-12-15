@@ -26,6 +26,11 @@
 //!   {"cmd":"revoke_local","node_id":"<node_id>","reason":"blocked"}
 //!   {"cmd":"trust_official","pubkey":"<hex>"}
 //!   {"cmd":"resolve","node_id":"<node_id>"}
+//!   {"cmd":"tcp_listen"}  (real loopback TCP; replaces the outbox
+//!    callbacks, answers with "tcp_port")
+//!   {"cmd":"tcp_add_peer","port":1234,"node_id":"<optional>"}
+//!   {"cmd":"tcp_poll","wait_ms":2000}  (feed received TCP frames
+//!    into the node, answers with "tcp_statuses")
 //!   {"cmd":"quit"}
 //!
 //! Every response also carries the node's route table ("routes":
@@ -59,10 +64,13 @@
 
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::time::Duration;
 
 use rmp_wire::node::{DeliveryResult, Encryption, MeshNode, NodeOptions, ReliableOptions};
+use rmp_wire::transport::TcpNodeLink;
 use rmp_wire::{canonical_json, from_hex, parse_json_strict, to_hex, Value};
 
 fn text_map(pairs: Vec<(&str, Value)>) -> Value {
@@ -214,6 +222,7 @@ fn main() -> ExitCode {
         true
     }));
 
+    let mut tcp_link: Option<TcpNodeLink> = None;
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -227,7 +236,7 @@ fn main() -> ExitCode {
         outbox.borrow_mut().clear();
         directed_outbox.borrow_mut().clear();
         let mut quit = false;
-        let extra: Vec<(&str, Value)> = match handle(&mut node, &line, &mut quit) {
+        let extra: Vec<(&str, Value)> = match handle(&mut node, &mut tcp_link, &line, &mut quit) {
             Ok(extra) => extra,
             Err(error) => vec![("error", Value::Text(error))],
         };
@@ -306,6 +315,7 @@ fn delivery_fields(result: &DeliveryResult) -> Vec<(&'static str, Value)> {
 
 fn handle(
     node: &mut MeshNode,
+    tcp_link: &mut Option<TcpNodeLink>,
     line: &str,
     quit: &mut bool,
 ) -> Result<Vec<(&'static str, Value)>, String> {
@@ -453,6 +463,56 @@ fn handle(
                 ("status", Value::Text("resolved".to_string())),
                 ("resolved", Value::Text(node.resolve(node_id))),
                 ("revoked", Value::Bool(node.is_revoked(node_id))),
+            ])
+        }
+        "tcp_listen" => {
+            if tcp_link.is_some() {
+                return Err("tcp transport already listening".to_string());
+            }
+            let link =
+                TcpNodeLink::bind(0).map_err(|e| format!("cannot bind loopback TCP: {e}"))?;
+            let port = link.actual_port();
+            link.attach(node);
+            *tcp_link = Some(link);
+            Ok(vec![
+                ("status", Value::Text("listening".to_string())),
+                ("tcp_port", Value::Int(port as i128)),
+            ])
+        }
+        "tcp_add_peer" => {
+            let link = tcp_link
+                .as_ref()
+                .ok_or_else(|| "tcp_listen first".to_string())?;
+            let port = optional_int(&command, "port")?
+                .ok_or_else(|| "command is missing integer field port".to_string())?;
+            let port =
+                u16::try_from(port).map_err(|_| "port must be between 0 and 65535".to_string())?;
+            let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            match optional_text(&command, "node_id")? {
+                Some(node_id) => link.add_peer_node(node_id, peer),
+                None => link.add_peer(peer),
+            }
+            Ok(vec![("status", Value::Text("peer_added".to_string()))])
+        }
+        "tcp_poll" => {
+            let link = tcp_link
+                .as_ref()
+                .ok_or_else(|| "tcp_listen first".to_string())?;
+            let wait_ms = optional_int(&command, "wait_ms")?.unwrap_or(2000);
+            let wait_ms = u64::try_from(wait_ms)
+                .map_err(|_| "wait_ms must be a non-negative integer".to_string())?;
+            let statuses = link.poll(node, Duration::from_millis(wait_ms.min(30_000)));
+            Ok(vec![
+                ("status", Value::Text("polled".to_string())),
+                (
+                    "tcp_statuses",
+                    Value::Array(
+                        statuses
+                            .iter()
+                            .map(|status| Value::Text(status.as_str().to_string()))
+                            .collect(),
+                    ),
+                ),
             ])
         }
         "quit" => {

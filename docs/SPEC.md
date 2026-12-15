@@ -933,9 +933,20 @@ size) and four implementations:
 ### 6.1 LoopbackTCP (real)
 
 A real TCP server on `127.0.0.1:port`. Each message is a frame
-(4 bytes of size + JSON). Two nodes in different terminals really talk —
-see `python -m rmp.cli node`. It is the only real transport in v0.2 and
-serves to validate the protocol outside the simulation.
+(4 bytes of size, big-endian, + the frame bytes). Two nodes in
+different terminals really talk — see `python -m rmp.cli node`. It
+is the only real transport in v0.2 and serves to validate the
+protocol outside the simulation. Every frame type rides it —
+packets, beacons, fragments, ACKs, route updates, rotation and
+revocation frames — so two TCP-only nodes discover each other's
+keys and ACK fragmented sends exactly as radio neighbors do
+(Dec/2026: the Python node used to drop non-packet frames arriving
+over TCP and never sent them there; the Rust transport below
+exposed the asymmetry). The Rust implementation
+(`impl-rs/src/transport.rs`) speaks the same framing, binds
+loopback only, caps a received frame at 10,000,000 bytes, handles
+at most 64 connections at once, and drops a connection that stalls
+mid-frame after 5 s.
 
 ### 6.2 Simulated medium (`SimulatedMedium`)
 
@@ -943,7 +954,11 @@ The "world" of tests and the demo: nodes with position (x, y), range per
 transport, random latency and loss (fixed seed = reproducible),
 online/offline nodes. Each delivery (or loss) is recorded, so the demo
 can reconstruct the path taken. Nothing here uses a real radio — and
-nothing here pretends to.
+nothing here pretends to. The Rust implementation emulates the same
+medium with the same profiles and delivery records, returning the
+deliveries for the caller to feed into each node instead of
+delivering re-entrantly; its seeded draw reproduces a Rust run, not
+a Python one.
 
 ### 6.3 LoRa and packet size — fixed for short messages in v0.2
 

@@ -16,7 +16,9 @@
 //! limiting, fragmentation on send and reassembly on receive,
 //! signed bitmap ACKs with selective retransmission, distance-
 //! vector routing, key rotation and revocation, and minimal
-//! store-and-forward. It has no transports and no radio, and no
+//! store-and-forward — plus transports ([`transport`]): the
+//! emulated simulated medium and a real loopback-TCP transport,
+//! mirroring `rmp/transports.py`. It has no radio, and no
 //! persistence.
 //! Nothing here has ever run on a phone; the evidence is the
 //! conformance-vector suite, the node unit tests, and the live
@@ -24,9 +26,15 @@
 //! (`cargo test`, simulation only).
 
 pub mod node;
+pub mod transport;
 
 pub use node::{
     DeliveryResult, KeyRegistry, MeshNode, ReliableOptions, RevocationOutcome, RotationOutcome,
+};
+pub use transport::{
+    profile_by_name, Delivery, DeliveryRecord, LoopbackTcpTransport, SimulatedMedium, TcpNodeLink,
+    Transmission, TransportProfile, BLE, LOOPBACK, LORA, MAX_TCP_CONNECTIONS, MAX_TCP_FRAME_BYTES,
+    WIFI_DIRECT,
 };
 
 use std::collections::{BTreeSet, HashMap, HashSet};

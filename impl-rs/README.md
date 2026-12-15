@@ -1,4 +1,4 @@
-# RMP in Rust — fourth implementation (wire layer and node)
+# RMP in Rust — fourth implementation (wire layer, node and transports)
 
 An independent implementation of the ResilientMesh Protocol,
 written from `docs/SPEC.md` and the conformance vectors
@@ -20,9 +20,10 @@ right party), and re-encode byte-identically, plus the SPEC 2.2
 negative cases. Unit tests in `src/lib.rs` pin the codecs
 themselves (CBOR integer/float extremes, Python-style float
 spelling, canonical base64, timestamp conversion, strict JSON),
-and unit tests in `src/node.rs` pin the node behavior below —
-109 Rust tests in total (44 vector and negative-case checks,
-11 codec unit tests, 54 node unit tests).
+unit tests in `src/node.rs` pin the node behavior below, and
+unit tests in `src/transport.rs` pin the transports —
+115 Rust tests in total (44 vector and negative-case checks,
+11 codec unit tests, 54 node unit tests, 6 transport tests).
 
 ## Wire layer (`src/lib.rs`)
 
@@ -66,7 +67,7 @@ reliably, and rotates and revokes keys:
   from system randomness (`MeshNode::generate`) or built from fixed
   seeds (`MeshNode::from_seeds`, which the tests use); `node_id` is
   the SHA-256 of the signing public key.
-- Transport is the caller's: set `node.transmit` to a callback that
+- Transport can be the caller's — set `node.transmit` to a callback that
   broadcasts one frame to the neighbors in range and returns how
   many it reached (0 for nobody), optionally set `node.transmit_to`
   to a directed callback that sends one frame to a single named
@@ -211,13 +212,54 @@ reliably, and rotates and revokes keys:
   send to a retired address is delivered through the alias but
   never ACKed.
 
+## Transports (`src/transport.rs`)
+
+Mirroring `rmp/transports.py` (SPEC section 6), in two honestly
+separated kinds:
+
+- `SimulatedMedium` is an **emulation** of a radio medium — the
+  same profiles (`WIFI_DIRECT`, `BLE`, `LORA`, `LOOPBACK`: range,
+  latency, loss, frame cap), positions, online/offline state,
+  per-pair link-loss overrides and a recorded delivery/loss log
+  with `path_for`. It never touches a radio. Unlike the Python
+  medium it does not deliver into nodes itself (the synchronous
+  re-entrant delivery is the poor fit noted above): `transmit`
+  and `transmit_to` return the deliveries for the caller to feed
+  to each node's `receive_from`. The loss/latency draw is a
+  seeded xorshift — deterministic per seed like Python's, but
+  not Python's sequence.
+- `LoopbackTcpTransport` is **real**: a TCP server on
+  `127.0.0.1` with the Python framing (4-byte big-endian length
+  + frame, one connection per send), received frames queued for
+  the caller to drain. `TcpNodeLink` wires it to a `MeshNode`:
+  `attach` installs transmit callbacks sending to every
+  configured peer (directed sends to peers registered with a
+  node_id), and `poll` feeds received frames into the node.
+  Loopback only — no external interface, no radio. Where Python
+  is silent this hardens: received frames are capped at
+  10,000,000 bytes (Python's sanity cap), at most 64 connections
+  are handled at once, and a connection stalling mid-frame is
+  dropped after a 5 s read timeout. An incoming connection still
+  cannot name its node (SPEC section 6.4), so received frames
+  carry no sender; each frame verifies on its own signature.
+
+Building this exposed a real asymmetry, now fixed on the Python
+side: the Python node dropped non-packet frames arriving over
+TCP and never sent beacons, ACKs, route updates or rotation/
+revocation frames there, so two TCP-only nodes could exchange
+packets but never discover each other's keys or ACK a fragmented
+send. Both implementations now carry every frame type over
+loopback TCP.
+
 Live exchange with the Python reference is tested by
 `tests/test_rs_interop.py`, which builds and drives this node
 through `src/bin/interop-harness.rs` (JSON lines, hex frames,
 mirroring `impl-js/interop-harness.mjs`, extended with an
 `advertise_routes` command, a route-table snapshot, a
 directed-outbox, `send_text_reliable`/`poll_reliable` and
-rotation/revocation commands and an optional frame sender):
+rotation/revocation commands, an optional frame sender and
+`tcp_listen`/`tcp_add_peer`/`tcp_poll` commands that switch the
+node onto the real loopback-TCP transport):
 beacons exchanged and learned both ways, an
 encrypted text relayed Python → Rust → Python and decrypted at
 the far end, a Rust-originated encrypted text decrypted by
@@ -237,9 +279,11 @@ address still delivered through the alias), a Python node
 rotates and revokes and the Rust node follows, forwards the
 flooded frames and drops the revoked origin, and official
 revocations signed by each implementation are applied by the
-other under its trust list. That is simulation
+other under its trust list. That part is simulation
 — frames handed between processes by the test — not a radio or
-field test. The Python suite skips cleanly when Cargo is not
+field test; one further test exchanges beacons and encrypted
+texts with a Python node over real loopback TCP sockets, no
+frame handed over by the test (still not a radio). The Python suite skips cleanly when Cargo is not
 installed.
 
 ## Dependencies
@@ -256,7 +300,8 @@ the vectors file. Versions are pinned in `Cargo.lock`.
 
 ## What it does not do
 
-Honest limits: no transports and no radio; no
+Honest limits: no radio (the simulated medium is emulation and
+loopback TCP is same-computer only); no
 persistence (identity, inbox, queue, routes and the key
 registry live in memory, and the own route sequence number
 restarts at 1 with the node, as in Python — a restarted node
@@ -269,6 +314,6 @@ never run on a phone; the evidence is the conformance-vector
 suite, the node unit tests, and the simulated live exchange with
 Python. The full-featured implementations remain the Python
 reference (`rmp/`) and the Kotlin port (`android/core/`); this
-crate is the portable Rust reference implementation's wire layer
-and node, not yet the whole v1.0 thing — transports in Rust and
-peer review of the frozen spec are still open.
+crate is the portable Rust reference implementation's wire layer,
+node and transports, not yet the whole v1.0 thing — peer review
+of the frozen spec is still open.

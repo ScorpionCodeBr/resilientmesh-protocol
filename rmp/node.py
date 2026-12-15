@@ -1014,8 +1014,8 @@ class Node:
 
     def send_beacon(self) -> Beacon:
         """Announce this node to direct neighbors: a signed beacon with
-        this node's X25519 public key, broadcast on all simulated radio
-        transports (never over TCP — TCP peers are not radio neighbors).
+        this node's X25519 public key, broadcast on all transports
+        (simulated radio and loopback TCP peers alike).
         Neighbors that hear it discover this node and can encrypt
         messages to it automatically. Returns the beacon that was sent
         (with its counter, so tests can track it). A revoked node
@@ -1417,14 +1417,28 @@ class Node:
     # -- ACKs (v0.4, SPEC section 6.6) ---------------------------------------
 
     def _broadcast_raw(self, raw: bytes, packet_id: str) -> None:
-        """Transmit raw bytes (an ACK frame) on all simulated
-        transports. ACK deliveries are recorded by the medium under
-        the original packet_id, like the fragments they answer."""
+        """Transmit raw bytes (a beacon, ACK, route update, rotation
+        or revocation frame) on all transports: every simulated
+        profile that can carry the frame, and every loopback TCP
+        peer. ACK deliveries are recorded by the medium under the
+        original packet_id, like the fragments they answer.
+
+        TCP peers used to be excluded here, so two nodes talking
+        only over TCP could exchange packets but never discover
+        each other's keys, ACK a fragmented send, or learn a
+        rotation — the Rust transport (impl-rs/src/transport.rs)
+        sending every frame over TCP exposed the asymmetry. A TCP
+        peer is a configured direct neighbor; each frame type
+        still verifies itself on receipt."""
         if self.medium is not None:
             for profile in self.profiles:
                 if len(raw) > profile.max_payload_bytes:
                     continue  # never send a frame a transport cannot carry
                 self.medium.transmit(self.node_id, profile, raw, packet_id)
+        if self._tcp is not None:
+            for addr in list(self._tcp_peers):
+                host, port = addr.rsplit(":", 1)
+                LoopbackTCPTransport.send(host, int(port), raw)
 
     def _transmit_raw_to(
         self, raw: bytes, packet_id: str, target_id: str
@@ -2130,6 +2144,14 @@ class Node:
         try:
             packet = Packet.from_bytes(raw)
         except ValueError:
+            # Not a packet: a beacon, fragment, ACK, route update,
+            # rotation or revocation frame. Each verifies itself
+            # inside receive(); none of them teaches the TCP
+            # heard-set, which only a proven unrelayed packet does.
+            # (These used to be dropped here, so a peer sending
+            # them over TCP — as the Rust transport does — was
+            # silently ignored.)
+            self.receive(raw, via=via, from_node=None)
             return
         direct_sender = None
         if (

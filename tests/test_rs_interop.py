@@ -24,9 +24,10 @@ frames, and drops the revoked origin's packets; official
 revocations signed by each implementation are applied by the
 other under its trust list).
 
-Simulation only: frames are handed between processes by this test,
-no radio is involved. Skipped when Cargo is not installed; the
-harness binary is built once per test session when it is.
+Simulation only, with one exception: the last test exchanges frames
+with the Rust node over real loopback TCP sockets (still no radio).
+Skipped when Cargo is not installed; the harness binary is built
+once per test session when it is.
 """
 
 from __future__ import annotations
@@ -820,3 +821,65 @@ def test_official_revocation_crosses_between_python_and_rust():
         assert "revoked" in refused["error"]
         refused = b.command({"cmd": "rotate_identity"}, allow_error=True)
         assert "revoked" in refused["error"]
+
+
+def test_rs_and_python_talk_over_real_loopback_tcp():
+    """The Rust transport (impl-rs/src/transport.rs) is real TCP on
+    127.0.0.1 with the Python framing (SPEC 6.1): beacons cross in
+    both directions, each side learns the other's X25519 key, and
+    an encrypted text crosses each way over sockets — no frame is
+    handed between processes by this test. (This exposed a real
+    gap: Python used to drop non-packet frames arriving over TCP
+    and never sent beacons/ACKs there, so TCP-only nodes could
+    not discover keys; both sides now carry every frame type.)"""
+    a = Node(Identity.generate("A"))
+    with rs_node("B") as b:
+        listening = b.command({"cmd": "tcp_listen"})
+        rust_port = listening["tcp_port"]
+        assert rust_port > 0
+        a.start_tcp(0)
+        try:
+            python_port = a._tcp.actual_port
+            a.add_tcp_peer("127.0.0.1", rust_port)
+            b.command(
+                {"cmd": "tcp_add_peer", "port": python_port, "node_id": a.node_id}
+            )
+
+            # Rust beacon -> Python over a real socket: A learns B
+            # and its encryption key.
+            b.command({"cmd": "beacon"})
+            deadline = time.time() + 5
+            while a.known_encryption_key(b.node_id) is None:
+                assert time.time() < deadline, "Python never learned the Rust beacon"
+                time.sleep(0.02)
+            assert a.known_encryption_key(b.node_id) == b.encryption_pubkey
+
+            # Python beacon -> Rust over a real socket.
+            a.send_beacon()
+            polled = b.command({"cmd": "tcp_poll", "wait_ms": 5000})
+            assert polled["tcp_statuses"] == ["beacon"]
+            assert a.node_id in polled["neighbors"]
+
+            # Encrypted text Python -> Rust over TCP.
+            packet = a.send_text(b.node_id, "python to rust over tcp")
+            assert packet.payload["encrypted"] is True
+            polled = b.command({"cmd": "tcp_poll", "wait_ms": 5000})
+            assert polled["tcp_statuses"] == ["delivered"]
+            assert polled["inbox"][-1]["text"] == "python to rust over tcp"
+
+            # Encrypted text Rust -> Python over TCP.
+            sent = b.command(
+                {
+                    "cmd": "send_text",
+                    "destination": a.node_id,
+                    "text": "rust to python over tcp",
+                }
+            )
+            assert sent["encrypted"] is True
+            deadline = time.time() + 5
+            while not a.inbox:
+                assert time.time() < deadline, "Python never received the Rust text"
+                time.sleep(0.02)
+            assert a.decrypt_text(a.inbox[-1]) == "rust to python over tcp"
+        finally:
+            a.stop_tcp()
