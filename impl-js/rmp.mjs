@@ -333,16 +333,24 @@ function formatJsonFloat(value) {
     // cross the JSON encoding (SPEC section 2.2).
     return value > 0 ? "Infinity" : value < 0 ? "-Infinity" : "NaN";
   }
-  let s = String(value);
-  if (s.includes("e") || s.includes("E")) {
-    const [mantissa, exp] = s.split(/[eE]/);
-    const e = parseInt(exp, 10);
-    const sign = e < 0 ? "-" : "+";
-    s = `${mantissa}e${sign}${String(Math.abs(e)).padStart(2, "0")}`;
-  } else if (!s.includes(".")) {
-    s += ".0";
+  // Python repr spelling, not JS String(): the reference switches to
+  // exponent form below 1e-4 and at 1e16, JS below 1e-6 and at 1e21,
+  // so String() spelled 1e16 and 0.00001 differently and the signing
+  // bytes of a dict payload carrying such a float diverged.
+  if (value === 0) return Object.is(value, -0) ? "-0.0" : "0.0";
+  const sign = value < 0 ? "-" : "";
+  const [mantissa, exp] = Math.abs(value).toExponential().split("e");
+  const digits = mantissa.replace(".", "");
+  const e = parseInt(exp, 10);
+  if (e >= -4 && e < 16) {
+    if (e >= digits.length - 1)
+      return sign + digits + "0".repeat(e - (digits.length - 1)) + ".0";
+    if (e >= 0) return sign + digits.slice(0, e + 1) + "." + digits.slice(e + 1);
+    return sign + "0." + "0".repeat(-e - 1) + digits;
   }
-  return s;
+  const mant = digits.length > 1 ? digits[0] + "." + digits.slice(1) : digits;
+  const expSign = e < 0 ? "-" : "+";
+  return `${sign}${mant}e${expSign}${String(Math.abs(e)).padStart(2, "0")}`;
 }
 
 export function canonicalJson(value, spaced = false) {
@@ -547,10 +555,12 @@ export function microsToIso(micros) {
   const date = new Date(ms);
   const pad = (n, w = 2) => String(n).padStart(w, "0");
   let out =
-    `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}` +
+    `${pad(date.getUTCFullYear(), 4)}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}` +
     `T${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
-  if (rem !== 0 || ms % 1000 !== 0)
-    out += "." + pad((ms % 1000) * 1000 + rem, 6);
+  // Euclidean remainder: ms % 1000 is negative before 1970, which
+  // used to corrupt the fraction of a pre-epoch timestamp.
+  const fraction = (((ms % 1000) + 1000) % 1000) * 1000 + rem;
+  if (fraction !== 0) out += "." + pad(fraction, 6);
   return out + "+00:00";
 }
 
@@ -559,7 +569,22 @@ export function isoToMicros(iso) {
     /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,6})?(\+00:00|Z)$/.exec(iso);
   if (!match) fail(`timestamp is not ISO 8601 UTC: ${iso}`);
   const [, y, mo, d, h, mi, s, frac] = match;
-  const ms = Date.UTC(+y, +mo - 1, +d, +h, +mi, +s);
+  // Date.UTC normalizes impossible dates (30 February, month 13,
+  // hour 25) into a different instant instead of rejecting them;
+  // build the date and check every field came back unchanged.
+  const date = new Date(0);
+  date.setUTCFullYear(+y, +mo - 1, +d);
+  date.setUTCHours(+h, +mi, +s, 0);
+  if (
+    date.getUTCFullYear() !== +y ||
+    date.getUTCMonth() !== +mo - 1 ||
+    date.getUTCDate() !== +d ||
+    date.getUTCHours() !== +h ||
+    date.getUTCMinutes() !== +mi ||
+    date.getUTCSeconds() !== +s
+  )
+    fail(`timestamp is not a real date: ${iso}`);
+  const ms = date.getTime();
   const micros = frac ? Number(frac.slice(1).padEnd(6, "0")) : 0;
   return ms * 1000 + micros;
 }

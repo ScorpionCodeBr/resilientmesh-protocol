@@ -33,6 +33,9 @@ import {
   encodeRevocation,
   encodeRotation,
   encodeRouteUpdate,
+  canonicalJson,
+  isoToMicros,
+  microsToIso,
   nodeIdFromPublicKey,
 } from "./rmp.mjs";
 
@@ -363,6 +366,36 @@ expectMalformed("fragment with a corrupt CRC is malformed", () => {
     [8, fragment.ttl],
   ]);
   decodeFragment(stale);
+});
+
+check("canonical JSON floats use the Python repr spelling", () => {
+  // The signing form is Python's json spelling: exponent below 1e-4
+  // and at 1e16. JS String() switches at 1e-6/1e21, which spelled
+  // these differently and diverged the signing bytes.
+  const cases = [
+    [1e15, "1000000000000000.0"],
+    [1e16, "1e+16"],
+    [1.5e16, "1.5e+16"],
+    [0.0001, "0.0001"],
+    [0.00001, "1e-05"],
+    [1.23e-5, "1.23e-05"],
+    [-0.0, "-0.0"],
+    [5.0, "5.0"],
+    [123.45, "123.45"],
+  ];
+  for (const [value, spelling] of cases)
+    assert.equal(canonicalJson(new CborFloat(value)), spelling);
+});
+
+check("timestamps round-trip before the epoch and pad the year", () => {
+  assert.equal(microsToIso(-1), "1969-12-31T23:59:59.999999+00:00");
+  assert.equal(isoToMicros("1969-12-31T23:59:59.999999+00:00"), -1);
+  assert.equal(microsToIso(isoToMicros("0005-01-02T03:04:05+00:00")),
+    "0005-01-02T03:04:05+00:00");
+});
+
+expectMalformed("impossible calendar date is malformed", () => {
+  isoToMicros("2026-02-30T00:00:00+00:00");
 });
 
 console.log(`\n${checks} checks passed`);

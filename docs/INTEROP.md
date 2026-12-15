@@ -3,9 +3,9 @@
 An independent implementation of RMP proves it speaks the same
 protocol by passing the conformance vectors, not by reading the
 reference code and hoping. This page says what the vectors are, what
-passing means, and how the three implementations in this repository
-(Python reference, Kotlin `:core`, JavaScript in `impl-js/`) are
-held to them.
+passing means, and how the four implementations in this repository
+(Python reference, Kotlin `:core`, JavaScript in `impl-js/`, Rust
+wire layer in `impl-rs/`) are held to them.
 
 ## The vectors
 
@@ -65,20 +65,33 @@ the canonical spelling.
 
 ## How this repository is held to them
 
-All three implementations consume the same file in their test suites:
+All four implementations consume the same file in their test suites:
 
 - Kotlin: `android/core/src/test/kotlin/br/dev/scorpioncode/rmp/VectorsTest.kt`
 - Python: `tests/test_vectors.py`
 - JavaScript: `impl-js/test.mjs` (Node.js standard library only,
   `node impl-js/test.mjs`)
+- Rust: `impl-rs/tests/vectors.rs` (`cargo test` in `impl-rs/`)
 
 The JavaScript implementation (`impl-js/`, Dec/2026) is the third,
 independent one: written from the SPEC and these vectors rather than
 by transliterating the Python or Kotlin code, it decodes, verifies
-and re-encodes every vector byte-identically — 41 checks, including
+and re-encodes every vector byte-identically — 44 checks, including
 the SPEC 2.2 negative cases (repeated keys, trailing bytes,
 indefinite lengths, tags, `undefined`, invalid UTF-8, coerced field
 types, non-canonical base64).
+
+The Rust implementation (`impl-rs/`, Dec/2026) is the fourth: a
+wire layer with the same honest scope as `impl-js/rmp.mjs`
+(canonical CBOR/JSON, packets, fragments, signed ACKs, beacons,
+rotation, revocation, route updates, strict Ed25519 verification),
+depending only on `ed25519-dalek` and `sha2` — 51 tests (44 vector
+and negative-case checks mirroring the JavaScript suite, plus 7
+codec unit tests), all passing against the same vectors. It is the
+first slice of the portable Rust/Go reference implementation on
+the v1.0 roadmap, not the whole thing: there is no Rust node yet
+(no routing, E2EE or transports), and peer review of the frozen
+spec is still open.
 
 Vectors alone prove a codebase speaks the frame formats, not that a
 node can join a mesh, so the JavaScript implementation also carries

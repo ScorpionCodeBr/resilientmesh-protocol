@@ -1392,7 +1392,7 @@ limiting against DoS; no PKI/automatic key exchange.
   **Third implementation passing the vectors (Dec/2026):** `impl-js/`
   — a JavaScript wire layer written from the SPEC and the vectors
   (Node.js standard library only, no dependencies), decoding,
-  verifying and re-encoding every vector byte-identically (41
+  verifying and re-encoding every vector byte-identically (44
   checks, including the SPEC 2.2 negative cases).
   **Third node joining a mesh (Dec/2026):** `impl-js/node.mjs` grows
   the wire layer into an independent node — identity, signed beacons
@@ -1407,8 +1407,18 @@ limiting against DoS; no PKI/automatic key exchange.
   tests). Honest limits: no transports/radio, flooding only (no
   distance-vector routing), no sending fragmentation or reliable
   ACKs, no rotation/revocation handling, no persistence — and the
-  exchange is simulation, never a radio. Still open: the Rust/Go
-  reference implementation and peer review of the frozen spec.
+  exchange is simulation, never a radio.
+  **Fourth implementation passing the vectors (Dec/2026):**
+  `impl-rs/` — a Rust wire layer with the same scope as
+  `impl-js/rmp.mjs` (canonical CBOR/JSON, packets, fragments,
+  signed ACKs/beacons/rotation/revocation/route updates, strict
+  Ed25519 verification; library dependencies only `ed25519-dalek`
+  and `sha2`), decoding, verifying and re-encoding every vector
+  byte-identically (51 tests, including the SPEC 2.2 negative
+  cases). It is the first slice of the portable reference
+  implementation above, not the whole thing. Still open: the
+  Rust/Go reference node (routing, E2EE and transports in Rust)
+  and peer review of the frozen spec.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days.
 * Documentation for adoption by large messaging platforms and banks.
