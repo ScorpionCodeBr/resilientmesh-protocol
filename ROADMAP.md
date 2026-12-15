@@ -875,6 +875,21 @@ limiting against DoS; no PKI/automatic key exchange.
   neighbor from a relayed packet or an echoed beacon. Still
   never run on a phone — inference from the code, not a phone
   measurement.
+* **Contact-key cap (Dec/2026):** a beacon neighbor's learned
+  X25519 key expires with the neighbor, but a rotation announcement
+  is flooded and carries the new key for a node that may never have
+  been a neighbor here — and that key was in no expiry and nothing
+  capped it (reproduced: 300 distinct rotations, 300 keys, no
+  neighbors, a far-future prune removed none), so every identity
+  that ever rotated left one entry for the whole run, even after
+  the rotation registry evicted the rotation itself. Both
+  implementations now cap learned keys at 1,024 (the registry's own
+  size), least recently learned-or-used forgotten first, and never
+  forget a current beacon neighbor's key while a rotation-only key
+  can go — evicting a neighbor in range would silently downgrade
+  its next message to plaintext, and a rotation flood must not be
+  able to do that. Still never run on a phone — inference from the
+  code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

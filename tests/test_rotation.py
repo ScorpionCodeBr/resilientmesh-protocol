@@ -21,7 +21,8 @@ from rmp.rotation import (
     is_revocation,
     is_rotation,
 )
-from tests.conftest import WIFI_LOSSLESS, make_chain
+from rmp.node import MAX_CONTACT_KEYS
+from tests.conftest import WIFI_LOSSLESS, make_chain, make_node
 
 
 def _rotation(old: Identity, new: Identity | None = None, **kwargs):
@@ -428,3 +429,41 @@ def test_node_cannot_rotate_after_revoke():
         a.rotate_identity()
     with pytest.raises(RuntimeError, match="already revoked"):
         a.revoke_self()
+
+
+def test_contact_keys_are_capped_and_neighbors_survive_rotation_flood():
+    """A rotation announcement carries the new X25519 key for a node
+    that may never have been a neighbor here, and that key had no
+    expiry and no cap: every distinct identity that ever rotated
+    left one entry for the whole run (reproduced: 300 rotations, 300
+    keys, no neighbors, a far-future prune removed none). The table
+    is now capped, least recently learned-or-used first, and a
+    current beacon neighbor's key is never the victim while a
+    rotation-only key can go — evicting it would silently downgrade
+    its next message to plaintext."""
+    assert MAX_CONTACT_KEYS == 1_024
+    node = make_node("N", max_contact_keys=3)
+    neighbor = Identity.generate("B")
+    node.receive(Beacon.create(neighbor, 1).to_bytes())
+    assert node.known_encryption_key(neighbor.node_id) is not None
+    rotated = []
+    for _ in range(5):
+        new = Identity.generate("Y")
+        rotated.append(new)
+        node.receive(_rotation(Identity.generate("X"), new).to_bytes())
+    # Cap held, the neighbor in range kept its key, and only the two
+    # newest rotation-only keys survive beside it.
+    assert len(node._contact_keys) == 3
+    assert node.known_encryption_key(neighbor.node_id) is not None
+    assert [node.known_encryption_key(x.node_id) is not None
+            for x in rotated] == [False, False, False, True, True]
+    # Writing to a distant contact refreshes its place: the next
+    # rotation forgets the now-oldest rotation-only key, not it.
+    packet = node.send_text(rotated[3].node_id, "still encrypted?")
+    assert packet.payload.get("encrypted") is True
+    node.receive(_rotation(Identity.generate("X")).to_bytes())
+    assert node.known_encryption_key(rotated[3].node_id) is not None
+    assert node.known_encryption_key(rotated[4].node_id) is None
+    assert node.known_encryption_key(neighbor.node_id) is not None
+    with pytest.raises(ValueError):
+        make_node("C", max_contact_keys=0)

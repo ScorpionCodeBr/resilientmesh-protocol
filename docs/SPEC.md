@@ -849,7 +849,14 @@ three hops away never announces its key to you. Unencrypted messages
 keep working normally — signed, but readable by whoever retransmits
 them. A rotation announcement (section 4.6) is the exception: it is
 flooded and carries the new X25519 key, so a node you already knew
-learns its replacement key even from hops away.
+learns its replacement key even from hops away. Learned keys are
+bounded as a table: at most 1,024 are remembered (the rotation
+registry's own size), least recently learned-or-used forgotten
+first, and a current beacon neighbor's key is never forgotten while
+a rotation-only key can go instead — a beacon neighbor's key still
+expires with the neighbor (section 4.4), but a rotation-only key
+belongs to no neighbor and had no expiry and no cap, so every
+identity that ever rotated left one entry for the whole run.
 
 ---
 

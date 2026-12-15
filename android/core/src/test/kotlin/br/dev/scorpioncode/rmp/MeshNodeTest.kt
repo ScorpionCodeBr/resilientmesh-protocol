@@ -1161,6 +1161,55 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `contact keys are capped and neighbors survive rotation flood`() {
+        // A rotation announcement carries the new X25519 key for a
+        // node that may never have been a neighbor here, and that
+        // key had no expiry and no cap: every distinct identity
+        // that ever rotated left one entry for the whole run. The
+        // table is now capped, least recently learned-or-used
+        // first, and a current beacon neighbor's key is never the
+        // victim while a rotation-only key can go -- evicting it
+        // would silently downgrade its next message to plaintext.
+        assertEquals(1024, MAX_CONTACT_KEYS)
+        val node = MeshNode(
+            identity = Identity.generate("node"), maxContactKeys = 3,
+        )
+        val neighbor = Identity.generate("neighbor")
+        node.receive(Beacon.create(neighbor, 1).toBytes())
+        assertNotNull(node.knownEncryptionKey(neighbor.nodeId))
+        val rotated = (0 until 5).map { Identity.generate("new$it") }
+        for (new in rotated) {
+            node.receive(
+                RotationAnnouncement.create(
+                    Identity.generate("old"), new,
+                ).toBytes(),
+            )
+        }
+        assertEquals(3, node.contactKeyCount)
+        assertNotNull(node.knownEncryptionKey(neighbor.nodeId))
+        assertEquals(
+            listOf(false, false, false, true, true),
+            rotated.map { node.knownEncryptionKey(it.nodeId) != null },
+        )
+        // Writing to a distant contact refreshes its place: the
+        // next rotation forgets the now-oldest rotation-only key.
+        val packet = node.sendText(rotated[3].nodeId, "still encrypted?")
+        assertEquals(true, packet.payload["encrypted"])
+        node.receive(
+            RotationAnnouncement.create(
+                Identity.generate("old"), Identity.generate("new"),
+            ).toBytes(),
+        )
+        assertNotNull(node.knownEncryptionKey(rotated[3].nodeId))
+        assertNull(node.knownEncryptionKey(rotated[4].nodeId))
+        assertNotNull(node.knownEncryptionKey(neighbor.nodeId))
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxContactKeys = 0)
+        }
+        node.stop()
+    }
+
+    @Test
     fun `revoked origin packets are dropped`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "bob")

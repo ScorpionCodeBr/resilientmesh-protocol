@@ -150,6 +150,21 @@ MAX_INBOX_MESSAGES = 1_000
 #: usual new-neighbor retry).
 MAX_HEARD_NEIGHBORS = 256
 
+#: How many learned X25519 contact keys a node remembers (see
+#: `_remember_contact_key`). A beacon neighbor's key expires with the
+#: neighbor, but a rotation announcement is flooded and carries the
+#: new key for a node that may never have been a neighbor here — and
+#: that key was in no expiry and nothing capped it, so every distinct
+#: identity that ever rotated (or many fake identities rotating once
+#: each) left one entry for the whole run, even after the rotation
+#: registry itself evicted the rotation. Past this cap (the rotation
+#: registry's own size) the least recently learned-or-used key that
+#: does not belong to a current beacon neighbor is forgotten first,
+#: so a flood of rotation-only keys cannot evict a neighbor in range
+#: and silently downgrade its messages to plaintext; a forgotten
+#: distant key is re-learned from that node's next beacon in range.
+MAX_CONTACT_KEYS = 1_024
+
 
 def _encode_for_profile(packet: Packet, profile, json_raw: bytes) -> bytes:
     """The wire bytes for `packet` on one transport profile.
@@ -186,6 +201,7 @@ class Node:
         max_inbox_messages: int = MAX_INBOX_MESSAGES,
         max_last_ack_sent: int = MAX_LAST_ACK_SENT,
         max_heard_neighbors: int = MAX_HEARD_NEIGHBORS,
+        max_contact_keys: int = MAX_CONTACT_KEYS,
     ):
         if max_inbox_messages < 1:
             raise ValueError(
@@ -199,6 +215,10 @@ class Node:
             raise ValueError(
                 f"max_heard_neighbors must be >= 1, got {max_heard_neighbors}"
             )
+        if max_contact_keys < 1:
+            raise ValueError(
+                f"max_contact_keys must be >= 1, got {max_contact_keys}"
+            )
         self.identity = identity
         self.medium = medium
         # Simulated transports active on this node (default: Wi-Fi Direct).
@@ -209,6 +229,7 @@ class Node:
         self.max_inbox_messages = max_inbox_messages
         self.max_last_ack_sent = max_last_ack_sent
         self.max_heard_neighbors = max_heard_neighbors
+        self.max_contact_keys = max_contact_keys
         # Delivered messages dropped because the inbox was full
         # (oldest first — see MAX_INBOX_MESSAGES).
         self.inbox_dropped = 0
@@ -224,9 +245,12 @@ class Node:
         # MAX_HEARD_NEIGHBORS); an accepted beacon moves the neighbor
         # under the presence table's own expiry and drops it here.
         self._heard_neighbors: dict[str, float] = {}
-        # X25519 public keys learned from beacons, by node_id: the
-        # automatic E2EE key exchange (v0.5). A key is removed when its
-        # neighbor expires (see prune_neighbors).
+        # X25519 public keys learned from beacons and rotation
+        # announcements, by node_id: the automatic E2EE key exchange
+        # (v0.5). A beacon neighbor's key is removed when the neighbor
+        # expires (see prune_neighbors); a rotation-only key has no
+        # neighbor to expire with, so the table is bounded and
+        # least-recently learned-or-used first (see MAX_CONTACT_KEYS).
         self._contact_keys: dict[str, bytes] = {}
         # Counter of the beacons this node sent (starts at 1, strictly
         # increasing; restarts at 1 if the node restarts — see
@@ -533,6 +557,30 @@ class Node:
             }
         return {"encrypted": False, "text": text}
 
+    def _remember_contact_key(self, node_id: str, key: bytes) -> None:
+        """Remember a learned X25519 key (bounded, see
+        MAX_CONTACT_KEYS). Learning a key again — a neighbor's next
+        beacon round — refreshes its place. Past the cap the least
+        recently learned-or-used key that is not a current beacon
+        neighbor's is forgotten first: evicting a neighbor in range
+        would silently downgrade its next message to plaintext, and
+        a rotation flood must not be able to do that. Only when every
+        remembered key belongs to a current neighbor (a cap smaller
+        than the neighbor table) is the oldest of those forgotten;
+        its next beacon re-teaches it."""
+        self._contact_keys.pop(node_id, None)
+        self._contact_keys[node_id] = key
+        while len(self._contact_keys) > self.max_contact_keys:
+            victim = next(
+                (
+                    known
+                    for known in self._contact_keys
+                    if known not in self.presence
+                ),
+                next(iter(self._contact_keys)),
+            )
+            del self._contact_keys[victim]
+
     def _encryption_key_for(
         self, destination: str, encrypt_to: bytes | None
     ) -> bytes | None:
@@ -549,7 +597,14 @@ class Node:
         """
         if encrypt_to is not None:
             return encrypt_to
-        return self._contact_keys.get(self.key_registry.resolve(destination))
+        resolved = self.key_registry.resolve(destination)
+        key = self._contact_keys.pop(resolved, None)
+        if key is not None:
+            # Using a key refreshes its place, so a distant contact
+            # this node actually writes to is not the one a rotation
+            # flood evicts (see MAX_CONTACT_KEYS).
+            self._contact_keys[resolved] = key
+        return key
 
     def send_text(
         self,
@@ -1056,7 +1111,7 @@ class Node:
         self.neighbors.add(beacon.node_id)
         # The presence table governs this neighbor's expiry now.
         self._heard_neighbors.pop(beacon.node_id, None)
-        self._contact_keys[beacon.node_id] = beacon.encryption_pubkey
+        self._remember_contact_key(beacon.node_id, beacon.encryption_pubkey)
         if is_new:
             self.router.retry_pending(beacon.node_id)
             self.router.retry_pending(BROADCAST_DESTINATION)
@@ -1211,8 +1266,8 @@ class Node:
         # to it immediately, even if they never saw the node's new
         # beacon. The old address's key is dropped with the move.
         self._contact_keys.pop(announcement.old_node_id, None)
-        self._contact_keys[announcement.new_node_id] = (
-            announcement.new_enc_pubkey
+        self._remember_contact_key(
+            announcement.new_node_id, announcement.new_enc_pubkey
         )
         if announcement.old_pubkey in self.trusted_official_keys:
             self.trusted_official_keys.discard(announcement.old_pubkey)

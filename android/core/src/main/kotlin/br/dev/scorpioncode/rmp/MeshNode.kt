@@ -96,6 +96,22 @@ const val MAX_INBOX_MESSAGES = 1000
  * `MAX_HEARD_NEIGHBORS` in the Python reference. */
 const val MAX_HEARD_NEIGHBORS = 256
 
+/** How many learned X25519 contact keys a node remembers (see
+ * `rememberContactKey`). A beacon neighbor's key expires with the
+ * neighbor, but a rotation announcement is flooded and carries the
+ * new key for a node that may never have been a neighbor here -- and
+ * that key was in no expiry and nothing capped it, so every distinct
+ * identity that ever rotated (or many fake identities rotating once
+ * each) left one entry for the whole run, even after the rotation
+ * registry itself evicted the rotation. Past this cap (the rotation
+ * registry's own size) the least recently learned-or-used key that
+ * does not belong to a current beacon neighbor is forgotten first,
+ * so a flood of rotation-only keys cannot evict a neighbor in range
+ * and silently downgrade its messages to plaintext; a forgotten
+ * distant key is re-learned from that node's next beacon in range.
+ * Mirrors `MAX_CONTACT_KEYS` in the Python reference. */
+const val MAX_CONTACT_KEYS = 1024
+
 class MeshNode(
     // var, not val: key rotation (v0.7, see `rotateIdentity`) swaps
     // the whole identity for a fresh one.
@@ -110,6 +126,7 @@ class MeshNode(
     val maxInboxMessages: Int = MAX_INBOX_MESSAGES,
     val maxLastAckSent: Int = MAX_LAST_ACK_SENT,
     val maxHeardNeighbors: Int = MAX_HEARD_NEIGHBORS,
+    val maxContactKeys: Int = MAX_CONTACT_KEYS,
 ) {
     init {
         require(maxInboxMessages >= 1) {
@@ -120,6 +137,9 @@ class MeshNode(
         }
         require(maxHeardNeighbors >= 1) {
             "maxHeardNeighbors must be >= 1, got $maxHeardNeighbors"
+        }
+        require(maxContactKeys >= 1) {
+            "maxContactKeys must be >= 1, got $maxContactKeys"
         }
     }
 
@@ -172,10 +192,18 @@ class MeshNode(
 
     private val lock = Any()
 
-    // X25519 public keys learned from beacons, by node_id: the
-    // automatic E2EE key exchange (v0.5). A key is removed when its
-    // neighbor expires (see pruneNeighbors).
-    private val contactKeys = HashMap<String, ByteArray>()
+    // X25519 public keys learned from beacons and rotation
+    // announcements, by node_id: the automatic E2EE key exchange
+    // (v0.5). A beacon neighbor's key is removed when the neighbor
+    // expires (see pruneNeighbors); a rotation-only key has no
+    // neighbor to expire with, so the table is bounded and
+    // least-recently learned-or-used first (see MAX_CONTACT_KEYS).
+    // Insertion-ordered for oldest-first eviction.
+    private val contactKeys = LinkedHashMap<String, ByteArray>()
+
+    /** Learned contact keys currently remembered (diagnostics/tests). */
+    internal val contactKeyCount: Int
+        get() = synchronized(lock) { contactKeys.size }
 
     // Counter of the beacons this node sent (starts at 1, strictly
     // increasing; restarts at 1 if the node restarts).
@@ -547,7 +575,39 @@ class MeshNode(
      * confidential).
      */
     private fun encryptionKeyFor(destination: String, encryptTo: ByteArray?): ByteArray? =
-        encryptTo ?: synchronized(lock) { contactKeys[keyRegistry.resolve(destination)] }
+        encryptTo ?: synchronized(lock) {
+            val resolved = keyRegistry.resolve(destination)
+            val key = contactKeys.remove(resolved)
+            if (key != null) {
+                // Using a key refreshes its place, so a distant
+                // contact this node actually writes to is not the
+                // one a rotation flood evicts (see MAX_CONTACT_KEYS).
+                contactKeys[resolved] = key
+            }
+            key
+        }
+
+    /**
+     * Remember a learned X25519 key (bounded, see [MAX_CONTACT_KEYS]).
+     * Learning a key again -- a neighbor's next beacon round --
+     * refreshes its place. Past the cap the least recently
+     * learned-or-used key that is not a current beacon neighbor's is
+     * forgotten first: evicting a neighbor in range would silently
+     * downgrade its next message to plaintext, and a rotation flood
+     * must not be able to do that. Only when every remembered key
+     * belongs to a current neighbor (a cap smaller than the neighbor
+     * table) is the oldest of those forgotten; its next beacon
+     * re-teaches it. Caller holds the node lock (receive does).
+     */
+    private fun rememberContactKey(nodeId: String, key: ByteArray) {
+        contactKeys.remove(nodeId)
+        contactKeys[nodeId] = key
+        while (contactKeys.size > maxContactKeys) {
+            val victim = contactKeys.keys.firstOrNull { it !in presence }
+                ?: contactKeys.keys.first()
+            contactKeys.remove(victim)
+        }
+    }
 
     /**
      * Send a text message to a node (best-effort: no ACK, no
@@ -1016,7 +1076,7 @@ class MeshNode(
             neighbors.add(beacon.nodeId)
             // The presence table governs this neighbor's expiry now.
             heardNeighbors.remove(beacon.nodeId)
-            contactKeys[beacon.nodeId] = beacon.encryptionPubkey
+            rememberContactKey(beacon.nodeId, beacon.encryptionPubkey)
             fresh
         }
         if (isNew) {
@@ -1177,7 +1237,7 @@ class MeshNode(
         // to it immediately, even if they never saw the node's new
         // beacon. The old address's key is dropped with the move.
         contactKeys.remove(announcement.oldNodeId)
-        contactKeys[announcement.newNodeId] = announcement.newEncPubkey
+        rememberContactKey(announcement.newNodeId, announcement.newEncPubkey)
         if (announcement.oldPubkey.toHex() in trustedOfficialKeys) {
             trustedOfficialKeys.remove(announcement.oldPubkey.toHex())
             trustedOfficialKeys.add(announcement.newPubkey.toHex())
