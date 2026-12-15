@@ -700,6 +700,24 @@ limiting against DoS; no PKI/automatic key exchange.
   radio reports its restart, instead of claiming DEGRADED beside
   a recovered radio. Still never run on a phone — inference from
   the code, not a phone measurement.
+* **BLE subscription retry pause (Dec/2026):** the CCCD
+  subscription retry was the last bounded retry chain in either
+  transport that still gave up for good — 5 retries 30 s apart,
+  then nothing: the watchdog leaves a link alone once
+  `subscriptionDone` opens the write gate, and the scan never
+  reconnects an address already in `clientLinks`, so a transient
+  cause lasting longer than ~2.5 minutes (a permission revoked
+  and granted back, a stack answering GATT errors for a few
+  minutes) left peer -> us notifications dead for the life of a
+  link whose writes kept flowing, until STOP/START erased the
+  queued messages — while the warning kept saying the
+  subscription was being retried. Exhausting the chain is now a
+  pause, like BLE advertising and every Wi-Fi Direct chain: the
+  next broadcast (the beacon round, ~30 s) restarts it with a
+  fresh attempt budget, claimed under the link lock so a burst
+  cannot issue rival restarts; a refused retry-timer post pauses
+  the same way instead of losing the retry. Still never run on a
+  phone — inference from the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

@@ -8,8 +8,23 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 21:29 -03 from the
-> current source, including the failed-first-radio-start retry fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 21:52 -03 from the
+> current source, including the BLE subscription-retry pause fix
+> (the CCCD subscription retry was the last bounded chain that
+> gave up for good: 5 retries 30 s apart, then peer -> us
+> notifications stayed dead for the life of a link whose writes
+> kept flowing, because the watchdog leaves a link alone once
+> the write gate opens and the scan never reconnects a known
+> address — a cause lasting over ~2.5 minutes, like a permission
+> revoked and granted back, needed STOP/START, erasing queued
+> messages, while the warning said the subscription was being
+> retried. Exhausting the retries is now a pause: the next
+> beacon-round broadcast restarts the chain with a fresh budget.
+> If a "subscription failed" warning stands for several minutes
+> after you fix its cause and frames from that peer still do not
+> arrive over BLE — record the timing: that is this fix failing.
+> Inference from the code, not a phone measurement), the
+> failed-first-radio-start retry fix
 > (a radio that failed its first start — Bluetooth off, a permission
 > denied — was disarmed twice over, by its own start() and by the
 > node stopping it, so fixing the cause mid-test changed nothing and

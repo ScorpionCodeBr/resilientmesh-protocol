@@ -1735,6 +1735,34 @@ class BleTransport(
                 }
             }
         }
+        // A CCCD subscription whose bounded retry chain exhausted
+        // its attempts is paused, not dead (see
+        // scheduleSubscriptionRetry): this broadcast restarts it
+        // with a fresh attempt budget. The beacon round guarantees
+        // a broadcast every ~30 s, so a transient cause that
+        // outlasted the retries — a permission revoked and granted
+        // back minutes later, a stack error that clears — recovers
+        // on its own instead of leaving peer -> us notifications
+        // dead for the life of a link whose writes keep flowing.
+        // Claiming the paused flag under the link lock keeps a
+        // burst of broadcasts from issuing rival restarts, and
+        // broadcasts during the normal retry spacing do not bypass
+        // it: the flag is only set once that chain has given up.
+        for ((address, link) in clientLinks) {
+            val restartSubscription = synchronized(link) {
+                if (link.closed || link.subscribed ||
+                    !link.subscriptionPaused
+                ) {
+                    false
+                } else {
+                    link.subscriptionPaused = false
+                    link.subscriptionRetries = 0
+                    link.subscriptionEnqueued = false
+                    true
+                }
+            }
+            if (restartSubscription) enqueueSubscription(address)
+        }
         // GATT client side: write to each connected peer (queued
         // per connection — see ClientLink).
         for ((address, link) in clientLinks) {
@@ -2252,23 +2280,44 @@ class BleTransport(
     /**
      * Re-arm a failed CCCD subscription after
      * [SUBSCRIPTION_RETRY_MS], at most [MAX_SUBSCRIPTION_RETRIES]
-     * times per link. The write gate stays open meanwhile
+     * times per chain. The write gate stays open meanwhile
      * (subscriptionDone), so our frames keep flowing; only the
      * peer -> us notification path waits for the retry. A retry
      * that finds the link dropped, replaced or already subscribed
      * does nothing.
+     *
+     * Exhausting the chain used to be a death — the last bounded
+     * retry chain in either transport that still gave up for
+     * good: nothing else ever re-subscribes a link that stays up
+     * (the watchdog leaves it alone once subscriptionDone opens
+     * the write gate, and the scan never reconnects an address
+     * already in clientLinks), so a transient cause lasting
+     * longer than the ~2.5 minutes of retries — a permission
+     * revoked mid-test and granted back, a stack that keeps
+     * answering GATT errors for a few minutes — left peer -> us
+     * notifications dead until STOP/START erased the queued
+     * messages, while writes to that peer kept flowing and the
+     * warning kept saying the subscription was being retried.
+     * It is now a pause, like BLE advertising and every Wi-Fi
+     * Direct chain: exhausting the attempts sets
+     * [ClientLink.subscriptionPaused], and the next broadcast
+     * (the beacon round, ~30 s) restarts the chain with a fresh
+     * budget. A refused timer post pauses the same way instead
+     * of losing the retry: the attempt was already counted and
+     * no failure callback is coming to schedule another.
+     * Inference from the code, not a phone measurement.
      */
     private fun scheduleSubscriptionRetry(address: String, link: ClientLink) {
         synchronized(link) {
-            if (link.closed || link.subscribed ||
-                link.subscriptionRetries >= MAX_SUBSCRIPTION_RETRIES
-            ) {
+            if (link.closed || link.subscribed) return
+            if (link.subscriptionRetries >= MAX_SUBSCRIPTION_RETRIES) {
+                link.subscriptionPaused = true
                 return
             }
             link.subscriptionRetries++
             link.subscriptionEnqueued = false
         }
-        worker?.postDelayed(
+        val posted = worker?.postDelayed(
             {
                 if (running && clientLinks[address] === link) {
                     enqueueSubscription(address)
@@ -2276,6 +2325,13 @@ class BleTransport(
             },
             SUBSCRIPTION_RETRY_MS,
         )
+        if (posted != true) {
+            synchronized(link) {
+                if (!link.closed && !link.subscribed) {
+                    link.subscriptionPaused = true
+                }
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -2620,6 +2676,11 @@ class BleTransport(
         var subscriptionDone = false
         var subscribed = false
         var subscriptionRetries = 0
+        // True when the bounded subscription retry chain
+        // exhausted its attempts while still unsubscribed: the
+        // next broadcast restarts it with a fresh budget (see
+        // scheduleSubscriptionRetry).
+        var subscriptionPaused = false
         var closed = false
         // Watchdog clocks (see checkClientLink): when this link was
         // registered, and when the operation now in flight was
@@ -2721,7 +2782,7 @@ class BleTransport(
         /** Spacing between CCCD subscription retries (one beacon round). */
         const val SUBSCRIPTION_RETRY_MS: Long = 30_000L
 
-        /** Failed subscriptions retried per link before leaving the warning standing. */
+        /** Failed subscriptions retried per chain before pausing until the next broadcast. */
         const val MAX_SUBSCRIPTION_RETRIES: Int = 5
 
         /** Spacing between advertising retries (one scan cycle). */
