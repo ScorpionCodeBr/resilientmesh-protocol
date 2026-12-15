@@ -99,6 +99,11 @@ class BleTransport(
      */
     override val maxPayloadBytes: Int = 512
 
+    // A failed first start stays armed and retries (see start()):
+    // the node must not stop this transport for failing to start
+    // while the other radio carries the mesh.
+    override val retriesFailedStart: Boolean = true
+
     private val appContext: Context = context.applicationContext
     private val bluetoothManager: BluetoothManager? =
         appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -110,7 +115,7 @@ class BleTransport(
     @Volatile
     private var running = false
 
-    // True from a successful start() until stop(): the transport is
+    // True from start() until stop(): the transport is
     // wanted. Bluetooth being switched off stops the radio work but
     // keeps this set (and the state receiver registered), so turning
     // Bluetooth back on restarts BLE by itself. Without it, toggling
@@ -362,7 +367,7 @@ class BleTransport(
                 report = {
                     onStatus(
                         "bluetooth",
-                        "Bluetooth is back on; BLE transport restarted.",
+                        "BLE transport restarted.",
                     )
                 }
             } catch (e: Exception) {
@@ -1379,16 +1384,32 @@ class BleTransport(
             try {
                 startInternal()
             } catch (e: Exception) {
-                // A failed FIRST start must not auto-restart later: the
-                // caller (MeshService) reports the failure and owns the
-                // retry, and the node this callback feeds may not exist.
-                // Auto-restart is only for a radio toggled off after a
-                // successful start.
-                desiredRunning = false
-                restartFailed = false
+                // A failed FIRST start stays armed, like a failed
+                // restart: the mesh runs degraded on Wi-Fi Direct,
+                // and the cause (Bluetooth off, a permission denied)
+                // is one the tester can fix mid-test — turning
+                // Bluetooth on fires STATE_ON into attemptRestart,
+                // and the beacon-round broadcast retries a granted
+                // permission within ~30 s. Disarming here (the old
+                // code, mirrored by the node stopping this
+                // transport) left BLE dead after the fix, with
+                // STOP/START — erasing queued messages — the only
+                // way back, while a radio that failed a later
+                // restart recovered on its own. The failure is
+                // still thrown, so the node records the degraded
+                // start; if no radio could start, the caller stops
+                // this transport for good. lastRestartError carries
+                // the retry message attemptRestart would report, so
+                // an unchanged cause is not re-reported over the
+                // degraded-start warning every round.
                 stopInternal()
-                unregisterStateReceiver()
-                this.onReceive = null
+                restartFailed = true
+                lastRestartAttemptMs = SystemClock.elapsedRealtime()
+                lastRestartError = "BLE transport could not " +
+                    "restart: ${e.message}; retrying every " +
+                    "${RESTART_RETRY_MS / 1000} s while the mesh " +
+                    "runs — fix the cause and BLE recovers " +
+                    "without STOP/START."
                 throw e
             }
         }

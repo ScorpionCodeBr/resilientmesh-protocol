@@ -192,6 +192,7 @@ class FakeTransport(
 class FailingTransport(
     override val name: String,
     private val reason: String,
+    override val retriesFailedStart: Boolean = false,
 ) : RmpTransport {
     override val maxPayloadBytes: Int = 512
     var stopped = false
@@ -330,6 +331,32 @@ class MeshNodeTest {
         assertEquals(1, bob.inbox.size)
         alice.stop()
         bob.stop()
+    }
+
+    @Test
+    fun `a transport that retries its failed start is not stopped`() {
+        // The Android radios retry a failed first start (Bluetooth
+        // switched on, a permission granted in Settings) from the
+        // beacon-round broadcast. The node used to stop every
+        // transport whose start threw, which disarmed that retry:
+        // a radio down at first start stayed down after the cause
+        // was fixed, and only STOP/START — erasing queued
+        // messages — brought it back, while a radio that failed a
+        // later restart recovered on its own.
+        val medium = FakeMedium()
+        val ble = FailingTransport("ble", "Bluetooth is off", retriesFailedStart = true)
+        val alice = MeshNode(
+            identity = Identity.generate("alice"),
+            transports = listOf(
+                ble,
+                FakeTransport("wifi-direct", 1_000_000, medium, "alice"),
+            ),
+        )
+        assertEquals(listOf("ble: Bluetooth is off"), alice.transportStartFailures)
+        assertEquals(false, ble.stopped)
+        // Stopping the node still stops it for good.
+        alice.stop()
+        assertTrue(ble.stopped)
     }
 
     @Test

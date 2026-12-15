@@ -90,6 +90,11 @@ class WifiDirectTransport(
      */
     override val maxPayloadBytes: Int = 1_000_000
 
+    // A failed first start stays armed and retries (see start()):
+    // the node must not stop this transport for failing to start
+    // while the other radio carries the mesh.
+    override val retriesFailedStart: Boolean = true
+
     private val appContext: Context = context.applicationContext
     private val manager: WifiP2pManager? =
         appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
@@ -117,7 +122,7 @@ class WifiDirectTransport(
     @Volatile
     private var running = false
 
-    // True from a successful start() until stop(): the transport is
+    // True from start() until stop(): the transport is
     // wanted. Wi-Fi being switched off stops the group/socket work
     // but keeps this set (and the receiver registered), so turning
     // Wi-Fi back on restarts discovery/group formation by itself.
@@ -634,7 +639,7 @@ class WifiDirectTransport(
                 report = {
                     onStatus(
                         "wifi",
-                        "Wi-Fi is back on; Wi-Fi Direct transport restarted.",
+                        "Wi-Fi Direct transport restarted.",
                     )
                 }
             } catch (e: Exception) {
@@ -728,16 +733,32 @@ class WifiDirectTransport(
             try {
                 startInternal()
             } catch (e: Exception) {
-                // A failed FIRST start must not auto-restart later: the
-                // caller (MeshService) reports the failure and owns the
-                // retry, and the node this callback feeds may not exist.
-                // Auto-restart is only for Wi-Fi toggled off after a
-                // successful start.
-                desiredRunning = false
-                restartFailed = false
+                // A failed FIRST start stays armed, like a failed
+                // restart: the mesh runs degraded on BLE, and the
+                // cause (a permission denied, initialize() returning
+                // a null channel) is one the tester can fix
+                // mid-test — the beacon-round broadcast retries
+                // within ~30 s, and turning Wi-Fi back on fires the
+                // ENABLED broadcast into attemptRestart. Disarming
+                // here (the old code, mirrored by the node stopping
+                // this transport) left Wi-Fi Direct dead after the
+                // fix, with STOP/START — erasing queued messages —
+                // the only way back, while a radio that failed a
+                // later restart recovered on its own. The failure
+                // is still thrown, so the node records the degraded
+                // start; if no radio could start, the caller stops
+                // this transport for good. lastRestartError carries
+                // the retry message attemptRestart would report, so
+                // an unchanged cause is not re-reported over the
+                // degraded-start warning every round.
                 stopInternal()
-                unregisterReceiver()
-                this.onReceive = null
+                restartFailed = true
+                lastRestartAttemptMs = SystemClock.elapsedRealtime()
+                lastRestartError = "Wi-Fi Direct transport could " +
+                    "not restart: ${e.message}; retrying every " +
+                    "${RESTART_RETRY_MS / 1000} s while the mesh " +
+                    "runs — fix the cause and Wi-Fi Direct " +
+                    "recovers without STOP/START."
                 throw e
             }
         }

@@ -116,6 +116,21 @@ class MeshService : Service() {
     @Volatile
     private var wakeLockWarning: String = ""
 
+    // Radios whose failed first start has since recovered, by
+    // radio name ("ble", "wifi-direct"). The node's
+    // transportStartFailures is a construction-time snapshot, but
+    // a radio that failed its first start now stays armed and
+    // retries (Bluetooth switched on, a permission granted), so
+    // the degraded-start warning must clear when that radio
+    // reports its restart — otherwise the status line and notice
+    // claim DEGRADED, and tell the tester to STOP/START, beside a
+    // radio that is already back. Recorded on the whole-radio
+    // onStatus whenever it arrives (it can race node
+    // construction), cleared per start attempt. Inference from
+    // the code, not a phone measurement.
+    private val recoveredStartFailures =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     // Which start attempt radio reports belong to. A retry replaces
     // the radios, and stopping (or a failed start) tears them down,
     // but radio callbacks are asynchronous: a report from the
@@ -257,6 +272,7 @@ class MeshService : Service() {
         lastError = ""
         radioWarnings.clear()
         wakeLockWarning = ""
+        recoveredStartFailures.clear()
         val manager = TransportManager(
             applicationContext,
             onError = { radio, subsystem, msg ->
@@ -296,8 +312,13 @@ class MeshService : Service() {
                     // This subsystem recovered: clear its stale
                     // warning so the status stops claiming its
                     // failure — and only its warning (see
-                    // radioWarnings).
+                    // radioWarnings). A whole-radio recovery also
+                    // retires that radio's degraded-start warning
+                    // (see recoveredStartFailures).
                     Log.i(TAG, msg)
+                    if (subsystem == "bluetooth" || subsystem == "wifi") {
+                        recoveredStartFailures.add(radio)
+                    }
                     radioWarnings.remove("$radio/$subsystem")
                     composeLastError()
                     runningNotificationText()?.let { updateNotification(it) }
@@ -350,8 +371,9 @@ class MeshService : Service() {
             // One radio down at start: the mesh runs degraded on the
             // other, and lastError carries the warning the UI shows
             // next to the running status (see MainActivity.refresh).
-            // The failed radio does not retry by itself — fixing the
-            // cause takes a STOP/START, which the warning says. A
+            // The failed radio stays armed and retries by itself,
+            // which the warning says; its recovery clears the
+            // warning (see recoveredStartFailures). A
             // partial failure reported during construction rides
             // beside it in radioWarnings instead of being
             // overwritten by it (see composeLastError).
@@ -432,15 +454,22 @@ class MeshService : Service() {
 
     /**
      * The degraded-start warning for the live node, or "" when every
-     * radio started (or no node is live yet).
+     * radio started (or no node is live yet, or every radio that
+     * failed its first start has since recovered — see
+     * [recoveredStartFailures]).
      */
     private fun degradedWarning(): String {
         val failures = node?.transportStartFailures.orEmpty()
+            .filter { failure ->
+                recoveredStartFailures.none { radio ->
+                    failure.startsWith("$radio:")
+                }
+            }
         if (failures.isEmpty()) return ""
         return "Running degraded — a radio failed to start " +
             "(${failures.joinToString("; ")}). The other radio still " +
-            "carries the mesh. Fix the cause, then STOP and START " +
-            "the mesh to retry the failed radio."
+            "carries the mesh. Fix the cause: the failed radio " +
+            "retries every ~30 s and recovers without STOP/START."
     }
 
     private fun loadOrCreateIdentity(): Identity {

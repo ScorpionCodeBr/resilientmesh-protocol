@@ -51,6 +51,22 @@ interface RmpTransport {
     fun stop()
 
     /**
+     * True when a [start] that throws still leaves this transport
+     * armed: it keeps the receive callback, retries the start by
+     * itself (the Android radios retry on the beacon-round
+     * broadcast and when the radio is switched back on), and only
+     * [stop] disarms it. The caller must therefore NOT stop such a
+     * transport just because its first start failed — stopping it
+     * is exactly what used to kill a radio that failed its first
+     * start (Bluetooth off, a permission denied) for the rest of
+     * the run, even after the cause was fixed, while a radio that
+     * failed a later restart recovered on its own. A caller that
+     * abandons the node entirely must still [stop] it.
+     */
+    val retriesFailedStart: Boolean
+        get() = false
+
+    /**
      * Broadcast [data] to all peers in range.
      * Returns true when the frame was handed to the radio; false when
      * it was refused (too large, radio off, no peers). "Handed to the

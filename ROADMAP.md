@@ -681,6 +681,25 @@ limiting against DoS; no PKI/automatic key exchange.
   take the same lock so a retry cannot race them into rival
   workers or resurrect a stopped mesh. Still never run on a
   phone — inference from the code, not a phone measurement.
+* **Failed first radio start retries (Dec/2026):** the restart
+  retry above covered a radio toggled off after a successful
+  start, but a radio that failed its FIRST start — Bluetooth off,
+  a permission denied, `initialize()` returning a null channel —
+  was disarmed twice over: its own `start()` unregistered the
+  state receiver and dropped the callback, and the node stopped
+  every transport whose start threw. Fixing the cause mid-test
+  changed nothing; the mesh ran degraded on the surviving radio
+  until STOP/START erased the queued messages, and the warning
+  said so. A failed first start now stays armed like a failed
+  restart (the transport declares `retriesFailedStart`, so the
+  node leaves it armed beside the survivor; turning the radio on
+  or the beacon-round broadcast retries it within ~30 s, an
+  unchanged cause is not re-reported over the degraded-start
+  warning, and no radio at all still fails the start and stops
+  both for good). The degraded-start warning clears when the
+  radio reports its restart, instead of claiming DEGRADED beside
+  a recovered radio. Still never run on a phone — inference from
+  the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 

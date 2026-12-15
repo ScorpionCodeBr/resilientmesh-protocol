@@ -220,7 +220,10 @@ class MeshNode(
      * Transports that failed to start, as "name: reason" — empty when
      * every transport started. A node with one failed transport and
      * one working transport still runs, degraded on the working one
-     * (see init); the caller must surface this, never hide it.
+     * (see init); the caller must surface this, never hide it. This
+     * is the construction-time snapshot: a transport that retries
+     * its failed start ([RmpTransport.retriesFailedStart]) may
+     * recover later, and the caller clears its warning then.
      */
     val transportStartFailures: List<String>
 
@@ -253,8 +256,19 @@ class MeshNode(
                 failures += "${transport.name}: ${e.message ?: e.toString()}"
                 // A transport that threw may be half-started; make
                 // sure it is fully stopped so it cannot deliver
-                // frames into a node that believes it is down.
-                runCatching { transport.stop() }
+                // frames into a node that believes it is down —
+                // unless it retries its failed start itself: that
+                // transport is armed, not half-started, and stopping
+                // it here disarmed the retry, so a radio down at
+                // first start (Bluetooth off, a permission denied)
+                // stayed down after the cause was fixed and only
+                // STOP/START — erasing queued messages — brought it
+                // back. It stays armed beside the surviving radio;
+                // node.stop() (or the caller abandoning the node)
+                // still stops it for good.
+                if (!transport.retriesFailedStart) {
+                    runCatching { transport.stop() }
+                }
             }
         }
         transportStartFailures = failures

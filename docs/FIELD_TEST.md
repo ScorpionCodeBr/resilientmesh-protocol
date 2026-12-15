@@ -8,8 +8,20 @@
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
 > (debug build, package `br.dev.scorpioncode.rmp`, version 0.6.0,
-> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 21:04 -03 from the
-> current source, including the failed-radio-restart retry fix
+> minSdk 33 / targetSdk 34). Rebuilt 2026-12-14 21:29 -03 from the
+> current source, including the failed-first-radio-start retry fix
+> (a radio that failed its first start — Bluetooth off, a permission
+> denied — was disarmed twice over, by its own start() and by the
+> node stopping it, so fixing the cause mid-test changed nothing and
+> only STOP/START, erasing queued messages, brought it back, while a
+> radio that failed a later restart recovered on its own. It now
+> stays armed beside the surviving radio and retries within ~30 s
+> of the fix, and the degraded warning clears when it recovers. If
+> you start with Bluetooth off or a radio permission denied, fix it
+> without STOP/START and the warning is still standing a couple of
+> minutes later — record the timing: that is this fix failing.
+> Inference from the code, not a phone measurement), the
+> failed-radio-restart retry fix
 > (switching Bluetooth or Wi-Fi off and back on restarted that
 > transport from the state broadcast — an edge that never fires
 > again while the radio stays on — so a restart that failed once,
@@ -1184,9 +1196,13 @@ phones.
    test: record the warning verbatim, run the tests the surviving
    radio can prove (Wi-Fi Direct alone still proves test 2;
    BLE alone proves tests 1 and 3), and note which radio was
-   down. To retry the failed radio, fix the cause, then tap
-   **STOP MESH** and **START MESH** — it does not retry by itself.
-   (Inference from the code, not a phone measurement.)
+   down. To retry the failed radio, fix the cause (turn Bluetooth
+   on, grant the permission in Settings) and wait: it retries
+   every ~30 s and recovers without STOP/START, and the degraded
+   warning clears when it does. Record how long recovery took; if
+   the warning is still standing a couple of minutes after the
+   fix, record that — the retry is failing. (Inference from the
+   code, not a phone measurement.)
 
 ### Before you start
 
