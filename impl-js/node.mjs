@@ -15,10 +15,14 @@
 // `node.transmit = (frame) => reachedCount` (broadcast one frame to
 // the neighbors in range; return how many neighbors it reached,
 // or false/0 when it reached nobody) and feeds every received frame
-// to `node.receive(frame)`. A transport that can address one named
-// neighbor also sets `node.transmitTo = (frame, nodeId) =>
-// reachedCount`, which is what routed unicast sends through; a
-// broadcast-only transport leaves it unset and unicast floods, as
+// to `node.receive(frame, fromNode)` — fromNode naming the
+// neighbor that delivered the frame, when the transport knows it
+// (the emulated medium and linkNodes() do; without it, ACKs flood
+// exactly as before routed ACKs existed). A transport that can
+// address one named neighbor also sets
+// `node.transmitTo = (frame, nodeId) => reachedCount`, which is
+// what routed unicast and routed ACKs send through; a
+// broadcast-only transport leaves it unset and both flood, as
 // before. Both callbacks receive a second/third `meta` argument
 // ({packetId}) naming the frame for delivery records; ignoring it
 // is fine. linkNodes() wires nodes together in-memory for tests
@@ -43,8 +47,20 @@
 // after the reassembled packet verifies AND is delivered, an
 // empty-bitmap reset when verification or delivery fails — and
 // `sendTextReliable` resends only the unconfirmed fragments.
-// ACKs flood back with per-signer deduplication (no routed-ACK
-// breadcrumbs), and reassembly carries the reference's DoS limits
+// ACKs route back along the fragments' return path (routed-ACK
+// breadcrumbs, SPEC section 6.6, mirroring rmp/node.py): the
+// destination answers each fragment directly to the neighbor
+// that delivered it, and each relay forwards the ACK to the
+// neighbor that delivered the completing fragment of its first
+// verified reassembly of that packet — recorded only then,
+// never from a lone unauthenticated fragment, whose cleartext
+// packet_id could plant the return path at an attacker. The
+// table is bounded (256 entries, first verified completion
+// wins, keyed by packet_id + destination); a missing breadcrumb,
+// an unknown delivering neighbor, a broadcast-only transport or
+// a directed send that reaches nobody falls back to flooding,
+// with per-signer deduplication unchanged. Reassembly carries
+// the reference's DoS limits
 // (16 concurrent partials, 1 MB held, 60 s expiry on the node's
 // clock). Transports live in transport.mjs (emulated medium and
 // real loopback TCP, SPEC section 6).
@@ -159,6 +175,13 @@ const MAX_SEEN_ACKS = 1_000;
 const MAX_COMPLETED_FRAGMENTS = 256;
 const MAX_LAST_ACK_SENT = 256;
 const MAX_SENT_PACKETS = 1_000;
+// Fragment return paths remembered for routed ACKs (rmp/node.py
+// MAX_ACK_BREADCRUMBS): (packet_id, destination) -> the neighbor
+// that delivered the completing fragment of the first verified
+// reassembly. The destination is part of the key: a packet_id is
+// only unique per origin, so the same id addressed elsewhere is
+// a different packet with a different return path.
+export const MAX_ACK_BREADCRUMBS = 256;
 export const DEFAULT_MAX_ATTEMPTS = 3;
 const MAX_SEEN_REVOCATIONS = 256;
 const MAX_RESOLVE_HOPS = 16;
@@ -390,13 +413,21 @@ export class MeshNode {
     // Fragment ACK state (SPEC section 6.6): packets sent reliably
     // and what their destination confirmed, ACKs already forwarded,
     // completed packets' chunk hashes (late-duplicate full ACKs),
-    // the last partial bitmap ACKed per packet, and packets this
-    // node originated (their ACKs end here).
+    // the last partial bitmap ACKed per packet, packets this
+    // node originated (their ACKs end here), and fragment return
+    // paths for routed ACKs (breadcrumbs: "packet_id:destination"
+    // -> the neighbor that delivered the completing fragment of
+    // the first verified reassembly; the destination sends each
+    // ACK to the neighbor that delivered the triggering fragment
+    // and each relay forwards it to its breadcrumb neighbor, so
+    // an ACK travels back along the fragments' actual path
+    // instead of flooding).
     this._ackTracker = new Map(); // packet_id -> {total, received:Set, destination, complete}
     this._seenAcks = new Set(); // "packet_id:bitmapHex:signerHex"
     this._completedFragments = new Map(); // "packet_id:total" -> [chunk hashes]
     this._lastAckSent = new Map(); // "packet_id:total" -> received key
     this._sentPacketIds = new Map(); // packet_id -> Set of destinations
+    this._ackBreadcrumbs = new Map(); // "packet_id:destination" -> neighbor nodeId
     this.trustedOfficialKeys = new Set(
       [...trustedOfficialKeys].map((key) =>
         asKeyBytes(key, "trustedOfficialKeys").toString("hex"),
@@ -1418,7 +1449,12 @@ export class MeshNode {
   // -- receiving -----------------------------------------------------
 
   // Feed one received frame (JSON packet, CBOR packet, beacon or
-  // fragment). Returns what was done, with the Python router's
+  // fragment), with fromNode naming the neighbor that delivered
+  // it when the transport knows it (null/omitted when it cannot:
+  // ACKs then flood, as before routed ACKs). The sender identity
+  // is what ACK routing needs and nothing else — it is not
+  // neighbor discovery; beacons alone teach neighbors and keys.
+  // Returns what was done, with the Python router's
   // vocabulary: "delivered", "relayed", "stored", "duplicate",
   // "invalid", "dropped", "rate_limited", "revoked", plus "beacon"
   // for an accepted presence beacon, "rotation"/"revocation" for
@@ -1428,10 +1464,12 @@ export class MeshNode {
   // packet is not complete yet. Malformed or forged frames are
   // dropped silently
   // — no reply, so as not to inform an attacker.
-  receive(frame) {
+  receive(frame, fromNode = null) {
     if (!(frame instanceof Uint8Array) || frame.length === 0)
       return "invalid";
     frame = Buffer.from(frame);
+    const sender =
+      typeof fromNode === "string" && fromNode !== "" ? fromNode : null;
     if (frame[0] === 0x7b) return this._receivePacketBytes(frame); // "{": JSON
     let marker;
     try {
@@ -1442,7 +1480,7 @@ export class MeshNode {
       return "invalid";
     }
     if (marker === "RMP-BEACON") return this._handleBeacon(frame);
-    if (marker === "RMP-FRAG") return this._handleFragment(frame);
+    if (marker === "RMP-FRAG") return this._handleFragment(frame, sender);
     if (marker === "RMP-ROTATE") return this._handleRotation(frame);
     if (marker === "RMP-REVOKE") return this._handleRevocation(frame);
     if (marker === "RMP-ACK") return this._handleAck(frame);
@@ -1457,10 +1495,42 @@ export class MeshNode {
 
   // -- fragment ACKs (SPEC section 6.6) ------------------------------
 
-  // Sign and broadcast an ACK for a fragmented packet addressed to
+  // Remember the return path for one fragmented packet (routed
+  // ACKs, SPEC section 6.6): fromNode delivered the completing
+  // fragment of the first verified reassembly of packetId
+  // addressed to destination, so an ACK for that packet can be
+  // unicast back toward the origin instead of flooded. The
+  // destination is part of the key — an id is only unique per
+  // origin, and the ACK's signer names its destination, so the
+  // same id addressed elsewhere keeps its own return path
+  // instead of inheriting this one's neighbor (a unicast to the
+  // wrong neighbor that happens to be reachable never falls back
+  // to flooding, and the ACK dies there). First verified
+  // completion wins: later copies arrive from other neighbors
+  // (including downstream relays), but the first verified path
+  // back to the origin is kept. Bounded, oldest evicted first;
+  // a missing entry is harmless — the ACK falls back to flooding.
+  _rememberBreadcrumb(packetId, destination, fromNode) {
+    const key = `${packetId}:${destination}`;
+    if (!this._ackBreadcrumbs.has(key)) {
+      this._ackBreadcrumbs.set(key, fromNode);
+      while (this._ackBreadcrumbs.size > MAX_ACK_BREADCRUMBS)
+        this._ackBreadcrumbs.delete(this._ackBreadcrumbs.keys().next().value);
+    }
+  }
+
+  // Sign and send an ACK for a fragmented packet addressed to
   // this node. Remembered first, so the copy that comes back
   // through the flood is not forwarded again by this node.
-  _sendAck(packetId, total, received) {
+  // Routed ACKs: when nextHop is given — the neighbor that
+  // delivered the fragment this ACK answers — the ACK is unicast
+  // to that neighbor instead of broadcast, and each relay
+  // forwards it along its own breadcrumb (see _handleAck). A
+  // unicast that reaches nobody (next hop out of range, offline,
+  // frame lost, or a broadcast-only transport with no
+  // transmitTo) falls back to flooding, so a dead next hop costs
+  // airtime, never delivery. Without nextHop the ACK floods.
+  _sendAck(packetId, total, received, nextHop = null) {
     const ack = {
       packet_id: packetId,
       total,
@@ -1480,18 +1550,33 @@ export class MeshNode {
       `${packetId}:${bitmap.toString("hex")}:${this.signingPubkey.toString("hex")}`,
       MAX_SEEN_ACKS,
     );
-    this._transmitFrame(frame);
+    const meta = { packetId };
+    if (nextHop !== null && this._transmitFrameTo(frame, nextHop, meta) > 0)
+      return;
+    // No next hop, or it was unreachable: flood as before.
+    this._transmitFrame(frame, meta);
   }
 
-  _sendResetAck(fragment) {
+  _sendResetAck(fragment, fromNode = null) {
     // Empty bitmap: "my reassembly failed verification and was
-    // discarded — retransmit everything" (rmp/node.py).
+    // discarded — retransmit everything" (rmp/node.py). Signed
+    // like any ACK, so only the real destination can reset a
+    // sender's tracker, and sent back to the delivering neighbor
+    // like any ACK.
     this._lastAckSent.delete(`${fragment.packet_id}:${fragment.total}`);
-    this._sendAck(fragment.packet_id, fragment.total, []);
+    this._sendAck(fragment.packet_id, fragment.total, [], fromNode);
   }
 
   // An ACK arrived: record it when it answers a packet this node
-  // sent reliably, then flood it onward once — unless this node
+  // sent reliably, then forward it onward once — along its
+  // breadcrumb when this node relayed the packet's fragments
+  // (unicast to the neighbor that delivered them, back along
+  // the fragments' actual path, one transmission per hop),
+  // flooding when no breadcrumb exists or the unicast reaches
+  // nobody, exactly as before. An ACK that arrives by flood is
+  // converted back to a unicast here whenever a breadcrumb
+  // exists, so one failed hop does not make the rest of the
+  // path flood. Forwarding stops when this node
   // originated the packet (its final recipient) or its TTL is
   // spent. Verification happens before remembering, so a forged ACK
   // cannot poison the flood deduplication and block the genuine
@@ -1534,17 +1619,36 @@ export class MeshNode {
     if (this._seenAcks.has(key)) return "dropped";
     this._rememberSeen(this._seenAcks, key, MAX_SEEN_ACKS);
     if (ack.ttl <= 1) return "dropped"; // last hop
-    this._transmitFrame(encodeAck({ ...ack, ttl: ack.ttl - 1 }));
+    const forwarded = encodeAck({ ...ack, ttl: ack.ttl - 1 });
+    const meta = { packetId: ack.packet_id };
+    // The ACK's signer is the destination it answers for, which
+    // is the breadcrumb key's second half.
+    const nextHop =
+      this._ackBreadcrumbs.get(`${ack.packet_id}:${signerId}`) ?? null;
+    if (nextHop !== null && this._transmitFrameTo(forwarded, nextHop, meta) > 0)
+      return "ack";
+    // No breadcrumb, or the next hop was unreachable: flood.
+    this._transmitFrame(forwarded, meta);
     return "ack";
   }
 
-  _handleFragment(frame) {
+  _handleFragment(frame, fromNode = null) {
     let fragment;
     try {
       fragment = decodeFragment(frame);
     } catch {
       return "invalid"; // corrupt fragment: silently ignored
     }
+    // No breadcrumb is recorded here: a fragment is
+    // unauthenticated (CRC32 only) and its packet_id and
+    // destination travel in cleartext, so recording the return
+    // path from the first fragment let one forged fragment
+    // naming a learned id plant that path at the attacker —
+    // every genuine ACK was then unicast to a reachable wrong
+    // neighbor, the flood fallback never fired, and the sender
+    // reported failure for a delivered message. The breadcrumb
+    // is recorded below, only once a reassembly completes and
+    // verifies (see _rememberBreadcrumb).
     const mine =
       fragment.destination === this.nodeId ||
       this._aliases.has(fragment.destination);
@@ -1564,6 +1668,7 @@ export class MeshNode {
             fragment.packet_id,
             fragment.total,
             [...Array(fragment.total).keys()],
+            fromNode,
           );
           return "fragment";
         }
@@ -1578,7 +1683,9 @@ export class MeshNode {
     }
     if (completed === null) {
       // Partial: ACK what this version holds, only when the bitmap
-      // changed, so a duplicate fragment draws no repeat ACK.
+      // changed, so a duplicate fragment draws no repeat ACK. The
+      // ACK goes straight back to the neighbor that delivered
+      // this fragment (the first step of the return path).
       if (mine) {
         const snapshot = this._reassembler.snapshot(fragment.packet_id, {
           total: fragment.total,
@@ -1589,7 +1696,12 @@ export class MeshNode {
           const key = `${fragment.packet_id}:${snapshot.total}`;
           const receivedKey = snapshot.received.join(",");
           if (this._lastAckSent.get(key) !== receivedKey) {
-            this._sendAck(fragment.packet_id, snapshot.total, snapshot.received);
+            this._sendAck(
+              fragment.packet_id,
+              snapshot.total,
+              snapshot.received,
+              fromNode,
+            );
             this._lastAckSent.delete(key);
             this._lastAckSent.set(key, receivedKey);
             while (this._lastAckSent.size > MAX_LAST_ACK_SENT)
@@ -1608,9 +1720,43 @@ export class MeshNode {
       // Unparseable reassembly addressed here: a forged fragment
       // (valid CRC, wrong bytes) can do this — reset, so the sender
       // retransmits everything instead of trusting partial bitmaps.
-      if (mine) this._sendResetAck(fragment);
+      if (mine) this._sendResetAck(fragment, fromNode);
       return "invalid";
     }
+    // Routed ACKs: remember the return path, but only now — the
+    // reassembly completed, so the packet itself can be verified.
+    // fromNode delivered the completing fragment of a packet that
+    // proves its origin, so it is on a real path back toward that
+    // origin; a forged fragment (or a poisoned reassembly)
+    // records nothing, however early it arrived. The key is the
+    // packet's own destination, not the fragment header's claim.
+    // Recorded BEFORE routing: relaying is synchronous on the
+    // in-memory link and the emulated medium, so the
+    // destination's first ACK can arrive back here while this
+    // node is still relaying the fragments onward. The
+    // destination itself needs no breadcrumb (it answers each
+    // ACK straight to the delivering neighbor), a broadcast has
+    // no ACK to route, and a packet this node originated (or
+    // tracks reliably for this destination) needs none either —
+    // its ACKs end here. packet.verify() also checks the origin
+    // against its key, as the reference's explicit check does.
+    if (
+      fromNode !== null &&
+      fromNode !== this.nodeId &&
+      !this._aliases.has(fromNode) &&
+      packet.destination !== this.nodeId &&
+      packet.destination !== BROADCAST_DESTINATION &&
+      !this._aliases.has(packet.destination) &&
+      packet.origin !== this.nodeId &&
+      !this._aliases.has(packet.origin) &&
+      !this.isRevoked(packet.origin) &&
+      packet.ttl > 0 &&
+      packet.ttl <= DEFAULT_TTL &&
+      packet.verify() &&
+      this._ackTracker.get(packet.packet_id)?.destination !==
+        packet.destination
+    )
+      this._rememberBreadcrumb(packet.packet_id, packet.destination, fromNode);
     // The signature is verified on the reassembled packet, never on
     // a single fragment. A completion addressed here is confirmed
     // only after the router delivered it (or a first copy did): a
@@ -1641,9 +1787,10 @@ export class MeshNode {
           packet.packet_id,
           fragment.total,
           [...Array(fragment.total).keys()],
+          fromNode,
         );
       } else {
-        this._sendResetAck(fragment);
+        this._sendResetAck(fragment, fromNode);
       }
       return result;
     }
@@ -1890,9 +2037,11 @@ export class MeshNode {
 }
 
 // Wire two nodes together in-memory: each one's transmit delivers
-// the frame to the other (and to any other linked peer) and reports
+// the frame to the other (and to any other linked peer, naming
+// the delivering neighbor so ACKs can route back) and reports
 // how many peers it reached, and transmitTo delivers to the one
-// linked peer with that node_id (routed unicast), reaching nobody
+// linked peer with that node_id (routed unicast and routed
+// ACKs), reaching nobody
 // when that peer is not linked. This is the simulated medium for
 // tests — synchronous, lossless, no radio. It owns both nodes'
 // transmit callbacks; setting transmit manually afterwards
@@ -1905,7 +2054,7 @@ export function linkNodes(a, b) {
     node.transmit = (frame) => {
       let reached = 0;
       for (const peer of node._linkedPeers) {
-        peer.receive(frame);
+        peer.receive(frame, node.nodeId);
         reached += 1;
       }
       return reached;
@@ -1913,7 +2062,7 @@ export function linkNodes(a, b) {
     node.transmitTo = (frame, targetNodeId) => {
       for (const peer of node._linkedPeers) {
         if (peer.nodeId === targetNodeId) {
-          peer.receive(frame);
+          peer.receive(frame, node.nodeId);
           return 1;
         }
       }

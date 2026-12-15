@@ -1687,6 +1687,36 @@ limiting against DoS; no PKI/automatic key exchange.
   broadcast-only transport floods unicast even with a route
   known, one writer per file (no locking). Still open for
   JavaScript parity: routed ACK breadcrumbs.
+* **Routed ACK breadcrumbs in the JavaScript node (Dec/2026):**
+  the JS node now routes ACKs back along the fragments' return
+  path like the Python reference (SPEC section 6.6, mirroring
+  `rmp/node.py`): `receive(frame, fromNode)` names the delivering
+  neighbor when the transport knows it (the emulated medium and
+  `linkNodes()` do; the interop harness takes it as `from_node`),
+  the destination sends each ACK — partial, complete, reset,
+  late-duplicate full — directly to the neighbor that delivered
+  the triggering fragment, and each relay forwards it to its
+  breadcrumb neighbor, recorded only when a reassembly completes
+  and verifies (never from a lone unauthenticated fragment, so a
+  forged fragment cannot poison the return path), bounded at 256
+  entries with first verified completion winning, keyed by
+  (packet_id, destination). No breadcrumb, an unknown delivering
+  neighbor, a broadcast-only transport or a directed send that
+  reaches nobody falls back to flooding with per-signer
+  deduplication unchanged, and the origin still stops ACKs for
+  packets it sent. The node suite mirrors the Python routed-ACK
+  tests in simulation: a flooded A–B–C long message draws one
+  directed ACK transmission per fragment per hop and no flood,
+  the no-breadcrumb and unreachable-next-hop fallbacks flood, the
+  table bound/first-receipt rule holds, and a forged fragment
+  plants nothing; the interop suite proves the JS destination's
+  ACKs come back directed to the Python neighbor that delivered
+  the fragments (45 wire + 49 node + 8 transport checks, 352
+  Python tests). Simulation and emulation only — no phone or
+  radio test is claimed. Honest limits: no radio; loopback TCP
+  cannot name the delivering neighbor, so its ACKs flood, as in
+  the reference. That closes the last recorded JavaScript
+  parity gap.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

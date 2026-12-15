@@ -86,8 +86,11 @@ class JsNode:
         assert "error" not in response, response
         return response
 
-    def receive(self, frame: bytes) -> dict:
-        return self.command({"cmd": "receive", "frame": frame.hex()})
+    def receive(self, frame: bytes, from_node: str | None = None) -> dict:
+        payload = {"cmd": "receive", "frame": frame.hex()}
+        if from_node is not None:
+            payload["from_node"] = from_node
+        return self.command(payload)
 
     def close(self) -> None:
         try:
@@ -266,9 +269,11 @@ def test_js_node_fragments_and_acks_with_python():
     """Fragmentation + bitmap ACKs (SPEC 6.5-6.6) across
     implementations, in simulation: Python fragments a long text to
     the JS node, which reassembles, delivers, and answers signed
-    partial/complete ACKs Python verifies against the JS node's id;
-    then the JS node, capped at LoRa-sized frames, fragments a long
-    text back and Python reassembles and delivers it."""
+    partial/complete ACKs Python verifies against the JS node's id,
+    directed back to the neighbor that delivered each fragment
+    (routed ACKs) instead of flooded; then the JS node, capped at
+    LoRa-sized frames, fragments a long text back and Python
+    reassembles and delivers it."""
     a = Node(Identity.generate("A"))
     long_text = "resilient mesh " * 40
     with js_node("B") as b:
@@ -284,8 +289,18 @@ def test_js_node_fragments_and_acks_with_python():
         assert all(len(fragment) <= 200 for fragment in fragments)
         acks = []
         for fragment in fragments:
-            response = b.receive(fragment)
-            acks.extend(bytes.fromhex(frame) for frame in response["outbox"])
+            response = b.receive(fragment, from_node=a.node_id)
+            # Routed ACKs: each ACK goes directed to A, the
+            # neighbor that delivered the fragment, never flooded.
+            assert response["outbox"] == []
+            assert all(
+                entry["target"] == a.node_id
+                for entry in response["directed_outbox"]
+            )
+            acks.extend(
+                bytes.fromhex(entry["frame"])
+                for entry in response["directed_outbox"]
+            )
         assert response["status"] == "delivered"
         assert response["inbox"][-1]["text"] == long_text
         decoded = [decode_ack(frame) for frame in acks]

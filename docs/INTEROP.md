@@ -106,8 +106,10 @@ source table, ETX-like link costs from beacon gaps, signed
 neighbor-only route updates, damped triggered updates,
 retractions, routed unicast and fragments with the TTL-restart
 flood fallback), rate limiting, fragmentation with reliable
-signed bitmap ACKs, minimal store-and-forward, key
-rotation/revocation) and is held to live
+signed bitmap ACKs routed back along breadcrumbs (recorded
+only from a verified reassembly, flood fallback when no
+breadcrumb exists or the next hop is unreachable), minimal
+store-and-forward, key rotation/revocation) and is held to live
 exchange with the Python reference: `tests/test_js_interop.py` drives the JS node through
 `impl-js/interop-harness.mjs` (JSON lines, hex frames) in a
 simulated A (Python) — B (JavaScript) — C (Python) line. Beacons are
@@ -119,11 +121,13 @@ read by B, and a JS SOS broadcast is delivered to both Python
 nodes, each side follows the other's key rotation and drops
 the other's revoked origin, fragmentation/ACKs cross both
 ways (Python fragments a long text to the JS node, whose signed
-partial/complete ACKs Python verifies; the frame-capped JS node
-fragments a long text back), route tables converge both ways
-(Python advertisements teach the JS node, its advertisements and
-triggered updates teach A and C their routes to each other via
-it), and routed unicast goes directed to the next hop — A to C
+partial/complete ACKs Python verifies and which come back
+directed to the delivering neighbor, not flooded; the
+frame-capped JS node fragments a long text back), route tables
+converge both ways (Python advertisements teach the JS node, its
+advertisements and triggered updates teach A and C their routes
+to each other via it), and routed unicast goes directed to the
+next hop — A to C
 reaching only B on A's medium, where a flood would also reach a
 bystander, and B relaying it directed to C — and the two
 implementations also
@@ -134,13 +138,13 @@ cross both ways (a Python-written identity PEM and store JSON
 load in the JS node and its retry delivers the queued packet; a
 JS-written identity and store, attempt count included, load in
 Python and deliver). The JS node's own
-suites are `impl-js/test-node.mjs` (44 checks) and
+suites are `impl-js/test-node.mjs` (49 checks) and
 `impl-js/test-transport.mjs` (8 checks: emulated medium plus
 loopback TCP between JS nodes). Its limits are stated in
-`impl-js/README.md`: no radio, and ACKs flood back
-instead of taking routed breadcrumbs (a broadcast-only transport
-without a directed-send callback floods unicast too, even with a
-route known).
+`impl-js/README.md`: no radio (a broadcast-only transport
+without a directed-send callback floods unicast and ACKs, even
+with a route or breadcrumb known, and a frame whose delivering
+neighbor is unknown — loopback TCP included — floods its ACK).
 
 The Rust implementation is held to the same live exchange, and
 one step further: `impl-rs/src/node.rs` is a node of the same

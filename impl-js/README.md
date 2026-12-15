@@ -52,9 +52,13 @@ in simulation, mirroring the reference node's core behavior
   to broadcast one frame to the neighbors in range (return how many
   it reached, or `false`/`0` for nobody), set
   `node.transmitTo = (frame, nodeId) => count` when the transport
-  can address one named neighbor (routed unicast sends through it;
-  without it, unicast floods), and feed received frames to
-  `node.receive(frame)`, which returns the Python router's status
+  can address one named neighbor (routed unicast and routed ACKs
+  send through it; without it, both flood), and feed received
+  frames to `node.receive(frame, fromNode)` — `fromNode` naming
+  the neighbor that delivered the frame when the transport knows
+  it (the emulated medium and `linkNodes()` do), which is what
+  ACK breadcrumbs record; without it, ACKs flood. `receive`
+  returns the Python router's status
   vocabulary (`delivered`, `relayed`, `stored`, `duplicate`,
   `invalid`, `dropped`, `rate_limited`, plus
   `beacon`/`fragment`/`route-update`). `linkNodes(a, b)` wires
@@ -103,6 +107,22 @@ in simulation, mirroring the reference node's core behavior
   ACK from the destination's key, never a union of partials, and a
   forged ACK cannot fake delivery or poison a relay's flood
   deduplication (per-signer dedup, signature checked first).
+  ACKs route back along the fragments' return path (breadcrumbs,
+  mirroring `rmp/node.py`): the destination sends each ACK
+  (partial, complete, reset, late-duplicate full) directly to the
+  neighbor that delivered the triggering fragment, and each relay
+  forwards it to the neighbor that delivered the completing
+  fragment of its first verified reassembly of that packet —
+  recorded only then, never from a lone unauthenticated fragment,
+  so a forged fragment cannot plant the return path at an
+  attacker. The table is bounded (256 entries, first verified
+  completion wins, keyed by packet_id + destination); no
+  breadcrumb, an unknown delivering neighbor, a broadcast-only
+  transport or a directed send that reaches nobody falls back to
+  flooding, and the origin stops ACKs for packets it sent. All of
+  it is exercised in simulation — a flooded A–B–C long message
+  draws one directed ACK transmission per hop and no flood —
+  never on a radio.
 - Distance-vector routing (SPEC section 4.7, `routing.mjs`),
   mirroring `rmp/routing.py` and the Python node's wiring: a route
   table (one route per destination: next hop, sequence number,
@@ -156,9 +176,11 @@ transport, kept honestly apart:
   cap, online/offline, per-pair loss and delivery records
   (`pathFor` reconstructs a packet's path). `attach(node, BLE, x, y)`
   wires a node's transmit callbacks to the medium — broadcast,
-  plus directed `transmitTo` for routed unicast, with the frame's
-  packet id riding into the delivery records — a send nobody can
-  hear queues in store-and-forward and retries when a neighbor
+  plus directed `transmitTo` for routed unicast and ACKs, with
+  deliveries naming the sending neighbor to the receiver and the
+  frame's packet id riding into the delivery records — a send
+  nobody can hear queues in store-and-forward and retries when a
+  neighbor
   appears, and the registration follows the node across key
   rotation. The seeded draw reproduces a JavaScript run, not a
   Python or Rust one. No radio is touched.
@@ -180,9 +202,11 @@ text decrypted by Python, a JS SOS delivered to Python nodes, and
 each side following the other's key rotation and dropping the
 other's revoked origin, fragmentation/ACKs both ways (Python
 fragments a long text to the JS node, whose signed partial and
-complete ACKs Python verifies; the frame-capped JS node fragments
-a long text back for Python to reassemble), route tables
-converging both ways (Python advertisements teach the JS node,
+complete ACKs Python verifies and which come back directed to
+the delivering neighbor, not flooded; the frame-capped JS node
+fragments a long text back for Python to reassemble), route
+tables converging both ways (Python advertisements teach the JS
+node,
 its advertisements and triggered updates teach the Python nodes
 their routes to each other via it, and routed unicast goes
 directed to the next hop — a bystander on the sender's medium
@@ -199,10 +223,11 @@ neither is a radio or field test.
 ## What it does not do
 
 Honest limits: no radio (the medium is emulated, TCP is
-loopback only); ACKs flood back with per-signer deduplication
-instead of routed breadcrumbs, and a broadcast-only transport
+loopback only); a broadcast-only transport
 (no `transmitTo` — the loopback-TCP link included, as in the
-Python reference) floods unicast even with a route known, though
+Python reference) floods unicast and ACKs even with a route or
+breadcrumb known, and a frame whose delivering neighbor is
+unknown (loopback TCP cannot name it) floods its ACK, though
 advertisements still cross and the table is learned. Persistence
 covers identity and the store-and-forward queue only, and only
 when paths are given: inbox, neighbors, route table,

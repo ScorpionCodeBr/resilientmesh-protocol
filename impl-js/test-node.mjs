@@ -5,7 +5,8 @@
 // reassembly on receive, rate limiting, inbox/queue caps,
 // store-and-forward, distance-vector routing (SPEC section
 // 4.7: feasibility, retractions, ETX link costs, routed unicast
-// and fragments over the emulated medium), and persistence
+// and fragments over the emulated medium), routed ACK
+// breadcrumbs (SPEC section 6.6), and persistence
 // (identity PEM + store JSON files, restart survival) — all in
 // simulation over
 // the in-memory link helper and the emulated medium, no radio
@@ -27,7 +28,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Identity } from "./identity.mjs";
-import { MeshNode, linkNodes, unlinkNodes } from "./node.mjs";
+import {
+  MAX_ACK_BREADCRUMBS,
+  MeshNode,
+  linkNodes,
+  unlinkNodes,
+} from "./node.mjs";
 import { PacketStore } from "./store.mjs";
 import {
   INFINITY_METRIC,
@@ -51,6 +57,7 @@ import {
   encodeFragment,
   encodeRevocation,
   encodeRotation,
+  fragmentBytes,
 } from "./rmp.mjs";
 
 let checks = 0;
@@ -564,6 +571,260 @@ check("ACK relay: garbage signature unremembered, genuine floods once", () => {
   assert.equal(decodeAck(relayOut[0]).ttl, decodeAck(genuine).ttl - 1);
   assert.equal(relay.receive(genuine), "dropped");
   assert.equal(relayOut.length, 1);
+});
+
+
+// -- routed ACKs (SPEC section 6.6): breadcrumbs carry ACKs back
+// along the fragments' return path instead of flooding them,
+// mirroring tests/test_ack.py. Simulation only: frames cross
+// over hand-wired in-memory links naming the delivering
+// neighbor, never a radio.
+
+function isAckFrame(frame) {
+  try {
+    decodeAck(frame);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Wire nodes to explicit peer lists, counting ACK transmissions
+// by method: broadcast (flood) vs unicast (directed transmitTo
+// that reached its target). Deliveries name the sending
+// neighbor, as the emulated medium and linkNodes() do.
+function wirePeers(peersByNode) {
+  const counts = new Map();
+  for (const [node, peers] of peersByNode) {
+    const count = { unicastAck: 0, broadcastAck: 0 };
+    counts.set(node, count);
+    node.transmit = (frame) => {
+      if (isAckFrame(frame)) count.broadcastAck += 1;
+      for (const peer of peers) peer.receive(frame, node.nodeId);
+      return peers.length;
+    };
+    node.transmitTo = (frame, targetNodeId) => {
+      const peer = peers.find((candidate) => candidate.nodeId === targetNodeId);
+      if (!peer) return 0;
+      if (isAckFrame(frame)) count.unicastAck += 1;
+      peer.receive(frame, node.nodeId);
+      return 1;
+    };
+  }
+  return counts;
+}
+
+await checkAsync("ACKs route back along the breadcrumb chain, never flooding", async () => {
+  // A - B - C line, no beacons and no routes: the fragments
+  // flood, so this tests the breadcrumb mechanism on its own,
+  // not the route table. B records a breadcrumb (the packet
+  // came from A) when its reassembly verifies; C unicasts each
+  // ACK to B and B unicasts it on to A — one ACK per fragment,
+  // two directed hops each, none flooded. The destination and
+  // the origin record no breadcrumb: C answers the delivering
+  // neighbor directly and A's ACKs end in its tracker.
+  const a = new MeshNode({ name: "A", maxFrameBytes: 200 });
+  const b = new MeshNode({ name: "B", maxFrameBytes: 200 });
+  const c = new MeshNode({ name: "C", maxFrameBytes: 200 });
+  const counts = wirePeers(
+    new Map([
+      [a, [b]],
+      [b, [a, c]],
+      [c, [b]],
+    ]),
+  );
+  const { packet, result } = await a.sendTextReliable(c.nodeId, LONG_TEXT, {
+    ackWaitMs: 0,
+  });
+  assert.equal(result.delivered, true);
+  assert.equal(result.attempts, 1);
+  assert.equal(c.inbox.length, 1);
+  assert.equal(c.inbox[0].text, LONG_TEXT);
+  const key = `${packet.packet_id}:${c.nodeId}`;
+  assert.equal(b._ackBreadcrumbs.get(key), a.nodeId);
+  assert.equal(c._ackBreadcrumbs.has(key), false);
+  assert.equal(a._ackBreadcrumbs.has(key), false);
+  const unicast = [...counts.values()].reduce(
+    (sum, count) => sum + count.unicastAck,
+    0,
+  );
+  const broadcast = [...counts.values()].reduce(
+    (sum, count) => sum + count.broadcastAck,
+    0,
+  );
+  // One ACK per fragment x 2 hops, all unicast, none flooded.
+  assert.equal(unicast, 2 * result.fragmentsSent);
+  assert.equal(broadcast, 0);
+});
+
+check("ACK without a breadcrumb floods; a broadcast-only transport floods too", () => {
+  // The relay never saw a fragment of the packet, so it has no
+  // breadcrumb for it: the ACK floods onward, as before routed
+  // ACKs. A missing breadcrumb can only cost airtime, never
+  // delivery. The same holds when a breadcrumb exists but the
+  // transport cannot address one neighbor (no transmitTo).
+  const a = new MeshNode({ name: "A" });
+  const c = new MeshNode({ name: "C" });
+  const { frames: cOut } = capturingNode();
+  c.transmit = (frame) => cOut.push(Buffer.from(frame));
+  c._sendAck("dd".repeat(16), 6, [0, 1]);
+  const ackFrame = cOut[0];
+
+  const relay = new MeshNode({ name: "B" });
+  let broadcast = 0;
+  let directed = 0;
+  relay.transmit = () => {
+    broadcast += 1;
+    return 1;
+  };
+  relay.transmitTo = () => {
+    directed += 1;
+    return 1;
+  };
+  assert.equal(relay.receive(ackFrame, c.nodeId), "ack");
+  assert.equal(
+    relay._ackBreadcrumbs.has(`${"dd".repeat(16)}:${c.nodeId}`),
+    false,
+  );
+  assert.equal(broadcast, 1); // flooded onward
+  assert.equal(directed, 0);
+
+  const broadcastOnly = new MeshNode({ name: "B2" });
+  broadcastOnly._rememberBreadcrumb("dd".repeat(16), c.nodeId, a.nodeId);
+  let broadcast2 = 0;
+  broadcastOnly.transmit = () => {
+    broadcast2 += 1;
+    return 1;
+  };
+  broadcastOnly.transmitTo = null; // cannot address one neighbor
+  assert.equal(broadcastOnly.receive(ackFrame, c.nodeId), "ack");
+  assert.equal(broadcast2, 1); // breadcrumb known, still floods
+});
+
+check("ACK breadcrumb next hop unreachable falls back to flooding", () => {
+  // B's breadcrumb points at A, but A is offline when the ACK
+  // arrives: the unicast reaches nobody, so B floods the ACK
+  // instead — nothing is lost but airtime.
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  const c = new MeshNode({ name: "C" });
+  b._rememberBreadcrumb("ee".repeat(16), c.nodeId, a.nodeId);
+  let directedAttempts = 0;
+  let broadcast = 0;
+  b.transmitTo = () => {
+    directedAttempts += 1;
+    return 0; // A unreachable
+  };
+  b.transmit = () => {
+    broadcast += 1;
+    return 1;
+  };
+  const { frames: cOut } = capturingNode();
+  c.transmit = (frame) => cOut.push(Buffer.from(frame));
+  c._sendAck("ee".repeat(16), 6, [0, 1]);
+  assert.equal(b.receive(cOut[0], c.nodeId), "ack");
+  assert.equal(directedAttempts, 1); // tried the breadcrumb first
+  assert.equal(broadcast, 1); // then flooded
+});
+
+check("breadcrumb table is bounded at 256; first verified receipt wins", () => {
+  // A flood of fragments for distinct packets cannot grow the
+  // table without limit: the oldest entries are evicted first.
+  const a = new MeshNode({ name: "A" });
+  const destination = "ee".repeat(32);
+  const neighbor = "ff".repeat(32);
+  for (let i = 0; i < MAX_ACK_BREADCRUMBS + 10; i++)
+    a._rememberBreadcrumb(
+      i.toString(16).padStart(32, "0"),
+      destination,
+      neighbor,
+    );
+  assert.equal(a._ackBreadcrumbs.size, MAX_ACK_BREADCRUMBS);
+  assert.equal(
+    a._ackBreadcrumbs.has(`${(0).toString(16).padStart(32, "0")}:${destination}`),
+    false,
+  );
+  assert.equal(
+    a._ackBreadcrumbs.has(`${(9).toString(16).padStart(32, "0")}:${destination}`),
+    false,
+  );
+  const newest = (MAX_ACK_BREADCRUMBS + 9).toString(16).padStart(32, "0");
+  assert.equal(a._ackBreadcrumbs.get(`${newest}:${destination}`), neighbor);
+  // First receipt wins: re-remembering a packet still in the
+  // table does not move it to another neighbor.
+  const kept = (200).toString(16).padStart(32, "0");
+  a._rememberBreadcrumb(kept, destination, "aa".repeat(32));
+  assert.equal(a._ackBreadcrumbs.get(`${kept}:${destination}`), neighbor);
+  // The same id addressed elsewhere is a different packet with
+  // its own return path, not a duplicate of the first.
+  const elsewhere = "dd".repeat(32);
+  a._rememberBreadcrumb(kept, elsewhere, "aa".repeat(32));
+  assert.equal(a._ackBreadcrumbs.get(`${kept}:${elsewhere}`), "aa".repeat(32));
+});
+
+await checkAsync("forged fragment cannot poison the ACK breadcrumb", async () => {
+  // Fragments are unauthenticated (CRC32 only) and the packet_id
+  // travels in cleartext, so an attacker who learned the id
+  // could race one forged fragment naming it to a relay before
+  // the genuine fragments arrived. Recording the return path
+  // from that first fragment would unicast every genuine ACK to
+  // the attacker — reachable, so the flood fallback would never
+  // fire and the ACK would die there. The breadcrumb is
+  // recorded only when a reassembled packet verifies, from the
+  // neighbor that delivered the completing fragment.
+  const a = new MeshNode({ name: "A", maxFrameBytes: 200 });
+  const b = new MeshNode({ name: "B", maxFrameBytes: 200 });
+  const c = new MeshNode({ name: "C", maxFrameBytes: 200 });
+  const d = new MeshNode({ name: "D", maxFrameBytes: 200 });
+  // D is a neighbor of the relay B only, so an ACK unicast to D
+  // would reach it and never fall back to flooding.
+  const counts = wirePeers(
+    new Map([
+      [a, [b]],
+      [b, [a, c, d]],
+      [c, [b]],
+      [d, [b]],
+    ]),
+  );
+  const packet = a._createPacket("TEXT", c.nodeId, {
+    encrypted: false,
+    text: LONG_TEXT,
+  });
+  const total = fragmentBytes(packet.toCbor(), packet.packet_id, {
+    maxBytes: 200,
+    destination: c.nodeId,
+    ttl: packet.ttl,
+  }).length;
+  const forged = encodeFragment({
+    packet_id: packet.packet_id,
+    index: 0,
+    total,
+    chunk: Buffer.alloc(10, 0x78),
+    destination: c.nodeId,
+    ttl: packet.ttl,
+  });
+  assert.equal(b.receive(forged, d.nodeId), "fragment");
+  // The forged fragment taught B no return path.
+  const key = `${packet.packet_id}:${c.nodeId}`;
+  assert.equal(b._ackBreadcrumbs.has(key), false);
+  const result = await a.sendReliable(packet, { ackWaitMs: 0 });
+  // The forged fragment still poisons B's first reassembly (the
+  // reset/retransmission machinery answers that), so delivery
+  // takes a second round — but the ACKs return via A, the
+  // neighbor that delivered the verified packet's fragments,
+  // and none is sent to D or flooded.
+  assert.equal(result.delivered, true);
+  assert.equal(result.attempts, 2);
+  assert.equal(c.inbox.length, 1);
+  assert.equal(c.inbox[0].text, LONG_TEXT);
+  assert.equal(b._ackBreadcrumbs.get(key), a.nodeId);
+  assert.equal(counts.get(d).unicastAck, 0);
+  assert.equal(counts.get(d).broadcastAck, 0);
+  const broadcast = [...counts.values()].reduce(
+    (sum, count) => sum + count.broadcastAck,
+    0,
+  );
+  assert.equal(broadcast, 0);
 });
 
 check("poisoned reassembly draws a reset ACK, then genuine fragments deliver", () => {
@@ -1149,19 +1410,26 @@ await checkAsync("routed fragments and reliable delivery over the medium", async
   convergeRouting([a, b, c, d]);
   const packet = a.sendText(c.nodeId, LONG_TEXT);
   assert.equal(c.inbox.at(-1).text, LONG_TEXT);
-  // Every fragment traveled A -> B and B -> C, directed: the
-  // bystander heard none of them.
+  // Every fragment traveled A -> B and B -> C, directed, and
+  // every ACK came back C -> B and B -> A along the breadcrumbs
+  // (ACK deliveries are recorded under the packet id, as in the
+  // Python medium): the bystander heard none of either.
   const path = medium.pathFor(packet.packet_id);
-  assert.ok(path.length >= 4);
+  assert.ok(path.length >= 8);
   assert.equal(path.length % 2, 0);
   for (const hop of path) {
     assert.ok(
       (hop.fromNode === a.nodeId && hop.toNode === b.nodeId) ||
-        (hop.fromNode === b.nodeId && hop.toNode === c.nodeId),
+        (hop.fromNode === b.nodeId && hop.toNode === c.nodeId) ||
+        (hop.fromNode === c.nodeId && hop.toNode === b.nodeId) ||
+        (hop.fromNode === b.nodeId && hop.toNode === a.nodeId),
     );
   }
+  assert.ok(
+    path.some((hop) => hop.fromNode === c.nodeId && hop.toNode === b.nodeId),
+  );
   // Reliable delivery routes its fragments the same way and the
-  // destination's ACKs flood back to complete it.
+  // destination's ACKs route back along the breadcrumbs.
   const { result } = await a.sendTextReliable(c.nodeId, LONG_TEXT, {
     ackWaitMs: 0,
   });

@@ -9,7 +9,9 @@
 // Commands (one JSON object per line):
 //   {"cmd":"info"}
 //   {"cmd":"beacon"}
-//   {"cmd":"receive","frame":"<hex>"}
+//   {"cmd":"receive","frame":"<hex>","from_node":"<node_id, optional>"}
+//     (from_node names the delivering neighbor, when the driver
+//     knows it, so ACKs can route back along breadcrumbs)
 //   {"cmd":"send_text","destination":"<node_id>","text":"...",
 //    "recipient_enc_key":"<hex, optional>"}
 //   {"cmd":"send_sos","text":"..."}
@@ -115,7 +117,10 @@ for await (const line of lines) {
         break;
       case "receive":
         response = snapshot({
-          status: node.receive(Buffer.from(command.frame, "hex")),
+          status: node.receive(
+            Buffer.from(command.frame, "hex"),
+            command.from_node ?? null,
+          ),
         });
         break;
       case "send_text": {

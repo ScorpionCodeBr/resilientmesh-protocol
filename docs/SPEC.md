@@ -865,9 +865,13 @@ the TTL-restart flood fallback — in simulation over the emulated
 medium and live against the Python reference, never a radio
 result). Its transport is the caller's: a directed send needs a
 `transmitTo` callback naming the next hop (the emulated medium
-provides one); a broadcast-only transport floods instead, and its
-ACKs flood back rather than taking routed breadcrumbs. A transport
-that knows node identities addresses one peer by node_id
+provides one); a broadcast-only transport floods instead. Its
+ACKs take routed breadcrumbs like the reference's (section 6.6)
+when the delivering neighbor is named on receive — the emulated
+medium and the in-memory link name it — and flood when no
+breadcrumb or sender is known or the directed send reaches
+nobody. A transport that knows node identities addresses one
+peer by node_id
 (`RmpTransport.supportsUnicast`); a real radio cannot — it knows
 only the immediate peer's radio address — so the BLE and Wi-Fi
 Direct transports report that address as an opaque *peer handle*
@@ -2023,7 +2027,7 @@ rate limiting (section 4.5), key rotation and revocation (section
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
 | Kotlin (`android/core/`) | Full core node, byte-identical wire format; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 287 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio, ACKs flood instead of routed breadcrumbs | 45 vector/negative checks, 44 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast and persistence files both ways) and over real loopback sockets |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 45 vector/negative checks, 49 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
 | Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP; no radio, no persistence | 115 Rust tests, live exchange with Python in simulation and over real loopback sockets |
 
 All four consume the same conformance vectors

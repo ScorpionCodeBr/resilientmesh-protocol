@@ -147,7 +147,9 @@ export class SimulatedMedium {
   // medium on the given profile, so sendText/sendBeacon/relays go
   // through the emulation and the reached count is the medium's:
   // transmit broadcasts, transmitTo sends directed to one named
-  // neighbor (routed unicast, SPEC section 4.7), and the frame's
+  // neighbor (routed unicast, SPEC section 4.7, and routed ACKs,
+  // section 6.6 — deliveries name the sending neighbor to the
+  // receiver, which is what ACK breadcrumbs record), and the frame's
   // packetId rides into the delivery records, so pathFor can
   // reconstruct a packet's path. The closure follows the node
   // object, so a key rotation (which changes nodeId) re-keys the
@@ -276,7 +278,7 @@ export class SimulatedMedium {
         if (other.node) deliveries.push(other.node);
       }
     }
-    for (const node of deliveries) node.receive(data);
+    for (const node of deliveries) node.receive(data, senderId);
     return reached;
   }
 
@@ -292,7 +294,7 @@ export class SimulatedMedium {
     if (!me || !target || targetId === senderId) return new Set();
     if (!this._attempt(senderId, me, targetId, target, p, data, packetId))
       return new Set();
-    if (target.node) target.node.receive(data);
+    if (target.node) target.node.receive(data, senderId);
     return new Set([targetId]);
   }
 
