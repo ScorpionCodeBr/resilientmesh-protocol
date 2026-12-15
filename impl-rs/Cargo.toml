@@ -2,12 +2,16 @@
 name = "rmp-wire"
 version = "0.1.0"
 edition = "2021"
-description = "ResilientMesh Protocol (RMP) wire layer: canonical CBOR/JSON packets and signed frames"
+description = "ResilientMesh Protocol (RMP) wire layer and node: canonical CBOR/JSON packets, signed frames, beacons, E2EE, flooding relay"
 license = "MIT"
 
 [dependencies]
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 ed25519-dalek = { version = "3", default-features = false }
+getrandom = "0.4"
+hkdf = "0.13"
 sha2 = "0.11"
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets"] }
 
 [dev-dependencies]
 serde_json = "1"

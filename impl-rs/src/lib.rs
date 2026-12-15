@@ -1,17 +1,30 @@
-//! ResilientMesh Protocol (RMP) — fourth implementation, wire layer only.
+//! ResilientMesh Protocol (RMP) — fourth implementation: wire layer
+//! and node.
 //!
 //! Written from `docs/SPEC.md` and the conformance vectors in
 //! `android/core/src/test/resources/vectors.json` (see
-//! `docs/INTEROP.md`), mirroring the scope of the JavaScript wire
-//! layer in `impl-js/rmp.mjs`.
+//! `docs/INTEROP.md`), mirroring the scope of the JavaScript
+//! implementation in `impl-js/` (wire layer `rmp.mjs`, node
+//! `node.mjs`).
 //!
-//! Scope, honestly: this is the wire layer — canonical CBOR, the JSON
-//! packet encoding, packet/fragment/ACK/beacon/rotation/revocation/
-//! route-update frames, signature verification and byte-identical
-//! re-encoding. It is NOT a node: no routing, no store-and-forward,
-//! no E2EE, no transports, no radio. Those remain Python/Kotlin (and,
-//! in simulation, JavaScript) only. Nothing here has ever run on a
-//! phone; the evidence is the conformance-vector suite (`cargo test`).
+//! Scope, honestly: this crate is the wire layer — canonical CBOR,
+//! the JSON packet encoding, packet/fragment/ACK/beacon/rotation/
+//! revocation/route-update frames, signature verification and
+//! byte-identical re-encoding — plus a node ([`node`]) that joins a
+//! mesh in simulation: signed beacons and neighbor discovery,
+//! automatic E2EE, controlled-flooding relay, per-origin rate
+//! limiting, fragment reassembly on receive, minimal
+//! store-and-forward. It has no transports and no radio, no
+//! sending-side fragmentation or reliable ACKs, no routing tables,
+//! no key rotation or revocation handling, and no persistence.
+//! Nothing here has ever run on a phone; the evidence is the
+//! conformance-vector suite, the node unit tests, and the live
+//! exchange with the Python reference in `tests/test_rs_interop.py`
+//! (`cargo test`, simulation only).
+
+pub mod node;
+
+pub use node::MeshNode;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;

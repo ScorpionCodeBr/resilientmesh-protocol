@@ -1419,6 +1419,28 @@ limiting against DoS; no PKI/automatic key exchange.
   implementation above, not the whole thing. Still open: the
   Rust/Go reference node (routing, E2EE and transports in Rust)
   and peer review of the frozen spec.
+  **Fourth node joining a mesh (Dec/2026):** `impl-rs/src/node.rs`
+  grows the Rust wire layer into an independent node with the
+  JavaScript node's scope — Ed25519 identity with signing, X25519
+  encryption key, signed beacons with neighbor/key learning,
+  automatic E2EE (the Python envelope), controlled flooding
+  (dedup, TTL, best-TTL re-relay, TTL-0 unremembered), per-origin
+  rate limiting, store-and-forward, fragment reassembly on
+  receive — and `tests/test_rs_interop.py` runs it live between
+  two Python nodes in simulation through a JSON-lines harness
+  mirroring the JavaScript one: beacons learned both ways, an
+  encrypted text relayed by the Rust node and decrypted by the
+  Python destination, a Rust-originated encrypted text and SOS
+  delivered to Python nodes (17 Rust node tests, 68 Rust tests in
+  total, 330 Python tests). Where the JavaScript node and the
+  Python reference/SPEC differ, the Rust node follows Python/SPEC
+  (restarted-node beacon accepted; 0.5 s accepted-beacon gap,
+  SPEC 4.4). Honest limits: no transports/radio, flooding only
+  (no distance-vector routing), no sending fragmentation or
+  reliable ACKs, no rotation/revocation handling, no persistence
+  — and the exchange is simulation, never a radio. Still open for
+  the portable reference implementation: routing tables and
+  transports in Rust, and peer review of the frozen spec.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days.
 * Documentation for adoption by large messaging platforms and banks.
