@@ -86,10 +86,11 @@ wire layer with the same honest scope as `impl-js/rmp.mjs`
 (canonical CBOR/JSON, packets, fragments, signed ACKs, beacons,
 rotation, revocation, route updates, strict Ed25519 verification)
 plus a node that started with the same honest scope as
-`impl-js/node.mjs` (below) and now also routes, depending on
+`impl-js/node.mjs` (below) and now also routes, fragments and
+ACKs reliably, and rotates and revokes keys, depending on
 `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `hkdf`,
-`sha2` and `getrandom` — 97 tests (44 vector and negative-case
-checks mirroring the JavaScript suite, 11 codec unit tests, 42
+`sha2` and `getrandom` — 109 tests (44 vector and negative-case
+checks mirroring the JavaScript suite, 11 codec unit tests, 54
 node unit tests), all passing against the same vectors. It is
 the portable Rust/Go reference implementation on the v1.0
 roadmap in progress, not the whole thing: there are no Rust
@@ -127,13 +128,18 @@ costs, signed neighbor-only route updates, damped triggered
 updates, retractions, routed unicast with flood fallback) and
 fragment-sending with reliable signed ACKs (SPEC sections
 6.5/6.6: routed fragments, selective retransmission, destination
-partial/complete/reset ACKs, breadcrumb ACK relay), and
+partial/complete/reset ACKs, breadcrumb ACK relay) and key
+rotation and revocation (SPEC section 4.6: bounded key registry,
+first valid announcement wins, flooded announcements
+deduplicated only once accepted, retired-address aliases,
+official-key trust moving on rotation, revoked origins dropped
+before routing), and
 `tests/test_rs_interop.py` drives it through
 `impl-rs/src/bin/interop-harness.rs` — the same JSON-lines,
 hex-frames protocol as the JavaScript harness, extended with an
 `advertise_routes` command, a route-table snapshot, a
-directed-outbox, reliable-send commands and an optional frame
-sender — in the same simulated A (Python) — B (Rust) —
+directed-outbox, reliable-send and rotation/revocation commands
+and an optional frame sender — in the same simulated A (Python) — B (Rust) —
 C (Python) line: beacons learned both ways, an encrypted text
 relayed by the Rust node and decrypted by C, a Rust-originated
 encrypted text (key learned from A's beacon) decrypted by A, A's
@@ -145,7 +151,14 @@ unicast going directed to the next hop — A to C reaching only B
 on A's medium, where a flood would also reach a bystander, and
 B relaying it directed to C, and a long encrypted text sent
 reliably in both directions (Rust fragments answered by Python's
-signed ACKs; Python's reliable sender completed by Rust ACKs).
+signed ACKs; Python's reliable sender completed by Rust ACKs),
+and key rotation and revocation in both directions (B rotates
+and A follows it to the new address and encryption key, a stale
+packet to the retired address still delivered through the
+alias; A rotates and revokes and B follows, forwards the flooded
+frames and drops the revoked origin's packets and beacons;
+official revocations signed by each implementation applied by
+the other under its trust list).
 Where the JavaScript node and the
 Python reference/SPEC differ, the Rust node follows Python/SPEC:
 a restarted node's beacon (lower counter, newer signed
@@ -154,7 +167,7 @@ after the last accepted beacon from the same node are dropped
 before verification (SPEC section 4.4) — the interop test waits
 out that gap before its replay check. Its remaining limits are
 stated in `impl-rs/README.md`: no transports or radio, no
-rotation/revocation handling, no persistence. The
+persistence. The
 Python suite skips cleanly when Cargo is not installed.
 
 The Python suite consuming the vectors matters as much as the Kotlin

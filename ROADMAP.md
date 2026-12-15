@@ -1483,6 +1483,38 @@ limiting against DoS; no PKI/automatic key exchange.
   Still open for the portable reference implementation:
   transports and rotation/revocation in Rust, and peer review of
   the frozen spec.
+  **Key rotation and revocation in the Rust node (Dec/2026):**
+  the Rust node now also rotates and revokes (SPEC section 4.6,
+  mirroring `rmp/rotation.py`) — a bounded key registry (1,024
+  rotations and 1,024 revocations, oldest forgotten first;
+  first valid announcement wins; a revoked key cannot rotate;
+  chains resolve to the current address, and an id that rotated
+  into a revoked one counts as revoked), flooded
+  rotation/revocation frames (TTL 5) deduplicated only once the
+  registry accepts them, so a forged copy racing ahead of the
+  genuine frame cannot poison the seen set, own rotation to a
+  fresh Ed25519+X25519 identity signed by the old key (the
+  retired address kept as a delivery alias, the route table's
+  self set and the beacon counter restarted), self-revocation
+  and official revocation of another key, local blocks, packets,
+  beacons and route updates from revoked keys dropped before
+  routing, official-key trust moving on rotation, and the
+  learned X25519 contact-key table (cap 1,024, a current
+  neighbor's key never evicted by a rotation flood) so peers
+  encrypt to the new key immediately. The interop suite proves
+  it live in simulation in both directions: the Rust node
+  rotates and Python follows it to the new address and key (a
+  stale packet to the retired address still delivered through
+  the alias), a Python node rotates and revokes and the Rust
+  node follows, forwards the flooded frames and drops the
+  revoked origin, and official revocations signed by each
+  implementation are applied by the other under its trust list
+  (109 Rust tests, 335 Python tests). Honest limits: no
+  transports/radio, no persistence (the registry restarts
+  empty, as in Python) — and the exchange is simulation, never
+  a radio. Still open for the portable reference
+  implementation: transports in Rust, and peer review of the
+  frozen spec.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days.
 * Documentation for adoption by large messaging platforms and banks.

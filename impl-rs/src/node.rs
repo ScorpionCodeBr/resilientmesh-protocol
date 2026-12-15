@@ -13,7 +13,15 @@
 //! route-update frames from direct neighbors only, Babel's
 //! feasibility condition, ETX-like link costs from the beacon
 //! reception ratio, damped triggered updates, one-shot retractions,
-//! and routed unicast to the next hop with a flood fallback.
+//! and routed unicast to the next hop with a flood fallback; and
+//! key rotation and revocation (SPEC section 4.6, mirroring
+//! `rmp/rotation.py`): a bounded key registry (first valid
+//! announcement wins, a revoked key cannot rotate, chains resolve
+//! to the current address), flooded rotation/revocation frames
+//! deduplicated only once accepted, retired addresses kept as
+//! delivery aliases, official-key trust moving on rotation, and
+//! packets, beacons and route updates from revoked keys dropped
+//! before routing.
 //!
 //! Transport is deliberately not included: the caller sets
 //! `node.transmit` to a callback that broadcasts one frame to the
@@ -73,15 +81,18 @@
 //! remaining rounds (and the give-up) with `poll_reliable` after
 //! feeding received ACK frames to `receive`/`receive_from`.
 //!
-//! Honest limits of this round: no key rotation or revocation
-//! handling (so no retired-address aliases in the route table's
-//! self set, a revoked neighbor's route updates are not filtered
-//! the way the Python node filters them, and a packet from a
-//! revoked origin is not dropped before routing), and no
-//! persistence (identity, inbox, queue, routes and ACK tables
-//! live in memory; the own route sequence number restarts at 1
-//! with the node, as in Python). Unsupported signed frames
-//! (rotation, revocation) are dropped, not relayed. Route updates are never relayed either:
+//! Honest limits of this round: no persistence (identity, inbox,
+//! queue, routes, ACK tables and the key registry live in memory;
+//! the own route sequence number restarts at 1 with the node, as
+//! in Python, and a restarted node that missed a revocation
+//! accepts the revoked key until the frame reaches it again).
+//! Two limits are inherited from the Python reference unchanged:
+//! fragments carry no origin, so a revoked node's fragments still
+//! cost reassembly slots until the reassembled packet is dropped
+//! (bounded by the reassembly caps), and fragment ACKs are only
+//! answered for the current address, so a reliable send to a
+//! retired address is delivered through the alias but never
+//! ACKed. Route updates are never relayed either:
 //! each node advertises its own table, so an update travels one
 //! hop. As in Python, a route update is authenticated to the
 //! neighbor that sent it, not to the route's origin, so a lying
@@ -100,10 +111,11 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
 use crate::{
     decode_ack, decode_base64_canonical, decode_beacon, decode_cbor, decode_fragment,
-    decode_route_update, encode_ack, encode_base64, encode_beacon, encode_fragment,
-    encode_route_update, fragment_bytes, micros_to_iso, needs_fragmentation,
-    node_id_from_public_key, to_hex, Ack, Beacon, FragmentReassembler, Packet, RouteEntry,
-    RouteUpdate, Value, MAX_ACK_TTL, MAX_FRAGMENT_BYTES,
+    decode_revocation, decode_rotation, decode_route_update, encode_ack, encode_base64,
+    encode_beacon, encode_fragment, encode_revocation, encode_rotation, encode_route_update,
+    fragment_bytes, micros_to_iso, needs_fragmentation, node_id_from_public_key, to_hex, Ack,
+    Beacon, FragmentReassembler, Packet, Revocation, Rotation, RouteEntry, RouteUpdate, Value,
+    MAX_ACK_TTL, MAX_FRAGMENT_BYTES,
 };
 
 pub const DEFAULT_TTL: i32 = 5;
@@ -161,6 +173,46 @@ pub const MAX_ACK_BREADCRUMBS: usize = 256;
 pub const MAX_SENT_PACKETS: usize = 1_000;
 pub const MAX_COMPLETED_FRAGMENTS: usize = 256;
 pub const MAX_LAST_ACK_SENT: usize = 256;
+// Key rotation and revocation (SPEC section 4.6, rmp/rotation.py
+// and rmp/node.py): every cap below is the Python reference's.
+/// Largest frame a rotation announcement may occupy (the LoRa
+/// frame size). A rotation is 197 bytes.
+pub const MAX_ROTATION_BYTES: usize = 200;
+/// Largest frame a revocation may occupy (the LoRa frame size).
+/// A revocation with a short reason is 175 bytes.
+pub const MAX_REVOCATION_BYTES: usize = 200;
+/// Longest revocation reason, in characters: a short label
+/// ("compromised", "lost", "retired"), not a paragraph.
+pub const MAX_REASON_LEN: usize = 32;
+/// Maximum hops a rotation/revocation frame travels (the same
+/// bound as packet TTL and ACK TTL).
+pub const MAX_KEY_FRAME_TTL: i32 = 5;
+/// Rotations the key registry keeps; past the cap the oldest
+/// entry is forgotten first ("resolve stops here" — packets to
+/// the old id still reach the node through its alias).
+pub const DEFAULT_MAX_ROTATIONS: usize = 1_024;
+/// Revocations the key registry keeps; past the cap the oldest
+/// entry is forgotten first. Forgetting one means accepting the
+/// revoked key again, but 1,024 is far above any realistic
+/// revocation count in a mesh, and unbounded growth is a DoS
+/// vector of its own.
+pub const DEFAULT_MAX_REVOCATIONS: usize = 1_024;
+/// Hops of rotation the resolver follows before giving up (a
+/// cycle or an absurd chain resolves to the last id reached).
+pub const MAX_RESOLVE_HOPS: usize = 16;
+/// Distinct rotation announcements remembered for flood
+/// deduplication (each distinct frame is forwarded once).
+pub const MAX_SEEN_ROTATIONS: usize = 256;
+/// Distinct revocations remembered for flood deduplication.
+pub const MAX_SEEN_REVOCATIONS: usize = 256;
+/// Learned X25519 contact keys remembered (from beacons and
+/// rotation announcements). Past the cap the least recently
+/// learned-or-used key that is not a current beacon neighbor's
+/// is forgotten first, so a rotation flood cannot evict a
+/// neighbor in range and silently downgrade its messages to
+/// plaintext; a forgotten distant key is re-learned from that
+/// node's next beacon in range.
+pub const MAX_CONTACT_KEYS: usize = 1_024;
 
 const E2EE_INFO: &[u8] = b"rmp-v1-e2ee";
 
@@ -206,6 +258,15 @@ pub enum ReceiveStatus {
     Fragment,
     RouteUpdate,
     Ack,
+    /// A key-rotation frame arrived (applied, duplicate, or
+    /// rejected — the Python node's `"rotation"` either way).
+    Rotation,
+    /// A key-revocation frame arrived (the Python node's
+    /// `"revocation"` either way).
+    Revocation,
+    /// A packet from a revoked origin, dropped before routing:
+    /// not delivered, not relayed, not stored.
+    Revoked,
 }
 
 impl ReceiveStatus {
@@ -222,6 +283,9 @@ impl ReceiveStatus {
             ReceiveStatus::Fragment => "fragment",
             ReceiveStatus::RouteUpdate => "route-update",
             ReceiveStatus::Ack => "ack",
+            ReceiveStatus::Rotation => "rotation",
+            ReceiveStatus::Revocation => "revocation",
+            ReceiveStatus::Revoked => "revoked",
         }
     }
 }
@@ -402,6 +466,12 @@ pub struct NodeOptions {
     /// ~153 bytes and are not sent when they exceed the cap.
     pub max_frame_bytes: usize,
     pub max_last_ack_sent: usize,
+    /// Rotations the key registry keeps (oldest forgotten first).
+    pub max_rotations: usize,
+    /// Revocations the key registry keeps (oldest forgotten first).
+    pub max_revocations: usize,
+    /// Learned X25519 contact keys kept (see `MAX_CONTACT_KEYS`).
+    pub max_contact_keys: usize,
 }
 
 impl Default for NodeOptions {
@@ -415,6 +485,9 @@ impl Default for NodeOptions {
             max_seen_destinations: MAX_SEEN_DESTINATIONS,
             max_frame_bytes: usize::MAX,
             max_last_ack_sent: MAX_LAST_ACK_SENT,
+            max_rotations: DEFAULT_MAX_ROTATIONS,
+            max_revocations: DEFAULT_MAX_REVOCATIONS,
+            max_contact_keys: MAX_CONTACT_KEYS,
         }
     }
 }
@@ -457,6 +530,271 @@ pub fn link_cost_for_quality(reception_ratio: Option<f64>) -> Option<i64> {
         return Some(MAX_LINK_COST);
     }
     Some(MAX_LINK_COST.min((LINK_COST as f64 / ratio).ceil() as i64))
+}
+
+/// What applying one rotation announcement did, in the Python
+/// `KeyRegistry.apply_rotation` vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotationOutcome {
+    /// Verified and recorded.
+    Applied,
+    /// A rotation for this old key is already known: the first
+    /// valid announcement wins, and a second, different one for
+    /// the same old key is ignored.
+    Duplicate,
+    /// Forged or tampered announcement (including a rotation to
+    /// the same key, which is not a rotation).
+    BadSignature,
+    /// Dated more than the clock-skew guard in the future. Old
+    /// announcements stay valid: they travel by store-and-forward
+    /// and can legitimately arrive late.
+    FutureTimestamp,
+    /// The old key is revoked: revocation cannot be escaped by
+    /// rotating away from it.
+    RevokedOrigin,
+}
+
+impl RotationOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RotationOutcome::Applied => "applied",
+            RotationOutcome::Duplicate => "duplicate",
+            RotationOutcome::BadSignature => "bad-signature",
+            RotationOutcome::FutureTimestamp => "future-timestamp",
+            RotationOutcome::RevokedOrigin => "revoked-origin",
+        }
+    }
+}
+
+/// What applying one revocation did, in the Python
+/// `KeyRegistry.apply_revocation` vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevocationOutcome {
+    /// Verified and recorded (permanent: a revoked `node_id`
+    /// never comes back).
+    Applied,
+    /// This key is already revoked.
+    Duplicate,
+    /// Forged or tampered revocation.
+    BadSignature,
+    /// Dated more than the clock-skew guard in the future.
+    FutureTimestamp,
+    /// Signed by a key that is neither the revoked key itself
+    /// nor a trusted official key.
+    UntrustedRevoker,
+}
+
+impl RevocationOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RevocationOutcome::Applied => "applied",
+            RevocationOutcome::Duplicate => "duplicate",
+            RevocationOutcome::BadSignature => "bad-signature",
+            RevocationOutcome::FutureTimestamp => "future-timestamp",
+            RevocationOutcome::UntrustedRevoker => "untrusted-revoker",
+        }
+    }
+}
+
+/// The key registry: rotations and revocations this node has
+/// accepted, with the rules for applying new ones (SPEC section
+/// 4.6, mirroring `rmp/rotation.py` `KeyRegistry`). Rotations map
+/// an old `node_id` to the new one (`resolve` follows the chain);
+/// revocations mark a `node_id` as dead forever; local blocks
+/// (`revoke_local`) are a third, unsigned kind: this node alone
+/// refuses to hear from that id, with no signature and no
+/// broadcast — the equivalent of blocking a contact. All three
+/// are consulted by `is_revoked`. Times are milliseconds on the
+/// node's clock, passed in by the caller. Nothing is persisted:
+/// a restarted registry starts empty, as in Python.
+///
+/// The registry is bounded (oldest rotation/revocation forgotten
+/// first past the caps). Local blocks are not capped, as in
+/// Python: they are the operator's own decisions, not network
+/// input a flood can grow.
+pub struct KeyRegistry {
+    max_rotations: usize,
+    max_revocations: usize,
+    // Old node_id -> new node_id, insertion order (eviction).
+    rotations: Vec<(String, String)>,
+    // Revoked node_id -> the revocation that killed it.
+    revocations: Vec<(String, Revocation)>,
+    // Locally blocked node_id -> reason (unsigned, this node only).
+    local_blocks: Vec<(String, String)>,
+}
+
+impl Default for KeyRegistry {
+    fn default() -> KeyRegistry {
+        KeyRegistry::new(DEFAULT_MAX_ROTATIONS, DEFAULT_MAX_REVOCATIONS)
+    }
+}
+
+impl KeyRegistry {
+    pub fn new(max_rotations: usize, max_revocations: usize) -> KeyRegistry {
+        KeyRegistry {
+            max_rotations,
+            max_revocations,
+            rotations: Vec::new(),
+            revocations: Vec::new(),
+            local_blocks: Vec::new(),
+        }
+    }
+
+    /// Process a received rotation announcement at `now_ms`.
+    /// The checks run in the Python reference's order, which is
+    /// load-bearing: a known old key reads as a duplicate before
+    /// its signature is even checked (first valid announcement
+    /// wins), and a revoked origin is refused only after the
+    /// signature and timestamp pass.
+    pub fn apply_rotation(&mut self, announcement: &Rotation, now_ms: i64) -> RotationOutcome {
+        if self
+            .rotations
+            .iter()
+            .any(|(old, _)| old == &announcement.old_node_id)
+        {
+            return RotationOutcome::Duplicate;
+        }
+        if !announcement.verify() {
+            return RotationOutcome::BadSignature;
+        }
+        if announcement.timestamp_us > (now_ms + MAX_FUTURE_SKEW_MS) as i128 * 1000 {
+            return RotationOutcome::FutureTimestamp;
+        }
+        if self.is_revoked(&announcement.old_node_id) {
+            return RotationOutcome::RevokedOrigin;
+        }
+        while self.rotations.len() >= self.max_rotations && !self.rotations.is_empty() {
+            self.rotations.remove(0);
+        }
+        self.rotations.push((
+            announcement.old_node_id.clone(),
+            announcement.new_node_id.clone(),
+        ));
+        RotationOutcome::Applied
+    }
+
+    /// The `node_id` `old_node_id` rotated to, or `None` when
+    /// unknown.
+    pub fn rotation_for(&self, old_node_id: &str) -> Option<&str> {
+        self.rotations
+            .iter()
+            .find(|(old, _)| old == old_node_id)
+            .map(|(_, new)| new.as_str())
+    }
+
+    /// Follow the rotation chain from `node_id` to the current
+    /// id. Returns `node_id` unchanged when no rotation is
+    /// known — including for the broadcast destination `"*"`. A
+    /// cycle or a chain longer than `MAX_RESOLVE_HOPS` stops at
+    /// the last id reached.
+    pub fn resolve(&self, node_id: &str) -> String {
+        let mut seen: Vec<String> = vec![node_id.to_string()];
+        let mut current = node_id.to_string();
+        for _ in 0..MAX_RESOLVE_HOPS {
+            let Some(next) = self.rotation_for(&current) else {
+                return current;
+            };
+            if seen.iter().any(|id| id == next) {
+                return current;
+            }
+            seen.push(next.to_string());
+            current = next.to_string();
+        }
+        current
+    }
+
+    /// Process a received revocation at `now_ms`.
+    /// `trusted_official_keys` holds the raw official public keys
+    /// this node trusts; a revocation signed by anyone else —
+    /// neither the revoked key itself nor a trusted official —
+    /// is refused however valid its signature. Check order
+    /// mirrors Python: duplicate, untrusted revoker, signature,
+    /// future timestamp.
+    pub fn apply_revocation(
+        &mut self,
+        revocation: &Revocation,
+        trusted_official_keys: &[[u8; 32]],
+        now_ms: i64,
+    ) -> RevocationOutcome {
+        if self
+            .revocations
+            .iter()
+            .any(|(node_id, _)| node_id == &revocation.node_id)
+        {
+            return RevocationOutcome::Duplicate;
+        }
+        let trusted: Vec<&[u8]> = trusted_official_keys
+            .iter()
+            .map(|key| key.as_slice())
+            .collect();
+        if revocation.revoker_pubkey != revocation.pubkey
+            && !trusted
+                .iter()
+                .any(|key| *key == revocation.revoker_pubkey.as_slice())
+        {
+            return RevocationOutcome::UntrustedRevoker;
+        }
+        if !revocation.verify(&trusted) {
+            return RevocationOutcome::BadSignature;
+        }
+        if revocation.timestamp_us > (now_ms + MAX_FUTURE_SKEW_MS) as i128 * 1000 {
+            return RevocationOutcome::FutureTimestamp;
+        }
+        while self.revocations.len() >= self.max_revocations && !self.revocations.is_empty() {
+            self.revocations.remove(0);
+        }
+        self.revocations
+            .push((revocation.node_id.clone(), revocation.clone()));
+        RevocationOutcome::Applied
+    }
+
+    /// Block `node_id` on this node only (no signature, no
+    /// broadcast). Returns true when newly blocked, false when
+    /// the id was already blocked or revoked.
+    pub fn revoke_local(&mut self, node_id: &str, reason: &str) -> bool {
+        if self.is_revoked(node_id) {
+            return false;
+        }
+        self.local_blocks.push((
+            node_id.to_string(),
+            reason.chars().take(MAX_REASON_LEN).collect(),
+        ));
+        true
+    }
+
+    /// The revocation that killed `node_id`, or `None` when it
+    /// is not revoked by a signed revocation (a local block has
+    /// none).
+    pub fn revocation_for(&self, node_id: &str) -> Option<&Revocation> {
+        self.revocations
+            .iter()
+            .find(|(id, _)| id == node_id)
+            .map(|(_, revocation)| revocation)
+    }
+
+    /// True when `node_id` is dead here: signed revocation,
+    /// local block, or it rotated into a revoked id. A revoked
+    /// id never comes back.
+    pub fn is_revoked(&self, node_id: &str) -> bool {
+        if self.revocations.iter().any(|(id, _)| id == node_id)
+            || self.local_blocks.iter().any(|(id, _)| id == node_id)
+        {
+            return true;
+        }
+        // It rotated: the current id is what matters now.
+        let resolved = self.resolve(node_id);
+        self.revocations.iter().any(|(id, _)| id == &resolved)
+            || self.local_blocks.iter().any(|(id, _)| id == &resolved)
+    }
+
+    /// Rotations + revocations + local blocks recorded.
+    pub fn len(&self) -> usize {
+        self.rotations.len() + self.revocations.len() + self.local_blocks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// One route: how to reach `destination`, and how good the path is.
@@ -518,6 +856,10 @@ impl RouteUpdateOutcome {
 /// milliseconds on the node's clock, passed in by the caller.
 pub struct RouteTable {
     own_node_id: String,
+    // Retired own addresses (key rotation, SPEC section 4.6):
+    // updates about them are ignored as self-routes, exactly like
+    // updates about the current address.
+    self_ids: Vec<String>,
     expiry_ms: i64,
     max_routes: usize,
     max_seen_destinations: usize,
@@ -544,6 +886,7 @@ impl RouteTable {
     ) -> RouteTable {
         RouteTable {
             own_node_id,
+            self_ids: Vec::new(),
             expiry_ms,
             max_routes,
             max_seen_destinations,
@@ -563,6 +906,24 @@ impl RouteTable {
     pub fn bump_own_seqno(&mut self) -> i64 {
         self.own_seqno += 1;
         self.own_seqno
+    }
+
+    /// Move this table to a new own address (key rotation, SPEC
+    /// section 4.6). The old address stays in the self set, so
+    /// updates about it are still ignored as self-routes.
+    /// Routes via the old address are left in place, as in
+    /// Python: the next hop is no longer a current neighbor
+    /// under that name, so they fall back to flooding until they
+    /// expire.
+    pub fn reidentify(&mut self, new_node_id: String) {
+        let old = std::mem::replace(&mut self.own_node_id, new_node_id);
+        if !self.self_ids.contains(&old) {
+            self.self_ids.push(old);
+        }
+    }
+
+    fn is_self(&self, node_id: &str) -> bool {
+        node_id == self.own_node_id || self.self_ids.iter().any(|id| id == node_id)
     }
 
     pub fn len(&self) -> usize {
@@ -592,7 +953,7 @@ impl RouteTable {
         link_cost: i64,
         now_ms: i64,
     ) -> RouteUpdateOutcome {
-        if destination == self.own_node_id || next_hop == self.own_node_id {
+        if self.is_self(destination) || self.is_self(next_hop) {
             return RouteUpdateOutcome::Rejected; // never route to/via self
         }
         if !(1..=i64::MAX as i128).contains(&seqno) {
@@ -992,6 +1353,7 @@ pub struct MeshNode {
     max_pending: usize,
     max_frame_bytes: usize,
     max_last_ack_sent: usize,
+    max_contact_keys: usize,
     now_ms: Box<dyn FnMut() -> i64>,
 
     inbox: VecDeque<InboxEntry>,
@@ -1048,6 +1410,40 @@ pub struct MeshNode {
     // known route is sent to its next hop instead of flooded;
     // without a route it floods as before.
     routes: RouteTable,
+    // X25519 public keys learned from beacons and rotation
+    // announcements, by node_id, least recently learned-or-used
+    // first: the automatic E2EE key exchange. A beacon
+    // neighbor's key is removed when the neighbor expires; a
+    // rotation-only key has no neighbor to expire with, so the
+    // table is bounded (see MAX_CONTACT_KEYS).
+    contact_keys: Vec<(String, [u8; 32])>,
+    // Accepted official keys (raw Ed25519 public keys): their
+    // revocations count, and a rotation moves the trust to the
+    // new key. Configured out of band, as in Python.
+    trusted_official_keys: Vec<[u8; 32]>,
+    // Key rotations and revocations this node knows about (SPEC
+    // section 4.6): which old addresses moved where, and which
+    // keys are dead. A node that never hears a rotation keeps
+    // using the old address — which still works, because the
+    // rotated node keeps it as an alias (see rotate_identity).
+    key_registry: KeyRegistry,
+    // True once this node's own identity was revoked (see
+    // revoke_self): a revoked node stops sending.
+    revoked_self: bool,
+    // Addresses this node retired by rotation, kept as delivery
+    // aliases so packets addressed to them are still delivered.
+    old_node_ids: Vec<String>,
+    // Rotations this node already announced (its own history, so
+    // it can prove the chain if asked).
+    rotation_history: Vec<Rotation>,
+    // Rotation/revocation frames already seen, as
+    // (old_node_id, new_node_id) / node_id: each distinct frame
+    // is forwarded once (flood deduplication, like ACKs).
+    // Written only once the registry accepts a frame, so a
+    // forged copy racing ahead of the genuine one cannot poison
+    // the set and eat it.
+    seen_rotations: VecDeque<(String, String)>,
+    seen_revocations: VecDeque<String>,
 }
 
 impl MeshNode {
@@ -1073,6 +1469,9 @@ impl MeshNode {
             ("max_seen_destinations", options.max_seen_destinations),
             ("max_frame_bytes", options.max_frame_bytes),
             ("max_last_ack_sent", options.max_last_ack_sent),
+            ("max_rotations", options.max_rotations),
+            ("max_revocations", options.max_revocations),
+            ("max_contact_keys", options.max_contact_keys),
         ] {
             if cap < 1 {
                 return fail(format!("{what} must be a positive integer"));
@@ -1104,6 +1503,7 @@ impl MeshNode {
             max_pending: options.max_pending,
             max_frame_bytes: options.max_frame_bytes,
             max_last_ack_sent: options.max_last_ack_sent,
+            max_contact_keys: options.max_contact_keys,
             now_ms: Box::new(|| {
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1128,6 +1528,14 @@ impl MeshNode {
             sent_packet_ids: Vec::new(),
             completed_fragments: Vec::new(),
             last_ack_sent: Vec::new(),
+            contact_keys: Vec::new(),
+            trusted_official_keys: Vec::new(),
+            key_registry: KeyRegistry::new(options.max_rotations, options.max_revocations),
+            revoked_self: false,
+            old_node_ids: Vec::new(),
+            rotation_history: Vec::new(),
+            seen_rotations: VecDeque::new(),
+            seen_revocations: VecDeque::new(),
         })
     }
 
@@ -1154,6 +1562,316 @@ impl MeshNode {
 
     pub fn short_id(&self) -> &str {
         &self.node_id[..8]
+    }
+
+    /// Follow the rotation chain from `node_id` to the current
+    /// address (SPEC section 4.6). Returns `node_id` unchanged
+    /// when no rotation is known — including for the broadcast
+    /// destination `"*"`.
+    pub fn resolve(&self, node_id: &str) -> String {
+        self.key_registry.resolve(node_id)
+    }
+
+    /// The `node_id` `old_node_id` rotated to, or `None` when
+    /// unknown.
+    pub fn rotation_for(&self, old_node_id: &str) -> Option<&str> {
+        self.key_registry.rotation_for(old_node_id)
+    }
+
+    /// True when `node_id` is dead here: signed revocation,
+    /// local block, or it rotated into a revoked id.
+    pub fn is_revoked(&self, node_id: &str) -> bool {
+        self.key_registry.is_revoked(node_id)
+    }
+
+    /// The revocation that killed `node_id`, or `None` (a local
+    /// block has none).
+    pub fn revocation_for(&self, node_id: &str) -> Option<&Revocation> {
+        self.key_registry.revocation_for(node_id)
+    }
+
+    /// The key registry itself (rotations, revocations, local
+    /// blocks this node has accepted).
+    pub fn key_registry(&self) -> &KeyRegistry {
+        &self.key_registry
+    }
+
+    /// True once this node's own identity was revoked: it stops
+    /// sending, and there is no un-revoke.
+    pub fn is_revoked_self(&self) -> bool {
+        self.revoked_self
+    }
+
+    /// Addresses this node retired by rotation, kept as delivery
+    /// aliases.
+    pub fn old_node_ids(&self) -> &[String] {
+        &self.old_node_ids
+    }
+
+    /// Rotations this node already announced, oldest first.
+    pub fn rotation_history(&self) -> &[Rotation] {
+        &self.rotation_history
+    }
+
+    /// Trust an official key (raw Ed25519 public key), configured
+    /// out of band as in Python: its revocations count here, and
+    /// if it rotates, the trust moves to the new key when the
+    /// announcement arrives.
+    pub fn trust_official_key(&mut self, pubkey: [u8; 32]) {
+        if !self.trusted_official_keys.contains(&pubkey) {
+            self.trusted_official_keys.push(pubkey);
+        }
+    }
+
+    /// Stop trusting an official key locally.
+    pub fn remove_trusted_official_key(&mut self, pubkey: &[u8; 32]) {
+        self.trusted_official_keys.retain(|key| key != pubkey);
+    }
+
+    pub fn trusted_official_keys(&self) -> &[[u8; 32]] {
+        &self.trusted_official_keys
+    }
+
+    pub fn is_trusted_official(&self, pubkey: &[u8; 32]) -> bool {
+        self.trusted_official_keys.contains(pubkey)
+    }
+
+    // Broadcast one rotation/revocation frame through the
+    // transmit callback, unless it exceeds the frame cap (a
+    // transport that cannot carry it would refuse it; both
+    // frames fit a 200-byte LoRa frame by construction).
+    fn transmit_key_frame(&mut self, frame: &[u8]) {
+        if frame.len() <= self.max_frame_bytes {
+            self.transmit_frame(frame);
+        }
+    }
+
+    fn remember_seen_rotation(&mut self, key: (String, String)) {
+        if self.seen_rotations.contains(&key) {
+            return;
+        }
+        self.seen_rotations.push_back(key);
+        while self.seen_rotations.len() > MAX_SEEN_ROTATIONS {
+            self.seen_rotations.pop_front();
+        }
+    }
+
+    fn remember_seen_revocation(&mut self, node_id: String) {
+        if self.seen_revocations.contains(&node_id) {
+            return;
+        }
+        self.seen_revocations.push_back(node_id);
+        while self.seen_revocations.len() > MAX_SEEN_REVOCATIONS {
+            self.seen_revocations.pop_front();
+        }
+    }
+
+    /// Retire this node's key and move to a fresh one (SPEC
+    /// section 4.6). Generates a new Ed25519+X25519 identity,
+    /// announces the move — signed with the OLD key, so anyone
+    /// can verify the old owner authorized it, and carrying the
+    /// new X25519 key so peers encrypt to it at once — floods
+    /// the announcement, and switches to the new key. The old
+    /// address stays valid as a delivery alias, so packets
+    /// addressed to it are still delivered, and the beacon
+    /// counter restarts at 1 (the new identity announces itself
+    /// like a restarted node). The old encryption secret is
+    /// dropped with the old identity, as in Python: a packet
+    /// encrypted to the old key and addressed to the retired
+    /// address is delivered but no longer readable here.
+    /// Returns the announcement that was broadcast.
+    pub fn rotate_identity(&mut self) -> NodeResult<Rotation> {
+        if self.revoked_self {
+            return fail("cannot rotate a revoked identity");
+        }
+        // A rotation to the same key is not a rotation; regenerate
+        // in the astronomically unlikely case the fresh seed
+        // reproduces the current key.
+        let (new_signing_key, new_signing_pubkey, new_encryption_secret, new_encryption_pubkey) = loop {
+            let signing_key = SigningKey::from_bytes(&random_bytes::<32>()?);
+            let signing_pubkey = *signing_key.verifying_key().as_bytes();
+            if signing_pubkey == self.signing_pubkey {
+                continue;
+            }
+            let encryption_secret = StaticSecret::from(random_bytes::<32>()?);
+            let encryption_pubkey = *X25519PublicKey::from(&encryption_secret).as_bytes();
+            break (
+                signing_key,
+                signing_pubkey,
+                encryption_secret,
+                encryption_pubkey,
+            );
+        };
+        let now_ms = self.now_ms();
+        let mut announcement = Rotation {
+            old_node_id: self.node_id.clone(),
+            new_node_id: node_id_from_public_key(&new_signing_pubkey),
+            old_pubkey: self.signing_pubkey.to_vec(),
+            new_pubkey: new_signing_pubkey.to_vec(),
+            new_enc_pubkey: new_encryption_pubkey.to_vec(),
+            timestamp_us: now_ms as i128 * 1000,
+            ttl: MAX_KEY_FRAME_TTL,
+            signature: vec![0u8; 64],
+        };
+        let signing_bytes = announcement
+            .signing_bytes()
+            .map_err(|e| NodeError(e.to_string()))?;
+        announcement.signature = self.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        if self.key_registry.apply_rotation(&announcement, now_ms) != RotationOutcome::Applied {
+            return fail("own rotation was rejected by the registry");
+        }
+        let old_node_id = announcement.old_node_id.clone();
+        let new_node_id = announcement.new_node_id.clone();
+        if !self.old_node_ids.contains(&old_node_id) {
+            self.old_node_ids.push(old_node_id.clone());
+        }
+        // The retired address is still this node, never a neighbor.
+        self.neighbors.retain(|info| info.node_id != old_node_id);
+        self.contact_keys.retain(|(id, _)| id != &old_node_id);
+        self.signing_key = new_signing_key;
+        self.signing_pubkey = new_signing_pubkey;
+        self.encryption_secret = new_encryption_secret;
+        self.encryption_pubkey = new_encryption_pubkey;
+        self.node_id = new_node_id.clone();
+        // The route table moves to the new address too: updates
+        // about the old address are still ignored as self-routes.
+        self.routes.reidentify(new_node_id);
+        self.beacon_counter = 0;
+        self.rotation_history.push(announcement.clone());
+        self.remember_seen_rotation((
+            announcement.old_node_id.clone(),
+            announcement.new_node_id.clone(),
+        ));
+        let frame = encode_rotation(&announcement).map_err(|e| NodeError(e.to_string()))?;
+        self.transmit_key_frame(&frame);
+        Ok(announcement)
+    }
+
+    // Build and sign a revocation of `revoked_pubkey` with this
+    // node's key (self-revocation when it is the node's own key,
+    // an official revocation otherwise). The reason is truncated
+    // to MAX_REASON_LEN characters.
+    fn create_revocation(
+        &mut self,
+        revoked_pubkey: [u8; 32],
+        reason: &str,
+    ) -> NodeResult<Revocation> {
+        let now_ms = self.now_ms();
+        let mut revocation = Revocation {
+            node_id: node_id_from_public_key(&revoked_pubkey),
+            pubkey: revoked_pubkey.to_vec(),
+            revoker_pubkey: self.signing_pubkey.to_vec(),
+            reason: reason.chars().take(MAX_REASON_LEN).collect(),
+            timestamp_us: now_ms as i128 * 1000,
+            ttl: MAX_KEY_FRAME_TTL,
+            signature: vec![0u8; 64],
+        };
+        let signing_bytes = revocation
+            .signing_bytes()
+            .map_err(|e| NodeError(e.to_string()))?;
+        revocation.signature = self.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        Ok(revocation)
+    }
+
+    /// Revoke this node's own key (SPEC section 4.6). Broadcasts
+    /// a self-signed revocation ("this key must stop working")
+    /// and stops sending: after this, `send_text` and friends
+    /// refuse, and other nodes drop this node's packets. A
+    /// revocation is permanent — there is no un-revoke. Returns
+    /// the revocation that was broadcast.
+    pub fn revoke_self(&mut self, reason: &str) -> NodeResult<Revocation> {
+        if self.revoked_self {
+            return fail("identity already revoked");
+        }
+        let revocation = self.create_revocation(self.signing_pubkey, reason)?;
+        let now_ms = self.now_ms();
+        if self.key_registry.apply_revocation(&revocation, &[], now_ms)
+            != RevocationOutcome::Applied
+        {
+            return fail("own revocation was rejected by the registry");
+        }
+        self.trusted_official_keys
+            .retain(|key| key != &self.signing_pubkey);
+        self.revoked_self = true;
+        self.remember_seen_revocation(revocation.node_id.clone());
+        let frame = encode_revocation(&revocation).map_err(|e| NodeError(e.to_string()))?;
+        self.transmit_key_frame(&frame);
+        Ok(revocation)
+    }
+
+    /// Revoke another node's key as an official key (SPEC
+    /// section 4.6): sign a revocation of `revoked_pubkey` with
+    /// this node's key, apply it here (this node is the
+    /// authority originating it, so its own key counts as
+    /// trusted for this application), drop the node locally,
+    /// and flood the frame. Peers apply it only where this
+    /// node's key is a trusted official key — elsewhere it is
+    /// an untrusted revoker's frame and is ignored. The Python
+    /// reference creates such a frame with
+    /// `Revocation.create(official.identity, victim_pubkey)`;
+    /// this is the same origination on the node, with the
+    /// broadcast the Python caller does by hand. Revoking this
+    /// node's own key is `revoke_self`.
+    pub fn revoke_other(
+        &mut self,
+        revoked_pubkey: [u8; 32],
+        reason: &str,
+    ) -> NodeResult<Revocation> {
+        if revoked_pubkey == self.signing_pubkey {
+            return self.revoke_self(reason);
+        }
+        if self.revoked_self {
+            return fail("cannot send: this identity was revoked");
+        }
+        let revocation = self.create_revocation(revoked_pubkey, reason)?;
+        let now_ms = self.now_ms();
+        let mut trusted = self.trusted_official_keys.clone();
+        if !trusted.contains(&self.signing_pubkey) {
+            trusted.push(self.signing_pubkey);
+        }
+        let outcome = self
+            .key_registry
+            .apply_revocation(&revocation, &trusted, now_ms);
+        match outcome {
+            RevocationOutcome::Applied => {
+                self.drop_revoked_node(&revocation.node_id, &revoked_pubkey);
+            }
+            RevocationOutcome::Duplicate => {}
+            _ => return fail("own revocation was rejected by the registry"),
+        }
+        self.remember_seen_revocation(revocation.node_id.clone());
+        let frame = encode_revocation(&revocation).map_err(|e| NodeError(e.to_string()))?;
+        self.transmit_key_frame(&frame);
+        Ok(revocation)
+    }
+
+    // Forget a revoked (or locally blocked) node here: neighbor
+    // entry, learned key, routes via it, and any official trust
+    // in its key. Routes via it are dropped silently — the
+    // revocation itself already floods, and the next periodic
+    // advertisement simply omits them.
+    fn drop_revoked_node(&mut self, node_id: &str, pubkey: &[u8; 32]) {
+        self.neighbors.retain(|info| info.node_id != node_id);
+        self.contact_keys.retain(|(id, _)| id != node_id);
+        self.routes.remove_via(node_id);
+        self.trusted_official_keys.retain(|key| key != pubkey);
+    }
+
+    /// Block `node_id` on this node only (SPEC section 4.6). A
+    /// local trust decision — no signature, no broadcast: this
+    /// node drops the node's packets and forgets it as a
+    /// neighbor, but nobody else is told. Returns true when
+    /// newly blocked.
+    pub fn revoke_local(&mut self, node_id: &str, reason: &str) -> bool {
+        let blocked = self.key_registry.revoke_local(node_id, reason);
+        if blocked {
+            self.neighbors.retain(|info| info.node_id != node_id);
+            self.contact_keys.retain(|(id, _)| id != node_id);
+            // Routes via the blocked node are dropped silently
+            // (a local decision: no retraction is advertised).
+            self.routes.remove_via(node_id);
+        }
+        blocked
     }
 
     pub fn inbox(&self) -> &VecDeque<InboxEntry> {
@@ -1184,13 +1902,20 @@ impl MeshNode {
     }
 
     /// The live route to `destination`, or `None` when unknown,
-    /// expired, or the destination is this node itself.
+    /// expired, or the destination is this node itself. The
+    /// destination follows the rotation chain first (SPEC
+    /// section 4.6): a retired address uses the route to the
+    /// current one.
     pub fn route_to(&mut self, destination: &str) -> Option<Route> {
-        if destination == self.node_id || destination == BROADCAST_DESTINATION {
+        let destination = self.key_registry.resolve(destination);
+        if destination == self.node_id
+            || destination == BROADCAST_DESTINATION
+            || self.old_node_ids.contains(&destination)
+        {
             return None;
         }
         let now_ms = self.now_ms();
-        self.routes.lookup(destination, now_ms)
+        self.routes.lookup(&destination, now_ms)
     }
 
     /// This node's router sequence number (advertised with its own
@@ -1248,11 +1973,19 @@ impl MeshNode {
     // broadcasts and packets for this node never route, and the
     // next hop must be a current (unexpired) neighbor.
     fn route_for(&mut self, packet: &Packet) -> Option<Route> {
-        if packet.destination == BROADCAST_DESTINATION || packet.destination == self.node_id {
+        // The destination follows the rotation chain first (SPEC
+        // section 4.6): a packet to a retired address uses the
+        // route to the current one. The packet itself keeps its
+        // original destination; the alias delivers it there.
+        let destination = self.key_registry.resolve(&packet.destination);
+        if destination == BROADCAST_DESTINATION
+            || destination == self.node_id
+            || self.old_node_ids.contains(&destination)
+        {
             return None;
         }
         let now_ms = self.now_ms();
-        let route = self.routes.lookup(&packet.destination, now_ms)?;
+        let route = self.routes.lookup(&destination, now_ms)?;
         let neighbor_current = self.neighbors.iter().any(|info| {
             info.node_id == route.next_hop && now_ms - info.last_seen_ms <= NEIGHBOR_EXPIRY_MS
         });
@@ -1420,6 +2153,9 @@ impl MeshNode {
     /// this node's X25519 public key. Beacons are presence, not
     /// messages: never queued, never relayed. Returns the frame.
     pub fn send_beacon(&mut self) -> NodeResult<Vec<u8>> {
+        if self.revoked_self {
+            return fail("cannot beacon: this identity was revoked");
+        }
         self.prune_neighbors();
         self.beacon_counter += 1;
         let mut beacon = Beacon {
@@ -1466,6 +2202,11 @@ impl MeshNode {
         });
         let mut retracted: Vec<(String, i64, i64)> = Vec::new();
         for node_id in &removed {
+            // The learned key goes with the neighbor, so automatic
+            // encryption stops for a node that is gone. A
+            // rotation-only key has no neighbor entry and is not
+            // touched here (see MAX_CONTACT_KEYS).
+            self.contact_keys.retain(|(id, _)| id != node_id);
             for route in self.routes.remove_via(node_id) {
                 retracted.push((route.destination, INFINITY_METRIC, route.seqno));
             }
@@ -1478,15 +2219,65 @@ impl MeshNode {
         removed
     }
 
-    /// The X25519 key learned from a neighbor's beacon, or `None`.
-    /// Expired neighbors are pruned first, so a gone node's key is
-    /// forgotten and automatic encryption stops for it.
+    /// The X25519 key learned for `node_id` — from its beacon,
+    /// or from its rotation announcement when it moved to this
+    /// address — or `None`. Expired neighbors are pruned first,
+    /// so a gone neighbor's key is forgotten and automatic
+    /// encryption stops for it; a rotation-only key survives
+    /// pruning and is bounded by the contact-key cap instead.
+    /// The id is not resolved through the rotation chain (as in
+    /// Python): after a rotation the old address's key is gone
+    /// and the new address's is the one known.
     pub fn known_encryption_key(&mut self, node_id: &str) -> Option<[u8; 32]> {
         self.prune_neighbors();
-        self.neighbors
+        self.contact_keys
             .iter()
-            .find(|info| info.node_id == node_id)
-            .map(|info| info.encryption_pubkey)
+            .find(|(id, _)| id == node_id)
+            .map(|(_, key)| *key)
+    }
+
+    // Remember a learned X25519 key (bounded, see
+    // MAX_CONTACT_KEYS). Learning a key again — a neighbor's
+    // next beacon round — refreshes its place. Past the cap the
+    // least recently learned-or-used key that is not a current
+    // beacon neighbor's is forgotten first: evicting a neighbor
+    // in range would silently downgrade its next message to
+    // plaintext, and a rotation flood must not be able to do
+    // that. Only when every remembered key belongs to a current
+    // neighbor is the oldest of those forgotten; its next
+    // beacon re-teaches it.
+    fn remember_contact_key(&mut self, node_id: &str, key: [u8; 32]) {
+        self.contact_keys.retain(|(id, _)| id != node_id);
+        self.contact_keys.push((node_id.to_string(), key));
+        while self.contact_keys.len() > self.max_contact_keys {
+            let victim = self
+                .contact_keys
+                .iter()
+                .position(|(id, _)| !self.neighbors.iter().any(|info| &info.node_id == id))
+                .unwrap_or(0);
+            self.contact_keys.remove(victim);
+        }
+    }
+
+    // The X25519 key to encrypt a message to `destination`
+    // with, learned from its beacon or rotation announcement.
+    // The destination follows the rotation chain first (SPEC
+    // section 4.6): a key learned under the current address
+    // encrypts for a message addressed to the retired one.
+    // Using a key refreshes its place, so a distant contact
+    // this node actually writes to is not the one a rotation
+    // flood evicts. `None` when no key is known: the message
+    // then travels readable (signed, but not confidential).
+    fn encryption_key_for(&mut self, destination: &str) -> Option<[u8; 32]> {
+        self.prune_neighbors();
+        let resolved = self.key_registry.resolve(destination);
+        let pos = self
+            .contact_keys
+            .iter()
+            .position(|(id, _)| id == &resolved)?;
+        let (id, key) = self.contact_keys.remove(pos);
+        self.contact_keys.push((id, key));
+        Some(key)
     }
 
     fn handle_beacon(&mut self, frame: &[u8]) -> ReceiveStatus {
@@ -1500,7 +2291,13 @@ impl MeshNode {
         {
             return ReceiveStatus::Invalid;
         }
-        if beacon.node_id == self.node_id {
+        // A revoked node stays silent here too: its beacons are
+        // ignored, so it cannot rejoin the neighbor table (SPEC
+        // section 4.6).
+        if self.key_registry.is_revoked(&beacon.node_id) {
+            return ReceiveStatus::Beacon;
+        }
+        if beacon.node_id == self.node_id || self.old_node_ids.contains(&beacon.node_id) {
             return ReceiveStatus::Beacon; // own echo, not a neighbor
         }
         let now_ms = self.now_ms();
@@ -1586,6 +2383,7 @@ impl MeshNode {
             last_seen_ms: now_ms,
             reception,
         });
+        self.remember_contact_key(&beacon.node_id, encryption_pubkey);
         // Accepted: this beacon — and only an accepted one —
         // advances the rate-limiter clock.
         self.last_accepted_beacon
@@ -1616,6 +2414,9 @@ impl MeshNode {
     /// on the same cadence as beacons, so neighbors and routes
     /// expire together.
     pub fn advertise_routes(&mut self) -> NodeResult<usize> {
+        if self.revoked_self {
+            return fail("cannot advertise routes: this identity was revoked");
+        }
         let now_ms = self.now_ms();
         self.routes.prune(now_ms);
         let mut entries = vec![(self.node_id.clone(), 0, self.routes.own_seqno())];
@@ -1697,6 +2498,11 @@ impl MeshNode {
             return ReceiveStatus::RouteUpdate;
         }
         let sender_id = node_id_from_public_key(&update.signer_pubkey);
+        // A revoked node stays silent here too: its updates are
+        // ignored, so it cannot inject routes (SPEC section 4.6).
+        if self.key_registry.is_revoked(&sender_id) {
+            return ReceiveStatus::RouteUpdate;
+        }
         // Only a direct neighbor may advertise routes: an update is
         // accepted only from a node proven nearby by its signed
         // beacons and not yet expired. Expired neighbors are
@@ -1780,12 +2586,19 @@ impl MeshNode {
         destination: &str,
         payload: Value,
     ) -> NodeResult<Packet> {
+        // A revoked node cannot send (see revoke_self). The
+        // destination follows the rotation chain first (SPEC
+        // section 4.6): a message to an old address goes to the
+        // current one.
+        if self.revoked_self {
+            return fail("cannot send: this identity was revoked");
+        }
         let mut packet = Packet {
             packet_type: packet_type.to_string(),
             packet_id: to_hex(&random_bytes::<16>()?),
             origin: self.node_id.clone(),
             origin_pubkey: self.signing_pubkey.to_vec(),
-            destination: destination.to_string(),
+            destination: self.key_registry.resolve(destination),
             ttl: DEFAULT_TTL,
             timestamp: micros_to_iso(self.now_ms() as i128 * 1000),
             payload,
@@ -1852,7 +2665,7 @@ impl MeshNode {
                 if destination == BROADCAST_DESTINATION {
                     None
                 } else {
-                    self.known_encryption_key(destination)
+                    self.encryption_key_for(destination)
                 }
             }
         };
@@ -2157,7 +2970,8 @@ impl MeshNode {
     // -- receiving -----------------------------------------------------
 
     /// Feed one received frame (JSON packet, CBOR packet, beacon,
-    /// fragment, ACK or route update). Returns what was done.
+    /// fragment, ACK, route update, rotation or revocation).
+    /// Returns what was done.
     /// Malformed or forged frames are dropped silently — no reply,
     /// so as not to inform an attacker.
     pub fn receive(&mut self, frame: &[u8]) -> ReceiveStatus {
@@ -2202,12 +3016,154 @@ impl MeshNode {
             // Route updates (SPEC section 4.7): signed route
             // advertisements from a direct neighbor, never relayed.
             "RMP-ROUTE" => self.handle_route_update(frame),
-            _ if marker.starts_with("RMP-") => {
-                // Rotation/revocation: not handled here.
-                ReceiveStatus::Dropped
-            }
+            // Key rotation / revocation frames (SPEC section 4.6):
+            // signed key announcements, flooded like ACKs.
+            "RMP-ROTATE" => self.handle_rotation(frame),
+            "RMP-REVOKE" => self.handle_revocation(frame),
+            _ if marker.starts_with("RMP-") => ReceiveStatus::Dropped,
             _ => self.receive_packet_bytes(frame),
         }
+    }
+
+    // -- key rotation and revocation (SPEC section 4.6) ---------------
+
+    // A rotation frame arrived: verify it, record it, and flood
+    // it onward once — unless this node already saw it or its
+    // TTL is spent. A malformed or forged rotation is ignored
+    // silently. When applied, the learned X25519 key moves from
+    // the old address to the new one (so automatic E2EE keeps
+    // working), and a rotated official key moves the trust with
+    // it: the old official key stops being official, the new
+    // one takes over. The neighbor entry, if any, stays under
+    // the old address until it expires, as in Python: presence
+    // is about the radio neighbor that beaconed, and the new
+    // address becomes a neighbor from its own next beacon.
+    //
+    // The frame is remembered for flood deduplication only once
+    // the registry accepts it (applied, or a duplicate of a
+    // rotation already recorded): remembering it first let a
+    // forged copy racing ahead of the genuine announcement —
+    // same old and new ids, garbage signature — poison the seen
+    // set, so the genuine rotation was dropped as a duplicate
+    // and never applied or flooded here. A rejected frame
+    // (forged, future-dated, revoked origin) is forgotten at
+    // once, so the genuine frame still applies when it arrives;
+    // the price is one verification per forged copy, the same
+    // price packets already pay (SPEC section 4.5).
+    fn handle_rotation(&mut self, frame: &[u8]) -> ReceiveStatus {
+        let Ok(announcement) = decode_rotation(frame) else {
+            return ReceiveStatus::Rotation;
+        };
+        // Structure the wire layer does not check (the Python
+        // decoder rejects the whole frame for any of these).
+        if announcement.timestamp_us <= 0 || !(0..=MAX_KEY_FRAME_TTL).contains(&announcement.ttl) {
+            return ReceiveStatus::Rotation;
+        }
+        let key = (
+            announcement.old_node_id.clone(),
+            announcement.new_node_id.clone(),
+        );
+        if self.seen_rotations.contains(&key) {
+            return ReceiveStatus::Rotation;
+        }
+        let now_ms = self.now_ms();
+        let result = self.key_registry.apply_rotation(&announcement, now_ms);
+        if !matches!(
+            result,
+            RotationOutcome::Applied | RotationOutcome::Duplicate
+        ) {
+            return ReceiveStatus::Rotation;
+        }
+        self.remember_seen_rotation(key);
+        if result != RotationOutcome::Applied {
+            return ReceiveStatus::Rotation;
+        }
+        // The announcement carries the new X25519 key: peers
+        // encrypt to it immediately, even if they never saw the
+        // node's new beacon. The old address's key is dropped
+        // with the move.
+        self.contact_keys
+            .retain(|(id, _)| id != &announcement.old_node_id);
+        if let Ok(new_enc_pubkey) = <[u8; 32]>::try_from(announcement.new_enc_pubkey.as_slice()) {
+            self.remember_contact_key(&announcement.new_node_id, new_enc_pubkey);
+        }
+        if let Ok(old_pubkey) = <[u8; 32]>::try_from(announcement.old_pubkey.as_slice()) {
+            if self.trusted_official_keys.contains(&old_pubkey) {
+                self.trusted_official_keys.retain(|key| key != &old_pubkey);
+                if let Ok(new_pubkey) = <[u8; 32]>::try_from(announcement.new_pubkey.as_slice()) {
+                    self.trust_official_key(new_pubkey);
+                }
+            }
+        }
+        if announcement.ttl > 1 {
+            if let Ok(raw) = encode_rotation(&announcement.forwarded()) {
+                self.transmit_key_frame(&raw);
+            }
+        }
+        ReceiveStatus::Rotation
+    }
+
+    // A revocation frame arrived: verify it (self-signed or by a
+    // trusted official key), record it permanently, drop the
+    // node locally, and flood it onward once — unless already
+    // seen or its TTL is spent. A malformed, forged, or
+    // untrusted revocation is ignored silently. A revocation of
+    // this node's own key (only possible if the signer holds
+    // this node's private key, or an official key revoked it)
+    // stops this node from sending, like revoke_self.
+    //
+    // Remembered for flood deduplication only once the registry
+    // accepts it (applied, or a duplicate of a revocation
+    // already recorded), like rotations above: the revoked
+    // node_id is public, so remembering first let anyone
+    // pre-poison the seen set with a forged revocation naming
+    // the victim — the genuine revocation of a compromised key
+    // then read as a duplicate and was never applied or flooded
+    // here, and the compromised key kept working. A rejected
+    // frame (forged, untrusted revoker, future-dated) is
+    // forgotten at once.
+    fn handle_revocation(&mut self, frame: &[u8]) -> ReceiveStatus {
+        let Ok(revocation) = decode_revocation(frame) else {
+            return ReceiveStatus::Revocation;
+        };
+        // Structure the wire layer does not check (the Python
+        // decoder rejects the whole frame for any of these).
+        if revocation.timestamp_us <= 0
+            || !(0..=MAX_KEY_FRAME_TTL).contains(&revocation.ttl)
+            || revocation.reason.chars().count() > MAX_REASON_LEN
+        {
+            return ReceiveStatus::Revocation;
+        }
+        if self.seen_revocations.contains(&revocation.node_id) {
+            return ReceiveStatus::Revocation;
+        }
+        let now_ms = self.now_ms();
+        let trusted = self.trusted_official_keys.clone();
+        let result = self
+            .key_registry
+            .apply_revocation(&revocation, &trusted, now_ms);
+        if !matches!(
+            result,
+            RevocationOutcome::Applied | RevocationOutcome::Duplicate
+        ) {
+            return ReceiveStatus::Revocation;
+        }
+        self.remember_seen_revocation(revocation.node_id.clone());
+        if result != RevocationOutcome::Applied {
+            return ReceiveStatus::Revocation;
+        }
+        if let Ok(pubkey) = <[u8; 32]>::try_from(revocation.pubkey.as_slice()) {
+            self.drop_revoked_node(&revocation.node_id, &pubkey);
+        }
+        if revocation.node_id == self.node_id {
+            self.revoked_self = true;
+        }
+        if revocation.ttl > 1 {
+            if let Ok(raw) = encode_revocation(&revocation.forwarded()) {
+                self.transmit_key_frame(&raw);
+            }
+        }
+        ReceiveStatus::Revocation
     }
 
     // -- fragment ACKs (SPEC section 6.6) ------------------------------
@@ -2529,9 +3485,13 @@ impl MeshNode {
             .map(|state| state.destination.clone());
         if let Some(from_node) = from {
             if from_node != self.node_id
+                && !self.old_node_ids.iter().any(|id| id == from_node)
                 && packet.destination != self.node_id
                 && packet.destination != BROADCAST_DESTINATION
+                && !self.old_node_ids.contains(&packet.destination)
                 && packet.origin != self.node_id
+                && !self.old_node_ids.contains(&packet.origin)
+                && !self.key_registry.is_revoked(&packet.origin)
                 && verified
                 && tracked_destination.as_deref() != Some(packet.destination.as_str())
             {
@@ -2590,6 +3550,15 @@ impl MeshNode {
     // packet), then validity, then the per-origin rate limit, and
     // only then is the packet remembered.
     fn handle_packet(&mut self, packet: Packet) -> ReceiveStatus {
+        // Packets from a revoked origin are dropped before
+        // anything else (SPEC section 4.6): not delivered, not
+        // relayed, not stored, and not remembered — the check
+        // precedes deduplication, so even a duplicate copy of a
+        // packet first seen before the revocation reads as
+        // revoked, as in Python.
+        if self.key_registry.is_revoked(&packet.origin) {
+            return ReceiveStatus::Revoked;
+        }
         let key = (packet.origin.clone(), packet.packet_id.clone());
         let already_seen = self.seen.contains_key(&key);
         let best_ttl = self.seen.get(&key).copied().flatten();
@@ -2620,7 +3589,12 @@ impl MeshNode {
         }
         self.remember(&packet.origin, &packet.packet_id, Some(packet.ttl));
 
-        let is_mine = packet.destination == self.node_id;
+        // A retired address is still this node (key rotation,
+        // SPEC section 4.6): packets addressed to it are
+        // delivered here, so a peer that missed the announcement
+        // keeps reaching the node.
+        let is_mine =
+            packet.destination == self.node_id || self.old_node_ids.contains(&packet.destination);
         let is_broadcast = packet.destination == BROADCAST_DESTINATION;
         if (is_mine || is_broadcast) && !already_seen {
             self.deliver(packet.clone());
@@ -2660,9 +3634,12 @@ impl MeshNode {
                         .get_text_key("text")
                         .and_then(Value::as_text)
                         .map(str::to_string);
-                } else if packet.destination == self.node_id {
+                } else if packet.destination == self.node_id
+                    || self.old_node_ids.contains(&packet.destination)
+                {
                     // Delivered, but not readable by this node when
-                    // decryption fails: text stays None.
+                    // decryption fails (for example encrypted to
+                    // the retired key): text stays None.
                     text = self.decrypt_text(&packet).ok();
                 }
             }
@@ -4711,5 +5688,644 @@ mod tests {
         }
         assert_eq!(status, ReceiveStatus::Relayed);
         assert_eq!(c.inbox()[0].text.as_deref(), Some(text.as_str()));
+    }
+    // -- key rotation and revocation (SPEC section 4.6) ---------------
+
+    fn make_rotation(old: &MeshNode, new: &MeshNode) -> Rotation {
+        make_rotation_at(old, new, T0)
+    }
+
+    fn make_rotation_at(old: &MeshNode, new: &MeshNode, now_ms: i64) -> Rotation {
+        let mut announcement = Rotation {
+            old_node_id: old.node_id.clone(),
+            new_node_id: new.node_id.clone(),
+            old_pubkey: old.signing_pubkey.to_vec(),
+            new_pubkey: new.signing_pubkey.to_vec(),
+            new_enc_pubkey: new.encryption_pubkey.to_vec(),
+            timestamp_us: now_ms as i128 * 1000,
+            ttl: MAX_KEY_FRAME_TTL,
+            signature: vec![0u8; 64],
+        };
+        let signing_bytes = announcement.signing_bytes().unwrap();
+        announcement.signature = old.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        announcement
+    }
+
+    fn make_revocation(signer: &MeshNode, revoked: &MeshNode) -> Revocation {
+        make_revocation_at(signer, revoked, T0)
+    }
+
+    fn make_revocation_at(signer: &MeshNode, revoked: &MeshNode, now_ms: i64) -> Revocation {
+        let mut revocation = Revocation {
+            node_id: revoked.node_id.clone(),
+            pubkey: revoked.signing_pubkey.to_vec(),
+            revoker_pubkey: signer.signing_pubkey.to_vec(),
+            reason: "compromised".to_string(),
+            timestamp_us: now_ms as i128 * 1000,
+            ttl: MAX_KEY_FRAME_TTL,
+            signature: vec![0u8; 64],
+        };
+        let signing_bytes = revocation.signing_bytes().unwrap();
+        revocation.signature = signer.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        revocation
+    }
+
+    // A plain signed TEXT packet from `from`, built by hand so a
+    // test can sign with a key whose node would refuse to send
+    // (revoked, or retired by rotation).
+    fn signed_text_packet(from: &MeshNode, destination: &str, text: &str, id: u64) -> Vec<u8> {
+        let mut packet = Packet {
+            packet_type: "TEXT".to_string(),
+            packet_id: format!("{id:032x}"),
+            origin: from.node_id.clone(),
+            origin_pubkey: from.signing_pubkey.to_vec(),
+            destination: destination.to_string(),
+            ttl: DEFAULT_TTL,
+            timestamp: micros_to_iso(T0 as i128 * 1000),
+            payload: text_map(vec![
+                ("encrypted", Value::Bool(false)),
+                ("text", Value::Text(text.to_string())),
+            ]),
+            signature: None,
+        };
+        let signing_bytes = packet.signing_bytes().unwrap();
+        packet.signature = Some(from.signing_key.sign(&signing_bytes).to_bytes().to_vec());
+        packet.to_cbor().unwrap()
+    }
+
+    #[test]
+    fn registry_rotation_first_wins_chain_future_and_forged() {
+        let a = plain_node("A", 1);
+        let b = plain_node("B", 2);
+        let c = plain_node("C", 3);
+        let mut registry = KeyRegistry::default();
+        assert_eq!(
+            registry.apply_rotation(&make_rotation(&a, &b), T0),
+            RotationOutcome::Applied
+        );
+        assert_eq!(registry.resolve(&a.node_id), b.node_id);
+        // First valid announcement wins: a second rotation for
+        // the same old key is ignored, even if it is genuine.
+        assert_eq!(
+            registry.apply_rotation(&make_rotation(&a, &c), T0),
+            RotationOutcome::Duplicate
+        );
+        assert_eq!(registry.resolve(&a.node_id), b.node_id);
+        // Chains resolve to the current id; unknown ids and the
+        // broadcast destination resolve to themselves.
+        assert_eq!(
+            registry.apply_rotation(&make_rotation(&b, &c), T0),
+            RotationOutcome::Applied
+        );
+        assert_eq!(registry.resolve(&a.node_id), c.node_id);
+        assert_eq!(registry.resolve("unknown-id"), "unknown-id");
+        assert_eq!(registry.resolve(BROADCAST_DESTINATION), "*");
+        // A forged announcement (garbage signature) is refused.
+        let d = plain_node("D", 4);
+        let e = plain_node("E", 5);
+        let mut forged = make_rotation(&d, &e);
+        forged.signature = vec![0u8; 64];
+        assert_eq!(
+            registry.apply_rotation(&forged, T0),
+            RotationOutcome::BadSignature
+        );
+        assert_eq!(registry.resolve(&d.node_id), d.node_id);
+        // A rotation to the same key is not a rotation.
+        assert_eq!(
+            registry.apply_rotation(&make_rotation(&d, &d), T0),
+            RotationOutcome::BadSignature
+        );
+        // Dated an hour in the future: past the 5-minute skew
+        // guard, refused. An old announcement stays valid.
+        let future = make_rotation_at(&d, &e, T0 + 3_600_000);
+        assert_eq!(
+            registry.apply_rotation(&future, T0),
+            RotationOutcome::FutureTimestamp
+        );
+        let old = make_rotation_at(&d, &e, T0 - 86_400_000);
+        assert_eq!(registry.apply_rotation(&old, T0), RotationOutcome::Applied);
+    }
+
+    #[test]
+    fn registry_revocation_rules_and_revoked_cannot_rotate() {
+        let victim = plain_node("V", 1);
+        let official = plain_node("O", 2);
+        let stranger = plain_node("S", 3);
+        let mut registry = KeyRegistry::default();
+        // A stranger's revocation counts for nothing, however
+        // valid its signature; an official's counts only under
+        // the trust list.
+        let by_stranger = make_revocation(&stranger, &victim);
+        assert_eq!(
+            registry.apply_revocation(&by_stranger, &[], T0),
+            RevocationOutcome::UntrustedRevoker
+        );
+        let by_official = make_revocation(&official, &victim);
+        assert_eq!(
+            registry.apply_revocation(&by_official, &[], T0),
+            RevocationOutcome::UntrustedRevoker
+        );
+        assert!(!registry.is_revoked(&victim.node_id));
+        assert_eq!(
+            registry.apply_revocation(&by_official, &[official.signing_pubkey], T0),
+            RevocationOutcome::Applied
+        );
+        assert!(registry.is_revoked(&victim.node_id));
+        assert_eq!(
+            registry.apply_revocation(&by_official, &[official.signing_pubkey], T0),
+            RevocationOutcome::Duplicate
+        );
+        // A revoked key cannot rotate away from its revocation.
+        let fresh = plain_node("F", 4);
+        assert_eq!(
+            registry.apply_rotation(&make_rotation(&victim, &fresh), T0),
+            RotationOutcome::RevokedOrigin
+        );
+        // A future-dated self-revocation is refused.
+        let late = plain_node("L", 5);
+        let future = make_revocation_at(&late, &late, T0 + 3_600_000);
+        assert_eq!(
+            registry.apply_revocation(&future, &[], T0),
+            RevocationOutcome::FutureTimestamp
+        );
+        assert!(!registry.is_revoked(&late.node_id));
+        // Rotating into a revoked id: the old id resolves to it,
+        // so the old id counts as revoked too.
+        let a = plain_node("A", 6);
+        let b = plain_node("B", 7);
+        assert_eq!(
+            registry.apply_rotation(&make_rotation(&a, &b), T0),
+            RotationOutcome::Applied
+        );
+        assert_eq!(
+            registry.apply_revocation(&make_revocation(&b, &b), &[], T0),
+            RevocationOutcome::Applied
+        );
+        assert!(registry.is_revoked(&a.node_id));
+        assert!(registry.is_revoked(&b.node_id));
+        // A local block is unsigned and this-node-only.
+        let blocked = plain_node("X", 8);
+        assert!(registry.revoke_local(&blocked.node_id, &"x".repeat(100)));
+        assert!(!registry.revoke_local(&blocked.node_id, "again"));
+        assert!(registry.is_revoked(&blocked.node_id));
+        assert!(registry.revocation_for(&blocked.node_id).is_none());
+        assert_eq!(registry.local_blocks[0].1.chars().count(), MAX_REASON_LEN);
+    }
+
+    #[test]
+    fn registry_caps_evict_oldest_and_seen_sets_are_bounded() {
+        let mut registry = KeyRegistry::new(2, 2);
+        let olds: Vec<MeshNode> = (0..3)
+            .map(|i| plain_node(&format!("N{i}"), 10 + i))
+            .collect();
+        for old in &olds {
+            let new = plain_node("Y", 40);
+            assert_eq!(
+                registry.apply_rotation(&make_rotation(old, &new), T0),
+                RotationOutcome::Applied
+            );
+        }
+        // The first rotation was evicted: its old id no longer
+        // resolves; the newest two still do.
+        assert_eq!(registry.resolve(&olds[0].node_id), olds[0].node_id);
+        assert_ne!(registry.resolve(&olds[1].node_id), olds[1].node_id);
+        assert_ne!(registry.resolve(&olds[2].node_id), olds[2].node_id);
+        let victims: Vec<MeshNode> = (0..3)
+            .map(|i| plain_node(&format!("V{i}"), 20 + i))
+            .collect();
+        for victim in &victims {
+            assert_eq!(
+                registry.apply_revocation(&make_revocation(victim, victim), &[], T0),
+                RevocationOutcome::Applied
+            );
+        }
+        assert!(!registry.is_revoked(&victims[0].node_id));
+        assert!(registry.is_revoked(&victims[2].node_id));
+        // The flood seen-sets are bounded the same way.
+        let mut node = plain_node("N", 30);
+        for i in 0..300 {
+            node.remember_seen_rotation((format!("{i:064x}"), "new".to_string()));
+            node.remember_seen_revocation(format!("{i:064x}"));
+        }
+        assert_eq!(node.seen_rotations.len(), MAX_SEEN_ROTATIONS);
+        assert_eq!(node.seen_revocations.len(), MAX_SEEN_REVOCATIONS);
+    }
+
+    #[test]
+    fn node_rotate_identity_alias_e2ee_and_beacon_restart() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        beacon_to(&mut a, &a_frames, &mut b);
+        beacon_to(&mut b, &b_frames, &mut a);
+        assert_eq!(
+            a.known_encryption_key(&b.node_id),
+            Some(b.encryption_pubkey())
+        );
+        let old_b = b.node_id.clone();
+        let announcement = b.rotate_identity().unwrap();
+        assert_ne!(b.node_id, old_b);
+        assert_eq!(b.node_id, announcement.new_node_id);
+        assert_eq!(b.old_node_ids(), &[old_b.clone()]);
+        assert_eq!(b.rotation_history().len(), 1);
+        assert_eq!(b.resolve(&old_b), b.node_id);
+        let frames = drain(&b_frames);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].len() <= MAX_ROTATION_BYTES);
+        assert_eq!(frames[0], encode_rotation(&announcement).unwrap());
+        // A learns the new address and the new encryption key
+        // from the announcement itself — no beacon needed.
+        assert_eq!(a.receive(&frames[0]), ReceiveStatus::Rotation);
+        assert_eq!(a.resolve(&old_b), b.node_id);
+        assert_eq!(a.known_encryption_key(&old_b), None);
+        assert_eq!(
+            a.known_encryption_key(&b.node_id),
+            Some(b.encryption_pubkey())
+        );
+        // A message to the retired address is re-addressed to
+        // the new one and still encrypted end to end, to the
+        // new key.
+        let packet = a
+            .send_text(&old_b, "meet at the shelter", Encryption::Auto)
+            .unwrap();
+        assert_eq!(packet.destination, b.node_id);
+        assert!(is_encrypted(&packet));
+        let frame = drain(&a_frames).pop().unwrap();
+        assert_eq!(b.receive(&frame), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some("meet at the shelter"));
+        // A packet that still carries the OLD destination — from
+        // a peer that missed the announcement — is delivered
+        // through the alias.
+        let stale = signed_text_packet(&a, &old_b, "old address, still you?", 7);
+        assert_eq!(b.receive(&stale), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox()[1].packet.destination, old_b);
+        assert_eq!(
+            b.inbox()[1].text.as_deref(),
+            Some("old address, still you?")
+        );
+        // The beacon counter restarts at 1 under the new
+        // identity, and A learns it as a neighbor from it.
+        b.send_beacon().unwrap();
+        let beacon_frame = drain(&b_frames).pop().unwrap();
+        assert_eq!(decode_beacon(&beacon_frame).unwrap().counter, 1);
+        assert_eq!(a.receive(&beacon_frame), ReceiveStatus::Beacon);
+        assert!(a.neighbors().iter().any(|n| n.node_id == b.node_id));
+        // And B still encrypts to A with the key it learned
+        // before rotating.
+        let reply = b
+            .send_text(&a.node_id.clone(), "still me", Encryption::Auto)
+            .unwrap();
+        assert!(is_encrypted(&reply));
+        assert_eq!(reply.origin, b.node_id);
+        let frame = drain(&b_frames).pop().unwrap();
+        assert_eq!(a.receive(&frame), ReceiveStatus::Delivered);
+        assert_eq!(a.inbox()[0].text.as_deref(), Some("still me"));
+    }
+
+    #[test]
+    fn rotation_floods_once_forged_does_not_block_genuine() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (mut c, c_frames, _) = capturing_node("C", 3);
+        let old_a = a.node_id.clone();
+        a.rotate_identity().unwrap();
+        let genuine = drain(&a_frames).pop().unwrap();
+        // A forged copy racing ahead — same old and new ids,
+        // garbage signature — must not poison the seen set.
+        let mut forged = decode_rotation(&genuine).unwrap();
+        forged.signature = vec![0u8; 64];
+        assert_eq!(
+            b.receive(&encode_rotation(&forged).unwrap()),
+            ReceiveStatus::Rotation
+        );
+        assert_eq!(b.resolve(&old_a), old_a);
+        assert!(drain(&b_frames).is_empty());
+        // The genuine frame still applies and floods onward once,
+        // TTL decremented.
+        assert_eq!(b.receive(&genuine), ReceiveStatus::Rotation);
+        assert_eq!(b.resolve(&old_a), a.node_id);
+        let forwarded = drain(&b_frames);
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(
+            decode_rotation(&forwarded[0]).unwrap().ttl,
+            MAX_KEY_FRAME_TTL - 1
+        );
+        // A second copy is deduplicated, not re-flooded.
+        assert_eq!(b.receive(&genuine), ReceiveStatus::Rotation);
+        assert!(drain(&b_frames).is_empty());
+        // The next hop forwards it again, one TTL poorer.
+        assert_eq!(c.receive(&forwarded[0]), ReceiveStatus::Rotation);
+        assert_eq!(c.resolve(&old_a), a.node_id);
+        let forwarded = drain(&c_frames);
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(
+            decode_rotation(&forwarded[0]).unwrap().ttl,
+            MAX_KEY_FRAME_TTL - 2
+        );
+        // A frame with TTL 1 is applied but not forwarded.
+        let (mut d, d_frames, _) = capturing_node("D", 4);
+        let mut last_hop = decode_rotation(&genuine).unwrap();
+        last_hop.ttl = 1;
+        assert_eq!(
+            d.receive(&encode_rotation(&last_hop).unwrap()),
+            ReceiveStatus::Rotation
+        );
+        assert_eq!(d.resolve(&old_a), a.node_id);
+        assert!(drain(&d_frames).is_empty());
+        // A second, different rotation for the same old key is
+        // ignored at the node too (first valid wins).
+        let x = plain_node("X", 5);
+        let y = plain_node("Y", 6);
+        let z = plain_node("Z", 7);
+        let (mut n, n_frames, _) = capturing_node("N", 8);
+        let first = encode_rotation(&make_rotation(&x, &y)).unwrap();
+        let second = encode_rotation(&make_rotation(&x, &z)).unwrap();
+        assert_eq!(n.receive(&first), ReceiveStatus::Rotation);
+        assert_eq!(drain(&n_frames).len(), 1);
+        assert_eq!(n.receive(&second), ReceiveStatus::Rotation);
+        assert_eq!(n.resolve(&x.node_id), y.node_id);
+        assert!(drain(&n_frames).is_empty());
+    }
+
+    #[test]
+    fn revocation_drops_packets_beacons_routes_and_sender_stops() {
+        let (mut a, _a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (mut c, c_frames, _) = capturing_node("C", 3);
+        beacon_to(&mut b, &b_frames, &mut a);
+        b.advertise_routes().unwrap();
+        for frame in drain(&b_frames) {
+            assert_eq!(a.receive(&frame), ReceiveStatus::RouteUpdate);
+        }
+        assert!(a.route_to(&b.node_id.clone()).is_some());
+        let before = b
+            .send_text(&a.node_id.clone(), "before revocation", Encryption::Auto)
+            .unwrap();
+        let frame = drain(&b_frames).pop().unwrap();
+        assert_eq!(a.receive(&frame), ReceiveStatus::Delivered);
+        assert_eq!(a.inbox().len(), 1);
+        let _ = before;
+        let revocation = b.revoke_self(&"x".repeat(100)).unwrap();
+        assert_eq!(revocation.reason.chars().count(), MAX_REASON_LEN);
+        assert!(b.is_revoked_self());
+        let frame = drain(&b_frames).pop().unwrap();
+        assert!(frame.len() <= MAX_REVOCATION_BYTES);
+        // The revocation floods: C forwards it once, TTL poorer.
+        assert_eq!(c.receive(&frame), ReceiveStatus::Revocation);
+        let forwarded = drain(&c_frames);
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(
+            decode_revocation(&forwarded[0]).unwrap().ttl,
+            MAX_KEY_FRAME_TTL - 1
+        );
+        // A drops B locally: neighbor, key and routes via B gone.
+        assert_eq!(a.receive(&frame), ReceiveStatus::Revocation);
+        assert!(a.is_revoked(&b.node_id));
+        assert!(a.neighbors().is_empty());
+        assert_eq!(a.known_encryption_key(&b.node_id), None);
+        assert!(a.route_to(&b.node_id.clone()).is_none());
+        // B cannot send anymore — not text, beacon, routes, SOS,
+        // a rotation, or a second revocation.
+        assert!(b.send_text(&a.node_id, "after", Encryption::Auto).is_err());
+        assert!(b.send_beacon().is_err());
+        assert!(b.advertise_routes().is_err());
+        assert!(b.send_sos("after").is_err());
+        assert!(b.rotate_identity().is_err());
+        assert!(b.revoke_self("again").is_err());
+        // A packet signed with B's key after the revocation is
+        // dropped on arrival: not delivered, not relayed.
+        let after = signed_text_packet(&b, &a.node_id, "I am still here", 9);
+        assert_eq!(a.receive(&after), ReceiveStatus::Revoked);
+        assert_eq!(a.inbox().len(), 1);
+        // A fresh beacon from the revoked key is ignored, not
+        // re-accepted as a neighbor.
+        let mut beacon = Beacon {
+            node_id: b.node_id.clone(),
+            signing_pubkey: b.signing_pubkey.to_vec(),
+            encryption_pubkey: b.encryption_pubkey.to_vec(),
+            counter: 99,
+            timestamp_us: T0 as i128 * 1000,
+            name: "B".to_string(),
+            signature: vec![0u8; 64],
+        };
+        let signing_bytes = beacon.signing_bytes().unwrap();
+        beacon.signature = b.signing_key.sign(&signing_bytes).to_bytes().to_vec();
+        assert_eq!(
+            a.receive(&encode_beacon(&beacon).unwrap()),
+            ReceiveStatus::Beacon
+        );
+        assert!(a.neighbors().is_empty());
+    }
+
+    #[test]
+    fn forged_and_untrusted_revocation_do_not_block_genuine() {
+        let victim = plain_node("V", 1);
+        let stranger = plain_node("S", 2);
+        let (mut n, n_frames, _) = capturing_node("N", 3);
+        let genuine = make_revocation(&victim, &victim);
+        // Forged first (the revoked node_id is public, so anyone
+        // can pre-poison a naive seen set), then an untrusted
+        // revoker's genuine signature: neither blocks the real
+        // revocation of the compromised key.
+        let mut forged = genuine.clone();
+        forged.signature = vec![0u8; 64];
+        assert_eq!(
+            n.receive(&encode_revocation(&forged).unwrap()),
+            ReceiveStatus::Revocation
+        );
+        assert!(!n.is_revoked(&victim.node_id));
+        assert!(drain(&n_frames).is_empty());
+        let untrusted = make_revocation(&stranger, &victim);
+        assert_eq!(
+            n.receive(&encode_revocation(&untrusted).unwrap()),
+            ReceiveStatus::Revocation
+        );
+        assert!(!n.is_revoked(&victim.node_id));
+        assert!(drain(&n_frames).is_empty());
+        assert_eq!(
+            n.receive(&encode_revocation(&genuine).unwrap()),
+            ReceiveStatus::Revocation
+        );
+        assert!(n.is_revoked(&victim.node_id));
+        assert_eq!(drain(&n_frames).len(), 1);
+    }
+
+    #[test]
+    fn official_trust_moves_on_rotation_and_official_revocation_applies() {
+        let (mut official, official_frames, _) = capturing_node("O", 1);
+        let (mut a, _a_frames, _) = capturing_node("A", 2);
+        let victim = plain_node("V", 3);
+        let old_official_key = official.signing_pubkey();
+        a.trust_official_key(old_official_key);
+        official.rotate_identity().unwrap();
+        let frame = drain(&official_frames).pop().unwrap();
+        assert_eq!(a.receive(&frame), ReceiveStatus::Rotation);
+        // Trust moved with the rotation: the old official key
+        // stops being official, the new one takes over.
+        assert!(!a.is_trusted_official(&old_official_key));
+        assert!(a.is_trusted_official(&official.signing_pubkey()));
+        // The victim's packet is delivered before the revocation.
+        let packet = signed_text_packet(&victim, &a.node_id, "hello", 11);
+        assert_eq!(a.receive(&packet), ReceiveStatus::Delivered);
+        // The rotated official key revokes the victim; A applies
+        // it because the signer is trusted there.
+        official
+            .revoke_other(victim.signing_pubkey(), "abuse")
+            .unwrap();
+        let frame = drain(&official_frames).pop().unwrap();
+        assert_eq!(a.receive(&frame), ReceiveStatus::Revocation);
+        assert!(a.is_revoked(&victim.node_id));
+        let packet = signed_text_packet(&victim, &a.node_id, "hello again", 12);
+        assert_eq!(a.receive(&packet), ReceiveStatus::Revoked);
+        assert_eq!(a.inbox().len(), 1);
+    }
+
+    #[test]
+    fn official_revocation_of_self_stops_sending_stranger_does_not() {
+        let (mut official, official_frames, _) = capturing_node("O", 1);
+        let (mut stranger, stranger_frames, _) = capturing_node("S", 2);
+        let (mut a, _a_frames, _) = capturing_node("A", 3);
+        a.trust_official_key(official.signing_pubkey());
+        // A stranger revoking A counts for nothing at A.
+        stranger.revoke_other(a.signing_pubkey(), "abuse").unwrap();
+        let frame = drain(&stranger_frames).pop().unwrap();
+        assert_eq!(a.receive(&frame), ReceiveStatus::Revocation);
+        assert!(!a.is_revoked_self());
+        assert!(a
+            .send_text(&stranger.node_id.clone(), "still here", Encryption::Plain)
+            .is_ok());
+        // The trusted official revoking A stops A from sending.
+        official.revoke_other(a.signing_pubkey(), "abuse").unwrap();
+        let frame = drain(&official_frames).pop().unwrap();
+        assert_eq!(a.receive(&frame), ReceiveStatus::Revocation);
+        assert!(a.is_revoked_self());
+        assert!(a
+            .send_text(&stranger.node_id, "after", Encryption::Plain)
+            .is_err());
+        assert!(a.send_beacon().is_err());
+        assert!(a.rotate_identity().is_err());
+    }
+
+    #[test]
+    fn local_revoke_blocks_packets_neighbor_and_routes() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        beacon_to(&mut b, &b_frames, &mut a);
+        b.advertise_routes().unwrap();
+        for frame in drain(&b_frames) {
+            assert_eq!(a.receive(&frame), ReceiveStatus::RouteUpdate);
+        }
+        assert!(a.route_to(&b.node_id.clone()).is_some());
+        b.send_text(&a.node_id.clone(), "hello", Encryption::Auto)
+            .unwrap();
+        let frame = drain(&b_frames).pop().unwrap();
+        assert_eq!(a.receive(&frame), ReceiveStatus::Delivered);
+        drain(&a_frames); // A's triggered route update, not delivered
+        assert!(a.revoke_local(&b.node_id.clone(), "spam"));
+        assert!(!a.revoke_local(&b.node_id.clone(), "spam"));
+        // A local decision broadcasts nothing.
+        assert!(drain(&a_frames).is_empty());
+        assert!(a.neighbors().is_empty());
+        assert_eq!(a.known_encryption_key(&b.node_id), None);
+        assert!(a.route_to(&b.node_id.clone()).is_none());
+        b.send_text(&a.node_id.clone(), "hello again", Encryption::Auto)
+            .unwrap();
+        let frame = drain(&b_frames).pop().unwrap();
+        assert_eq!(a.receive(&frame), ReceiveStatus::Revoked);
+        assert_eq!(a.inbox().len(), 1);
+    }
+
+    #[test]
+    fn contact_keys_capped_neighbors_survive_rotation_flood() {
+        // A rotation announcement carries the new X25519 key for
+        // a node that may never have been a neighbor here, and
+        // that key has no expiry: the table is capped, least
+        // recently learned-or-used first, and a current beacon
+        // neighbor's key is never the victim while a
+        // rotation-only key can go.
+        assert_eq!(MAX_CONTACT_KEYS, 1_024);
+        let options = NodeOptions {
+            max_contact_keys: 3,
+            ..NodeOptions::named("N")
+        };
+        let (mut node, node_frames, _) = capturing_node_with(options, 1);
+        let (mut neighbor, neighbor_frames, _) = capturing_node("B", 2);
+        beacon_to(&mut neighbor, &neighbor_frames, &mut node);
+        assert!(node.known_encryption_key(&neighbor.node_id).is_some());
+        let mut rotated = Vec::new();
+        for i in 0..5u8 {
+            let old = plain_node("X", 10 + i);
+            let new = plain_node("Y", 20 + i);
+            let frame = encode_rotation(&make_rotation(&old, &new)).unwrap();
+            assert_eq!(node.receive(&frame), ReceiveStatus::Rotation);
+            drain(&node_frames);
+            rotated.push(new);
+        }
+        assert_eq!(node.contact_keys.len(), 3);
+        assert!(node.known_encryption_key(&neighbor.node_id).is_some());
+        let known: Vec<bool> = rotated
+            .iter()
+            .map(|new| node.known_encryption_key(&new.node_id).is_some())
+            .collect();
+        assert_eq!(known, vec![false, false, false, true, true]);
+        // Writing to a distant contact refreshes its place: the
+        // next rotation forgets the now-oldest rotation-only
+        // key, not it.
+        let packet = node
+            .send_text(
+                &rotated[3].node_id.clone(),
+                "still encrypted?",
+                Encryption::Auto,
+            )
+            .unwrap();
+        assert!(is_encrypted(&packet));
+        drain(&node_frames);
+        let old = plain_node("X", 30);
+        let new = plain_node("Y", 31);
+        let frame = encode_rotation(&make_rotation(&old, &new)).unwrap();
+        assert_eq!(node.receive(&frame), ReceiveStatus::Rotation);
+        assert!(node.known_encryption_key(&rotated[3].node_id).is_some());
+        assert!(node.known_encryption_key(&rotated[4].node_id).is_none());
+        assert!(node.known_encryption_key(&neighbor.node_id).is_some());
+        let bad = NodeOptions {
+            max_contact_keys: 0,
+            ..NodeOptions::named("C")
+        };
+        assert!(MeshNode::from_seeds(bad, seed(9), seed(109)).is_err());
+    }
+
+    #[test]
+    fn own_rotation_route_table_ignores_retired_address() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        beacon_to(&mut a, &a_frames, &mut b);
+        beacon_to(&mut b, &b_frames, &mut a);
+        let old_b = b.node_id.clone();
+        b.rotate_identity().unwrap();
+        let frame = drain(&b_frames).pop().unwrap();
+        assert_eq!(a.receive(&frame), ReceiveStatus::Rotation);
+        // Updates about the retired (or current) own address are
+        // self-routes and never stored.
+        for destination in [&old_b, &b.node_id.clone()] {
+            let update = signed_route_frame(&a, vec![(destination, 0, 7)]);
+            assert_eq!(b.receive(&update), ReceiveStatus::RouteUpdate);
+        }
+        assert!(b
+            .routes()
+            .iter()
+            .all(|route| route.destination != old_b && route.destination != b.node_id));
+        assert!(b.route_to(&old_b).is_none());
+        // The full advertisement names the new address at metric
+        // 0, never the retired one.
+        b.advertise_routes().unwrap();
+        let mut advertised = Vec::new();
+        for frame in drain(&b_frames) {
+            advertised.extend(frame_entries(&frame));
+        }
+        assert!(advertised
+            .iter()
+            .any(|(destination, metric, _)| destination == &b.node_id && *metric == 0));
+        assert!(advertised
+            .iter()
+            .all(|(destination, _, _)| destination != &old_b));
     }
 }

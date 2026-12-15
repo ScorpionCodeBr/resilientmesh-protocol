@@ -13,9 +13,16 @@ Rust SOS is delivered to Python nodes, and distance-vector routes
 converge both ways (Python advertisements teach the Rust node,
 Rust advertisements teach Python, triggered updates propagate),
 with routed unicast going directed to the next hop instead of
-flooding, and a long text crossing reliably in both directions
+flooding, a long text crossing reliably in both directions
 (fragments one way, signed bitmap ACKs back, delivery reported
-by the sender's tracker).
+by the sender's tracker), and key rotation and revocation
+crossing both ways (the Rust node rotates and Python follows it
+to the new address and encryption key, a packet to the retired
+address still delivered through the alias; a Python node rotates
+and revokes and the Rust node follows, forwards the flooded
+frames, and drops the revoked origin's packets; official
+revocations signed by each implementation are applied by the
+other under its trust list).
 
 Simulation only: frames are handed between processes by this test,
 no radio is involved. Skipped when Cargo is not installed; the
@@ -29,16 +36,25 @@ import shutil
 import subprocess
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
 import pytest
 
 from rmp.ack import decode_ack, is_ack
+from rmp.broadcast import OfficialChannel
 from rmp.fragment import decode_fragment, is_fragment
 from rmp.identity import Identity
 from rmp.node import Node
 from rmp.packet import Packet, PacketType
+from rmp.presence import Beacon
+from rmp.rotation import (
+    Revocation,
+    RotationAnnouncement,
+    is_revocation,
+    is_rotation,
+)
 from rmp.routing import decode_route_update
 from rmp.transports import SimulatedMedium, TransportProfile
 
@@ -99,9 +115,10 @@ class RsNode:
         )
         info = self.command({"cmd": "info"})
         self.node_id = info["node_id"]
+        self.signing_pubkey = bytes.fromhex(info["signing_pubkey"])
         self.encryption_pubkey = bytes.fromhex(info["encryption_pubkey"])
 
-    def command(self, payload: dict) -> dict:
+    def command(self, payload: dict, allow_error: bool = False) -> dict:
         assert self._proc.stdin is not None and self._proc.stdout is not None
         self._proc.stdin.write(json.dumps(payload) + "\n")
         self._proc.stdin.flush()
@@ -109,7 +126,13 @@ class RsNode:
         if not line:
             raise AssertionError("Rust harness closed stdout unexpectedly")
         response = json.loads(line)
-        assert "error" not in response, response
+        if not allow_error:
+            assert "error" not in response, response
+        # The snapshot always names the current identity, so a
+        # rotation is followed from the response alone.
+        self.node_id = response["node_id"]
+        self.signing_pubkey = bytes.fromhex(response["signing_pubkey"])
+        self.encryption_pubkey = bytes.fromhex(response["encryption_pubkey"])
         return response
 
     def receive(self, frame: bytes, from_node: str | None = None) -> dict:
@@ -514,3 +537,286 @@ def test_rs_reliable_long_text_both_directions():
             e for e in info["inbox"] if e["packet_id"] == packet.packet_id
         )
         assert entry["text"] == TEXT_500
+
+
+def test_rs_rotation_python_follows_and_alias_delivers():
+    """B (Rust) rotates its identity: A (Python) verifies the
+    announcement, resolves the retired address to the new one,
+    learns the new encryption key from the announcement itself,
+    and its next encrypted text — addressed to the OLD id — is
+    re-addressed and decrypted by B under the new key. A stale
+    packet still carrying the old destination is delivered
+    through B's alias, and B's beacon counter restarts at 1."""
+    a = Node(Identity.generate("A"))
+    with rs_node("B") as b:
+        exchange_beacons(b, a)
+        old_b = b.node_id
+        assert a.known_encryption_key(old_b) == b.encryption_pubkey
+
+        rotated = b.command({"cmd": "rotate_identity"})
+        assert rotated["old_node_id"] == old_b
+        assert rotated["new_node_id"] == b.node_id != old_b
+        assert rotated["old_node_ids"] == [old_b]
+        assert len(rotated["outbox"]) == 1
+        frame = bytes.fromhex(rotated["outbox"][0])
+        assert len(frame) <= 200  # fits a LoRa frame
+        assert is_rotation(frame)
+        announcement = RotationAnnouncement.from_bytes(frame)
+        assert announcement.verify()  # signed with the OLD key
+        assert announcement.old_node_id == old_b
+        assert announcement.new_node_id == b.node_id
+        assert announcement.new_enc_pubkey == b.encryption_pubkey
+
+        assert a.receive(frame) == "rotation"
+        assert a.resolve(old_b) == b.node_id
+        assert a.known_encryption_key(old_b) is None
+        assert a.known_encryption_key(b.node_id) == b.encryption_pubkey
+
+        # Addressed to the retired id, delivered to the new one,
+        # encrypted to the new key learned from the announcement.
+        packet = a.send_text(old_b, "still you, under the new key?")
+        assert packet.destination == b.node_id
+        assert packet.payload["encrypted"] is True
+        delivered = b.receive(packet.to_cbor())
+        assert delivered["status"] == "delivered"
+        assert delivered["inbox"][-1]["destination"] == b.node_id
+        assert delivered["inbox"][-1]["text"] == "still you, under the new key?"
+
+        # A packet built before the rotation, still carrying the
+        # old destination, arrives through the alias.
+        stale = Packet(
+            type=PacketType.TEXT,
+            origin=a.node_id,
+            origin_pubkey=a.identity.public_key_bytes,
+            destination=old_b,
+            payload={"encrypted": False, "text": "old address, still you?"},
+        )
+        stale.sign(a.identity.sign)
+        delivered = b.receive(stale.to_bytes())
+        assert delivered["status"] == "delivered"
+        assert delivered["inbox"][-1]["destination"] == old_b
+        assert delivered["inbox"][-1]["text"] == "old address, still you?"
+
+        # The new identity beacons like a restarted node
+        # (counter 1) and A learns it as a neighbor.
+        beacon_frame = bytes.fromhex(b.command({"cmd": "beacon"})["outbox"][0])
+        assert Beacon.from_bytes(beacon_frame).counter == 1
+        assert a.receive(beacon_frame) == "beacon"
+        assert b.node_id in a.neighbors
+
+        # B still encrypts to A with the key learned before it
+        # rotated, now signing as the new identity.
+        sent = b.command(
+            {"cmd": "send_text", "destination": a.node_id, "text": "still me"}
+        )
+        assert sent["encrypted"] is True
+        frame = bytes.fromhex(sent["outbox"][0])
+        assert Packet.from_bytes(frame).origin == b.node_id
+        assert a.receive(frame) == "delivered"
+        received = next(p for p in a.inbox if p.packet_id == sent["packet_id"])
+        assert a.decrypt_text(received) == "still me"
+
+
+def test_python_rotation_and_revocation_rust_follows_and_drops():
+    """A (Python) rotates: B (Rust) verifies, resolves the old
+    address, floods the announcement onward to C (Python), and
+    its next encrypted text — addressed to A's OLD id — reaches
+    A under the new key. Then A revokes itself: B forwards the
+    revocation, drops A's later packets (new and retired origin
+    alike) and ignores its beacons. A forged and an untrusted
+    revocation of C do not block C's genuine one at B."""
+    a = Node(Identity.generate("A"))
+    c = Node(Identity.generate("C"))
+    with rs_node("B") as b:
+        exchange_beacons(b, a, c)
+        old_a_identity = a.identity
+        old_a = a.node_id
+
+        announcement = a.rotate_identity()  # no medium: frame by hand
+        assert a.node_id != old_a
+        received = b.receive(announcement.to_bytes())
+        assert received["status"] == "rotation"
+        # Flooded onward once, TTL decremented, signature intact.
+        assert len(received["outbox"]) == 1
+        forwarded = bytes.fromhex(received["outbox"][0])
+        assert is_rotation(forwarded)
+        forwarded_announcement = RotationAnnouncement.from_bytes(forwarded)
+        assert forwarded_announcement.ttl == announcement.ttl - 1
+        assert forwarded_announcement.verify()
+        assert c.receive(forwarded) == "rotation"
+        assert c.resolve(old_a) == a.node_id
+        resolved = b.command({"cmd": "resolve", "node_id": old_a})
+        assert resolved["resolved"] == a.node_id
+        assert resolved["revoked"] is False
+
+        # Addressed to A's retired id, re-addressed to the new
+        # one and encrypted to the new key from the announcement.
+        sent = b.command(
+            {
+                "cmd": "send_text",
+                "destination": old_a,
+                "text": "followed you to the new key",
+            }
+        )
+        assert sent["encrypted"] is True
+        frame = bytes.fromhex(
+            (sent["outbox"] or [sent["directed_outbox"][0]["frame"]])[0]
+        )
+        assert Packet.from_bytes(frame).destination == a.node_id
+        assert a.receive(frame) == "delivered"
+        received_packet = next(
+            p for p in a.inbox if p.packet_id == sent["packet_id"]
+        )
+        assert a.decrypt_text(received_packet) == "followed you to the new key"
+
+        # A revokes itself; B forwards the revocation to C and
+        # drops A locally.
+        revocation = a.revoke_self("compromised")
+        received = b.receive(revocation.to_bytes())
+        assert received["status"] == "revocation"
+        assert len(received["outbox"]) == 1
+        forwarded = bytes.fromhex(received["outbox"][0])
+        assert is_revocation(forwarded)
+        assert Revocation.from_bytes(forwarded).ttl == revocation.ttl - 1
+        assert c.receive(forwarded) == "revocation"
+        assert c.key_registry.is_revoked(a.node_id)
+        for node_id in (a.node_id, old_a):
+            resolved = b.command({"cmd": "resolve", "node_id": node_id})
+            assert resolved["revoked"] is True
+        assert a.node_id not in received["neighbors"]
+
+        # Packets from the revoked origin — the new key and the
+        # retired one, which resolves into it — are dropped
+        # before routing, and its beacons are ignored.
+        inbox_before = len(received["inbox"])
+        for identity in (a.identity, old_a_identity):
+            packet = Packet(
+                type=PacketType.TEXT,
+                origin=identity.node_id,
+                origin_pubkey=identity.public_key_bytes,
+                destination=b.node_id,
+                payload={"encrypted": False, "text": "I am still here"},
+            )
+            packet.sign(identity.sign)
+            dropped = b.receive(packet.to_bytes())
+            assert dropped["status"] == "revoked"
+            assert len(dropped["inbox"]) == inbox_before
+            assert dropped["outbox"] == []
+        beacon = Beacon.create(a.identity, 99)
+        ignored = b.receive(beacon.to_bytes())
+        assert ignored["status"] == "beacon"
+        assert a.node_id not in ignored["neighbors"]
+
+        # Forged and untrusted revocations of C must not block
+        # C's genuine self-revocation at B.
+        genuine = Revocation.create(c.identity, c.identity.public_key_bytes)
+        forged = replace(genuine, signature=b"\x00" * 64)
+        stranger = Identity.generate("S")
+        untrusted = Revocation.create(stranger, c.identity.public_key_bytes)
+        for frame in (forged.to_bytes(), untrusted.to_bytes()):
+            received = b.receive(frame)
+            assert received["status"] == "revocation"
+            assert received["outbox"] == []  # rejected frames do not flood
+        assert b.command({"cmd": "resolve", "node_id": c.node_id})["revoked"] is False
+        packet = c.send_text(b.node_id, "before my revocation")
+        assert b.receive(packet.to_cbor())["status"] == "delivered"
+        received = b.receive(genuine.to_bytes())
+        assert received["status"] == "revocation"
+        assert len(received["outbox"]) == 1  # the genuine one floods
+        packet = Packet(
+            type=PacketType.TEXT,
+            origin=c.node_id,
+            origin_pubkey=c.identity.public_key_bytes,
+            destination=b.node_id,
+            payload={"encrypted": False, "text": "after my revocation"},
+        )
+        packet.sign(c.identity.sign)
+        assert b.receive(packet.to_bytes())["status"] == "revoked"
+
+
+def test_official_revocation_crosses_between_python_and_rust():
+    """Official revocations signed by each implementation are
+    applied by the other under its trust list: a Python official
+    key revokes A and B (Rust, trusting it) drops A's packets;
+    the Rust node, trusted as an official key by C (Python),
+    revokes D and C drops D's packets. The Rust node then
+    revokes itself and refuses to send."""
+    official = OfficialChannel.generate("Civil Defense")
+    a = Node(Identity.generate("A"))
+    c = Node(Identity.generate("C"))
+    d = Node(Identity.generate("D"))
+    with rs_node("B") as b:
+        exchange_beacons(b, a, c, d)
+        trusted = b.command(
+            {"cmd": "trust_official", "pubkey": official.public_key_bytes.hex()}
+        )
+        assert trusted["trusted_official_keys"] == [
+            official.public_key_bytes.hex()
+        ]
+        # A's packet is delivered before the revocation.
+        packet = a.send_text(b.node_id, "before the official revocation")
+        assert b.receive(packet.to_cbor())["status"] == "delivered"
+
+        revocation = Revocation.create(
+            official.identity, a.identity.public_key_bytes, reason="abuse"
+        )
+        received = b.receive(revocation.to_bytes())
+        assert received["status"] == "revocation"
+        assert len(received["outbox"]) == 1  # flooded onward
+        assert a.node_id not in received["neighbors"]
+        packet = Packet(
+            type=PacketType.TEXT,
+            origin=a.node_id,
+            origin_pubkey=a.identity.public_key_bytes,
+            destination=b.node_id,
+            payload={"encrypted": False, "text": "after the revocation"},
+        )
+        packet.sign(a.identity.sign)
+        assert b.receive(packet.to_bytes())["status"] == "revoked"
+
+        # The other direction: C trusts the Rust node's key as
+        # official, the Rust node revokes D, C applies it.
+        c.trusted_official_keys.add(b.signing_pubkey)
+        packet = d.send_text(c.node_id, "before the Rust revocation")
+        assert c.receive(packet.to_bytes()) == "delivered"
+        revoked = b.command(
+            {
+                "cmd": "revoke_other",
+                "pubkey": d.identity.public_key_bytes.hex(),
+                "reason": "abuse",
+            }
+        )
+        assert revoked["revoked_node_id"] == d.node_id
+        assert len(revoked["outbox"]) == 1
+        frame = bytes.fromhex(revoked["outbox"][0])
+        assert is_revocation(frame)
+        assert Revocation.from_bytes(frame).verify(
+            trusted_official_keys={b.signing_pubkey}
+        )
+        assert c.receive(frame) == "revocation"
+        assert c.key_registry.is_revoked(d.node_id)
+        packet = Packet(
+            type=PacketType.TEXT,
+            origin=d.node_id,
+            origin_pubkey=d.identity.public_key_bytes,
+            destination=c.node_id,
+            payload={"encrypted": False, "text": "after the Rust revocation"},
+        )
+        packet.sign(d.identity.sign)
+        assert c.receive(packet.to_bytes()) == "revoked"
+
+        # The Rust node revokes itself: the frame verifies as a
+        # self-revocation at C, and B refuses to send afterwards.
+        revoked = b.command({"cmd": "revoke_self", "reason": "compromised"})
+        assert revoked["revoked_self"] is True
+        frame = bytes.fromhex(revoked["outbox"][0])
+        assert Revocation.from_bytes(frame).verify()
+        assert c.receive(frame) == "revocation"
+        assert c.key_registry.is_revoked(b.node_id)
+        refused = b.command(
+            {"cmd": "send_text", "destination": c.node_id, "text": "after"},
+            allow_error=True,
+        )
+        assert "revoked" in refused["error"]
+        refused = b.command({"cmd": "rotate_identity"}, allow_error=True)
+        assert "revoked" in refused["error"]

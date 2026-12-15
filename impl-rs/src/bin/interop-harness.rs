@@ -20,6 +20,12 @@
 //!    "max_attempts":3,"ack_wait_ms":0}
 //!   {"cmd":"poll_reliable","packet_id":"<hex>"}
 //!   {"cmd":"send_sos","text":"..."}
+//!   {"cmd":"rotate_identity"}
+//!   {"cmd":"revoke_self","reason":"compromised"}
+//!   {"cmd":"revoke_other","pubkey":"<hex>","reason":"abuse"}
+//!   {"cmd":"revoke_local","node_id":"<node_id>","reason":"blocked"}
+//!   {"cmd":"trust_official","pubkey":"<hex>"}
+//!   {"cmd":"resolve","node_id":"<node_id>"}
 //!   {"cmd":"quit"}
 //!
 //! Every response also carries the node's route table ("routes":
@@ -32,7 +38,16 @@
 //! result, the driver delivers fragments and ACKs, and
 //! poll_reliable drives retransmission rounds and reports the
 //! final outcome; both carry delivered/attempts/fragments_sent/
-//! missing/stored/note. The receive command's optional "from"
+//! missing/stored/note. The rotation/revocation commands carry
+//! the old/new node_ids (or the revoked node_id and reason) and
+//! the announcement leaves through the outbox like any flooded
+//! frame; every snapshot also carries the retired addresses
+//! ("old_node_ids"), whether this identity was revoked
+//! ("revoked_self") and the trusted official keys, and its
+//! node_id/signing/encryption keys always name the CURRENT
+//! identity, so the driver follows a rotation from the response
+//! alone. "resolve" answers the rotation-chain resolution and
+//! whether the id is revoked here. The receive command's optional "from"
 //! names the delivering neighbor, which is what lets ACKs travel
 //! back along the fragments' return path. The transmit callback reports one neighbor
 //! reached (the driver is the medium), so originated packets are
@@ -108,6 +123,25 @@ fn snapshot(
             ),
         ),
         ("pending", Value::Int(node.pending().len() as i128)),
+        (
+            "old_node_ids",
+            Value::Array(
+                node.old_node_ids()
+                    .iter()
+                    .map(|id| Value::Text(id.clone()))
+                    .collect(),
+            ),
+        ),
+        ("revoked_self", Value::Bool(node.is_revoked_self())),
+        (
+            "trusted_official_keys",
+            Value::Array(
+                node.trusted_official_keys()
+                    .iter()
+                    .map(|key| Value::Text(to_hex(key)))
+                    .collect(),
+            ),
+        ),
         (
             "routes",
             Value::Array(
@@ -230,7 +264,7 @@ fn optional_int(command: &Value, key: &str) -> Result<Option<i128>, String> {
 }
 
 fn explicit_key(command: &Value) -> Result<Option<[u8; 32]>, String> {
-    match optional_text(command, "recipient_enc_key")? {
+    match optional_text(&command, "recipient_enc_key")? {
         None => Ok(None),
         Some(hex) => {
             let bytes = from_hex(hex, "recipient_enc_key").map_err(|e| e.to_string())?;
@@ -240,6 +274,14 @@ fn explicit_key(command: &Value) -> Result<Option<[u8; 32]>, String> {
             Ok(Some(key))
         }
     }
+}
+
+fn required_pubkey(command: &Value, key: &str) -> Result<[u8; 32], String> {
+    let hex = required_text(&command, key)?;
+    let bytes = from_hex(hex, key).map_err(|e| e.to_string())?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{key} must be a 32-byte Ed25519 public key"))
 }
 
 fn delivery_fields(result: &DeliveryResult) -> Vec<(&'static str, Value)> {
@@ -360,6 +402,57 @@ fn handle(
             Ok(vec![
                 ("status", Value::Text("sent".to_string())),
                 ("packet_id", Value::Text(packet.packet_id)),
+            ])
+        }
+        "rotate_identity" => {
+            let announcement = node.rotate_identity().map_err(|e| e.to_string())?;
+            Ok(vec![
+                ("status", Value::Text("rotated".to_string())),
+                ("old_node_id", Value::Text(announcement.old_node_id)),
+                ("new_node_id", Value::Text(announcement.new_node_id)),
+            ])
+        }
+        "revoke_self" => {
+            let reason = optional_text(&command, "reason")?.unwrap_or("compromised");
+            let revocation = node.revoke_self(reason).map_err(|e| e.to_string())?;
+            Ok(vec![
+                ("status", Value::Text("revoked".to_string())),
+                ("revoked_node_id", Value::Text(revocation.node_id)),
+                ("reason", Value::Text(revocation.reason)),
+            ])
+        }
+        "revoke_other" => {
+            let pubkey = required_pubkey(&command, "pubkey")?;
+            let reason = optional_text(&command, "reason")?.unwrap_or("compromised");
+            let revocation = node
+                .revoke_other(pubkey, reason)
+                .map_err(|e| e.to_string())?;
+            Ok(vec![
+                ("status", Value::Text("revoked".to_string())),
+                ("revoked_node_id", Value::Text(revocation.node_id)),
+                ("reason", Value::Text(revocation.reason)),
+            ])
+        }
+        "revoke_local" => {
+            let node_id = required_text(&command, "node_id")?.to_string();
+            let reason = optional_text(&command, "reason")?.unwrap_or("blocked");
+            let blocked = node.revoke_local(&node_id, reason);
+            Ok(vec![
+                ("status", Value::Text("blocked".to_string())),
+                ("blocked", Value::Bool(blocked)),
+            ])
+        }
+        "trust_official" => {
+            let pubkey = required_pubkey(&command, "pubkey")?;
+            node.trust_official_key(pubkey);
+            Ok(vec![("status", Value::Text("trusted".to_string()))])
+        }
+        "resolve" => {
+            let node_id = required_text(&command, "node_id")?;
+            Ok(vec![
+                ("status", Value::Text("resolved".to_string())),
+                ("resolved", Value::Text(node.resolve(node_id))),
+                ("revoked", Value::Bool(node.is_revoked(node_id))),
             ])
         }
         "quit" => {

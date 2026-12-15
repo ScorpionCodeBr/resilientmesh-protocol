@@ -21,8 +21,8 @@ negative cases. Unit tests in `src/lib.rs` pin the codecs
 themselves (CBOR integer/float extremes, Python-style float
 spelling, canonical base64, timestamp conversion, strict JSON),
 and unit tests in `src/node.rs` pin the node behavior below —
-97 Rust tests in total (44 vector and negative-case checks,
-11 codec unit tests, 42 node unit tests).
+109 Rust tests in total (44 vector and negative-case checks,
+11 codec unit tests, 54 node unit tests).
 
 ## Wire layer (`src/lib.rs`)
 
@@ -58,8 +58,9 @@ and unit tests in `src/node.rs` pin the node behavior below —
 `MeshNode` is a node that can join a mesh with the Python reference
 in simulation, mirroring the reference node's core behavior
 (`rmp/node.py`, `rmp/router.py`, `rmp/presence.py`, `rmp/limits.py`,
-`rmp/routing.py`). It started with the JavaScript node's scope and
-now also routes:
+`rmp/routing.py`, `rmp/rotation.py`). It started with the
+JavaScript node's scope and now also routes, fragments and ACKs
+reliably, and rotates and revokes keys:
 
 - Identity: Ed25519 signing + X25519 encryption keys, generated
   from system randomness (`MeshNode::generate`) or built from fixed
@@ -74,7 +75,7 @@ now also routes:
   `node.receive(frame)`, which returns the Python router's status
   vocabulary (`ReceiveStatus`: delivered, relayed, stored,
   duplicate, invalid, dropped, rate-limited, plus
-  beacon/fragment/route-update/ack). Feed frames with
+  beacon/fragment/route-update/ack/rotation/revocation/revoked). Feed frames with
   `node.receive_from(frame, Some(sender_id))` when the immediate
   sender is known: ACK breadcrumbs and directed ACK replies use
   it, exactly as the Python node's `from_node`.
@@ -170,14 +171,54 @@ now also routes:
   update is authenticated to the sending neighbor, not the
   route's origin, so a lying neighbor can blackhole routed
   traffic but never forge or read end-to-end-signed packets.
+- Key rotation and revocation (SPEC section 4.6, mirroring
+  `rmp/rotation.py`): a bounded key registry (1,024 rotations
+  and 1,024 revocations, oldest forgotten first) where the
+  first valid announcement wins, a revoked key cannot rotate,
+  chains resolve to the current address, and an id that rotated
+  into a revoked one counts as revoked; timestamps are a
+  5-minute future-skew guard, not an expiry. Rotation and
+  revocation frames flood (TTL 5, at most 200 bytes) and are
+  remembered for deduplication only once the registry accepts
+  them, so a forged copy racing ahead of the genuine frame —
+  the revoked `node_id` is public — cannot poison the seen set
+  and eat it. `rotate_identity()` moves to a fresh
+  Ed25519+X25519 identity, signed by the old key and carrying
+  the new X25519 key, keeps the retired address as a delivery
+  alias (a peer that missed the announcement still reaches the
+  node), moves the route table's self set, and restarts the
+  beacon counter; destinations and encryption keys follow the
+  rotation chain on send, so the next message to a retired
+  address is re-addressed and encrypted to the new key.
+  `revoke_self()` broadcasts a self-signed revocation and stops
+  the node sending; `revoke_other()` originates an official
+  revocation (applied by peers only where this key is trusted
+  via `trust_official_key()`); `revoke_local()` blocks an id on
+  this node only, with no signature and no broadcast. Packets
+  from a revoked origin are dropped before routing (not
+  delivered, relayed, stored or remembered), its beacons and
+  route updates are ignored, and applying a revocation forgets
+  the neighbor, its learned key, the routes via it and any
+  official trust in it; a rotated official key moves the trust
+  to the new key. Learned X25519 contact keys (from beacons and
+  rotation announcements) are capped at 1,024, least recently
+  learned-or-used first, never evicting a current neighbor's
+  key while a rotation-only key can go. Two limits are
+  inherited from the Python reference: fragments carry no
+  origin, so a revoked node's fragments still cost reassembly
+  slots until the reassembled packet is dropped, and fragment
+  ACKs are answered only for the current address, so a reliable
+  send to a retired address is delivered through the alias but
+  never ACKed.
 
 Live exchange with the Python reference is tested by
 `tests/test_rs_interop.py`, which builds and drives this node
 through `src/bin/interop-harness.rs` (JSON lines, hex frames,
 mirroring `impl-js/interop-harness.mjs`, extended with an
 `advertise_routes` command, a route-table snapshot, a
-directed-outbox, `send_text_reliable`/`poll_reliable` commands and
-an optional frame sender): beacons exchanged and learned both ways, an
+directed-outbox, `send_text_reliable`/`poll_reliable` and
+rotation/revocation commands and an optional frame sender):
+beacons exchanged and learned both ways, an
 encrypted text relayed Python → Rust → Python and decrypted at
 the far end, a Rust-originated encrypted text decrypted by
 Python, a Python reply read by the Rust node, a Rust SOS
@@ -189,7 +230,14 @@ directed to the next hop instead of flooding, and a long
 encrypted text sent reliably in both directions — Rust fragments
 answered by Python's signed ACKs until the Rust node reports
 delivery, and Python's reliable sender completed by the Rust
-node's ACKs. That is simulation
+node's ACKs, and key rotation and revocation in both
+directions — the Rust node rotates and Python follows it to the
+new address and encryption key (a stale packet to the retired
+address still delivered through the alias), a Python node
+rotates and revokes and the Rust node follows, forwards the
+flooded frames and drops the revoked origin, and official
+revocations signed by each implementation are applied by the
+other under its trust list. That is simulation
 — frames handed between processes by the test — not a radio or
 field test. The Python suite skips cleanly when Cargo is not
 installed.
@@ -208,14 +256,12 @@ the vectors file. Versions are pinned in `Cargo.lock`.
 
 ## What it does not do
 
-Honest limits: no transports and no radio; no key
-rotation or revocation handling — rotation and revocation
-frames are dropped, not relayed, the route table has no
-retired-address aliases, and a revoked neighbor's route updates
-are not filtered the way the Python node filters them; no
-persistence (identity, inbox, queue and routes live in memory,
-and the own route sequence number restarts at 1 with the node,
-as in Python). A relay stores a unicast packet only when its
+Honest limits: no transports and no radio; no
+persistence (identity, inbox, queue, routes and the key
+registry live in memory, and the own route sequence number
+restarts at 1 with the node, as in Python — a restarted node
+that missed a revocation accepts the revoked key until the
+frame reaches it again). A relay stores a unicast packet only when its
 transmission reached nobody (the transmit callback reports a
 count, not which neighbors were reached, where the Python router
 also stores when the destination itself was not reached). It has
@@ -224,6 +270,5 @@ suite, the node unit tests, and the simulated live exchange with
 Python. The full-featured implementations remain the Python
 reference (`rmp/`) and the Kotlin port (`android/core/`); this
 crate is the portable Rust reference implementation's wire layer
-and node, not yet the whole v1.0 thing — transports, rotation/
-revocation in Rust, and peer review of the frozen spec, are
-still open.
+and node, not yet the whole v1.0 thing — transports in Rust and
+peer review of the frozen spec are still open.

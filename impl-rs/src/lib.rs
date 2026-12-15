@@ -15,9 +15,9 @@
 //! automatic E2EE, controlled-flooding relay, per-origin rate
 //! limiting, fragmentation on send and reassembly on receive,
 //! signed bitmap ACKs with selective retransmission, distance-
-//! vector routing, and minimal store-and-forward. It has no
-//! transports and no radio, no key rotation or revocation
-//! handling, and no persistence.
+//! vector routing, key rotation and revocation, and minimal
+//! store-and-forward. It has no transports and no radio, and no
+//! persistence.
 //! Nothing here has ever run on a phone; the evidence is the
 //! conformance-vector suite, the node unit tests, and the live
 //! exchange with the Python reference in `tests/test_rs_interop.py`
@@ -25,7 +25,9 @@
 
 pub mod node;
 
-pub use node::{DeliveryResult, MeshNode, ReliableOptions};
+pub use node::{
+    DeliveryResult, KeyRegistry, MeshNode, ReliableOptions, RevocationOutcome, RotationOutcome,
+};
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -2475,8 +2477,28 @@ impl Rotation {
         ])
     }
 
+    /// True when this rotation is genuine, as in the Python
+    /// reference: the new key differs from the old one (a
+    /// rotation to the same key is not a rotation), the key and
+    /// signature lengths are exact, and the Ed25519 signature
+    /// by the OLD key is valid for these fields.
     pub fn verify(&self) -> bool {
-        matches!(self.signing_bytes(), Ok(bytes) if verify_signature(&self.old_pubkey, &bytes, &self.signature))
+        self.old_pubkey.len() == 32
+            && self.new_pubkey.len() == 32
+            && self.new_enc_pubkey.len() == 32
+            && self.signature.len() == 64
+            && self.new_pubkey != self.old_pubkey
+            && matches!(self.signing_bytes(), Ok(bytes) if verify_signature(&self.old_pubkey, &bytes, &self.signature))
+    }
+
+    /// Copy with TTL decreased by 1, ready to forward. The
+    /// signature is preserved: it does not cover the TTL, so a
+    /// forwarder decreases it without invalidating the
+    /// signature.
+    pub fn forwarded(&self) -> Rotation {
+        let mut forwarded = self.clone();
+        forwarded.ttl -= 1;
+        forwarded
     }
 }
 
@@ -2560,14 +2582,31 @@ impl Revocation {
         ])
     }
 
-    /// `trusted_officials` holds raw official public keys.
+    /// `trusted_officials` holds raw official public keys. True
+    /// when this revocation is genuine, as in the Python
+    /// reference: exact key/signature lengths, the signature
+    /// valid under the revoker key, and the revoker authorized —
+    /// either the revoked key itself (self-revocation) or a
+    /// trusted official key. A revocation signed by a stranger
+    /// is not trusted, however valid its signature.
     pub fn verify(&self, trusted_officials: &[&[u8]]) -> bool {
         let authorized = self.revoker_pubkey == self.pubkey
             || trusted_officials
                 .iter()
                 .any(|key| *key == self.revoker_pubkey.as_slice());
-        authorized
+        self.pubkey.len() == 32
+            && self.revoker_pubkey.len() == 32
+            && self.signature.len() == 64
+            && authorized
             && matches!(self.signing_bytes(), Ok(bytes) if verify_signature(&self.revoker_pubkey, &bytes, &self.signature))
+    }
+
+    /// Copy with TTL decreased by 1, ready to forward. The
+    /// signature is preserved: it does not cover the TTL.
+    pub fn forwarded(&self) -> Revocation {
+        let mut forwarded = self.clone();
+        forwarded.ttl -= 1;
+        forwarded
     }
 }
 
