@@ -12,7 +12,15 @@
 import assert from "node:assert/strict";
 
 import { MeshNode, linkNodes } from "./node.mjs";
-import { Packet, encodeCbor, encodeFragment } from "./rmp.mjs";
+import {
+  Packet,
+  decodeRevocation,
+  decodeRotation,
+  encodeCbor,
+  encodeFragment,
+  encodeRevocation,
+  encodeRotation,
+} from "./rmp.mjs";
 
 let checks = 0;
 function check(name, fn) {
@@ -295,6 +303,116 @@ check("per-origin rate limit: 30 packets a minute, then blocked", () => {
   assert.deepEqual(statuses.slice(0, 30), Array(30).fill("delivered"));
   assert.equal(statuses[30], "rate_limited");
   assert.equal(b.inbox.length, 30);
+});
+
+check("rotation: peers follow to the new address/key, alias still delivers", () => {
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  linkNodes(a, b);
+  a.sendBeacon();
+  b.sendBeacon();
+  const oldId = b.nodeId;
+  const frame = b.rotateIdentity();
+  assert.notEqual(b.nodeId, oldId);
+  assert.equal(decodeRotation(frame).old_node_id, oldId);
+  assert.equal(a.resolve(oldId), b.nodeId);
+  assert.ok(a.knownEncryptionKey(oldId).equals(b.encryptionPubkey));
+  // A writes to the retired address: the packet is re-addressed to
+  // the current one and encrypted to the new key from the announcement.
+  const packet = a.sendText(oldId, "still reachable");
+  assert.equal(packet.destination, b.nodeId);
+  assert.equal(packet.payload.encrypted, true);
+  assert.equal(b.inbox.at(-1).text, "still reachable");
+  // A packet actually addressed to the retired alias (sent by a node
+  // that never heard the rotation) is still delivered there.
+  const { node: c, frames } = capturingNode({ name: "C" });
+  c.sendText(oldId, "to the old address");
+  assert.equal(b.receive(frames[0]), "delivered");
+  assert.equal(b.inbox.at(-1).text, "to the old address");
+  // The new identity beacons like a restarted node (counter from 1).
+  b.sendBeacon();
+  assert.ok(a.neighbors.has(b.nodeId));
+});
+
+check("forged rotation/revocation do not poison the genuine frames", () => {
+  const { node: b, frames: bOut } = capturingNode({ name: "B" });
+  const a = new MeshNode({ name: "A" });
+  const oldId = b.nodeId;
+  const genuine = b.rotateIdentity();
+  const forged = decodeRotation(genuine);
+  forged.signature = Buffer.alloc(64, 7); // same ids, garbage signature
+  assert.equal(a.receive(encodeRotation(forged)), "invalid");
+  assert.equal(a.resolve(oldId), oldId);
+  assert.equal(a.receive(genuine), "rotation"); // not a poisoned duplicate
+  assert.equal(a.resolve(oldId), b.nodeId);
+  assert.equal(a.receive(genuine), "rotation"); // duplicate: accepted once
+  // Same for revocation: a forged copy naming the victim first.
+  const revocation = b.revokeSelf();
+  const forgedRevocation = decodeRevocation(revocation);
+  forgedRevocation.signature = Buffer.alloc(64, 9);
+  assert.equal(a.receive(encodeRevocation(forgedRevocation)), "invalid");
+  assert.equal(a.isRevoked(b.nodeId), false);
+  assert.equal(a.receive(revocation), "revocation");
+  assert.equal(a.isRevoked(b.nodeId), true);
+  assert.equal(a.isRevoked(oldId), true); // rotated into a revoked id
+  void bOut;
+});
+
+check("revoked origin is dropped; revoked node cannot send, beacon or rotate", () => {
+  const a = new MeshNode({ name: "A" });
+  const { node: b, frames } = capturingNode({ name: "B" });
+  b.sendText(a.nodeId, "before revocation");
+  b.sendBeacon();
+  const revocation = b.revokeSelf("compromised");
+  assert.equal(a.receive(revocation), "revocation");
+  assert.equal(a.receive(frames[0]), "revoked");
+  assert.equal(a.receive(frames[1]), "dropped"); // beacon from a dead key
+  assert.equal(a.inbox.length, 0);
+  assert.throws(() => b.sendText(a.nodeId, "too late"), /revoked/);
+  assert.throws(() => b.sendBeacon(), /revoked/);
+  assert.throws(() => b.rotateIdentity(), /revoked/);
+  assert.throws(() => b.revokeSelf(), /already revoked/);
+});
+
+check("official revocation counts only from a trusted official key", () => {
+  const official = new MeshNode({ name: "official" });
+  const victim = new MeshNode({ name: "victim" });
+  const stranger = new MeshNode({ name: "stranger" });
+  const a = new MeshNode({
+    name: "A",
+    trustedOfficialKeys: [official.signingPubkey],
+  });
+  const { frames } = capturingNode();
+  victim.transmit = (frame) => frames.push(Buffer.from(frame));
+  victim.sendText(a.nodeId, "hello");
+  // Stranger-signed revocation of the victim: untrusted, ignored.
+  const forged = encodeRevocation({
+    pubkey: victim.signingPubkey,
+    revoker_pubkey: stranger.signingPubkey,
+    reason: "because",
+    timestamp_us: Date.now() * 1000,
+    ttl: 5,
+    signature: Buffer.alloc(64, 3),
+  });
+  assert.equal(a.receive(forged), "invalid");
+  assert.equal(a.receive(frames[0]), "delivered");
+  // The trusted official's signed revocation does count — and after
+  // the official rotates, the trust (and revoking power) moves with
+  // it to the new key.
+  const victim2 = new MeshNode({ name: "victim2" });
+  const rotation = official.rotateIdentity();
+  assert.equal(a.receive(rotation), "rotation");
+  const officialRevocation = official.revokeOther(victim.signingPubkey, "abuse");
+  assert.equal(a.receive(officialRevocation), "revocation");
+  assert.equal(a.isRevoked(victim.nodeId), true);
+  void victim2;
+  // Local block: this node only, no broadcast.
+  assert.equal(a.revokeLocal(stranger.nodeId), true);
+  assert.equal(a.revokeLocal(stranger.nodeId), false);
+  const { frames: frames2 } = capturingNode();
+  stranger.transmit = (frame) => frames2.push(Buffer.from(frame));
+  stranger.sendText(a.nodeId, "blocked now");
+  assert.equal(a.receive(frames2[0]), "revoked");
 });
 
 console.log(`\n${checks} checks passed`);

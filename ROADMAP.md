@@ -1565,6 +1565,24 @@ limiting against DoS; no PKI/automatic key exchange.
   phrase in `docs/INTEROP.md` and stale toolchain paths in
   `android/BUILD.md`. Software evidence only — simulation, emulation
   and loopback TCP; no radio or field result is claimed.
+* **Key rotation and revocation in the JavaScript node
+  (Dec/2026):** the JS node now also rotates and revokes (SPEC
+  section 4.6, mirroring `rmp/rotation.py`) — bounded key registry
+  (1,024 rotations/revocations/contact keys, first valid
+  announcement wins, a revoked key cannot rotate, chains resolve
+  to the current address), flooded rotation/revocation frames
+  (TTL 5) deduplicated only once the registry accepts them, own
+  rotation to a fresh Ed25519+X25519 identity signed by the old
+  key (retired address kept as a delivery alias, beacon counter
+  restarted), self- and official-signed revocation (trust moves
+  on an official's rotation), local blocks, and packets/beacons
+  from revoked keys dropped before routing. The interop suite
+  proves it live in simulation in both directions: each side
+  follows the other's rotation (writing to the retired address
+  arrives encrypted at the new one) and drops the other's revoked
+  origin (18 JS node checks). Honest limits: no routing tables,
+  no sending fragmentation/reliable ACKs, no transports/radio,
+  no persistence — and the exchange is simulation, never a radio.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

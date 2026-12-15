@@ -18,13 +18,21 @@
 // claim about radio behavior: frames crossing between nodes in the
 // tests are simulation, not a field test.
 //
+// Key rotation and revocation (SPEC section 4.6) are handled like
+// the Python reference: a signed rotation moves peers to the new
+// address and encryption key (the retired address stays a delivery
+// alias on the rotated node), a self- or trusted-official-signed
+// revocation drops that origin's packets and beacons network-wide,
+// and both frames flood once with TTL 5. A forged copy never poisons
+// the flood deduplication: a frame is remembered only once the
+// registry accepts it.
+//
 // Honest limits of this round: no sending-side fragmentation and no
-// reliable/bitmap ACKs, no routing tables (flooding only), no key
-// rotation or revocation handling, no persistence (identity, inbox
-// and queue live in memory), and fragment reassembly inherits the
-// wire layer's minimal reassembler (no partial caps or expiry).
-// Unsupported signed frames (ACK, rotation, revocation, route
-// update) are dropped, not relayed.
+// reliable/bitmap ACKs, no routing tables (flooding only), no
+// persistence (identity, inbox, queue and key registry live in
+// memory), and fragment reassembly inherits the wire layer's minimal
+// reassembler (no partial caps or expiry). Unsupported signed frames
+// (ACK, route update) are dropped, not relayed.
 //
 // Node.js standard library only, like the wire layer.
 
@@ -44,8 +52,12 @@ import {
   Packet,
   decodeBeacon,
   decodeCbor,
+  decodeRevocation,
+  decodeRotation,
   encodeBeacon,
   encodeCbor,
+  encodeRevocation,
+  encodeRotation,
   microsToIso,
   nodeIdFromPublicKey,
 } from "./rmp.mjs";
@@ -65,6 +77,14 @@ export const RATE_LIMIT_WINDOW_MS = 60_000;
 export const RATE_LIMIT_BLOCK_MS = 300_000;
 const MAX_TRACKED_ORIGINS = 1_024;
 const MAX_BEACON_NAME_LEN = 32;
+// Key registry bounds (SPEC section 4.6, rmp/rotation.py + rmp/node.py).
+export const MAX_ROTATIONS = 1_024;
+export const MAX_REVOCATIONS = 1_024;
+export const MAX_CONTACT_KEYS = 1_024;
+const MAX_SEEN_ROTATIONS = 256;
+const MAX_SEEN_REVOCATIONS = 256;
+const MAX_RESOLVE_HOPS = 16;
+const MAX_REASON_LEN = 32;
 
 const X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
 const E2EE_INFO = Buffer.from("rmp-v1-e2ee", "utf8");
@@ -146,6 +166,7 @@ export class MeshNode {
       maxNeighbors = MAX_NEIGHBORS,
       maxInbox = MAX_INBOX_MESSAGES,
       maxPending = MAX_PENDING_PACKETS,
+      trustedOfficialKeys = [],
     } = options;
     for (const [what, cap] of [
       ["maxNeighbors", maxNeighbors],
@@ -183,12 +204,276 @@ export class MeshNode {
     this._reassembler = new FragmentReassembler();
     this._linkedPeers = new Set();
     this._retrying = false;
+    // Key registry (SPEC section 4.6): rotations old id -> new id,
+    // signed revocations, unsigned local blocks, learned contact
+    // keys, retired own addresses kept as delivery aliases, and the
+    // trusted official signing keys (hex) whose revocations count.
+    this._rotations = new Map();
+    this._revocations = new Set();
+    this._localBlocks = new Set();
+    this._contactKeys = new Map(); // nodeId -> X25519 public key
+    this._aliases = new Set();
+    this._seenRotations = new Set();
+    this._seenRevocations = new Set();
+    this._revokedSelf = false;
+    this.trustedOfficialKeys = new Set(
+      [...trustedOfficialKeys].map((key) =>
+        asKeyBytes(key, "trustedOfficialKeys").toString("hex"),
+      ),
+    );
   }
 
   // -- identity ------------------------------------------------------
 
   get shortId() {
     return this.nodeId.slice(0, 8);
+  }
+
+  // Follow the rotation chain from nodeId to the current address
+  // (SPEC section 4.6). Unchanged when no rotation is known —
+  // including the broadcast destination. A cycle or a chain longer
+  // than MAX_RESOLVE_HOPS stops at the last id reached.
+  resolve(nodeId) {
+    const seen = new Set([nodeId]);
+    let current = nodeId;
+    for (let hop = 0; hop < MAX_RESOLVE_HOPS; hop++) {
+      const next = this._rotations.get(current);
+      if (next === undefined || seen.has(next)) return current;
+      seen.add(next);
+      current = next;
+    }
+    return current;
+  }
+
+  // True when nodeId is dead here: signed revocation, local block,
+  // or it rotated into a revoked id. A revoked id never comes back.
+  isRevoked(nodeId) {
+    if (this._revocations.has(nodeId) || this._localBlocks.has(nodeId))
+      return true;
+    const resolved = this.resolve(nodeId);
+    return this._revocations.has(resolved) || this._localBlocks.has(resolved);
+  }
+
+  // Block nodeId on this node only (no signature, no broadcast):
+  // its packets and beacons are dropped and it is forgotten as a
+  // neighbor, but nobody else is told. Returns true when newly
+  // blocked, false when already blocked or revoked.
+  revokeLocal(nodeId) {
+    if (this.isRevoked(nodeId)) return false;
+    this._localBlocks.add(nodeId);
+    this.neighbors.delete(nodeId);
+    this._contactKeys.delete(nodeId);
+    return true;
+  }
+
+  _rememberContactKey(nodeId, key) {
+    this._contactKeys.delete(nodeId); // refresh moves it to newest
+    this._contactKeys.set(nodeId, Buffer.from(key));
+    while (this._contactKeys.size > MAX_CONTACT_KEYS) {
+      // A current neighbor's key is never evicted by a rotation
+      // flood; only when every remembered key is a neighbor's does
+      // the oldest go (rmp/node.py _remember_contact_key).
+      let victim = null;
+      for (const known of this._contactKeys.keys()) {
+        if (!this.neighbors.has(known)) {
+          victim = known;
+          break;
+        }
+      }
+      this._contactKeys.delete(victim ?? this._contactKeys.keys().next().value);
+    }
+  }
+
+  // Retire this node's key and move to a fresh one (SPEC section
+  // 4.6): the announcement is signed with the OLD key and carries
+  // the new X25519 key, so peers follow and keep encrypting. The
+  // old address stays a delivery alias and the beacon counter
+  // restarts. Returns the announcement frame that was broadcast.
+  rotateIdentity() {
+    if (this._revokedSelf) throw new Error("cannot rotate a revoked identity");
+    const signing = generateKeyPairSync("ed25519");
+    const encryption = generateKeyPairSync("x25519");
+    const fields = {
+      old_pubkey: this.signingPubkey,
+      new_pubkey: Buffer.from(rawPublicKey(signing.publicKey)),
+      new_enc_pubkey: Buffer.from(rawPublicKey(encryption.publicKey)),
+      timestamp_us: Math.floor(this._now()) * 1000,
+      ttl: DEFAULT_TTL,
+    };
+    const signingBytes = encodeCbor(
+      new Map([
+        [1, "RMP-ROTATE"],
+        [2, fields.old_pubkey],
+        [3, fields.new_pubkey],
+        [4, fields.new_enc_pubkey],
+        [5, fields.timestamp_us],
+      ]),
+    );
+    const frame = encodeRotation({
+      ...fields,
+      signature: cryptoSign(null, signingBytes, this._signingPrivateKey),
+    });
+    const oldNodeId = this.nodeId;
+    if (this._applyRotation(decodeRotation(frame)) !== "applied")
+      throw new Error("own rotation was rejected by the registry");
+    this._aliases.add(oldNodeId);
+    this.neighbors.delete(oldNodeId);
+    this._contactKeys.delete(oldNodeId);
+    this._signingPrivateKey = signing.privateKey;
+    this._encryptionPrivateKey = encryption.privateKey;
+    this.signingPubkey = fields.new_pubkey;
+    this.encryptionPubkey = fields.new_enc_pubkey;
+    this.nodeId = nodeIdFromPublicKey(this.signingPubkey);
+    this._beaconCounter = 0;
+    this._rememberSeen(this._seenRotations, `${oldNodeId}:${this.nodeId}`, MAX_SEEN_ROTATIONS);
+    this._transmitFrame(frame);
+    return frame;
+  }
+
+  _createRevocation(pubkey, reason) {
+    const fields = {
+      pubkey,
+      revoker_pubkey: this.signingPubkey,
+      reason: [...String(reason)].slice(0, MAX_REASON_LEN).join(""),
+      timestamp_us: Math.floor(this._now()) * 1000,
+      ttl: DEFAULT_TTL,
+    };
+    const signingBytes = encodeCbor(
+      new Map([
+        [1, "RMP-REVOKE"],
+        [2, fields.pubkey],
+        [3, fields.revoker_pubkey],
+        [4, fields.reason],
+        [5, fields.timestamp_us],
+      ]),
+    );
+    return encodeRevocation({
+      ...fields,
+      signature: cryptoSign(null, signingBytes, this._signingPrivateKey),
+    });
+  }
+
+  // Revoke this node's own key (SPEC section 4.6): broadcasts a
+  // self-signed revocation and stops sending/beaconing. Permanent —
+  // there is no un-revoke. Returns the revocation frame broadcast.
+  revokeSelf(reason = "compromised") {
+    if (this._revokedSelf) throw new Error("identity already revoked");
+    const frame = this._createRevocation(this.signingPubkey, reason);
+    if (this._applyRevocation(decodeRevocation(frame)) !== "applied")
+      throw new Error("own revocation was rejected by the registry");
+    this.trustedOfficialKeys.delete(this.signingPubkey.toString("hex"));
+    this._revokedSelf = true;
+    this._rememberSeen(this._seenRevocations, this.nodeId, MAX_SEEN_REVOCATIONS);
+    this._transmitFrame(frame);
+    return frame;
+  }
+
+  // Revoke another node's key with this node's signature (the
+  // official-channel path of SPEC section 4.6): the frame counts
+  // only at nodes that trust this key as an official key. Applied
+  // locally too — an official does not keep hearing a key it just
+  // revoked. Returns the revocation frame broadcast.
+  revokeOther(pubkey, reason = "revoked by official") {
+    const target = asKeyBytes(pubkey, "pubkey");
+    if (target.equals(this.signingPubkey)) return this.revokeSelf(reason);
+    if (this._revokedSelf)
+      throw new Error("cannot send: this identity was revoked");
+    const frame = this._createRevocation(target, reason);
+    const revocation = decodeRevocation(frame);
+    // Locally this node's own signature is trusted by definition.
+    const trusted = new Set(this.trustedOfficialKeys);
+    trusted.add(this.signingPubkey.toString("hex"));
+    const result = this._applyRevocation(revocation, trusted);
+    if (result !== "applied" && result !== "duplicate")
+      throw new Error("own revocation was rejected by the registry");
+    if (result === "applied") {
+      this.neighbors.delete(revocation.node_id);
+      this._contactKeys.delete(revocation.node_id);
+      this.trustedOfficialKeys.delete(target.toString("hex"));
+    }
+    this._rememberSeen(this._seenRevocations, revocation.node_id, MAX_SEEN_REVOCATIONS);
+    this._transmitFrame(frame);
+    return frame;
+  }
+
+  _rememberSeen(set, key, cap) {
+    set.delete(key);
+    set.add(key);
+    while (set.size > cap) set.delete(set.keys().next().value);
+  }
+
+  // Registry rules (rmp/rotation.py KeyRegistry): first valid
+  // announcement wins, a revoked key cannot rotate, far-future
+  // announcements are not credible.
+  _applyRotation(announcement) {
+    if (this._rotations.has(announcement.old_node_id)) return "duplicate";
+    if (!announcement.verify()) return "bad-signature";
+    if (announcement.timestamp_us > (this._now() + MAX_FUTURE_SKEW_MS) * 1000)
+      return "future-timestamp";
+    if (this.isRevoked(announcement.old_node_id)) return "revoked-origin";
+    while (this._rotations.size >= MAX_ROTATIONS)
+      this._rotations.delete(this._rotations.keys().next().value);
+    this._rotations.set(announcement.old_node_id, announcement.new_node_id);
+    return "applied";
+  }
+
+  _applyRevocation(revocation, trusted = this.trustedOfficialKeys) {
+    if (this._revocations.has(revocation.node_id)) return "duplicate";
+    if (!revocation.verify(trusted)) return "bad-signature";
+    if (revocation.timestamp_us > (this._now() + MAX_FUTURE_SKEW_MS) * 1000)
+      return "future-timestamp";
+    while (this._revocations.size >= MAX_REVOCATIONS)
+      this._revocations.delete(this._revocations.values().next().value);
+    this._revocations.add(revocation.node_id);
+    return "applied";
+  }
+
+  _handleRotation(frame) {
+    let announcement;
+    try {
+      announcement = decodeRotation(frame);
+    } catch {
+      return "invalid";
+    }
+    const key = `${announcement.old_node_id}:${announcement.new_node_id}`;
+    if (this._seenRotations.has(key)) return "rotation";
+    const result = this._applyRotation(announcement);
+    // Remembered for flood deduplication only once accepted, so a
+    // forged copy racing ahead cannot poison the seen set and block
+    // the genuine announcement (rmp/node.py _handle_rotation).
+    if (result !== "applied" && result !== "duplicate") return "invalid";
+    this._rememberSeen(this._seenRotations, key, MAX_SEEN_ROTATIONS);
+    if (result !== "applied") return "rotation";
+    this._contactKeys.delete(announcement.old_node_id);
+    this._rememberContactKey(announcement.new_node_id, announcement.new_enc_pubkey);
+    // A rotated official key moves the trust with it.
+    const oldHex = announcement.old_pubkey.toString("hex");
+    if (this.trustedOfficialKeys.delete(oldHex))
+      this.trustedOfficialKeys.add(announcement.new_pubkey.toString("hex"));
+    if (announcement.ttl > 1)
+      this._transmitFrame(encodeRotation({ ...announcement, ttl: announcement.ttl - 1 }));
+    return "rotation";
+  }
+
+  _handleRevocation(frame) {
+    let revocation;
+    try {
+      revocation = decodeRevocation(frame);
+    } catch {
+      return "invalid";
+    }
+    if (this._seenRevocations.has(revocation.node_id)) return "revocation";
+    const result = this._applyRevocation(revocation);
+    if (result !== "applied" && result !== "duplicate") return "invalid";
+    this._rememberSeen(this._seenRevocations, revocation.node_id, MAX_SEEN_REVOCATIONS);
+    if (result !== "applied") return "revocation";
+    this.neighbors.delete(revocation.node_id);
+    this._contactKeys.delete(revocation.node_id);
+    this.trustedOfficialKeys.delete(revocation.pubkey.toString("hex"));
+    if (revocation.node_id === this.nodeId) this._revokedSelf = true;
+    if (revocation.ttl > 1)
+      this._transmitFrame(encodeRevocation({ ...revocation, ttl: revocation.ttl - 1 }));
+    return "revocation";
   }
 
   // -- transport -----------------------------------------------------
@@ -214,6 +499,8 @@ export class MeshNode {
   // -- presence beacons (SPEC section 4.4) ---------------------------
 
   sendBeacon() {
+    if (this._revokedSelf)
+      throw new Error("cannot beacon: this identity was revoked");
     this._beaconCounter += 1;
     const fields = {
       signing_pubkey: this.signingPubkey,
@@ -248,20 +535,27 @@ export class MeshNode {
     for (const [nodeId, info] of this.neighbors) {
       if (nowMs - info.lastSeenMs > NEIGHBOR_EXPIRY_MS) {
         this.neighbors.delete(nodeId);
+        this._contactKeys.delete(nodeId);
         removed.push(nodeId);
       }
     }
     return removed;
   }
 
-  // The X25519 key learned from a neighbor's beacon, or null. The
-  // key goes with the neighbor entry: an expired neighbor's key is
-  // forgotten, so automatic encryption stops for a node that is gone
-  // (the Python reference drops learned keys on prune the same way).
+  // The X25519 key learned from a beacon or a rotation
+  // announcement, following the rotation chain first, or null. A
+  // neighbor's key is forgotten when the neighbor expires; a
+  // rotation-learned key is a contact key and stays (bounded,
+  // oldest forgotten first), as in the Python reference.
   knownEncryptionKey(nodeId) {
     this.pruneNeighbors();
-    const info = this.neighbors.get(nodeId);
-    return info ? Buffer.from(info.encryptionPubkey) : null;
+    const resolved = this.resolve(nodeId);
+    const info = this.neighbors.get(resolved);
+    if (info) return Buffer.from(info.encryptionPubkey);
+    const key = this._contactKeys.get(resolved);
+    if (!key) return null;
+    this._rememberContactKey(resolved, key); // using it refreshes its place
+    return Buffer.from(key);
   }
 
   _handleBeacon(frame) {
@@ -277,7 +571,9 @@ export class MeshNode {
       [...beacon.name].length > MAX_BEACON_NAME_LEN
     )
       return "invalid";
-    if (beacon.node_id === this.nodeId) return "beacon"; // own echo, not a neighbor
+    if (beacon.node_id === this.nodeId || this._aliases.has(beacon.node_id))
+      return "beacon"; // own echo (current or retired alias), not a neighbor
+    if (this.isRevoked(beacon.node_id)) return "dropped";
     if (!beacon.verify()) return "invalid";
     const nowMs = this._now();
     // Clock-skew guard: a beacon from the far future is not credible.
@@ -303,6 +599,7 @@ export class MeshNode {
       timestampUs: beacon.timestamp_us,
       lastSeenMs: nowMs,
     });
+    this._rememberContactKey(beacon.node_id, beacon.encryption_pubkey);
     // A new neighbor is the first chance to hand over whatever was
     // stored while nobody was in range (flooding: any neighbor can
     // carry it onward).
@@ -313,12 +610,14 @@ export class MeshNode {
   // -- sending -------------------------------------------------------
 
   _createPacket(type, destination, payload) {
+    if (this._revokedSelf)
+      throw new Error("cannot send: this identity was revoked");
     const packet = new Packet({
       type,
       packet_id: randomBytes(16).toString("hex"),
       origin: this.nodeId,
       origin_pubkey: this.signingPubkey,
-      destination,
+      destination: this.resolve(destination),
       ttl: DEFAULT_TTL,
       timestamp: microsToIso(Math.floor(this._now()) * 1000),
       payload,
@@ -409,8 +708,9 @@ export class MeshNode {
   // Feed one received frame (JSON packet, CBOR packet, beacon or
   // fragment). Returns what was done, with the Python router's
   // vocabulary: "delivered", "relayed", "stored", "duplicate",
-  // "invalid", "dropped", "rate_limited", plus "beacon" for an
-  // accepted presence beacon and "fragment" for a fragment whose
+  // "invalid", "dropped", "rate_limited", "revoked", plus "beacon"
+  // for an accepted presence beacon, "rotation"/"revocation" for
+  // accepted key announcements, and "fragment" for a fragment whose
   // packet is not complete yet. Malformed or forged frames are
   // dropped silently — no reply, so as not to inform an attacker.
   receive(frame) {
@@ -428,8 +728,10 @@ export class MeshNode {
     }
     if (marker === "RMP-BEACON") return this._handleBeacon(frame);
     if (marker === "RMP-FRAG") return this._handleFragment(frame);
+    if (marker === "RMP-ROTATE") return this._handleRotation(frame);
+    if (marker === "RMP-REVOKE") return this._handleRevocation(frame);
     if (typeof marker === "string" && marker.startsWith("RMP-"))
-      return "dropped"; // ACK/rotation/revocation/route: not handled here
+      return "dropped"; // ACK/route update: not handled here
     return this._receivePacketBytes(frame);
   }
 
@@ -463,6 +765,9 @@ export class MeshNode {
   // then validity, then the per-origin rate limit, and only then is
   // the packet remembered.
   _handlePacket(packet) {
+    // Packets from a revoked origin are dropped before anything
+    // else: not delivered, not relayed, not stored (SPEC 4.6).
+    if (this.isRevoked(packet.origin)) return "revoked";
     const key = `${packet.origin}:${packet.packet_id}`;
     const alreadySeen = this._seen.has(key);
     const bestTtl = this._seen.get(key);
@@ -483,7 +788,9 @@ export class MeshNode {
       return "rate_limited";
     this._remember(packet.origin, packet.packet_id, packet.ttl);
 
-    const isMine = packet.destination === this.nodeId;
+    const isMine =
+      packet.destination === this.nodeId ||
+      this._aliases.has(packet.destination);
     const isBroadcast = packet.destination === BROADCAST_DESTINATION;
     if ((isMine || isBroadcast) && !alreadySeen) this._deliver(packet);
     if (isMine) return "delivered"; // reached its destination; no relay
@@ -512,7 +819,10 @@ export class MeshNode {
     if (packet.type === "TEXT") {
       if (!packet.payload.encrypted)
         text = typeof packet.payload.text === "string" ? packet.payload.text : null;
-      else if (packet.destination === this.nodeId) {
+      else if (
+        packet.destination === this.nodeId ||
+        this._aliases.has(packet.destination)
+      ) {
         try {
           text = this.decryptText(packet);
         } catch {

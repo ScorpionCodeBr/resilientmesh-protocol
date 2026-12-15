@@ -62,13 +62,27 @@ in simulation, mirroring the reference node's core behavior
   queued (cap 500) and retried by `retryPending()` and when a new
   neighbor's beacon arrives. Received fragments are reassembled
   before routing.
+- Key rotation and revocation (SPEC section 4.6), mirroring the
+  Python reference: `rotateIdentity()` retires the key with a
+  signed announcement carrying the new X25519 key (peers follow to
+  the new address and keep encrypting; the retired address stays a
+  delivery alias), `revokeSelf()`/`revokeOther()` broadcast signed
+  revocations (self, or official — counting only at nodes that
+  trust the signer via `trustedOfficialKeys`, with trust moving on
+  an official's rotation), `revokeLocal()` blocks an id on this
+  node only, and packets/beacons from a revoked origin are dropped.
+  Both frames flood once with TTL 5; a forged copy never poisons
+  the flood deduplication. The registry is bounded (1,024
+  rotations/revocations/contact keys).
 
 Live exchange with the Python reference is tested by
 `tests/test_js_interop.py`, which drives this node through
 `interop-harness.mjs` (JSON lines, hex frames): beacons exchanged
 and learned both ways, an encrypted text relayed Python → JS →
 Python and decrypted at the far end, a JS-originated encrypted
-text decrypted by Python, and a JS SOS delivered to Python nodes.
+text decrypted by Python, a JS SOS delivered to Python nodes, and
+each side following the other's key rotation and dropping the
+other's revoked origin.
 That is simulation — frames handed between processes by the test —
 not a radio or field test.
 
@@ -78,9 +92,9 @@ Honest limits: no transports and no radio; no sending-side
 fragmentation or reliable/bitmap ACKs (received fragments do
 reassemble, through the wire layer's minimal reassembler without
 partial caps or expiry); no routing tables (controlled flooding
-only); no key rotation or revocation handling — ACK, rotation,
-revocation and route-update frames are dropped, not relayed; no
-persistence (identity, inbox and queue live in memory). The
+only) — ACK and route-update frames are dropped, not relayed; no
+persistence (identity, inbox, queue and key registry live in
+memory). The
 full-featured implementations remain the Python reference (`rmp/`)
 and the Kotlin port (`android/core/`), and the portable Rust reference implementation is `impl-rs/`
 (SPEC section 14).

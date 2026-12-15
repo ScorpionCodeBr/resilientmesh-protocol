@@ -178,3 +178,66 @@ def test_js_node_originates_encrypted_text_and_sos_for_python():
             )
             assert entry.type == PacketType.SOS
             assert entry.payload["text"] == "SOS from the JS node"
+
+
+def test_js_and_python_follow_each_others_rotation_and_revocation():
+    """Key rotation/revocation (SPEC 4.6) across implementations:
+    the JS node rotates and Python follows it to the new address and
+    key; Python rotates and the JS node follows back; then each
+    side's revocation makes the other drop the dead origin.
+    Simulation only, like the rest of this suite."""
+    a = Node(Identity.generate("A"))
+    with js_node("B") as b:
+        exchange_beacons(b, a)
+        old_js_id = b.node_id
+
+        # JS rotates: Python applies the announcement, resolves the
+        # old address to the new one, and encrypts to the new key
+        # carried by the announcement — no new beacon needed.
+        rotated = b.command({"cmd": "rotate"})
+        assert rotated["status"] == "rotated"
+        assert rotated["node_id"] != old_js_id
+        assert a.receive(bytes.fromhex(rotated["outbox"][0])) == "rotation"
+        assert a.resolve(old_js_id) == rotated["node_id"]
+        packet = a.send_text(old_js_id, "after your rotation")
+        assert packet.destination == rotated["node_id"]
+        assert packet.payload["encrypted"] is True
+        delivered = b.receive(packet.to_cbor())
+        assert delivered["status"] == "delivered"
+        assert delivered["inbox"][-1]["text"] == "after your rotation"
+        b.node_id = rotated["node_id"]
+        b.encryption_pubkey = bytes.fromhex(rotated["encryption_pubkey"])
+
+        # Python rotates: the JS node follows and its next text,
+        # addressed to the retired Python address, arrives encrypted
+        # at the new one.
+        old_a_id = a.node_id
+        announcement = a.rotate_identity()
+        assert b.receive(announcement.to_bytes())["status"] == "rotation"
+        sent = b.command(
+            {"cmd": "send_text", "destination": old_a_id,
+             "text": "after your rotation"}
+        )
+        assert sent["encrypted"] is True
+        frame = Packet.from_bytes(bytes.fromhex(sent["outbox"][0]))
+        assert frame.destination == a.node_id
+        assert a.receive(frame.to_cbor()) == "delivered"
+        received = next(p for p in a.inbox if p.packet_id == sent["packet_id"])
+        assert a.decrypt_text(received) == "after your rotation"
+
+        # JS revokes itself: Python drops a packet the JS node sent
+        # before revoking, once the revocation has arrived.
+        sent = b.command(
+            {"cmd": "send_text", "destination": a.node_id, "text": "last words"}
+        )
+        last_frame = bytes.fromhex(sent["outbox"][0])
+        revoked = b.command({"cmd": "revoke_self"})
+        assert a.receive(bytes.fromhex(revoked["outbox"][0])) == "revocation"
+        assert a.receive(last_frame) == "revoked"
+
+        # Python revokes itself: the JS node drops its earlier packet
+        # the same way.
+        last_packet = a.send_text(b.node_id, "last words from Python")
+        revocation = a.revoke_self()
+        assert b.receive(revocation.to_bytes())["status"] == "revocation"
+        assert b.receive(last_packet.to_cbor())["status"] == "revoked"

@@ -257,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
                 "JavaScript wire vectors (44 checks)",
                 [node, "impl-js/test.mjs"], timeout=300))
             checks.append(run_suite(
-                "JavaScript node behavior (14 checks)",
+                "JavaScript node behavior (18 checks)",
                 [node, "impl-js/test-node.mjs"], timeout=300))
         else:
             checks.append(Check("JavaScript suites", "SKIP",

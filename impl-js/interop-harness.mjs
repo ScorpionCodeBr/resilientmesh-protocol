@@ -13,6 +13,8 @@
 //   {"cmd":"send_text","destination":"<node_id>","text":"...",
 //    "recipient_enc_key":"<hex, optional>"}
 //   {"cmd":"send_sos","text":"..."}
+//   {"cmd":"rotate"} / {"cmd":"revoke_self"} / {"cmd":"revoke_local","node_id":"..."}
+//   {"cmd":"trust_official","signing_pubkey":"<hex>"}
 //   {"cmd":"quit"}
 //
 // The transmit callback reports one neighbor reached (the driver is
@@ -86,6 +88,21 @@ for await (const line of lines) {
         response = snapshot({ status: "sent", packet_id: packet.packet_id });
         break;
       }
+      case "rotate":
+        node.rotateIdentity();
+        response = snapshot({ status: "rotated" });
+        break;
+      case "revoke_self":
+        node.revokeSelf(command.reason ?? "compromised");
+        response = snapshot({ status: "revoked" });
+        break;
+      case "revoke_local":
+        response = snapshot({ status: node.revokeLocal(command.node_id) ? "blocked" : "already" });
+        break;
+      case "trust_official":
+        node.trustedOfficialKeys.add(command.signing_pubkey);
+        response = snapshot({ status: "trusted" });
+        break;
       case "quit":
         process.stdout.write(JSON.stringify(snapshot({ status: "bye" })) + "\n");
         process.exit(0);

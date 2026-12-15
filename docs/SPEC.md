@@ -1992,7 +1992,7 @@ rate limiting (section 4.5), key rotation and revocation (section
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
 | Kotlin (`android/core/`) | Full core node, byte-identical wire format; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 287 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, rate limiting, fragment reassembly, minimal store-and-forward); no routing tables, no sending fragmentation/reliable ACKs, no rotation/revocation, no transports, no persistence | 44 vector/negative checks, 14 node checks, live exchange with Python in simulation |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, rate limiting, fragment reassembly, minimal store-and-forward, key rotation/revocation); no routing tables, no sending fragmentation/reliable ACKs, no transports, no persistence | 44 vector/negative checks, 18 node checks, live exchange with Python in simulation |
 | Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP; no radio, no persistence | 115 Rust tests, live exchange with Python in simulation and over real loopback sockets |
 
 All four consume the same conformance vectors

@@ -102,8 +102,8 @@ node can join a mesh, so the JavaScript implementation also carries
 a node (`impl-js/node.mjs`: beacons and neighbor discovery,
 automatic E2EE, controlled-flooding relay, deduplication, rate
 limiting, fragment reassembly on receive, minimal
-store-and-forward) and is held to live exchange with the Python
-reference: `tests/test_js_interop.py` drives the JS node through
+store-and-forward, key rotation/revocation) and is held to live
+exchange with the Python reference: `tests/test_js_interop.py` drives the JS node through
 `impl-js/interop-harness.mjs` (JSON lines, hex frames) in a
 simulated A (Python) — B (JavaScript) — C (Python) line. Beacons are
 exchanged and learned both ways (including each side's X25519 key),
@@ -111,11 +111,12 @@ an encrypted text from A is relayed by B — which cannot read it —
 and decrypted by C, a JS-originated encrypted text (key learned
 from A's beacon) is decrypted by A, A's auto-encrypted reply is
 read by B, and a JS SOS broadcast is delivered to both Python
-nodes. The JS node's own behavior suite is `impl-js/test-node.mjs`
-(14 checks). Its limits are stated in `impl-js/README.md`: no
+nodes, and each side follows the other's key rotation and drops
+the other's revoked origin. The JS node's own behavior suite is
+`impl-js/test-node.mjs`
+(18 checks). Its limits are stated in `impl-js/README.md`: no
 transports or radio, no sending-side fragmentation or reliable
-ACKs, flooding only (no routing tables), no rotation/revocation
-handling, no persistence.
+ACKs, flooding only (no routing tables), no persistence.
 
 The Rust implementation is held to the same live exchange, and
 one step further: `impl-rs/src/node.rs` is a node of the same
