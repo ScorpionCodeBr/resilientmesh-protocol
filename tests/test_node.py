@@ -1,14 +1,15 @@
 """Node integration tests: E2EE, location, demo and real TCP."""
 
 import time
+from dataclasses import replace
 
 import pytest
 
 from rmp import crypto
 from rmp.identity import Identity
-from rmp.node import MAX_INBOX_MESSAGES, Node
+from rmp.node import MAX_INBOX_MESSAGES, MAX_TCP_KNOWN_IDS, Node
 from rmp.transports import SimulatedMedium
-from rmp.packet import PacketType
+from rmp.packet import Packet, PacketType
 from scripts.demo_mesh import run_demo
 from tests.conftest import make_chain, make_node
 
@@ -121,3 +122,73 @@ def test_inbox_tem_teto_e_conta_descartes():
     assert delivered == [p.packet_id for p in sent]
     with pytest.raises(ValueError):
         make_node("C", max_inbox_messages=0)
+
+
+def _tcp_packet(ident, destination, ttl=None):
+    pkt = Packet(
+        type=PacketType.TEXT,
+        origin=ident.node_id,
+        origin_pubkey=ident.public_key_bytes,
+        destination=destination,
+        payload={"text": "hi", "encrypted": False},
+    )
+    if ttl is not None:
+        pkt = replace(pkt, ttl=ttl)
+    return pkt.sign(ident.sign)
+
+
+def test_tcp_origem_forjada_nao_ensina_nem_vira_vizinha():
+    """A forged packet over TCP used to teach the heard-via-TCP set
+    (and the neighbor table) its claimed origin before any
+    verification: a later send to that victim counted as reached
+    via TCP and left store-and-forward without reaching anyone.
+    Only a genuine, unrelayed packet teaches either table now; the
+    packet itself is still processed (and dropped as invalid)."""
+    node = Node(Identity.generate("A"))
+    victim = Identity.generate("Victim")
+    attacker = Identity.generate("Attacker")
+    forged = replace(_tcp_packet(attacker, node.node_id), origin=victim.node_id)
+    assert not forged.verify(crypto.verify_signature)
+    node._on_tcp_receive(forged.to_bytes(), via="tcp")
+    assert victim.node_id not in node._tcp_known_ids
+    assert victim.node_id not in node.neighbors
+    assert node.inbox == []
+    # A genuine but relayed packet (TTL spent) proves its origin
+    # exists, not that it spoke over this TCP connection.
+    relayed = _tcp_packet(victim, node.node_id, ttl=4)
+    node._on_tcp_receive(relayed.to_bytes(), via="tcp")
+    assert victim.node_id not in node._tcp_known_ids
+    assert victim.node_id not in node.neighbors
+    # A genuine, unrelayed packet still teaches both tables.
+    direct = _tcp_packet(victim, node.node_id)
+    node._on_tcp_receive(direct.to_bytes(), via="tcp")
+    assert victim.node_id in node._tcp_known_ids
+    assert victim.node_id in node.neighbors
+
+
+def test_tcp_known_ids_tem_teto_e_esquece_o_mais_antigo():
+    """Distinct genuine origins heard over TCP grew the heard set
+    without bound. Past the cap the least recently heard id is
+    forgotten first; hearing it again re-teaches it."""
+    assert MAX_TCP_KNOWN_IDS == 1_024
+    node = Node(Identity.generate("A"), max_tcp_known_ids=3)
+    senders = [Identity.generate(f"S{i}") for i in range(4)]
+    for sender in senders:
+        node._on_tcp_receive(
+            _tcp_packet(sender, node.node_id).to_bytes(), via="tcp"
+        )
+    assert list(node._tcp_known_ids) == [s.node_id for s in senders[1:]]
+    # Re-hearing the oldest survivor refreshes its place.
+    node._on_tcp_receive(
+        _tcp_packet(senders[1], node.node_id).to_bytes(), via="tcp"
+    )
+    node._on_tcp_receive(
+        _tcp_packet(senders[0], node.node_id).to_bytes(), via="tcp"
+    )
+    assert list(node._tcp_known_ids) == [
+        senders[3].node_id,
+        senders[1].node_id,
+        senders[0].node_id,
+    ]
+    with pytest.raises(ValueError):
+        Node(Identity.generate("B"), max_tcp_known_ids=0)

@@ -922,7 +922,14 @@ incoming connection uses an ephemeral port). Therefore, in v0.1, a node
 considers a destination "reached via TCP" if it successfully sent to at
 least one TCP peer **and** has already received something from that
 destination via TCP before. It is an honest heuristic, documented in the
-code (`rmp/node.py`).
+code (`rmp/node.py`). Only a genuine, unrelayed packet counts as
+"received from that destination": signature valid, origin consistent
+with its key, not revoked, full TTL. The claimed origin used to be
+recorded before any verification, so a forged packet naming any victim
+taught the heuristic (and the neighbor table) and a later send to that
+victim left store-and-forward without reaching anyone. The heard set is
+capped at 1,024 ids, least recently heard forgotten first; forgetting
+only queues a send for retry instead of counting it reached.
 
 Implementation: `rmp/transports.py`.
 

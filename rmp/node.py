@@ -165,6 +165,21 @@ MAX_HEARD_NEIGHBORS = 256
 #: distant key is re-learned from that node's next beacon in range.
 MAX_CONTACT_KEYS = 1_024
 
+#: How many node_ids a node remembers having heard from directly
+#: over TCP (see `_on_tcp_receive`): the set the store-and-forward
+#: heuristic reads to count a destination "reached via TCP" (SPEC,
+#: section 6.4). Only a genuine, unrelayed packet teaches an entry
+#: — the origin used to be recorded before any verification, so a
+#: forged packet naming any victim taught it, a later send to that
+#: victim counted as reached the moment one TCP peer accepted the
+#: frame, and the packet left store-and-forward without reaching
+#: anyone; the forged origin was also recorded as a neighbor, and
+#: nothing capped the set. Past this cap the least recently heard
+#: id is forgotten first; the only cost is that a send to it is
+#: queued for retry instead of counted reached, until it speaks
+#: over TCP again.
+MAX_TCP_KNOWN_IDS = 1_024
+
 
 def _encode_for_profile(packet: Packet, profile, json_raw: bytes) -> bytes:
     """The wire bytes for `packet` on one transport profile.
@@ -202,6 +217,7 @@ class Node:
         max_last_ack_sent: int = MAX_LAST_ACK_SENT,
         max_heard_neighbors: int = MAX_HEARD_NEIGHBORS,
         max_contact_keys: int = MAX_CONTACT_KEYS,
+        max_tcp_known_ids: int = MAX_TCP_KNOWN_IDS,
     ):
         if max_inbox_messages < 1:
             raise ValueError(
@@ -219,6 +235,10 @@ class Node:
             raise ValueError(
                 f"max_contact_keys must be >= 1, got {max_contact_keys}"
             )
+        if max_tcp_known_ids < 1:
+            raise ValueError(
+                f"max_tcp_known_ids must be >= 1, got {max_tcp_known_ids}"
+            )
         self.identity = identity
         self.medium = medium
         # Simulated transports active on this node (default: Wi-Fi Direct).
@@ -230,6 +250,7 @@ class Node:
         self.max_last_ack_sent = max_last_ack_sent
         self.max_heard_neighbors = max_heard_neighbors
         self.max_contact_keys = max_contact_keys
+        self.max_tcp_known_ids = max_tcp_known_ids
         # Delivered messages dropped because the inbox was full
         # (oldest first — see MAX_INBOX_MESSAGES).
         self.inbox_dropped = 0
@@ -346,7 +367,11 @@ class Node:
         self._lock = threading.RLock()
         self._tcp: LoopbackTCPTransport | None = None
         self._tcp_peers: dict[str, str] = {}  # "host:port" -> known node_id
-        self._tcp_known_ids: set[str] = set()  # node_ids already heard via TCP
+        # node_ids heard from directly over TCP, least recently
+        # heard first. Bounded (see MAX_TCP_KNOWN_IDS) and taught
+        # only by a genuine, unrelayed packet (see
+        # `_on_tcp_receive`).
+        self._tcp_known_ids: dict[str, None] = {}
         self.router = Router(
             node_id=self.node_id,
             deliver_fn=self._deliver,
@@ -1866,13 +1891,48 @@ class Node:
         self._tcp_peers[f"{host}:{port}"] = ""
 
     def _on_tcp_receive(self, raw: bytes, via: str) -> None:
-        """Packet that arrived over TCP: record who sent it and process it."""
+        """Packet that arrived over TCP: record who sent it and process it.
+
+        The origin is recorded — as heard via TCP (the
+        store-and-forward heuristic, SPEC section 6.4) and as the
+        direct sender `receive` notes as a neighbor — only when the
+        packet proves it: signature valid, origin consistent with
+        its key, not revoked, and unrelayed (full TTL). Recording
+        the claimed origin before any verification let a forged
+        packet naming any victim teach both tables: a later send
+        to that victim counted as reached via TCP the moment one
+        peer accepted the frame and left store-and-forward without
+        reaching anyone, the victim was recorded as a neighbor it
+        never was, and distinct forged origins grew the heard set
+        without bound. A relayed genuine packet (TTL spent) proves
+        its origin exists, not that it spoke over this TCP
+        connection, so it teaches neither table; the packet itself
+        is still processed either way. This is the Python form of
+        the Kotlin core's direct-sender rule for transports that
+        cannot name their sender.
+        """
         try:
             packet = Packet.from_bytes(raw)
         except ValueError:
             return
-        self._tcp_known_ids.add(packet.origin)
-        self.receive(raw, via=via, from_node=packet.origin)
+        direct_sender = None
+        if (
+            packet.ttl == DEFAULT_TTL
+            and packet.origin != self.node_id
+            and packet.origin not in self._old_node_ids
+            and not self.key_registry.is_revoked(packet.origin)
+            and crypto.node_id_from_public_key(packet.origin_pubkey)
+            == packet.origin
+            and packet.verify(crypto.verify_signature)
+        ):
+            direct_sender = packet.origin
+            # Refresh moves the entry to the newest place, so the
+            # cap forgets the least recently heard id first.
+            self._tcp_known_ids.pop(packet.origin, None)
+            self._tcp_known_ids[packet.origin] = None
+            while len(self._tcp_known_ids) > self.max_tcp_known_ids:
+                self._tcp_known_ids.pop(next(iter(self._tcp_known_ids)))
+        self.receive(raw, via=via, from_node=direct_sender)
 
     def __repr__(self) -> str:  # pragma: no cover - debugging
         name = f" {self.identity.name!r}" if self.identity.name else ""

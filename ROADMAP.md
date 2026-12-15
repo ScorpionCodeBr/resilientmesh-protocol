@@ -908,6 +908,24 @@ limiting against DoS; no PKI/automatic key exchange.
   client actually registers, not when a connection the relay
   then refuses is accepted. Still never run on a phone —
   inference from the socket contract, not a phone measurement.
+* **Forged TCP origin (Dec/2026):** the Python TCP entry recorded
+  a packet's claimed origin — as heard via TCP (the
+  store-and-forward heuristic, SPEC section 6.4) and as the direct
+  sender noted as a neighbor — before any verification, the same
+  hole the Kotlin core already closed for radios that cannot name
+  their sender. A forged packet naming any victim taught both
+  tables (reproduced: 301 forged origins, 301 heard entries, the
+  neighbor table filled with forgeries): a later send to that
+  victim counted as reached via TCP the moment one peer accepted
+  the frame and left store-and-forward without reaching anyone,
+  and the heard set grew without bound. Only a genuine, unrelayed
+  packet (signature valid, origin consistent with its key, not
+  revoked, full TTL) now teaches either table, and the heard set
+  is capped at 1,024 ids, least recently heard forgotten first —
+  forgetting only queues a send for retry instead of counting it
+  reached. Python reference only (TCP is its transport; the
+  Android radios already had the rule). Still never run on a
+  phone — inference from the code, not a phone measurement.
 
 ## v0.7 — LoRa and scale
 
