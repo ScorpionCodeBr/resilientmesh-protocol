@@ -776,7 +776,15 @@ export class Packet {
     } catch {
       fail("JSON packet is not valid UTF-8");
     }
-    const obj = parseJsonStrict(text);
+    return Packet.fromDict(parseJsonStrict(text));
+  }
+
+  // Rebuild a packet from its JSON dict form (toDict), with the
+  // same exact-type rules as the JSON wire encoding — this is how
+  // a stored packet comes back from the store-and-forward file
+  // (store.mjs), whose packet dict is the Python reference's
+  // Packet.to_dict shape.
+  static fromDict(obj) {
     if (!isPlainObject(obj) || Array.isArray(obj)) fail("JSON packet is not an object");
     const allowed = [
       "version", "type", "packet_id", "origin", "origin_pubkey",
@@ -853,23 +861,31 @@ export class Packet {
     return encodeCbor(map);
   }
 
+  // The packet as a JSON-ready dict (bytes become base64), the
+  // Python reference's Packet.to_dict shape — what the
+  // store-and-forward file holds (store.mjs). The payload is
+  // deep-copied through its canonical JSON spelling, so a float
+  // payload value stays a float (CborFloat) and a big integer
+  // stays exact: the signature covers that spelling, and a plain
+  // JSON round-trip would silently respell 5.0 as 5.
+  toDict() {
+    return {
+      type: this.type,
+      packet_id: this.packet_id,
+      origin: this.origin,
+      origin_pubkey: this.origin_pubkey.toString("base64"),
+      destination: this.destination,
+      timestamp: this.timestamp,
+      payload: parseJsonStrict(canonicalJson(this.payload)),
+      version: 1,
+      ttl: this.ttl,
+      signature:
+        this.signature === null ? null : this.signature.toString("base64"),
+    };
+  }
+
   toJson() {
-    return canonicalJson(
-      {
-        version: 1,
-        type: this.type,
-        packet_id: this.packet_id,
-        origin: this.origin,
-        origin_pubkey: this.origin_pubkey.toString("base64"),
-        destination: this.destination,
-        ttl: this.ttl,
-        timestamp: this.timestamp,
-        payload: this.payload,
-        signature:
-          this.signature === null ? null : this.signature.toString("base64"),
-      },
-      true,
-    );
+    return canonicalJson(this.toDict(), true);
   }
 }
 

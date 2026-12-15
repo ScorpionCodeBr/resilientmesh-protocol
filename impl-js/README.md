@@ -1,4 +1,4 @@
-# RMP in JavaScript — third implementation (wire layer, node, routing, transports)
+# RMP in JavaScript — third implementation (wire layer, node, routing, transports, persistence)
 
 An independent implementation of the ResilientMesh Protocol,
 written from `docs/SPEC.md` and the conformance vectors
@@ -40,6 +40,14 @@ in simulation, mirroring the reference node's core behavior
 
 - Identity: Ed25519 signing + X25519 encryption keypairs from
   `node:crypto`; `nodeId` is the SHA-256 of the signing public key.
+  With `identityPath` (or an `Identity` object from
+  `identity.mjs`, the Python Node's shape) the identity persists
+  in the reference's file format — two PKCS#8 PEM blocks, mode
+  0600, atomic temp+rename save — generated and saved on first
+  run, loaded on restart, and re-saved by `rotateIdentity()` so
+  the file always names the current address. A corrupt identity
+  file throws instead of silently minting a new `nodeId`. A file
+  written by Python loads here and vice versa.
 - Transport is the caller's: set `node.transmit = (frame) => count`
   to broadcast one frame to the neighbors in range (return how many
   it reached, or `false`/`0` for nobody), set
@@ -65,10 +73,22 @@ in simulation, mirroring the reference node's core behavior
   when addressed to this node), relayed flooded with TTL-1, and a
   TTL-0 copy is dropped unremembered so a later live copy still
   arrives — the Python router's semantics.
-- Minimal store-and-forward: a send or relay that reaches nobody is
-  queued (cap 500) and retried by `retryPending()` and when a new
-  neighbor's beacon arrives. Received fragments are reassembled
-  before routing.
+- Store-and-forward (`store.mjs`, mirroring `rmp/store.py`): a
+  send or relay that reaches nobody is queued and retried by
+  `retryPending()`, when a new neighbor's beacon arrives, and on
+  the beacon round for known neighbors; each attempt is counted
+  before transmitting, a higher-TTL copy replaces the stored one
+  keeping its stored-at time and attempt count, entries expire
+  after 24 h, and the queue holds 500 packets, oldest evicted
+  first (counted in `pendingDropped`). With `storePath` (or a
+  `PacketStore` object) the queue persists in the reference's
+  JSON format — keyed by `origin:packet_id`, each entry
+  `{destination, packet, stored_at, attempts}`, atomic
+  temp+rename saves, corrupt file starts empty, legacy bare-id
+  keys rekeyed from the stored packet — so a store file written
+  by Python loads here, retries and delivers, and one written
+  here loads in Python. Without paths, identity and queue live
+  in memory. Received fragments are reassembled before routing.
 - Fragmentation and reliable delivery (SPEC sections 6.5-6.6):
   with `maxFrameBytes` set (200 for a LoRa-sized frame) an oversized
   packet fragments on send and on relay; the destination answers
@@ -168,7 +188,11 @@ their routes to each other via it, and routed unicast goes
 directed to the next hop — a bystander on the sender's medium
 hears nothing, where a flood would reach it), and real loopback
 TCP both ways (beacons and encrypted texts over sockets, no
-frame handed between processes). The frame-handing exchange is
+frame handed between processes), and persistence files both ways
+(a Python-written identity PEM and store JSON load in the JS
+node, whose retry delivers the queued packet to Python; a
+JS-written identity and store — attempt count included — load in
+Python and deliver). The frame-handing exchange is
 simulation and the TCP exchange is same-computer sockets —
 neither is a radio or field test.
 
@@ -179,9 +203,13 @@ loopback only); ACKs flood back with per-signer deduplication
 instead of routed breadcrumbs, and a broadcast-only transport
 (no `transmitTo` — the loopback-TCP link included, as in the
 Python reference) floods unicast even with a route known, though
-advertisements still cross and the table is learned; no
-persistence (identity, inbox, queue, route table and key
-registry live in memory). The
+advertisements still cross and the table is learned. Persistence
+covers identity and the store-and-forward queue only, and only
+when paths are given: inbox, neighbors, route table,
+seen/dedup ids and the rotation/revocation registry live in
+memory (as in the Python reference), so a restarted node
+relearns them and a revocation must be heard again; the files
+assume one writer at a time, no locking. The
 full-featured implementations remain the Python reference (`rmp/`)
 and the Kotlin port (`android/core/`), and the portable Rust reference implementation is `impl-rs/`
 (SPEC section 14).

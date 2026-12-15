@@ -76,7 +76,7 @@ All four implementations consume the same file in their test suites:
 The JavaScript implementation (`impl-js/`, Dec/2026) is the third,
 independent one: written from the SPEC and these vectors rather than
 by transliterating the Python or Kotlin code, it decodes, verifies
-and re-encodes every vector byte-identically — 44 checks, including
+and re-encodes every vector byte-identically — 45 checks, including
 the SPEC 2.2 negative cases (repeated keys, trailing bytes,
 indefinite lengths, tags, `undefined`, invalid UTF-8, coerced field
 types, non-canonical base64).
@@ -129,11 +129,15 @@ bystander, and B relaying it directed to C — and the two
 implementations also
 talk over real loopback TCP sockets (`impl-js/transport.mjs`,
 SPEC section 6.1 framing: beacons and encrypted texts cross both
-ways, no frame handed between processes). The JS node's own
-suites are `impl-js/test-node.mjs` (40 checks) and
+ways, no frame handed between processes), and persistence files
+cross both ways (a Python-written identity PEM and store JSON
+load in the JS node and its retry delivers the queued packet; a
+JS-written identity and store, attempt count included, load in
+Python and deliver). The JS node's own
+suites are `impl-js/test-node.mjs` (44 checks) and
 `impl-js/test-transport.mjs` (8 checks: emulated medium plus
 loopback TCP between JS nodes). Its limits are stated in
-`impl-js/README.md`: no radio, no persistence, and ACKs flood back
+`impl-js/README.md`: no radio, and ACKs flood back
 instead of taking routed breadcrumbs (a broadcast-only transport
 without a directed-send callback floods unicast too, even with a
 route known).

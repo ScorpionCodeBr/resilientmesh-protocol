@@ -1,0 +1,288 @@
+// ResilientMesh Protocol (RMP) — JavaScript store-and-forward
+// queue with JSON persistence (SPEC section 4.3).
+//
+// Mirrors rmp/store.py PacketStore, including the on-disk format:
+// one JSON object keyed by "origin:packet_id" (a packet_id is only
+// unique per origin), each value {destination, packet, stored_at,
+// attempts} with packet the packet's JSON dict (Packet.toDict) and
+// stored_at in epoch seconds. A store file written by the Python
+// reference loads here and one written here loads in Python —
+// proved both ways by tests/test_js_interop.py. Loading rekeys
+// from the stored packet itself, so a file written before the key
+// carried the origin (bare packet_id keys) still loads.
+//
+// Semantics, as in the reference: entries expire after
+// maxAgeSeconds (24 h default) and the queue holds at most
+// maxPackets (500 default), oldest evicted first; expiry is lazy
+// (pruned on add/pendingFor/allPending/destinations/size, not on
+// load or contains). A copy of a stored packet with more TTL left
+// replaces the stored one, keeping the original stored_at and
+// attempt count; a copy with as much or less changes nothing. A
+// corrupt or unreadable file starts empty instead of crashing the
+// node (and the next save rewrites it); an entry that is not a
+// well-formed stored packet is dropped on load rather than
+// crashing a later retry — the one place this is stricter than
+// the reference, which keeps such an entry until it is touched.
+// Saves are atomic (temp file + rename, the reference's ".tmp"
+// sibling name), rewritten on every change: simple and robust at
+// this scale, no locking — one writer at a time, as in Python.
+//
+// This is NOT a guaranteed mailbox: stored packets expire and the
+// oldest are discarded when full. "Try again later" beats "lose
+// the message"; nobody should count on delivery without an ACK.
+//
+// Node.js standard library only, like the rest of impl-js/.
+
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+
+import { CborFloat, Packet, canonicalJson, parseJsonStrict } from "./rmp.mjs";
+
+export const DEFAULT_MAX_AGE_SECONDS = 24 * 3600;
+export const DEFAULT_MAX_PACKETS = 500;
+
+function isPlainObject(value) {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !(value instanceof Uint8Array) &&
+    !(value instanceof Map) &&
+    !(value instanceof CborFloat)
+  );
+}
+
+// A stored_at read back from JSON: a plain number, or a CborFloat
+// when the file spelled it with a fraction/exponent (the strict
+// parser keeps that distinction for packet payloads, where the
+// signature can depend on it).
+function asSeconds(value) {
+  if (value instanceof CborFloat) value = value.value;
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export class PacketStore {
+  // options: path (JSON file; null/omitted = in memory only, the
+  // default), maxAgeSeconds, maxPackets, and now — a millisecond
+  // clock like MeshNode's, so tests and the node share one notion
+  // of time; stored_at is written in epoch seconds, as Python
+  // writes it.
+  constructor(options = {}) {
+    const {
+      path = null,
+      maxAgeSeconds = DEFAULT_MAX_AGE_SECONDS,
+      maxPackets = DEFAULT_MAX_PACKETS,
+      now = () => Date.now(),
+    } = options;
+    if (path !== null && (typeof path !== "string" || path.length === 0))
+      throw new TypeError("path must be a non-empty string or null");
+    if (!(typeof maxAgeSeconds === "number" && maxAgeSeconds > 0))
+      throw new TypeError("maxAgeSeconds must be a positive number");
+    if (!Number.isInteger(maxPackets) || maxPackets < 1)
+      throw new TypeError("maxPackets must be a positive integer");
+    this.path = path;
+    this.maxAgeSeconds = maxAgeSeconds;
+    this.maxPackets = maxPackets;
+    this._now = now;
+    this._entries = new Map(); // "origin:packet_id" -> entry
+    // Packets evicted to make room since this store was created
+    // (the node's pendingDropped reads this). Expiry is not an
+    // eviction and does not count here.
+    this.evicted = 0;
+    if (this.path) this._load();
+  }
+
+  // -- persistence ----------------------------------------------------
+
+  _load() {
+    let data;
+    try {
+      data = parseJsonStrict(readFileSync(this.path, "utf8"));
+    } catch {
+      // Corrupted or unreadable file: start empty instead of
+      // crashing the node (the next save rewrites the file).
+      this._entries = new Map();
+      return;
+    }
+    if (!isPlainObject(data)) return; // not a store file: empty
+    for (const entry of Object.values(data)) {
+      // Rekey from the stored packet itself: files written before
+      // the key carried the origin used the bare packet_id, and
+      // the packet dict names its origin. The packet is validated
+      // with the wire layer's exact-type rules; an entry that is
+      // not a stored packet (bad packet, no stored_at, negative
+      // attempts) is dropped here, not left to crash a retry.
+      if (!isPlainObject(entry)) continue;
+      const storedAt = asSeconds(entry.stored_at);
+      if (storedAt === null) continue;
+      if (!Number.isInteger(entry.attempts) || entry.attempts < 0) continue;
+      let packet;
+      try {
+        packet = Packet.fromDict(entry.packet);
+      } catch {
+        continue;
+      }
+      this._entries.set(`${packet.origin}:${packet.packet_id}`, {
+        destination: packet.destination,
+        packet: packet.toDict(),
+        stored_at: storedAt,
+        attempts: entry.attempts,
+      });
+    }
+  }
+
+  _save() {
+    if (!this.path) return;
+    mkdirSync(dirname(this.path), { recursive: true });
+    // The reference's temp name: the path with its suffix replaced
+    // by ".tmp" (store.json -> store.tmp), renamed over the target
+    // so a crash never leaves a half file. canonicalJson spells
+    // the same JSON object Python's json.dumps writes (sorted keys
+    // here; Python preserves insertion order — both load either).
+    const name = basename(this.path);
+    const dot = name.lastIndexOf(".");
+    const tmpName = dot > 0 ? `${name.slice(0, dot)}.tmp` : `${name}.tmp`;
+    const tmp = join(dirname(this.path), tmpName);
+    writeFileSync(
+      tmp,
+      canonicalJson(Object.fromEntries(this._entries), true),
+      "utf8",
+    );
+    renameSync(tmp, this.path);
+  }
+
+  // -- operations -----------------------------------------------------
+
+  // Store a packet to try delivering later. Returns true when the
+  // store changed: a new packet, or a stored packet replaced by a
+  // better (higher-TTL) copy — keeping the original stored_at and
+  // attempt count, since the expiry runs from when the packet was
+  // first stored and retries already made still count. Returns
+  // false when nothing changed. A packet from a different origin
+  // reusing the same packet_id is a different packet: its own
+  // entry, neither replacing nor blocked by this one.
+  add(packet) {
+    this._prune();
+    const key = `${packet.origin}:${packet.packet_id}`;
+    const existing = this._entries.get(key);
+    if (existing !== undefined) {
+      if (packet.ttl <= existing.packet.ttl) return false;
+      existing.packet = packet.toDict();
+      existing.destination = packet.destination;
+      this._save();
+      return true;
+    }
+    if (this._entries.size >= this.maxPackets) this._evictOldest();
+    this._entries.set(key, {
+      destination: packet.destination,
+      packet: packet.toDict(),
+      stored_at: this._now() / 1000,
+      attempts: 0,
+    });
+    this._save();
+    return true;
+  }
+
+  // Stored packets for a destination, oldest first (insertion
+  // order, as in the reference).
+  pendingFor(destination) {
+    this._prune();
+    return [...this._entries.values()]
+      .filter((entry) => entry.destination === destination)
+      .map((entry) => Packet.fromDict(entry.packet));
+  }
+
+  // All stored packets, any destination, oldest first.
+  allPending() {
+    this._prune();
+    return [...this._entries.values()].map((entry) =>
+      Packet.fromDict(entry.packet),
+    );
+  }
+
+  _keysFor(packetId, origin) {
+    if (origin !== null && origin !== undefined) {
+      const key = `${origin}:${packetId}`;
+      return this._entries.has(key) ? [key] : [];
+    }
+    return [...this._entries.keys()].filter(
+      (key) => key.slice(key.lastIndexOf(":") + 1) === packetId,
+    );
+  }
+
+  // Record that we tried to deliver this packet once more. With
+  // origin, only that origin's packet; without, every stored
+  // packet carrying this id (callers that know the packet pass its
+  // origin — see MeshNode's retry).
+  markAttempt(packetId, origin = null) {
+    const keys = this._keysFor(packetId, origin);
+    for (const key of keys) this._entries.get(key).attempts += 1;
+    if (keys.length > 0) this._save();
+  }
+
+  // Remove a packet (delivered, or we gave up on it). With origin,
+  // only that origin's packet — delivering one origin's packet
+  // must not drop another origin's packet that reuses the id;
+  // without, every stored packet carrying this id.
+  remove(packetId, origin = null) {
+    const keys = this._keysFor(packetId, origin);
+    for (const key of keys) this._entries.delete(key);
+    if (keys.length > 0) {
+      this._save();
+      return true;
+    }
+    return false;
+  }
+
+  // Number of stored packets (expired ones pruned first, as the
+  // reference's __len__ does).
+  get size() {
+    this._prune();
+    return this._entries.size;
+  }
+
+  // True when the packet from origin with this id is stored
+  // (another origin's packet reusing the id does not count).
+  // Without origin, any origin's packet with this id counts. Like
+  // the reference, this does not prune expired entries first.
+  contains(packetId, origin = null) {
+    return this._keysFor(packetId, origin).length > 0;
+  }
+
+  // Destinations with packets awaiting delivery.
+  destinations() {
+    this._prune();
+    return new Set(
+      [...this._entries.values()].map((entry) => entry.destination),
+    );
+  }
+
+  // -- cleanup --------------------------------------------------------
+
+  _prune() {
+    const nowSeconds = this._now() / 1000;
+    let expired = false;
+    for (const [key, entry] of this._entries) {
+      if (nowSeconds - entry.stored_at > this.maxAgeSeconds) {
+        this._entries.delete(key);
+        expired = true;
+      }
+    }
+    if (expired) this._save();
+  }
+
+  _evictOldest() {
+    let oldestKey = null;
+    let oldestAt = Infinity;
+    for (const [key, entry] of this._entries) {
+      if (entry.stored_at < oldestAt) {
+        oldestAt = entry.stored_at;
+        oldestKey = key;
+      }
+    }
+    if (oldestKey !== null) {
+      this._entries.delete(oldestKey);
+      this.evicted += 1;
+    }
+  }
+}

@@ -3,9 +3,11 @@
 // E2EE, controlled-flooding relay, deduplication, TTL handling,
 // forged/replayed frame rejection, SOS broadcast, fragment
 // reassembly on receive, rate limiting, inbox/queue caps,
-// store-and-forward, and distance-vector routing (SPEC section
+// store-and-forward, distance-vector routing (SPEC section
 // 4.7: feasibility, retractions, ETX link costs, routed unicast
-// and fragments over the emulated medium) — all in simulation over
+// and fragments over the emulated medium), and persistence
+// (identity PEM + store JSON files, restart survival) — all in
+// simulation over
 // the in-memory link helper and the emulated medium, no radio
 // involved. Cross-implementation exchange with the Python
 // reference lives in tests/test_js_interop.py.
@@ -14,8 +16,19 @@
 
 import assert from "node:assert/strict";
 import { createPrivateKey, sign as cryptoSign } from "node:crypto";
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
+import { Identity } from "./identity.mjs";
 import { MeshNode, linkNodes, unlinkNodes } from "./node.mjs";
+import { PacketStore } from "./store.mjs";
 import {
   INFINITY_METRIC,
   LINK_COST,
@@ -1207,6 +1220,210 @@ check("startBeaconing beacons and advertises on the same schedule", () => {
   } finally {
     a.stopBeaconing();
   }
+});
+
+// -- persistence (identity.mjs, store.mjs) ---------------------------
+// Files live in a fresh temp directory per check and are removed
+// after; the cross-language file compatibility (Python writes, JS
+// loads and vice versa) is proved in tests/test_js_interop.py.
+
+function withTempDir(fn) {
+  const dir = mkdtempSync(join(tmpdir(), "rmp-js-test-"));
+  try {
+    fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+check("persistence: identity and queued packet survive a restart", () => {
+  withTempDir((dir) => {
+    const identityPath = join(dir, "identity.pem");
+    const storePath = join(dir, "store.json");
+    const b = new MeshNode({ name: "B" });
+    const first = new MeshNode({ name: "A", identityPath, storePath });
+    // First run generated and saved the identity: two PEM blocks,
+    // owner-only permissions, never printed here.
+    const pem = readFileSync(identityPath, "utf8");
+    assert.equal(pem.split("-----BEGIN PRIVATE KEY-----").length - 1, 2);
+    assert.equal(statSync(identityPath).mode & 0o777, 0o600);
+    const packet = first.sendText(b.nodeId, "queued across restart");
+    assert.equal(first.pending.length, 1);
+    assert.equal(first.isQueued(packet.packet_id), true);
+    // The store file is the reference's JSON shape, keyed by
+    // origin:packet_id with destination/packet/stored_at/attempts.
+    const onDisk = JSON.parse(readFileSync(storePath, "utf8"));
+    const entry = onDisk[`${first.nodeId}:${packet.packet_id}`];
+    assert.equal(entry.destination, b.nodeId);
+    assert.equal(entry.packet.packet_id, packet.packet_id);
+    assert.equal(entry.attempts, 0);
+    assert.ok(Math.abs(entry.stored_at - Date.now() / 1000) < 60);
+    // Restart: same files, same identity, queue intact — and
+    // constructing the node transmits nothing on its own.
+    const second = new MeshNode({ name: "A", identityPath, storePath });
+    assert.equal(second.nodeId, first.nodeId);
+    assert.ok(second.encryptionPubkey.equals(first.encryptionPubkey));
+    assert.equal(second.pending.length, 1);
+    assert.equal(second.pending[0].relay, false); // originated here
+    assert.equal(b.inbox.length, 0);
+    // The neighbor appears: its beacon triggers the retry.
+    linkNodes(second, b);
+    b.sendBeacon();
+    assert.deepEqual(b.inbox.map((e) => e.text), ["queued across restart"]);
+    assert.equal(second.pending.length, 0);
+    assert.equal(second.isQueued(packet.packet_id), false);
+    assert.deepEqual(JSON.parse(readFileSync(storePath, "utf8")), {});
+    // The object form wires the same way (the Python Node's
+    // shape): caller-owned Identity and PacketStore.
+    const identity = Identity.generate("C");
+    const objectStorePath = join(dir, "object-store.json");
+    const c = new MeshNode({
+      identity,
+      store: new PacketStore({ path: objectStorePath }),
+    });
+    assert.equal(c.nodeId, identity.nodeId);
+    c.sendText(b.nodeId, "queued via objects");
+    assert.equal(new PacketStore({ path: objectStorePath }).size, 1);
+    assert.throws(
+      () => new MeshNode({ identity, identityPath }),
+      /identity or identityPath/,
+    );
+    assert.throws(
+      () => new MeshNode({ store: c.store, maxPending: 2 }),
+      /belong on the PacketStore/,
+    );
+  });
+});
+
+check("persistence: corrupt store starts empty, corrupt identity throws", () => {
+  withTempDir((dir) => {
+    const storePath = join(dir, "store.json");
+    writeFileSync(storePath, "this is not json {{{", "utf8");
+    const b = new MeshNode({ name: "B" });
+    // A corrupt queue file must not crash the node: it starts
+    // empty and the next queue change rewrites the file.
+    const a = new MeshNode({ name: "A", storePath });
+    assert.equal(a.pending.length, 0);
+    a.sendText(b.nodeId, "after corruption");
+    assert.equal(a.pending.length, 1);
+    assert.equal(new PacketStore({ path: storePath }).size, 1);
+    // Malformed entries are dropped on load, a legacy bare
+    // packet_id key is rekeyed from the stored packet, and the
+    // attempt count survives.
+    const packet = a.pending[0].packet;
+    const storedAt = Date.now() / 1000;
+    writeFileSync(
+      storePath,
+      JSON.stringify({
+        [packet.packet_id]: {
+          destination: b.nodeId,
+          packet: packet.toDict(),
+          stored_at: storedAt,
+          attempts: 2,
+        },
+        junk: 42,
+        broken: { packet: { nope: true }, stored_at: storedAt, attempts: 0 },
+        negative: {
+          destination: b.nodeId,
+          packet: packet.toDict(),
+          stored_at: storedAt,
+          attempts: -1,
+        },
+      }),
+      "utf8",
+    );
+    const reloaded = new PacketStore({ path: storePath });
+    assert.equal(reloaded.size, 1);
+    assert.equal(reloaded.contains(packet.packet_id, a.nodeId), true);
+    reloaded.markAttempt(packet.packet_id, a.nodeId);
+    const entry = JSON.parse(readFileSync(storePath, "utf8"))[
+      `${a.nodeId}:${packet.packet_id}`
+    ];
+    assert.equal(entry.attempts, 3);
+    // A corrupt identity file is the opposite: loading throws and
+    // the file is left untouched — silently generating a fresh
+    // identity would change the node_id without a word.
+    const identityPath = join(dir, "identity.pem");
+    writeFileSync(identityPath, "not a pem file\n", "utf8");
+    assert.throws(() => new MeshNode({ identityPath }), /invalid identity/);
+    assert.equal(readFileSync(identityPath, "utf8"), "not a pem file\n");
+  });
+});
+
+check("store: cap eviction, expiry, attempts, higher-TTL replacement", () => {
+  withTempDir((dir) => {
+    let nowMs = 1_700_000_000_000;
+    const now = () => nowMs;
+    const { node: a, frames } = capturingNode({ name: "A" });
+    const b = new MeshNode({ name: "B" });
+    const packets = [];
+    for (let i = 0; i < 3; i++) {
+      a.sendText(b.nodeId, `stored ${i}`);
+      packets.push(Packet.fromBytes(frames[i]));
+    }
+    // Cap: the oldest packet is evicted first, and counted.
+    const capped = new PacketStore({
+      path: join(dir, "capped.json"),
+      maxPackets: 2,
+      now,
+    });
+    for (const packet of packets) assert.equal(capped.add(packet), true);
+    assert.equal(capped.size, 2);
+    assert.equal(capped.evicted, 1);
+    assert.equal(capped.contains(packets[0].packet_id, a.nodeId), false);
+    assert.equal(capped.contains(packets[2].packet_id, a.nodeId), true);
+    // A better-TTL copy replaces the stored one, keeping the
+    // original stored_at and attempt count; an equal or worse
+    // copy changes nothing. Another origin reusing the packet_id
+    // is a different packet with its own entry.
+    const store = new PacketStore({
+      path: join(dir, "store.json"),
+      maxAgeSeconds: 60,
+      now,
+    });
+    const detour = new Packet({ ...packets[0], ttl: 3 });
+    assert.equal(store.add(detour), true);
+    store.markAttempt(detour.packet_id, detour.origin);
+    nowMs += 10_000;
+    assert.equal(store.add(packets[0]), true); // TTL 5 beats TTL 3
+    assert.equal(store.add(packets[0]), false); // equal: no change
+    assert.equal(store.add(detour), false); // worse: no change
+    const entry = JSON.parse(
+      readFileSync(join(dir, "store.json"), "utf8"),
+    )[`${a.nodeId}:${packets[0].packet_id}`];
+    assert.equal(entry.packet.ttl, 5);
+    assert.equal(entry.attempts, 1);
+    assert.equal(entry.stored_at, 1_700_000_000); // first stored, kept
+    const impostor = new Packet({ ...packets[0], origin: b.nodeId });
+    assert.equal(store.add(impostor), true);
+    assert.equal(store.size, 2);
+    assert.equal(store.remove(packets[0].packet_id, a.nodeId), true);
+    assert.equal(store.contains(packets[0].packet_id, b.nodeId), true);
+    // Expiry runs from stored_at on the store's clock: past
+    // maxAgeSeconds the packet is pruned, file included.
+    nowMs += 61_000;
+    assert.equal(store.size, 0);
+    assert.deepEqual(store.allPending(), []);
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(dir, "store.json"), "utf8")),
+      {},
+    );
+  });
+});
+
+check("persistence: rotation saves the new identity over the file", () => {
+  withTempDir((dir) => {
+    const identityPath = join(dir, "identity.pem");
+    const first = new MeshNode({ name: "A", identityPath });
+    const oldId = first.nodeId;
+    first.rotateIdentity();
+    assert.notEqual(first.nodeId, oldId);
+    // A restart comes back as the current address, not the
+    // retired one the file used to name.
+    const second = new MeshNode({ name: "A", identityPath });
+    assert.equal(second.nodeId, first.nodeId);
+    assert.ok(second.encryptionPubkey.equals(first.encryptionPubkey));
+  });
 });
 
 console.log(`\n${checks} checks passed`);

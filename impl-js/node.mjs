@@ -8,7 +8,7 @@
 // automatic end-to-end encryption, controlled-flooding relay with
 // deduplication, Babel-inspired distance-vector routing,
 // per-origin rate limiting, fragment reassembly on receive, and a
-// minimal in-memory store-and-forward queue.
+// store-and-forward queue (store.mjs).
 //
 // Transport is the caller's (transport.mjs provides an emulated
 // medium and real loopback TCP): the caller sets
@@ -60,10 +60,23 @@
 // route goes directed to the next hop through transmitTo, and a
 // failed directed send falls back to flooding with the TTL
 // restarted to DEFAULT_TTL. Link cost is ETX-like from the beacon
-// reception ratio. Honest limits: no radio and no persistence
-// (identity, inbox, queue, route table and key registry live in
-// memory), and a broadcast-only transport (no transmitTo) cannot
-// send directed, so its unicast floods even with a route known.
+// reception ratio. A broadcast-only transport (no transmitTo)
+// cannot send directed, so its unicast floods even with a route
+// known.
+//
+// Persistence (identity.mjs, store.mjs) mirrors the Python
+// reference's file formats: pass `identityPath` and/or `storePath`
+// (or an Identity / PacketStore object, as the Python Node takes)
+// and the identity (two PKCS#8 PEM blocks, mode 0600) and the
+// store-and-forward queue (JSON keyed by origin:packet_id, 24 h
+// expiry, 500-packet cap) survive a restart — a file written by
+// Python loads here and vice versa. Without paths both live in
+// memory, as before. What does NOT persist, here or in the
+// reference: inbox, neighbors, route table, seen/dedup ids and
+// the rotation/revocation registry — a restarted node relearns
+// them from beacons and frames, and a revocation it applied (or
+// suffered) before the restart must be heard again. Honest limit:
+// no radio.
 //
 // Node.js standard library only, like the wire layer.
 
@@ -111,6 +124,14 @@ import {
   linkCostForQuality,
   signRouteUpdate,
 } from "./routing.mjs";
+
+import { Identity, loadOrCreateIdentity } from "./identity.mjs";
+import { PacketStore } from "./store.mjs";
+
+// Re-exported so a caller wiring persistence needs one import:
+// new MeshNode({ identity: Identity.load(path), store: new
+// PacketStore({ path }) }), or the identityPath/storePath options.
+export { Identity, PacketStore };
 
 export const DEFAULT_TTL = 5;
 export const BROADCAST_DESTINATION = "*";
@@ -214,6 +235,25 @@ function encodePacket(packet) {
 }
 
 export class MeshNode {
+  // Persistence options (identity.mjs, store.mjs), mirroring how
+  // the Python Node takes an Identity and a PacketStore:
+  //   identityPath — PEM identity file: loaded when it exists (an
+  //     invalid file throws, never a silent fresh identity),
+  //     generated and saved on first run; rotateIdentity() saves
+  //     the new identity over it, so a restart comes back as the
+  //     current address, not the retired one.
+  //   identity — an Identity object instead of a path (the caller
+  //     owns saving it; rotation then replaces node.identity and
+  //     nothing is written).
+  //   storePath — JSON store-and-forward file: loaded when it
+  //     exists (corrupt/unreadable starts empty), rewritten
+  //     atomically on every queue change.
+  //   store — a PacketStore object instead of a path (its own
+  //     caps/clock govern; maxPending/storeMaxAgeSeconds then
+  //     belong on the store, not here).
+  //   storeMaxAgeSeconds — queue expiry for a store this node
+  //     creates (default 24 h, as in rmp/store.py).
+  // With none of them, identity and queue live in memory only.
   constructor(options = {}) {
     const {
       name = "",
@@ -223,19 +263,51 @@ export class MeshNode {
       onMessage = null,
       maxNeighbors = MAX_NEIGHBORS,
       maxInbox = MAX_INBOX_MESSAGES,
-      maxPending = MAX_PENDING_PACKETS,
+      maxPending = null,
       maxFrameBytes = null,
       trustedOfficialKeys = [],
+      identity = null,
+      identityPath = null,
+      store = null,
+      storePath = null,
+      storeMaxAgeSeconds = null,
     } = options;
     for (const [what, cap] of [
       ["maxNeighbors", maxNeighbors],
       ["maxInbox", maxInbox],
-      ["maxPending", maxPending],
     ]) {
       if (!Number.isInteger(cap) || cap < 1)
         throw new TypeError(`${what} must be a positive integer`);
     }
-    this.name = name;
+    if (maxPending !== null && (!Number.isInteger(maxPending) || maxPending < 1))
+      throw new TypeError("maxPending must be a positive integer");
+    if (identity !== null && identityPath !== null)
+      throw new TypeError("pass identity or identityPath, not both");
+    if (identity !== null && !(identity instanceof Identity))
+      throw new TypeError("identity must be an Identity");
+    if (
+      identityPath !== null &&
+      (typeof identityPath !== "string" || identityPath.length === 0)
+    )
+      throw new TypeError("identityPath must be a non-empty string or null");
+    if (store !== null && storePath !== null)
+      throw new TypeError("pass store or storePath, not both");
+    if (store !== null && !(store instanceof PacketStore))
+      throw new TypeError("store must be a PacketStore");
+    if (
+      storePath !== null &&
+      (typeof storePath !== "string" || storePath.length === 0)
+    )
+      throw new TypeError("storePath must be a non-empty string or null");
+    if (
+      storeMaxAgeSeconds !== null &&
+      !(typeof storeMaxAgeSeconds === "number" && storeMaxAgeSeconds > 0)
+    )
+      throw new TypeError("storeMaxAgeSeconds must be a positive number");
+    if (store !== null && (maxPending !== null || storeMaxAgeSeconds !== null))
+      throw new TypeError(
+        "maxPending/storeMaxAgeSeconds belong on the PacketStore passed as store",
+      );
     this._now = now;
     this.transmit = transmit;
     // Directed send to one named neighbor, for routed unicast
@@ -245,7 +317,6 @@ export class MeshNode {
     this.onMessage = onMessage;
     this.maxNeighbors = maxNeighbors;
     this.maxInbox = maxInbox;
-    this.maxPending = maxPending;
     // Largest frame the caller's transport carries (200 for LoRa);
     // null means frames are unbounded and packets go out whole.
     // Oversized packets fragment when this is set (SPEC 6.5).
@@ -256,19 +327,36 @@ export class MeshNode {
       throw new TypeError("maxFrameBytes must be a positive integer or null");
     this.maxFrameBytes = maxFrameBytes;
 
-    const signing = generateKeyPairSync("ed25519");
-    const encryption = generateKeyPairSync("x25519");
-    this._signingPrivateKey = signing.privateKey;
-    this._encryptionPrivateKey = encryption.privateKey;
-    this.signingPubkey = Buffer.from(rawPublicKey(signing.publicKey));
-    this.encryptionPubkey = Buffer.from(rawPublicKey(encryption.publicKey));
-    this.nodeId = nodeIdFromPublicKey(this.signingPubkey);
+    this.identityPath = identityPath;
+    const identityObject =
+      identity ??
+      (identityPath !== null
+        ? loadOrCreateIdentity(identityPath, name)
+        : Identity.generate(name));
+    this.name = name !== "" ? name : identityObject.name;
+    identityObject.name = this.name;
+    this._adoptIdentity(identityObject);
+
+    // The store-and-forward queue (store.mjs): persistent when a
+    // path/store is given, in memory otherwise. Loaded packets
+    // are retried by the usual triggers (a new neighbor's beacon,
+    // the beacon-round retry, retryPending()) — constructing the
+    // node does not transmit.
+    this.store =
+      store ??
+      new PacketStore({
+        path: storePath,
+        maxPackets: maxPending ?? MAX_PENDING_PACKETS,
+        ...(storeMaxAgeSeconds !== null
+          ? { maxAgeSeconds: storeMaxAgeSeconds }
+          : {}),
+        now: this._now,
+      });
+    this.maxPending = this.store.maxPackets;
 
     this.inbox = []; // {packet, text} — text is the readable text or null
     this.inboxDropped = 0;
     this.neighbors = new Map(); // nodeId -> neighbor record (see _handleBeacon)
-    this.pending = []; // store-and-forward queue: {packet, relay}
-    this.pendingDropped = 0;
 
     this._beaconCounter = 0;
     this._beaconTimer = null;
@@ -317,6 +405,39 @@ export class MeshNode {
   }
 
   // -- identity ------------------------------------------------------
+
+  // Point the node at an identity object: the signing/encryption
+  // keys and the node_id derived from them. Used at construction
+  // and by rotateIdentity().
+  _adoptIdentity(identity) {
+    this.identity = identity;
+    this._signingPrivateKey = identity.signingPrivateKey;
+    this._encryptionPrivateKey = identity.encryptionPrivateKey;
+    this.signingPubkey = identity.signingPubkey;
+    this.encryptionPubkey = identity.encryptionPubkey;
+    this.nodeId = identity.nodeId;
+  }
+
+  // Snapshot of the store-and-forward queue: [{packet, relay}],
+  // oldest first. relay is derived, not stored: a packet whose
+  // origin is this node (current id or a retired alias) was
+  // originated here and retries at its stored TTL; any other
+  // origin's packet is a relay copy and retries with one hop
+  // spent. Reading prunes expired entries (and rewrites the store
+  // file when it does), as the reference's len() does.
+  get pending() {
+    return this.store.allPending().map((packet) => ({
+      packet,
+      relay:
+        packet.origin !== this.nodeId && !this._aliases.has(packet.origin),
+    }));
+  }
+
+  // Queued packets evicted to make room (oldest first) since this
+  // node was created. Expiry does not count here.
+  get pendingDropped() {
+    return this.store.evicted;
+  }
 
   get shortId() {
     return this.nodeId.slice(0, 8);
@@ -387,12 +508,11 @@ export class MeshNode {
   // restarts. Returns the announcement frame that was broadcast.
   rotateIdentity() {
     if (this._revokedSelf) throw new Error("cannot rotate a revoked identity");
-    const signing = generateKeyPairSync("ed25519");
-    const encryption = generateKeyPairSync("x25519");
+    const newIdentity = Identity.generate(this.name);
     const fields = {
       old_pubkey: this.signingPubkey,
-      new_pubkey: Buffer.from(rawPublicKey(signing.publicKey)),
-      new_enc_pubkey: Buffer.from(rawPublicKey(encryption.publicKey)),
+      new_pubkey: newIdentity.signingPubkey,
+      new_enc_pubkey: newIdentity.encryptionPubkey,
       timestamp_us: Math.floor(this._now()) * 1000,
       ttl: DEFAULT_TTL,
     };
@@ -417,12 +537,18 @@ export class MeshNode {
     this._contactKeys.delete(oldNodeId);
     // The route table moves to the new address too: updates about
     // the old address are still ignored as self-routes.
-    this.routes.reidentify(nodeIdFromPublicKey(fields.new_pubkey));
-    this._signingPrivateKey = signing.privateKey;
-    this._encryptionPrivateKey = encryption.privateKey;
-    this.signingPubkey = fields.new_pubkey;
-    this.encryptionPubkey = fields.new_enc_pubkey;
-    this.nodeId = nodeIdFromPublicKey(this.signingPubkey);
+    this.routes.reidentify(newIdentity.nodeId);
+    this._adoptIdentity(newIdentity);
+    // With an identityPath, the file must name the CURRENT
+    // identity: saved before the announcement goes out, so a
+    // restart after a crash here comes back as the new address
+    // (peers that missed the announcement still reach the retired
+    // one only while this process keeps it as an alias — the
+    // alias itself is not persisted, as in the reference). A save
+    // failure throws with the rotation applied locally but not
+    // yet announced; the caller decides whether to retry the
+    // announcement by re-beaconing from the new identity.
+    if (this.identityPath !== null) newIdentity.save(this.identityPath);
     this._beaconCounter = 0;
     this._rememberSeen(this._seenRotations, `${oldNodeId}:${this.nodeId}`, MAX_SEEN_ROTATIONS);
     this._transmitFrame(frame);
@@ -1107,7 +1233,7 @@ export class MeshNode {
     this._remember(packet.origin, packet.packet_id, null);
     this._noteSent(packet.packet_id, packet.destination);
     const reached = this._transmitPacket(packet);
-    if (reached === 0) this._queuePending(packet, false);
+    if (reached === 0) this._queuePending(packet);
     return packet;
   }
 
@@ -1244,15 +1370,14 @@ export class MeshNode {
         if (!tracker.received.has(i)) missing.push(i);
       // Give up cleanly: store-and-forward keeps the packet for a
       // later retryPending() instead of dropping it silently.
-      const before = this.pending.length;
-      this._queuePending(packet, false);
+      const stored = this._queuePending(packet);
       return {
         packetId: packet.packet_id,
         delivered: false,
         attempts: attemptsUsed,
         fragmentsSent,
         missing,
-        stored: this.pending.length > before,
+        stored,
         note: `gave up after ${maxAttempts} attempts; ${missing.length} of ${total} fragments unconfirmed`,
       };
     } finally {
@@ -1585,7 +1710,7 @@ export class MeshNode {
     // not among those reached.) Broadcasts are not stored by a
     // relay — the origin stores its own when nobody heard it.
     if (!isBroadcast && reached === 0) {
-      this._queuePending(packet, true);
+      this._queuePending(packet);
       return "stored";
     }
     return "relayed";
@@ -1681,21 +1806,30 @@ export class MeshNode {
 
   // -- store-and-forward ---------------------------------------------
 
-  _queuePending(packet, relay) {
-    const key = `${packet.origin}:${packet.packet_id}`;
-    if (this.pending.some((e) => `${e.packet.origin}:${e.packet.packet_id}` === key))
-      return;
-    this.pending.push({ packet, relay });
-    while (this.pending.length > this.maxPending) {
-      this.pending.shift(); // oldest forgotten first, and counted
-      this.pendingDropped += 1;
-    }
+  // Queue a packet in store-and-forward (store.mjs: cap, expiry,
+  // higher-TTL copy replaces, JSON persistence when a path was
+  // given). Returns whether the store changed, as the reference's
+  // PacketStore.add does.
+  _queuePending(packet) {
+    return this.store.add(packet);
+  }
+
+  // True while packetId sits in this node's store-and-forward
+  // queue as this node's own packet: the send reached nobody, so
+  // it has NOT left this node yet and will be retried when a
+  // neighbor appears. Another origin's stored packet reusing the
+  // id is not this send (rmp/node.py is_queued).
+  isQueued(packetId) {
+    return this.store.contains(packetId, this.nodeId);
   }
 
   // Retry every stored packet (called when a new neighbor's beacon
   // arrives, and callable directly). Originated packets go out at
-  // their original TTL; relayed packets go out with one hop spent,
-  // as they would have. Returns the packet_ids that reached at
+  // their stored TTL; relayed packets go out with one hop spent,
+  // as they would have. Each attempt is counted in the store
+  // before transmitting (and persisted), as the reference's
+  // router marks it; a packet that reaches at least one neighbor
+  // leaves the store. Returns the packet_ids that reached at
   // least one neighbor; the rest stay queued.
   retryPending() {
     return this._retryPending(() => true);
@@ -1706,14 +1840,25 @@ export class MeshNode {
     this._retrying = true;
     try {
       const sent = [];
-      for (const entry of [...this.pending]) {
-        if (!worthRetrying(entry.packet)) continue;
-        const packet = entry.relay
-          ? new Packet({ ...entry.packet, ttl: entry.packet.ttl - 1 })
-          : entry.packet;
-        if (this._transmitPacket(packet) > 0) {
-          this.pending.splice(this.pending.indexOf(entry), 1);
-          sent.push(entry.packet.packet_id);
+      for (const packet of this.store.allPending()) {
+        if (!worthRetrying(packet)) continue;
+        const relay =
+          packet.origin !== this.nodeId && !this._aliases.has(packet.origin);
+        if (relay && packet.ttl <= 0) {
+          // A relay copy with no hops left can never deliver
+          // (only a hand-edited store file can hold one; the
+          // router drops TTL-0 copies unstored). Drop it instead
+          // of retrying a dead packet until expiry.
+          this.store.remove(packet.packet_id, packet.origin);
+          continue;
+        }
+        const outgoing = relay
+          ? new Packet({ ...packet, ttl: packet.ttl - 1 })
+          : packet;
+        this.store.markAttempt(packet.packet_id, packet.origin);
+        if (this._transmitPacket(outgoing) > 0) {
+          this.store.remove(packet.packet_id, packet.origin);
+          sent.push(packet.packet_id);
         }
       }
       return sent;
@@ -1733,7 +1878,7 @@ export class MeshNode {
   // route whose next hop is a current neighbor — so a packet for
   // an absent destination is not re-flooded every round.
   _retryQueuedForKnownNeighbors() {
-    if (this.pending.length === 0 || this.neighbors.size === 0) return [];
+    if (this.store.size === 0 || this.neighbors.size === 0) return [];
     return this._retryPending((packet) => {
       if (packet.destination === BROADCAST_DESTINATION) return true;
       if (this.neighbors.has(this.resolve(packet.destination)))

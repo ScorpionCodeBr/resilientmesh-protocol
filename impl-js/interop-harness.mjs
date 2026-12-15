@@ -14,6 +14,8 @@
 //    "recipient_enc_key":"<hex, optional>"}
 //   {"cmd":"send_sos","text":"..."}
 //   {"cmd":"set_max_frame","bytes":200}  (fragment oversized packets)
+//   {"cmd":"set_transmit","reached":0}  (nobody in range: sends queue)
+//   {"cmd":"retry_pending"}  (retry the store-and-forward queue)
 //   {"cmd":"advertise_routes"}  (full route-table advertisement)
 //   {"cmd":"prune_neighbors"}  (expire silent neighbors, retract routes)
 //   {"cmd":"rotate"} / {"cmd":"revoke_self"} / {"cmd":"revoke_local","node_id":"..."}
@@ -31,27 +33,41 @@
 // named next hop only; every snapshot also carries the route table
 // ("routes"). The tcp_* commands instead attach the real
 // loopback-TCP transport (transport.mjs), and frames then cross
-// over sockets.
+// over sockets. set_transmit with reached 0 simulates nobody in
+// range: originated packets queue in store-and-forward instead of
+// landing in the outbox.
+//
+// Usage: node interop-harness.mjs [name] [identityPath] [storePath]
+// The optional paths wire persistence (identity.mjs/store.mjs);
+// "-" skips one. That is how the Python suite proves a store or
+// identity file written by one implementation loads in the other.
 
 import { createInterface } from "node:readline";
 
 import { MeshNode } from "./node.mjs";
 import { TcpNodeLink } from "./transport.mjs";
 
-const node = new MeshNode({ name: process.argv[2] ?? "js-node" });
+const pathArg = (value) => (value && value !== "-" ? value : null);
+const node = new MeshNode({
+  name: process.argv[2] ?? "js-node",
+  identityPath: pathArg(process.argv[3]),
+  storePath: pathArg(process.argv[4]),
+});
 let tcpLink = null; // set by tcp_listen; replaces the outbox transmit
 let outbox = [];
 let directedOutbox = [];
+let transmitReached = 1;
 node.transmit = (frame) => {
-  outbox.push(Buffer.from(frame).toString("hex"));
-  return 1;
+  if (transmitReached > 0) outbox.push(Buffer.from(frame).toString("hex"));
+  return transmitReached;
 };
 node.transmitTo = (frame, targetNodeId) => {
-  directedOutbox.push({
-    target: targetNodeId,
-    frame: Buffer.from(frame).toString("hex"),
-  });
-  return 1;
+  if (transmitReached > 0)
+    directedOutbox.push({
+      target: targetNodeId,
+      frame: Buffer.from(frame).toString("hex"),
+    });
+  return transmitReached;
 };
 
 function snapshot(extra = {}) {
@@ -122,6 +138,16 @@ for await (const line of lines) {
       case "set_max_frame":
         node.maxFrameBytes = command.bytes;
         response = snapshot({ status: "set" });
+        break;
+      case "set_transmit":
+        transmitReached = command.reached;
+        response = snapshot({ status: "set" });
+        break;
+      case "retry_pending":
+        response = snapshot({
+          status: "retried",
+          sent: node.retryPending(),
+        });
         break;
       case "send_sos": {
         const packet = node.sendSos(command.text);

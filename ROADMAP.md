@@ -1661,6 +1661,32 @@ limiting against DoS; no PKI/automatic key exchange.
   (no routed breadcrumbs), a broadcast-only transport floods
   unicast even with a route known, no persistence. Still open for
   JavaScript parity: persistence.
+* **Persistence in the JavaScript node (Dec/2026):**
+  `impl-js/identity.mjs` and `impl-js/store.mjs` mirror
+  `rmp/identity.py` and `rmp/store.py`, file formats included: the
+  identity is two PKCS#8 PEM blocks (mode 0600, atomic
+  temp+rename, corrupt file throws instead of silently minting a
+  new `node_id`, rotation re-saves the current identity), and the
+  store-and-forward queue is the reference's JSON object keyed by
+  `origin:packet_id` (`{destination, packet, stored_at, attempts}`,
+  24 h expiry, 500-packet cap with oldest evicted, higher-TTL
+  copy replaces keeping stored-at/attempts, attempts counted
+  before each retry, corrupt file starts empty, legacy bare-id
+  keys rekeyed). The node takes `identityPath`/`storePath` or
+  `Identity`/`PacketStore` objects (the Python Node's shape) and
+  stays in-memory without them; `pending` is now a snapshot of
+  the store and `isQueued()` mirrors the reference. Seen/dedup
+  ids, inbox, neighbors, routes and the key registry are not
+  persisted — exactly what Python does not persist either. The
+  interop suite proves the files both ways (Python-written
+  identity + store load in JS and the queued packet delivers;
+  JS-written identity + store, attempt count included, load in
+  Python and deliver) — simulation, never a radio (45 wire + 44
+  node + 8 transport checks, 352 Python tests). Honest limits: no
+  radio, ACKs flood back (no routed breadcrumbs), a
+  broadcast-only transport floods unicast even with a route
+  known, one writer per file (no locking). Still open for
+  JavaScript parity: routed ACK breadcrumbs.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

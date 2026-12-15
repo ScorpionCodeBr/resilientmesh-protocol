@@ -341,7 +341,18 @@ neighbor sent something (discovery) or via an explicit attempt
 
 * Time to live: 24 h (configurable). Capacity: 500 packets; when full, it
   discards the oldest (FIFO).
-* Optional persistence in a JSON file (survives restarting the node).
+* Optional persistence in a JSON file (survives restarting the node):
+  one JSON object keyed by `origin:packet_id`, each entry
+  `{destination, packet, stored_at, attempts}` with `stored_at` in
+  epoch seconds, rewritten atomically (temp file + rename) on every
+  change; a corrupt or unreadable file starts empty. The Python
+  reference (`rmp/store.py`) and the JavaScript node
+  (`impl-js/store.mjs`) read and write this same format — a file
+  from one loads, retries and delivers in the other. Identity
+  persistence is the section 3 PEM file, likewise shared
+  (`rmp/identity.py`, `impl-js/identity.mjs`); inbox, neighbors,
+  routes, seen ids and the key registry are not persisted by
+  either, so a restarted node relearns them.
 * This is **not** guaranteed delivery: it is "try again later". For
   fragmented unicast packets, `send_text_reliable` adds ACKs and
   retransmission on top (section 6.6) and stores the packet when it
@@ -2012,7 +2023,7 @@ rate limiting (section 4.5), key rotation and revocation (section
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
 | Kotlin (`android/core/`) | Full core node, byte-identical wire format; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 287 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs, minimal store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports); no radio, no persistence | 45 vector/negative checks, 40 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence and routed unicast) and over real loopback sockets |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio, ACKs flood instead of routed breadcrumbs | 45 vector/negative checks, 44 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast and persistence files both ways) and over real loopback sockets |
 | Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP; no radio, no persistence | 115 Rust tests, live exchange with Python in simulation and over real loopback sockets |
 
 All four consume the same conformance vectors

@@ -27,12 +27,14 @@ from pathlib import Path
 
 import pytest
 
+from rmp import crypto
 from rmp.ack import decode_ack
 from rmp.fragment import fragment_bytes
 from rmp.identity import Identity
 from rmp.node import Node
 from rmp.packet import Packet, PacketType
 from rmp.routing import decode_route_update
+from rmp.store import PacketStore
 from rmp.transports import SimulatedMedium, TransportProfile
 
 # Lossless Wi-Fi, as in tests/conftest.py, so the Python nodes'
@@ -59,9 +61,11 @@ class JsNode:
     per command. Every response carries the node's snapshot and the
     frames it transmitted while handling the command."""
 
-    def __init__(self, name: str = "B"):
+    def __init__(self, name: str = "B", identity_path=None, store_path=None):
         self._proc = subprocess.Popen(
-            ["node", str(HARNESS), name],
+            ["node", str(HARNESS), name,
+             str(identity_path) if identity_path else "-",
+             str(store_path) if store_path else "-"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -95,8 +99,8 @@ class JsNode:
 
 
 @contextmanager
-def js_node(name: str = "B"):
-    node = JsNode(name)
+def js_node(name: str = "B", identity_path=None, store_path=None):
+    node = JsNode(name, identity_path=identity_path, store_path=store_path)
     try:
         yield node
     finally:
@@ -513,3 +517,73 @@ def test_js_and_python_route_tables_converge_and_unicast_routes():
         assert c.receive(frame) == "delivered"
         received = next(p for p in c.inbox if p.packet_id == packet.packet_id)
         assert c.decrypt_text(received) == "routed across implementations"
+
+
+def test_js_node_loads_python_identity_and_store_files(tmp_path):
+    """Persistence files cross implementations: an identity PEM and
+    a store JSON written by Python load in the JS node — same
+    node_id, same X25519 key, queued packet retried and delivered
+    to a Python node, store file emptied by the delivery."""
+    a = Node(Identity.generate("A"))
+    c = Node(Identity.generate("C"))
+    b_identity = Identity.generate("B")
+    identity_path = tmp_path / "identity.pem"
+    store_path = tmp_path / "store.json"
+    b_identity.save(identity_path)
+    packet = a.send_text(c.node_id, "stored by Python, delivered by JS")
+    PacketStore(path=store_path).add(packet)
+    with js_node("B", identity_path=identity_path,
+                 store_path=store_path) as b:
+        assert b.node_id == b_identity.node_id
+        assert b.encryption_pubkey == b_identity.encryption_public_key_bytes
+        assert b.command({"cmd": "info"})["pending"] == 1
+        retried = b.command({"cmd": "retry_pending"})
+        assert retried["sent"] == [packet.packet_id]
+        assert retried["pending"] == 0
+        assert len(retried["outbox"]) == 1
+        frame = bytes.fromhex(retried["outbox"][0])
+        # A relay copy: one hop spent on the retry.
+        assert Packet.from_bytes(frame).ttl == packet.ttl - 1
+        assert c.receive(frame) == "delivered"
+        received = next(p for p in c.inbox if p.packet_id == packet.packet_id)
+        assert c.decrypt_text(received) == "stored by Python, delivered by JS"
+    assert PacketStore(path=store_path).all_pending() == []
+    assert json.loads(store_path.read_text(encoding="utf-8")) == {}
+
+
+def test_python_loads_js_identity_and_store_files(tmp_path):
+    """The other direction: the JS node generates and saves its
+    identity, queues a packet with nobody in range and counts a
+    failed retry attempt; Python then loads both files — same
+    node_id and key, the packet pending with attempts == 1, its
+    signature verifying, delivered to its Python destination."""
+    c = Node(Identity.generate("C"))
+    identity_path = tmp_path / "identity.pem"
+    store_path = tmp_path / "store.json"
+    with js_node("B", identity_path=identity_path,
+                 store_path=store_path) as b:
+        js_node_id = b.node_id
+        js_encryption_pubkey = b.encryption_pubkey
+        b.command({"cmd": "set_transmit", "reached": 0})
+        sent = b.command(
+            {"cmd": "send_text", "destination": c.node_id,
+             "text": "stored by JS, delivered by Python"}
+        )
+        assert sent["outbox"] == []
+        assert sent["pending"] == 1
+        retried = b.command({"cmd": "retry_pending"})
+        assert retried["sent"] == []  # still nobody in range
+        assert retried["pending"] == 1
+    identity = Identity.load(identity_path)
+    assert identity.node_id == js_node_id
+    assert identity.encryption_public_key_bytes == js_encryption_pubkey
+    on_disk = json.loads(store_path.read_text(encoding="utf-8"))
+    entry = on_disk[f"{js_node_id}:{sent['packet_id']}"]
+    assert entry["destination"] == c.node_id
+    assert entry["attempts"] == 1
+    pending = PacketStore(path=store_path).pending_for(c.node_id)
+    assert [p.packet_id for p in pending] == [sent["packet_id"]]
+    assert pending[0].verify(crypto.verify_signature)
+    assert c.receive(pending[0].to_cbor()) == "delivered"
+    received = next(p for p in c.inbox if p.packet_id == sent["packet_id"])
+    assert c.decrypt_text(received) == "stored by JS, delivered by Python"
