@@ -1,6 +1,21 @@
 """Tests for the simulated transports and the medium (rmp/transports.py)."""
 
-from rmp.transports import BLE, LORA, WIFI_DIRECT, SimulatedMedium, TransportProfile
+import socket
+import time
+
+import pytest
+
+from rmp.transports import (
+    BLE,
+    LORA,
+    MAX_TCP_CONNECTIONS,
+    MAX_TCP_FRAME_BYTES,
+    TCP_STALL_TIMEOUT_S,
+    WIFI_DIRECT,
+    LoopbackTCPTransport,
+    SimulatedMedium,
+    TransportProfile,
+)
 from tests.conftest import make_node
 
 
@@ -216,3 +231,104 @@ def test_ble_unicast_cifrado_viaja_em_cbor():
     received = [p for p in a.inbox if p.packet_id == reply.packet_id]
     assert len(received) == 1
     assert a.decrypt_text(received[0]) == "hello A"
+
+
+# ---------------------------------------------------------------------------
+# LoopbackTCP slowloris defenses (parity with the JS/Rust transports)
+# ---------------------------------------------------------------------------
+
+def _wait_for(predicate, timeout_s=2.0):
+    """Poll until `predicate()` holds; fail the test if it never does."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("condition not met within timeout")
+
+
+def test_loopback_tcp_slowloris_constants_match_js_rust():
+    """The caps are the shared cross-implementation values, not local
+    inventions: same names and numbers as JavaScript/Rust."""
+    assert MAX_TCP_FRAME_BYTES == 10_000_000
+    assert MAX_TCP_CONNECTIONS == 64
+    assert TCP_STALL_TIMEOUT_S == 5.0
+
+
+def test_loopback_tcp_stalled_connection_is_dropped():
+    """A connection that sends a partial header and then stalls is
+    dropped after the stall timeout instead of holding its handler
+    forever — and the server still delivers a good frame after it."""
+    received = []
+    transport = LoopbackTCPTransport(
+        0, lambda data, via: received.append(data), stall_timeout_s=0.2
+    )
+    transport.start()
+    try:
+        with socket.create_connection(
+            ("127.0.0.1", transport.actual_port), timeout=2
+        ) as stalled:
+            stalled.sendall(b"\x00\x00")  # partial header, then silence
+            stalled.settimeout(2)
+            # The server closes the stalled connection on its own:
+            # recv returns b"" (orderly close), not a timeout here.
+            assert stalled.recv(1) == b""
+        assert received == []  # the partial frame delivered nothing
+        assert LoopbackTCPTransport.send(
+            "127.0.0.1", transport.actual_port, b"hello"
+        )
+        _wait_for(lambda: received == [b"hello"])
+    finally:
+        transport.stop()
+
+
+def test_loopback_tcp_connection_cap_drops_over_cap_frames():
+    """With the cap reached by a stalled connection, a further good
+    frame is closed immediately and never delivered (not queued);
+    once the stalled connection goes away, frames flow again."""
+    received = []
+    transport = LoopbackTCPTransport(
+        0, lambda data, via: received.append(data), max_connections=1
+    )
+    transport.start()
+    try:
+        stalled = socket.create_connection(
+            ("127.0.0.1", transport.actual_port), timeout=2
+        )
+        try:
+            stalled.sendall(b"\x00\x00")  # holds the only slot, stalling
+            # Accepted connections are handled in connect order, so
+            # this frame's connection is the one over the cap.
+            LoopbackTCPTransport.send(
+                "127.0.0.1", transport.actual_port, b"blocked"
+            )
+            time.sleep(0.3)  # ample time for a (wrong) delivery
+            assert received == []
+        finally:
+            stalled.close()
+        # The slot frees when the handler sees the close; retry the
+        # good frame until it lands instead of sleeping a fixed time.
+        deadline = time.monotonic() + 2.0
+        while b"after" not in received and time.monotonic() < deadline:
+            LoopbackTCPTransport.send(
+                "127.0.0.1", transport.actual_port, b"after"
+            )
+            time.sleep(0.05)
+        assert b"after" in received
+        assert b"blocked" not in received  # dropped, not queued
+    finally:
+        transport.stop()
+
+
+def test_loopback_tcp_invalid_options_rejected():
+    """A cap below 1 or a non-positive stall timeout would make the
+    server useless or undefended; both are refused up front."""
+    on_receive = lambda data, via: None  # noqa: E731
+    for kwargs in (
+        {"max_connections": 0},
+        {"max_connections": -1},
+        {"stall_timeout_s": 0},
+        {"stall_timeout_s": -1.0},
+    ):
+        with pytest.raises(ValueError):
+            LoopbackTCPTransport(0, on_receive, **kwargs)

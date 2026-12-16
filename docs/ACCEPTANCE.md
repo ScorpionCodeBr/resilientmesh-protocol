@@ -67,10 +67,20 @@ no radio or field claim anywhere in this gate.
   Python/Kotlin/JavaScript/Rust). The rate limiter still counts
   packets, but the worst case is now bounded by the cap
   (~30 MB/min per identity at the default 30 packets/min).
-- **TCP loopback slowloris:** no socket timeout or connection cap
-  on the loopback listener (bind is `127.0.0.1` only).
-- **Corrupt store file** opens empty silently; the next save
-  overwrites the evidence. Quarantine to `.corrupt` + surface it.
+- ~~**TCP loopback slowloris.**~~ Fixed in a following round: the
+  Python loopback listener now mirrors the JavaScript/Rust caps —
+  at most 64 connections handled at once (over-cap closed at once)
+  and a 5 s stall timeout drops a connection holding a partial
+  frame (`MAX_TCP_CONNECTIONS` / `TCP_STALL_TIMEOUT_S` in
+  `rmp/transports.py`, injectable for tests).
+- ~~**Corrupt store file.**~~ Fixed in the same round, in all four
+  implementations: a store file that does not parse as a JSON object
+  is renamed to `<path>.corrupt` (`.corrupt.1`, … first free, never
+  overwriting earlier evidence), the store starts empty, and
+  `quarantined_path`/`quarantinedPath` + `last_load_error`/
+  `lastLoadError` record what happened; the next save writes a fresh
+  file and leaves the quarantined evidence untouched. Pinned by the
+  22nd behavioral-matrix case (88/88 cells).
 - **Local validation gaps:** malformed destination strings occupy
   the store; payment amount/currency/memo unbounded locally.
 - **Docs:** `docs/CONFORMANCE_AUDIT.md` is a dated 2026-12-15
@@ -83,5 +93,6 @@ no radio or field claim anywhere in this gate.
 
 The gate **found real flaws and they were fixed or recorded**; it
 does not by itself close v1.0. Remaining closing gates: a final
-adversarial pass (after the packet-size cap above), re-running
+adversarial pass (after the packet-size cap, slowloris caps and
+store quarantine above), re-running
 these personas against the fixed tree, and the formal spec freeze.

@@ -3385,9 +3385,15 @@ class Router(
 // destinations/size, not on load or contains). A copy of a stored
 // packet with more TTL left replaces the stored one, keeping the
 // original stored_at and attempt count; a copy with as much or less
-// changes nothing. A corrupt or unreadable file starts empty
-// instead of crashing the node (and the next save rewrites it); an
-// entry that is not a well-formed stored packet is dropped on load
+// changes nothing. A file that exists but does not parse as a
+// JSON object is corrupt (an empty file counts): it is quarantined
+// — renamed to "<path>.corrupt" (".corrupt.1", ".corrupt.2", ...
+// when taken) so the next save cannot overwrite the evidence —
+// the store starts empty, and the failure is recorded in
+// [PacketStore.lastLoadError] / [PacketStore.quarantinedPath]
+// instead of crashing the node. A valid JSON object loads even
+// when some entries are malformed; an entry that is not a
+// well-formed stored packet is dropped on load
 // rather than crashing a later retry — the one place this is
 // stricter than the reference, which keeps such an entry until it
 // is touched (the JavaScript and Rust stores do the same). The
@@ -3456,6 +3462,32 @@ class PacketStore(
     var lastSaveError: String? = null
         private set
 
+    /**
+     * Why the store file found at load was corrupt, or null when
+     * the file was missing (first run) or loaded cleanly. Set
+     * whenever load found corruption — the file existed but did
+     * not parse as a JSON object (an empty file counts) — whether
+     * or not the quarantine rename below succeeded, so the caller
+     * can surface that queued packets may have been lost instead
+     * of the store silently starting empty.
+     */
+    @Volatile
+    var lastLoadError: String? = null
+        private set
+
+    /**
+     * Where a corrupt store file was quarantined at load
+     * ("<path>.corrupt", or ".corrupt.1", ".corrupt.2", ... when
+     * that name was taken), or null when no corruption was found
+     * or the rename failed. The quarantined file is never touched
+     * again: saves write a fresh file at [path], so the corrupt
+     * bytes survive for inspection instead of being overwritten
+     * by the next save.
+     */
+    @Volatile
+    var quarantinedPath: String? = null
+        private set
+
     init {
         if (path != null) load()
     }
@@ -3464,18 +3496,28 @@ class PacketStore(
 
     private fun load() {
         val file = path ?: return
+        // Missing file: first run, a clean empty start — no error,
+        // no quarantine.
+        if (!Files.exists(file)) return
         val data = try {
             // readAllBytes + String, not Files.readString: the same
             // one-code-path rule as Identity.load (readString is a
             // Java 11 API Android only provides from API 33).
             JsonParser.parse(String(Files.readAllBytes(file), Charsets.UTF_8))
         } catch (e: Exception) {
-            // Missing, corrupted or unreadable file: start empty
-            // instead of crashing the node (the next save rewrites
-            // the file).
+            // The file exists but does not parse (an empty file
+            // counts): corrupt. Quarantine it and start empty
+            // instead of crashing the node — and instead of the
+            // next save silently overwriting the evidence.
+            quarantine(file, e.message ?: e.toString())
             return
         }
-        if (data !is Map<*, *>) return // not a store file: empty
+        if (data !is Map<*, *>) {
+            // Valid JSON, but not a store object: corrupt the same
+            // way, quarantined the same way.
+            quarantine(file, "store file is not a JSON object")
+            return
+        }
         for (rawEntry in data.values) {
             // Rekey from the stored packet itself: files written
             // before the key carried the origin used the bare
@@ -3512,6 +3554,37 @@ class PacketStore(
                 storedAtMs = Math.round(storedAtSeconds * 1000.0),
                 attempts = attempts,
             )
+        }
+    }
+
+    /**
+     * Record a corrupt store file and move it aside: renamed to
+     * "<path>.corrupt", or ".corrupt.1", ".corrupt.2", ... — the
+     * first free name, so an earlier quarantine is never
+     * overwritten either. [lastLoadError] is set either way; if
+     * the rename itself fails the store still starts empty and
+     * [quarantinedPath] stays null (the next save may then
+     * overwrite the corrupt file, but the recorded error says
+     * corruption was found). Never throws: load runs in init, on
+     * the node's construction path.
+     */
+    private fun quarantine(file: Path, error: String) {
+        lastLoadError = error
+        try {
+            var candidate = file.resolveSibling(file.fileName.toString() + ".corrupt")
+            var suffix = 1
+            while (Files.exists(candidate)) {
+                candidate = file.resolveSibling(
+                    file.fileName.toString() + ".corrupt." + suffix,
+                )
+                suffix += 1
+            }
+            // No REPLACE_EXISTING: a name that appeared since the
+            // check fails the rename rather than clobbering it.
+            Files.move(file, candidate)
+            quarantinedPath = candidate.toString()
+        } catch (e: Exception) {
+            quarantinedPath = null
         }
     }
 

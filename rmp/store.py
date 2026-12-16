@@ -63,6 +63,18 @@ class PacketStore:
         # the Rust store's `last_save_error` / the Kotlin store's
         # `lastSaveError`. Cleared by the next successful save.
         self.last_save_error: str | None = None
+        # Corrupt-store quarantine (same spec in all four
+        # implementations): when the file on disk cannot be parsed
+        # as a JSON object, it is renamed aside instead of being
+        # silently overwritten by the next save, so the evidence
+        # survives for inspection. `quarantined_path` names where it
+        # went (None when nothing was quarantined); `last_load_error`
+        # describes the corruption whenever load found any, whether
+        # or not the rename succeeded — so an operator can tell
+        # "started empty, evidence preserved at X" from "started
+        # empty and the evidence could not even be moved aside".
+        self.quarantined_path: Path | None = None
+        self.last_load_error: str | None = None
         if self.path and self.path.exists():
             self._load()
 
@@ -71,21 +83,56 @@ class PacketStore:
     def _load(self) -> None:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                # Rekey from the stored packet itself: files written
-                # before the key carried the origin used the bare
-                # packet_id, and the packet dict names its origin.
-                self._entries = {}
-                for entry in data.values():
-                    try:
-                        packet = entry["packet"]
-                        key = f"{packet['origin']}:{packet['packet_id']}"
-                    except (KeyError, TypeError):
-                        continue  # not a stored packet: drop it
-                    self._entries[key] = entry
-        except (OSError, ValueError):
-            # Corrupted or unreadable file: start empty instead of crashing the node.
-            self._entries = {}
+        except (OSError, ValueError) as exc:
+            # Corrupted or unreadable file (an empty file counts):
+            # quarantine it and start empty instead of crashing the
+            # node or letting the next save overwrite the evidence.
+            self._quarantine_corrupt(f"corrupt store file: {exc}")
+            return
+        if not isinstance(data, dict):
+            self._quarantine_corrupt(
+                "corrupt store file: top level is not a JSON object"
+            )
+            return
+        # Rekey from the stored packet itself: files written
+        # before the key carried the origin used the bare
+        # packet_id, and the packet dict names its origin.
+        # Malformed entries inside a valid object are dropped, as
+        # before — that alone is not corruption of the file.
+        self._entries = {}
+        for entry in data.values():
+            try:
+                packet = entry["packet"]
+                key = f"{packet['origin']}:{packet['packet_id']}"
+            except (KeyError, TypeError):
+                continue  # not a stored packet: drop it
+            self._entries[key] = entry
+
+    def _quarantine_corrupt(self, reason: str) -> None:
+        """Move a corrupt store file aside and start empty.
+
+        The file is renamed to `<path>.corrupt` — or `.corrupt.1`,
+        `.corrupt.2`, ... when earlier quarantines are already
+        there, so no quarantine ever overwrites another. If the
+        rename itself fails, the store still starts empty,
+        `quarantined_path` stays None, and `last_load_error` records
+        both the corruption and the failed rename.
+        """
+        self._entries = {}
+        self.last_load_error = reason
+        candidate = Path(f"{self.path}.corrupt")
+        suffix = 0
+        while candidate.exists():
+            suffix += 1
+            candidate = Path(f"{self.path}.corrupt.{suffix}")
+        try:
+            self.path.rename(candidate)
+        except OSError as exc:
+            self.last_load_error = (
+                f"{reason}; could not quarantine it aside: {exc}"
+            )
+            return
+        self.quarantined_path = candidate
 
     def _save(self) -> None:
         if not self.path:

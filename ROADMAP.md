@@ -2450,6 +2450,19 @@ limiting against DoS; no PKI/automatic key exchange.
   in all four. Simulation only — no radio claim (417 Python tests,
   66 JS wire checks + 72 node checks + 8 transport checks, 329
   Kotlin `:core` tests, 142 Rust tests).
+* **Slowloris caps + corrupt-store quarantine (Dec/2026):** the
+  hidden-clients gate's two remaining recorded edge findings closed.
+  The Python loopback TCP listener now mirrors the JavaScript/Rust
+  caps (64 connections at once, over-cap closed immediately, 5 s
+  stall timeout dropping partial frames). A store file that does
+  not parse as a JSON object is quarantined to `<path>.corrupt`
+  (`.corrupt.1`, … first free) in all four implementations instead
+  of being silently overwritten by the next save, with
+  `quarantined_path`/`last_load_error` (per-language casing)
+  recording it — pinned by the 22nd behavioral-matrix case
+  (88/88 cells). Simulation only — no radio claim (426 Python
+  tests, 66 JS wire checks + 73 node checks + 8 transport checks,
+  332 Kotlin `:core` tests, 143 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

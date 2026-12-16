@@ -109,21 +109,113 @@ class PacketStoreTest {
     }
 
     @Test
-    fun `corrupt file starts empty and the next save rewrites it`() {
+    fun `corrupt file is quarantined and the store stays usable`() {
         val dir = Files.createTempDirectory("rmp-store-corrupt")
         val path = dir.resolve("store.json")
         Files.writeString(path, "{not json at all")
         val store = storeAt(path)
         assertEquals(0, store.size())
+        // The corrupt bytes are moved aside, not left for the next
+        // save to overwrite, and the loss is recorded.
+        val quarantined = dir.resolve("store.json.corrupt")
+        assertEquals(quarantined.toString(), store.quarantinedPath)
+        assertNotNull(store.lastLoadError)
+        assertEquals("{not json at all", Files.readString(quarantined))
+        assertFalse(Files.exists(path))
 
+        // The store is usable right away: the next save writes a
+        // fresh file at the original path and leaves the
+        // quarantined evidence untouched.
         val packet = packet()
         assertTrue(store.add(packet))
         assertEquals(listOf(packet), storeAt(path).allPending())
+        assertEquals("{not json at all", Files.readString(quarantined))
+    }
 
-        // A JSON value that is not a store object is empty too.
+    @Test
+    fun `second corruption takes the next quarantine name`() {
+        val dir = Files.createTempDirectory("rmp-store-corrupt-twice")
+        val path = dir.resolve("store.json")
+        Files.writeString(path, "first corruption")
+        assertEquals(
+            dir.resolve("store.json.corrupt").toString(),
+            storeAt(path).quarantinedPath,
+        )
+
+        // Corrupt again with the first quarantine still in place:
+        // the new one lands beside it, never over it.
+        Files.writeString(path, "second corruption")
+        val store = storeAt(path)
+        assertEquals(0, store.size())
+        assertEquals(
+            dir.resolve("store.json.corrupt.1").toString(),
+            store.quarantinedPath,
+        )
+        assertNotNull(store.lastLoadError)
+        assertEquals(
+            "first corruption",
+            Files.readString(dir.resolve("store.json.corrupt")),
+        )
+        assertEquals(
+            "second corruption",
+            Files.readString(dir.resolve("store.json.corrupt.1")),
+        )
+    }
+
+    @Test
+    fun `non-object and empty files are quarantined as corrupt`() {
+        val dir = Files.createTempDirectory("rmp-store-non-object")
+        // Valid JSON that is not a store object is corrupt too.
         val other = dir.resolve("other.json")
         Files.writeString(other, "[1, 2, 3]")
-        assertEquals(0, storeAt(other).size())
+        val store = storeAt(other)
+        assertEquals(0, store.size())
+        assertEquals(
+            dir.resolve("other.json.corrupt").toString(),
+            store.quarantinedPath,
+        )
+        assertNotNull(store.lastLoadError)
+        assertEquals(
+            "[1, 2, 3]",
+            Files.readString(dir.resolve("other.json.corrupt")),
+        )
+
+        // An empty file does not parse: corrupt, quarantined.
+        val empty = dir.resolve("empty.json")
+        Files.writeString(empty, "")
+        val emptyStore = storeAt(empty)
+        assertEquals(0, emptyStore.size())
+        assertEquals(
+            dir.resolve("empty.json.corrupt").toString(),
+            emptyStore.quarantinedPath,
+        )
+        assertNotNull(emptyStore.lastLoadError)
+    }
+
+    @Test
+    fun `valid and missing files are not quarantined`() {
+        val dir = Files.createTempDirectory("rmp-store-clean")
+        // Missing file: first run, clean empty start.
+        val path = dir.resolve("store.json")
+        val fresh = storeAt(path)
+        assertEquals(0, fresh.size())
+        assertNull(fresh.lastLoadError)
+        assertNull(fresh.quarantinedPath)
+
+        // A valid store file loads with nothing recorded and no
+        // quarantine file created beside it.
+        val packet = packet()
+        assertTrue(fresh.add(packet))
+        val reloaded = storeAt(path)
+        assertEquals(listOf(packet), reloaded.allPending())
+        assertNull(reloaded.lastLoadError)
+        assertNull(reloaded.quarantinedPath)
+        Files.list(dir).use { listing ->
+            assertEquals(
+                listOf("store.json"),
+                listing.map { it.fileName.toString() }.toList(),
+            )
+        }
     }
 
     @Test
@@ -156,6 +248,11 @@ class PacketStoreTest {
         val store = storeAt(path)
         assertEquals(1, store.size())
         assertEquals(listOf(good), store.allPending())
+        // A valid JSON object is not corruption, however malformed
+        // its entries: nothing quarantined, no load error.
+        assertNull(store.lastLoadError)
+        assertNull(store.quarantinedPath)
+        assertFalse(Files.exists(dir.resolve("store.json.corrupt")))
         // The surviving entry kept its attempt count: a save (here
         // via markAttempt) writes it back incremented, alone.
         store.markAttempt(good.packetId, good.origin)

@@ -159,6 +159,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "oversized packet frame rejected at receiver cap"),
         "Rust": (f"{RS}/node.rs", "oversized_packet_frame_rejected_at_receiver_cap"),
     },
+    "corrupt store file quarantined, evidence preserved": {
+        "Python": (f"{PY}/test_store.py", "test_store_corrupt_file_is_quarantined_and_store_stays_usable"),
+        "Kotlin": (f"{KT}/PacketStoreTest.kt", "corrupt file is quarantined and the store stays usable"),
+        "JavaScript": (f"{JS}/test-node.mjs", "persistence: store quarantine naming, empty and non-object"),
+        "Rust": (f"{RS}/store.rs", "corrupt_quarantine_numbering_non_object_empty_valid_missing"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

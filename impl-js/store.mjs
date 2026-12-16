@@ -18,11 +18,18 @@
 // load or contains). A copy of a stored packet with more TTL left
 // replaces the stored one, keeping the original stored_at and
 // attempt count; a copy with as much or less changes nothing. A
-// corrupt or unreadable file starts empty instead of crashing the
-// node (and the next save rewrites it); an entry that is not a
-// well-formed stored packet is dropped on load rather than
-// crashing a later retry — the one place this is stricter than
-// the reference, which keeps such an entry until it is touched.
+// corrupt file (unparseable, empty, or not a JSON object) is
+// quarantined aside — renamed to "<path>.corrupt" (or
+// ".corrupt.1", ".corrupt.2", ... when that name is taken) — and
+// the store starts empty instead of crashing the node, so the
+// next save writes a fresh file without overwriting the corrupt
+// evidence; `quarantinedPath` and `lastLoadError` record what
+// happened (both null on a clean or missing file, and
+// `quarantinedPath` null when the rename itself failed). An
+// entry that is not a well-formed stored packet is dropped on
+// load rather than crashing a later retry — the one place this
+// is stricter than the reference, which keeps such an entry
+// until it is touched.
 // Saves are atomic (temp file + rename, the reference's ".tmp"
 // sibling name), rewritten on every change: simple and robust at
 // this scale, no locking — one writer at a time, as in Python.
@@ -33,7 +40,13 @@
 //
 // Node.js standard library only, like the rest of impl-js/.
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 import { CborFloat, Packet, canonicalJson, parseJsonStrict } from "./rmp.mjs";
@@ -97,22 +110,50 @@ export class PacketStore {
     // Rust store's `last_save_error` / the Kotlin store's
     // `lastSaveError`. Cleared by the next successful save.
     this.lastSaveError = null;
+    // Where a corrupt store file was quarantined on load (the
+    // "<path>.corrupt" sibling it was renamed to), or null when
+    // the file loaded cleanly, was missing, or could not be
+    // renamed aside. `lastLoadError` describes the corruption
+    // found on load, or is null on a clean/missing file — the
+    // load-side mirror of `lastSaveError`, so a corrupt queue is
+    // never silently replaced by an empty one.
+    this.quarantinedPath = null;
+    this.lastLoadError = null;
     if (this.path) this._load();
   }
 
   // -- persistence ----------------------------------------------------
 
   _load() {
-    let data;
+    let text;
     try {
-      data = parseJsonStrict(readFileSync(this.path, "utf8"));
-    } catch {
-      // Corrupted or unreadable file: start empty instead of
-      // crashing the node (the next save rewrites the file).
-      this._entries = new Map();
+      text = readFileSync(this.path, "utf8");
+    } catch (error) {
+      // Missing file (no such path, or a parent that is not a
+      // directory): a fresh store, not corruption. Any other
+      // read failure also starts empty instead of crashing the
+      // node, but is recorded — and not quarantined, since the
+      // file could not even be read to judge it corrupt.
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR")
+        this.lastLoadError =
+          `could not read store file: ${error?.message ?? String(error)}`;
       return;
     }
-    if (!isPlainObject(data)) return; // not a store file: empty
+    let data;
+    try {
+      data = parseJsonStrict(text);
+    } catch (error) {
+      // Unparseable (an empty file included): corrupt.
+      this._quarantineCorrupt(error?.message ?? String(error));
+      return;
+    }
+    if (!isPlainObject(data)) {
+      // Valid JSON, but not a store file: corrupt, same handling.
+      // (A JSON object with some malformed entries is different:
+      // those entries are dropped below, no quarantine.)
+      this._quarantineCorrupt("top level is not a JSON object");
+      return;
+    }
     for (const entry of Object.values(data)) {
       // Rekey from the stored packet itself: files written before
       // the key carried the origin used the bare packet_id, and
@@ -137,6 +178,32 @@ export class PacketStore {
         attempts: entry.attempts,
       });
     }
+  }
+
+  // A corrupt store file is renamed aside to the first free
+  // "<path>.corrupt" / ".corrupt.1" / ".corrupt.2" / ... name
+  // and the store starts empty, so the next save writes a fresh
+  // file instead of overwriting the corrupt evidence. If the
+  // rename itself fails the store still starts empty, with
+  // `quarantinedPath` left null; either way `lastLoadError`
+  // describes the corruption.
+  _quarantineCorrupt(reason) {
+    let quarantinedPath = null;
+    try {
+      let candidate = `${this.path}.corrupt`;
+      let suffix = 1;
+      while (existsSync(candidate))
+        candidate = `${this.path}.corrupt.${suffix++}`;
+      renameSync(this.path, candidate);
+      quarantinedPath = candidate;
+    } catch {
+      quarantinedPath = null;
+    }
+    this.quarantinedPath = quarantinedPath;
+    this.lastLoadError = quarantinedPath
+      ? `corrupt store file quarantined to ${quarantinedPath}: ${reason}`
+      : `corrupt store file could not be quarantined: ${reason}`;
+    this._entries = new Map();
   }
 
   _save() {

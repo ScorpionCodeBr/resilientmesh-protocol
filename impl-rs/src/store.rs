@@ -20,10 +20,16 @@
 //! not on load or contains). A copy of a stored packet with more
 //! TTL left replaces the stored one, keeping the original
 //! `stored_at` and attempt count; a copy with as much or less
-//! changes nothing. A corrupt or unreadable file starts empty
-//! instead of crashing the node (and the next save rewrites it);
-//! an entry that is not a well-formed stored packet is dropped on
-//! load rather than crashing a later retry — the one place this
+//! changes nothing. A corrupt or unreadable file is quarantined
+//! — renamed to `<path>.corrupt` (or `.corrupt.1`, `.corrupt.2`,
+//! ... when taken), recorded in `quarantined_path` and
+//! `last_load_error` — and the store starts empty instead of
+//! crashing the node, so the next save writes a fresh file
+//! without overwriting the evidence; if the rename itself
+//! fails, the store still starts empty, with `last_load_error`
+//! set and `quarantined_path` left `None`. An entry that is not
+//! a well-formed stored packet is dropped on load rather than
+//! crashing a later retry — the one place this
 //! is stricter than the reference, which keeps such an entry
 //! until it is touched (the JavaScript store does the same). The
 //! stored `destination` is likewise taken from the packet itself
@@ -42,7 +48,7 @@
 //! and canonical encoder, so this module needs no dependency of
 //! its own. One consequence: a file spelling `NaN`/`Infinity` or
 //! repeating a key — which Python's `json` tolerates — reads as
-//! corrupt here and starts empty, as in the JavaScript store.
+//! corrupt here and is quarantined, as in the JavaScript store.
 
 use std::fmt;
 use std::io;
@@ -84,6 +90,15 @@ pub struct PacketStore {
     // (`MeshNode::store_error`) instead of vanishing. Cleared by
     // the next successful save.
     last_save_error: Option<String>,
+    // Where a corrupt store file found on load was quarantined
+    // (`<path>.corrupt`, `.corrupt.1`, ...), so the next save
+    // writes a fresh file instead of overwriting the evidence.
+    // `None` on a clean or missing file, and also when the
+    // quarantine rename itself failed.
+    quarantined_path: Option<PathBuf>,
+    // Why the file found on load was corrupt, if it was. `None`
+    // on a clean or missing file.
+    last_load_error: Option<String>,
 }
 
 impl fmt::Debug for PacketStore {
@@ -111,9 +126,10 @@ impl PacketStore {
             .expect("the defaults are valid")
     }
 
-    /// A queue persisted to `path` (loaded when it exists;
-    /// corrupt or unreadable starts empty) with the reference
-    /// defaults.
+    /// A queue persisted to `path` (loaded when it exists; a
+    /// corrupt or unreadable file is quarantined to
+    /// `<path>.corrupt` and the store starts empty) with the
+    /// reference defaults.
     pub fn open(path: impl Into<PathBuf>) -> PacketStore {
         PacketStore::with_limits(
             Some(path.into()),
@@ -157,6 +173,8 @@ impl PacketStore {
             entries: Vec::new(),
             evicted: 0,
             last_save_error: None,
+            quarantined_path: None,
+            last_load_error: None,
         };
         if store.path.is_some() {
             store.load();
@@ -191,24 +209,92 @@ impl PacketStore {
         self.last_save_error.as_deref()
     }
 
+    /// Where the corrupt store file found on load was
+    /// quarantined (`<path>.corrupt`, `.corrupt.1`, ...), if it
+    /// was. `None` on a clean or missing file, and when the
+    /// quarantine rename itself failed (then `last_load_error`
+    /// still records the corruption).
+    pub fn quarantined_path(&self) -> Option<&Path> {
+        self.quarantined_path.as_deref()
+    }
+
+    /// Why the store file found on load was corrupt, if it was
+    /// (unparseable, empty, or not a JSON object). `None` on a
+    /// clean or missing file.
+    pub fn last_load_error(&self) -> Option<&str> {
+        self.last_load_error.as_deref()
+    }
+
     fn now_seconds(&mut self) -> f64 {
         (self.now_ms)() as f64 / 1000.0
     }
 
     // -- persistence ----------------------------------------------------
 
+    // A store file that exists but cannot be parsed as a JSON
+    // object is corrupt: move it aside to the first free
+    // `<path>.corrupt`, `<path>.corrupt.1`, ... name so the next
+    // save writes a fresh file instead of overwriting the
+    // evidence, and record what happened. The store starts
+    // empty either way; if the rename fails, `quarantined_path`
+    // stays `None` and only `last_load_error` records it.
+    fn quarantine(&mut self, path: &Path, error: String) {
+        self.last_load_error = Some(error);
+        // Only a regular file is moved (a symlink to one counts:
+        // renaming it preserves the link). Anything else at the
+        // path — a directory, say — is left where it is.
+        let is_file = std::fs::metadata(path)
+            .map(|meta| meta.is_file())
+            .unwrap_or(false);
+        if !is_file {
+            return;
+        }
+        for suffix in
+            std::iter::once(".corrupt".to_string()).chain((1..).map(|n| format!(".corrupt.{n}")))
+        {
+            let mut candidate = path.as_os_str().to_os_string();
+            candidate.push(&suffix);
+            let candidate = PathBuf::from(candidate);
+            // `symlink_metadata`, so a dangling symlink at the
+            // candidate name also counts as taken and is not
+            // overwritten. Any error means the name looks free
+            // enough to attempt; the rename decides.
+            if std::fs::symlink_metadata(&candidate).is_ok() {
+                continue;
+            }
+            if std::fs::rename(path, &candidate).is_ok() {
+                self.quarantined_path = Some(candidate);
+            }
+            return;
+        }
+    }
+
     fn load(&mut self) {
-        let Some(path) = &self.path else { return };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            // Corrupted or unreadable file: start empty instead of
-            // crashing the node (the next save rewrites the file).
+        let Some(path) = self.path.clone() else {
             return;
         };
-        let Ok(data) = parse_json_strict(&text) else {
-            return;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            // No file yet is a clean start, not corruption.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.quarantine(&path, format!("cannot read store file: {error}"));
+                return;
+            }
+        };
+        let data = match parse_json_strict(&text) {
+            Ok(data) => data,
+            Err(error) => {
+                self.quarantine(&path, format!("corrupt store file: {error}"));
+                return;
+            }
         };
         let Value::Map(file_entries) = data else {
-            return; // not a store file: empty
+            self.quarantine(
+                &path,
+                "corrupt store file: top level is not a JSON object".to_string(),
+            );
+            return;
         };
         for (_key, entry) in &file_entries {
             // Rekey from the stored packet itself: files written
@@ -631,9 +717,29 @@ mod tests {
         std::fs::write(&path, "this is not json {{{").unwrap();
         let mut store = PacketStore::open(path.clone());
         assert_eq!(store.len().unwrap(), 0);
-        // The next queue change rewrites the file.
+        // The corrupt file is quarantined, not silently dropped:
+        // its contents survive at `<path>.corrupt`, the original
+        // path is gone until the next save, and the corruption
+        // is recorded.
+        let quarantined = dir.join("store.json.corrupt");
+        assert_eq!(store.quarantined_path(), Some(quarantined.as_path()));
+        assert!(store.last_load_error().is_some());
+        assert_eq!(
+            std::fs::read_to_string(&quarantined).unwrap(),
+            "this is not json {{{"
+        );
+        assert!(!path.exists());
+        // The store is usable right away: the next queue change
+        // writes a fresh file and leaves the evidence untouched.
         assert!(store.add(packet("origin-a", "id-1", 5)).unwrap());
-        assert_eq!(PacketStore::open(path.clone()).len().unwrap(), 1);
+        let mut reopened = PacketStore::open(path.clone());
+        assert_eq!(reopened.len().unwrap(), 1);
+        assert_eq!(reopened.quarantined_path(), None);
+        assert_eq!(reopened.last_load_error(), None);
+        assert_eq!(
+            std::fs::read_to_string(&quarantined).unwrap(),
+            "this is not json {{{"
+        );
 
         // Malformed entries are dropped on load, a legacy bare
         // packet_id key is rekeyed from the stored packet, and the
@@ -693,11 +799,64 @@ mod tests {
         std::fs::write(&path, canonical_json(&file, true).unwrap()).unwrap();
         let mut reloaded = PacketStore::open(path.clone());
         assert_eq!(reloaded.len().unwrap(), 1);
+        // A valid JSON object with malformed entries is not
+        // corruption: entries drop, nothing is quarantined.
+        assert_eq!(reloaded.quarantined_path(), None);
+        assert_eq!(reloaded.last_load_error(), None);
+        assert!(!dir.join("store.json.corrupt.1").exists());
         assert!(reloaded.contains("id-1", Some("origin-a")));
         reloaded.mark_attempt("id-1", Some("origin-a")).unwrap();
         let on_disk: Value = parse_json_strict(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let entry = on_disk.get_text_key("origin-a:id-1").unwrap();
         assert_eq!(entry.get_text_key("attempts"), Some(&Value::Int(3)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_quarantine_numbering_non_object_empty_valid_missing() {
+        let dir = temp_dir("quarantine");
+        let path = dir.join("store.json");
+
+        // A missing file is a clean start: nothing recorded,
+        // nothing quarantined.
+        let missing = PacketStore::open(dir.join("missing.json"));
+        assert_eq!(missing.quarantined_path(), None);
+        assert_eq!(missing.last_load_error(), None);
+        assert!(!dir.join("missing.json.corrupt").exists());
+
+        // Each later corruption takes the next free suffix and
+        // never overwrites an earlier quarantine.
+        for (contents, suffix) in [
+            ("first corrupt {{{", "store.json.corrupt"),
+            ("second corrupt {{{", "store.json.corrupt.1"),
+            // Valid JSON, but the top level is not an object.
+            ("[1, 2, 3]", "store.json.corrupt.2"),
+            // An empty file is corrupt too.
+            ("", "store.json.corrupt.3"),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            let mut store = PacketStore::open(path.clone());
+            assert_eq!(store.len().unwrap(), 0);
+            let quarantined = dir.join(suffix);
+            assert_eq!(store.quarantined_path(), Some(quarantined.as_path()));
+            assert!(store.last_load_error().is_some());
+            assert_eq!(std::fs::read_to_string(&quarantined).unwrap(), contents);
+            assert!(!path.exists());
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("store.json.corrupt")).unwrap(),
+            "first corrupt {{{"
+        );
+
+        // A valid file loads in place: not quarantined, nothing
+        // recorded, contents untouched.
+        std::fs::write(&path, "{}").unwrap();
+        let mut store = PacketStore::open(path.clone());
+        assert_eq!(store.len().unwrap(), 0);
+        assert_eq!(store.quarantined_path(), None);
+        assert_eq!(store.last_load_error(), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert!(!dir.join("store.json.corrupt.4").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

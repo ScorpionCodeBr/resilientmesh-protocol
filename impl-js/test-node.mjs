@@ -18,6 +18,7 @@
 import assert from "node:assert/strict";
 import { createPrivateKey, sign as cryptoSign } from "node:crypto";
 import {
+  existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -1853,13 +1854,29 @@ check("persistence: corrupt store starts empty, corrupt identity throws", () => 
     const storePath = join(dir, "store.json");
     writeFileSync(storePath, "this is not json {{{", "utf8");
     const b = new MeshNode({ name: "B" });
-    // A corrupt queue file must not crash the node: it starts
-    // empty and the next queue change rewrites the file.
+    // A corrupt queue file must not crash the node: it is
+    // quarantined aside (contents preserved, not overwritten by
+    // the next save), the node starts empty, and the next queue
+    // change writes a fresh file.
     const a = new MeshNode({ name: "A", storePath });
     assert.equal(a.pending.length, 0);
+    assert.equal(a.store.quarantinedPath, `${storePath}.corrupt`);
+    assert.match(a.store.lastLoadError, /quarantined/);
+    assert.equal(
+      readFileSync(`${storePath}.corrupt`, "utf8"),
+      "this is not json {{{",
+    );
+    assert.equal(existsSync(storePath), false); // moved aside
     a.sendText(b.nodeId, "after corruption");
     assert.equal(a.pending.length, 1);
-    assert.equal(new PacketStore({ path: storePath }).size, 1);
+    const fresh = new PacketStore({ path: storePath });
+    assert.equal(fresh.size, 1);
+    assert.equal(fresh.quarantinedPath, null);
+    assert.equal(fresh.lastLoadError, null);
+    assert.equal(
+      readFileSync(`${storePath}.corrupt`, "utf8"),
+      "this is not json {{{", // untouched by the save
+    );
     // Malformed entries are dropped on load, a legacy bare
     // packet_id key is rekeyed from the stored packet, and the
     // attempt count survives.
@@ -1887,6 +1904,11 @@ check("persistence: corrupt store starts empty, corrupt identity throws", () => 
     );
     const reloaded = new PacketStore({ path: storePath });
     assert.equal(reloaded.size, 1);
+    // A valid JSON object with malformed entries is not
+    // corruption: entries dropped, no quarantine.
+    assert.equal(reloaded.quarantinedPath, null);
+    assert.equal(reloaded.lastLoadError, null);
+    assert.equal(existsSync(`${storePath}.corrupt.1`), false);
     assert.equal(reloaded.contains(packet.packet_id, a.nodeId), true);
     reloaded.markAttempt(packet.packet_id, a.nodeId);
     const entry = JSON.parse(readFileSync(storePath, "utf8"))[
@@ -1900,6 +1922,56 @@ check("persistence: corrupt store starts empty, corrupt identity throws", () => 
     writeFileSync(identityPath, "not a pem file\n", "utf8");
     assert.throws(() => new MeshNode({ identityPath }), /invalid identity/);
     assert.equal(readFileSync(identityPath, "utf8"), "not a pem file\n");
+  });
+});
+
+check("persistence: store quarantine naming, empty and non-object", () => {
+  withTempDir((dir) => {
+    // Missing file and in-memory store: clean, nothing recorded.
+    const missingPath = join(dir, "missing.json");
+    const missing = new PacketStore({ path: missingPath });
+    assert.equal(missing.size, 0);
+    assert.equal(missing.quarantinedPath, null);
+    assert.equal(missing.lastLoadError, null);
+    assert.equal(existsSync(`${missingPath}.corrupt`), false);
+    const inMemory = new PacketStore();
+    assert.equal(inMemory.quarantinedPath, null);
+    assert.equal(inMemory.lastLoadError, null);
+    // A valid store file is not quarantined and is left as-is.
+    const validPath = join(dir, "valid.json");
+    writeFileSync(validPath, "{}", "utf8");
+    const valid = new PacketStore({ path: validPath });
+    assert.equal(valid.size, 0);
+    assert.equal(valid.quarantinedPath, null);
+    assert.equal(valid.lastLoadError, null);
+    assert.equal(readFileSync(validPath, "utf8"), "{}");
+    assert.equal(existsSync(`${validPath}.corrupt`), false);
+    // Valid JSON whose top level is not an object is corrupt:
+    // quarantined with contents preserved, store starts empty
+    // and stays usable — the next save writes a fresh file and
+    // leaves the quarantined evidence untouched.
+    const storePath = join(dir, "store.json");
+    writeFileSync(storePath, "[1, 2, 3]", "utf8");
+    const first = new PacketStore({ path: storePath });
+    assert.equal(first.size, 0);
+    assert.equal(first.quarantinedPath, `${storePath}.corrupt`);
+    assert.match(first.lastLoadError, /not a JSON object/);
+    assert.equal(readFileSync(`${storePath}.corrupt`, "utf8"), "[1, 2, 3]");
+    const b = new MeshNode({ name: "B" });
+    const { node: sender, frames } = capturingNode({ name: "A" });
+    sender.sendText(b.nodeId, "stored after quarantine");
+    assert.equal(first.add(Packet.fromBytes(frames[0])), true);
+    assert.equal(new PacketStore({ path: storePath }).size, 1);
+    assert.equal(readFileSync(`${storePath}.corrupt`, "utf8"), "[1, 2, 3]");
+    // A second corruption (an empty file counts) gets the next
+    // free name; the first quarantined file is never overwritten.
+    writeFileSync(storePath, "", "utf8");
+    const second = new PacketStore({ path: storePath });
+    assert.equal(second.size, 0);
+    assert.equal(second.quarantinedPath, `${storePath}.corrupt.1`);
+    assert.ok(second.lastLoadError);
+    assert.equal(readFileSync(`${storePath}.corrupt.1`, "utf8"), "");
+    assert.equal(readFileSync(`${storePath}.corrupt`, "utf8"), "[1, 2, 3]");
   });
 });
 

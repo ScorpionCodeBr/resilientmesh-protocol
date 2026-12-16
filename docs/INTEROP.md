@@ -228,14 +228,15 @@ frozen specification (v1.0) needs.
 ## Behavioral matrix and live pairs
 
 Vectors prove byte agreement; node behavior is held to one list:
-`scripts/behavioral_matrix.py` names 21 behavioral cases (beacon
+`scripts/behavioral_matrix.py` names 22 behavioral cases (beacon
 learning and auto-encryption, multi-hop relay the relay cannot
 read, deduplication, TTL, forged-frame drops, beacon
 replay/restart, neighbor expiry, SOS, official trust, payment
 intents, store-and-forward, reassembly, rate limiting, rotation,
 revocation, route feasibility and retraction, ACK breadcrumbs,
-reliable retransmission, receiver packet-size cap) and pins each case to the test proving it
-in each of the four implementations — 84/84 cells proven, checked
+reliable retransmission, receiver packet-size cap, corrupt-store
+quarantine) and pins each case to the test proving it
+in each of the four implementations — 88/88 cells proven, checked
 by `tests/test_behavioral_matrix.py`, so deleting or renaming a
 proving test turns the suite red instead of silently shrinking the
 parity claim.

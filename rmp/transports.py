@@ -335,6 +335,16 @@ class SimulatedMedium:
 # LoopbackTCP: REAL transport over localhost (two nodes on the same computer)
 # ---------------------------------------------------------------------------
 
+# Slowloris defenses for the loopback TCP server, mirrored in the
+# JavaScript and Rust implementations (same names, same values): a
+# received frame is capped, at most this many connections are handled
+# at once, and a connection that stalls mid-frame is dropped after
+# this long instead of holding its handler thread forever.
+MAX_TCP_FRAME_BYTES = 10_000_000
+MAX_TCP_CONNECTIONS = 64
+TCP_STALL_TIMEOUT_S = 5.0
+
+
 class LoopbackTCPTransport:
     """A real TCP server on 127.0.0.1:port.
 
@@ -343,14 +353,37 @@ class LoopbackTCPTransport:
     sends the frame and closes — simple and sufficient for v0.1. The
     receiver calls the node's `on_receive` (on its own thread; the node
     serializes with a lock).
+
+    `max_connections` caps how many connections are handled at once
+    (further connections are closed immediately rather than spawning
+    unbounded threads) and `stall_timeout_s` is how long a connection
+    may stall mid-frame before it is dropped.
     """
 
-    def __init__(self, port: int, on_receive):
+    def __init__(
+        self,
+        port: int,
+        on_receive,
+        max_connections: int = MAX_TCP_CONNECTIONS,
+        stall_timeout_s: float = TCP_STALL_TIMEOUT_S,
+    ):
+        if max_connections < 1:
+            raise ValueError(
+                f"max_connections must be at least 1, got {max_connections!r}"
+            )
+        if not stall_timeout_s > 0:
+            raise ValueError(
+                f"stall_timeout_s must be positive, got {stall_timeout_s!r}"
+            )
         self.port = port
+        self.max_connections = max_connections
+        self.stall_timeout_s = stall_timeout_s
         self._on_receive = on_receive
         self._server: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._active_connections = 0
+        self._active_lock = threading.Lock()
 
     @property
     def actual_port(self) -> int:
@@ -386,15 +419,28 @@ class LoopbackTCPTransport:
                 continue
             except OSError:
                 break
+            with self._active_lock:
+                over_cap = self._active_connections >= self.max_connections
+                if not over_cap:
+                    self._active_connections += 1
+            if over_cap:
+                # Over the cap: close immediately instead of spawning
+                # a thread for it (slowloris defense).
+                conn.close()
+                continue
             threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
 
     def _handle_conn(self, conn: socket.socket) -> None:
         try:
+            # A connection that stalls mid-frame is dropped when the
+            # recv times out (socket.timeout, an OSError) instead of
+            # holding this thread — and its connection slot — forever.
+            conn.settimeout(self.stall_timeout_s)
             header = self._recv_exact(conn, 4)
             if not header:
                 return
             size = struct.unpack(">I", header)[0]
-            if size > 10_000_000:  # sanity check: never accept a giant frame
+            if size > MAX_TCP_FRAME_BYTES:  # sanity check: never accept a giant frame
                 return
             data = self._recv_exact(conn, size)
             if data:
@@ -403,6 +449,8 @@ class LoopbackTCPTransport:
             pass
         finally:
             conn.close()
+            with self._active_lock:
+                self._active_connections -= 1
 
     @staticmethod
     def _recv_exact(conn: socket.socket, n: int) -> bytes:

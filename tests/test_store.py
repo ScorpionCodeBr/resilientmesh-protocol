@@ -435,3 +435,106 @@ def test_store_save_failure_is_recorded_and_clears(tmp_path):
     assert [p.packet_id for p in PacketStore(path).all_pending()] == [
         pkt.packet_id
     ]
+
+
+# ---------------------------------------------------------------------------
+# Corrupt store quarantine (same spec in all four implementations)
+# ---------------------------------------------------------------------------
+
+def test_store_corrupt_file_is_quarantined_and_store_stays_usable(tmp_path):
+    """A corrupt store file is renamed aside byte-for-byte instead of
+    being silently overwritten by the next save, and the store starts
+    empty and usable."""
+    path = tmp_path / "store.json"
+    corrupt = b"{not json at all\x00\xff"
+    path.write_bytes(corrupt)
+    store = PacketStore(path)
+    assert len(store) == 0
+    assert store.quarantined_path == tmp_path / "store.json.corrupt"
+    assert store.quarantined_path.read_bytes() == corrupt
+    assert store.last_load_error  # the corruption is surfaced
+    assert not path.exists()  # moved aside, not copied
+    # The store is usable: adding writes a fresh file at the
+    # original path and leaves the quarantined evidence untouched.
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    pkt = _packet(a, b.node_id)
+    assert store.add(pkt) is True
+    assert (tmp_path / "store.json.corrupt").read_bytes() == corrupt
+    reloaded = PacketStore(path)
+    assert reloaded.quarantined_path is None
+    assert reloaded.last_load_error is None
+    assert [p.packet_id for p in reloaded.all_pending()] == [pkt.packet_id]
+
+
+def test_store_second_corruption_gets_numbered_quarantine(tmp_path):
+    """A second corruption never overwrites the first quarantine:
+    it lands at `.corrupt.1` with both files preserved."""
+    path = tmp_path / "store.json"
+    path.write_bytes(b"first corruption")
+    first = PacketStore(path)
+    assert first.quarantined_path == tmp_path / "store.json.corrupt"
+    path.write_bytes(b"second corruption")
+    second = PacketStore(path)
+    assert second.quarantined_path == tmp_path / "store.json.corrupt.1"
+    assert (tmp_path / "store.json.corrupt").read_bytes() == b"first corruption"
+    assert (tmp_path / "store.json.corrupt.1").read_bytes() == b"second corruption"
+    assert len(second) == 0
+
+
+def test_store_non_dict_and_empty_files_are_quarantined(tmp_path):
+    """Valid JSON that is not an object, and an empty file, are both
+    corruption for a store: quarantined, starting empty."""
+    for name, content in (("list.json", b"[1, 2, 3]"), ("empty.json", b"")):
+        path = tmp_path / name
+        path.write_bytes(content)
+        store = PacketStore(path)
+        assert len(store) == 0
+        assert store.quarantined_path == tmp_path / f"{name}.corrupt"
+        assert store.quarantined_path.read_bytes() == content
+        assert store.last_load_error
+
+
+def test_store_valid_file_is_not_quarantined(tmp_path):
+    """A valid store file loads normally — including dropping
+    malformed entries inside a valid object, which is not file
+    corruption and triggers no quarantine."""
+    path = tmp_path / "store.json"
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    pkt = _packet(a, b.node_id)
+    PacketStore(path).add(pkt)
+    loaded = PacketStore(path)
+    assert loaded.quarantined_path is None
+    assert loaded.last_load_error is None
+    assert [p.packet_id for p in loaded.all_pending()] == [pkt.packet_id]
+    assert not (tmp_path / "store.json.corrupt").exists()
+
+    messy = tmp_path / "messy.json"
+    messy.write_text(
+        json.dumps({"x": {"nope": 1}, "y": 42}), encoding="utf-8"
+    )
+    store = PacketStore(messy)
+    assert len(store) == 0  # malformed entries dropped, as before
+    assert store.quarantined_path is None
+    assert store.last_load_error is None
+    assert messy.exists()  # not moved aside
+
+
+def test_store_quarantine_rename_failure_still_starts_empty(tmp_path, monkeypatch):
+    """If the rename itself fails, the store still starts empty,
+    `quarantined_path` stays None, and `last_load_error` records why
+    the evidence could not be moved aside."""
+    from pathlib import Path
+
+    path = tmp_path / "store.json"
+    path.write_bytes(b"{corrupt")
+
+    def refuse_rename(self, target):
+        raise OSError("rename refused")
+
+    monkeypatch.setattr(Path, "rename", refuse_rename)
+    store = PacketStore(path)
+    assert len(store) == 0
+    assert store.quarantined_path is None
+    assert "rename refused" in store.last_load_error
