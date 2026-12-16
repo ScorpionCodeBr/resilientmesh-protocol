@@ -3240,4 +3240,104 @@ class MeshNodeTest {
         injected.stop()
         node.stop()
     }
+
+    @Test
+    fun `route table caps are constructor options`() {
+        // The route-table caps were only reachable by injecting a
+        // whole RouteTable, unlike the JavaScript/Rust node
+        // options (maxRoutes/maxSeenDestinations /
+        // NodeOptions.max_routes/max_seen_destinations) and the
+        // other caps here: a small-memory deployment could not
+        // shrink them via the node options.
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(DEFAULT_MAX_ROUTES, defaults.maxRoutes)
+        assertEquals(DEFAULT_MAX_SEEN_DESTINATIONS, defaults.maxSeenDestinations)
+        assertEquals(1024, defaults.maxRoutes)
+        assertEquals(1024, defaults.maxSeenDestinations)
+        assertEquals(DEFAULT_MAX_ROUTES, defaults.routes.maxRoutes)
+        assertEquals(
+            DEFAULT_MAX_SEEN_DESTINATIONS,
+            defaults.routes.maxSeenDestinations,
+        )
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxRoutes = 0)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxRoutes = -1)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                maxSeenDestinations = 0,
+            )
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                maxSeenDestinations = -1,
+            )
+        }
+        // With an injected table the caps belong on that table:
+        // passing both is refused instead of one silently winning.
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                routeTable = RouteTable("self", maxRoutes = 2),
+                maxRoutes = 1,
+            )
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                routeTable = RouteTable("self", maxSeenDestinations = 2),
+                maxSeenDestinations = 1,
+            )
+        }
+        // An injected table keeps its own caps, and the node
+        // reports them.
+        val injectedId = Identity.generate("injected")
+        val injected = MeshNode(
+            identity = injectedId,
+            routeTable = RouteTable(
+                injectedId.nodeId,
+                maxRoutes = 2,
+                maxSeenDestinations = 3,
+            ),
+        )
+        assertEquals(2, injected.maxRoutes)
+        assertEquals(3, injected.maxSeenDestinations)
+        // A one-route table takes the first destination and
+        // refuses the second distinct one (table-full).
+        val node = MeshNode(
+            identity = Identity.generate("a"),
+            maxRoutes = 1,
+        )
+        assertEquals(1, node.maxRoutes)
+        assertEquals(1, node.routes.maxRoutes)
+        assertEquals("accepted", node.routes.update("d1", "n", 1, 0))
+        assertEquals("rejected", node.routes.update("d2", "n", 1, 0))
+        assertNotNull(node.routeTo("d1"))
+        assertNull(node.routeTo("d2"))
+        // A one-entry source table forgets the oldest retraction:
+        // only the newest generation is remembered.
+        val seen = MeshNode(
+            identity = Identity.generate("b"),
+            maxSeenDestinations = 1,
+        )
+        assertEquals(1, seen.maxSeenDestinations)
+        assertEquals(
+            "ignored",
+            seen.routes.update("r1", "n", 1, INFINITY_METRIC),
+        )
+        assertEquals(
+            "ignored",
+            seen.routes.update("r2", "n", 1, INFINITY_METRIC),
+        )
+        assertNull(seen.routes.seenSeqno("r1"))
+        assertEquals(1, seen.routes.seenSeqno("r2"))
+        defaults.stop()
+        injected.stop()
+        node.stop()
+        seen.stop()
+    }
 }

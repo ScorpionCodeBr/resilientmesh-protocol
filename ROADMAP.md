@@ -2103,6 +2103,28 @@ limiting against DoS; no PKI/automatic key exchange.
   reports the effective cap either way (table-full behavior
   unchanged). Simulation only — no radio claim (383 Python
   tests, 316 Kotlin `:core` tests).
+* **Route-table cap node options in Python and Kotlin
+  (Dec/2026):** the JavaScript node
+  (`maxRoutes`/`maxSeenDestinations`) and the Rust node
+  (`NodeOptions.max_routes`/`max_seen_destinations`) take the
+  route-table and source-table caps as node constructor
+  options, but the Python `Node` and the Kotlin `MeshNode`
+  did not — there the caps were only reachable by
+  constructing and injecting a whole `RouteTable`, unlike the
+  other table caps — so a small-memory deployment could not
+  shrink them via the node options.
+  `max_routes`/`maxRoutes` and
+  `max_seen_destinations`/`maxSeenDestinations` are now
+  validated constructor options with the same defaults
+  (1,024 each), wired into the table the node creates; with
+  an injected table the caps belong on that table, so passing
+  both is refused instead of one silently winning (the
+  `max_neighbors`/`maxNeighbors` rule), and the readable
+  `max_routes`/`maxRoutes` and
+  `max_seen_destinations`/`maxSeenDestinations` report the
+  effective caps either way (table-full and source-table
+  eviction behavior unchanged). Simulation only — no radio
+  claim (384 Python tests, 317 Kotlin `:core` tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

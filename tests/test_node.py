@@ -237,3 +237,77 @@ def test_max_neighbors_e_opcao_do_no():
     assert node.receive(Beacon.create(second, counter=1).to_bytes()) == "beacon"
     assert second.node_id not in node.presence
     assert [info.node_id for info in node.neighbor_infos()] == [first.node_id]
+
+
+def test_max_routes_e_opcao_do_no():
+    """The route-table caps were only reachable by injecting a
+    whole RouteTable, unlike the JavaScript/Rust node options
+    (maxRoutes/maxSeenDestinations /
+    NodeOptions.max_routes/max_seen_destinations) and the other
+    caps here: a small-memory deployment could not shrink them
+    via the node options. They are now validated constructor
+    options wired into the table the node creates; with an
+    injected table the caps belong on that table, so passing
+    both is refused instead of one silently winning."""
+    from rmp.routing import (
+        DEFAULT_MAX_ROUTES,
+        DEFAULT_MAX_SEEN_DESTINATIONS,
+        INFINITY_METRIC,
+        RouteTable,
+    )
+
+    defaults = Node(Identity.generate("Defaults"))
+    assert DEFAULT_MAX_ROUTES == 1024
+    assert DEFAULT_MAX_SEEN_DESTINATIONS == 1024
+    assert defaults.max_routes == 1024
+    assert defaults.max_seen_destinations == 1024
+    assert defaults.routes.max_routes == 1024
+    assert defaults.routes.max_seen_destinations == 1024
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), max_routes=0)
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), max_routes=-1)
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), max_seen_destinations=0)
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), max_seen_destinations=-1)
+    with pytest.raises(ValueError):
+        Node(
+            Identity.generate("C"),
+            route_table=RouteTable("self", max_routes=2),
+            max_routes=1,
+        )
+    with pytest.raises(ValueError):
+        Node(
+            Identity.generate("C"),
+            route_table=RouteTable("self", max_seen_destinations=2),
+            max_seen_destinations=1,
+        )
+    # An injected table keeps its own caps, and the node reports
+    # them.
+    injected_id = Identity.generate("Injected")
+    injected = Node(
+        injected_id,
+        route_table=RouteTable(
+            injected_id.node_id, max_routes=2, max_seen_destinations=3
+        ),
+    )
+    assert injected.max_routes == 2
+    assert injected.max_seen_destinations == 3
+    # A one-route table takes the first destination and refuses
+    # the second distinct one (table-full).
+    node = Node(Identity.generate("A"), max_routes=1)
+    assert node.max_routes == 1
+    assert node.routes.max_routes == 1
+    assert node.routes.update("d1", "n", 1, 0) == "accepted"
+    assert node.routes.update("d2", "n", 1, 0) == "rejected"
+    assert node.route_to("d1") is not None
+    assert node.route_to("d2") is None
+    # A one-entry source table forgets the oldest retraction:
+    # only the newest generation is remembered.
+    seen = Node(Identity.generate("B"), max_seen_destinations=1)
+    assert seen.max_seen_destinations == 1
+    assert seen.routes.update("r1", "n", 1, INFINITY_METRIC) == "ignored"
+    assert seen.routes.update("r2", "n", 1, INFINITY_METRIC) == "ignored"
+    assert seen.routes.seen_seqno("r1") is None
+    assert seen.routes.seen_seqno("r2") == 1

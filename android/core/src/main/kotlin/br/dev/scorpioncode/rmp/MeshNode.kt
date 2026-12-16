@@ -196,6 +196,18 @@ class MeshNode(
     // rule). The readable effective cap is the `maxNeighbors`
     // property.
     maxNeighbors: Int? = null,
+    // The route-table caps as node options (mirrors
+    // `maxRoutes`/`maxSeenDestinations` in the JavaScript node
+    // and `NodeOptions.max_routes`/`max_seen_destinations` in
+    // the Rust node): a small-memory deployment can shrink them
+    // without building a whole RouteTable just to set two
+    // numbers. Null keeps the defaults; with an injected
+    // `routeTable` the caps belong on that table, so passing
+    // both is refused instead of one silently winning (the
+    // `maxNeighbors` rule above). The readable effective caps
+    // are the `maxRoutes`/`maxSeenDestinations` properties.
+    maxRoutes: Int? = null,
+    maxSeenDestinations: Int? = null,
     // Per-origin packet rate limiter (SPEC, section 4.5); injected
     // for tests (a limiter sharing the test clock). The Python
     // reference has the same parameter.
@@ -229,6 +241,19 @@ class MeshNode(
         require(presence == null || maxNeighbors == null) {
             "maxNeighbors belongs on the NeighborTable passed as presence"
         }
+        require(maxRoutes == null || maxRoutes >= 1) {
+            "maxRoutes must be >= 1, got $maxRoutes"
+        }
+        require(maxSeenDestinations == null || maxSeenDestinations >= 1) {
+            "maxSeenDestinations must be >= 1, got $maxSeenDestinations"
+        }
+        require(
+            routeTable == null ||
+                (maxRoutes == null && maxSeenDestinations == null),
+        ) {
+            "maxRoutes/maxSeenDestinations belong on the " +
+                "RouteTable passed as routeTable"
+        }
     }
 
     /** Neighbors discovered by signed presence beacon: direct
@@ -244,6 +269,19 @@ class MeshNode(
      * own cap when `presence` was passed in. Read from the
      * table, so it never disagrees with the table in use. */
     val maxNeighbors: Int get() = presence.maxNeighbors
+
+    /** The effective route-table cap: the `maxRoutes`
+     * constructor option, or the injected table's own cap when
+     * `routeTable` was passed in. Read from the table, so it
+     * never disagrees with the table in use. */
+    val maxRoutes: Int get() = routes.maxRoutes
+
+    /** The effective source-table cap (highest sequence number
+     * remembered per destination): the `maxSeenDestinations`
+     * constructor option, or the injected table's own cap when
+     * `routeTable` was passed in. Read from the table, so it
+     * never disagrees with the table in use. */
+    val maxSeenDestinations: Int get() = routes.maxSeenDestinations
 
     val nodeId: String get() = identity.nodeId
     val shortId: String get() = identity.shortId
@@ -507,7 +545,12 @@ class MeshNode(
     // next hop, sequence number, metric. A unicast packet with a
     // known route is sent to its next hop instead of flooded;
     // without a route it floods as before.
-    val routes = routeTable ?: RouteTable(nodeId)
+    val routes = routeTable ?: RouteTable(
+        nodeId,
+        maxRoutes = maxRoutes ?: DEFAULT_MAX_ROUTES,
+        maxSeenDestinations =
+            maxSeenDestinations ?: DEFAULT_MAX_SEEN_DESTINATIONS,
+    )
 
     /**
      * Transports that failed to start, as "name: reason" — empty when

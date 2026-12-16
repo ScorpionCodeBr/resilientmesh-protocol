@@ -67,6 +67,8 @@ from rmp.rotation import (
 )
 from rmp.router import Router
 from rmp.routing import (
+    DEFAULT_MAX_ROUTES,
+    DEFAULT_MAX_SEEN_DESTINATIONS,
     INFINITY_METRIC,
     MAX_ROUTES_PER_UPDATE,
     RouteTable,
@@ -257,6 +259,8 @@ class Node:
         max_contact_keys: int = MAX_CONTACT_KEYS,
         max_tcp_known_ids: int = MAX_TCP_KNOWN_IDS,
         max_neighbors: int | None = None,
+        max_routes: int | None = None,
+        max_seen_destinations: int | None = None,
     ):
         if max_inbox_messages < 1:
             raise ValueError(
@@ -294,6 +298,30 @@ class Node:
             raise ValueError(
                 "max_neighbors belongs on the NeighborTable passed "
                 "as presence"
+            )
+        # The route-table caps as node options (mirrors
+        # `maxRoutes`/`maxSeenDestinations` in the JavaScript node
+        # and `NodeOptions.max_routes`/`max_seen_destinations` in
+        # the Rust node): a small-memory deployment can shrink them
+        # without building a whole RouteTable just to set two
+        # numbers. With an injected table the caps belong on that
+        # table, so passing both is refused instead of one
+        # silently winning (the `max_neighbors` rule above).
+        if max_routes is not None and max_routes < 1:
+            raise ValueError(
+                f"max_routes must be >= 1, got {max_routes}"
+            )
+        if max_seen_destinations is not None and max_seen_destinations < 1:
+            raise ValueError(
+                "max_seen_destinations must be >= 1, "
+                f"got {max_seen_destinations}"
+            )
+        if route_table is not None and (
+            max_routes is not None or max_seen_destinations is not None
+        ):
+            raise ValueError(
+                "max_routes/max_seen_destinations belong on the "
+                "RouteTable passed as route_table"
             )
         self.identity = identity
         # Where the current identity persists (the PEM file the
@@ -402,7 +430,19 @@ class Node:
         # without a route it floods as before.
         self.routes = (
             route_table if route_table is not None
-            else RouteTable(self.node_id)
+            else RouteTable(
+                self.node_id,
+                max_routes=(
+                    max_routes
+                    if max_routes is not None
+                    else DEFAULT_MAX_ROUTES
+                ),
+                max_seen_destinations=(
+                    max_seen_destinations
+                    if max_seen_destinations is not None
+                    else DEFAULT_MAX_SEEN_DESTINATIONS
+                ),
+            )
         )
         # Sequence number of the route-update frames this node sends
         # (one per frame, never reused): the medium records deliveries
@@ -512,6 +552,26 @@ class Node:
         `maxNeighbors` in the JavaScript/Kotlin nodes). Read from
         the table, so it never disagrees with the table in use."""
         return self.presence.max_neighbors
+
+    @property
+    def max_routes(self) -> int:
+        """The effective route-table cap: the `max_routes`
+        constructor option, or the injected table's own cap when
+        `route_table` was passed in (mirrors `maxRoutes` in the
+        JavaScript/Kotlin nodes). Read from the table, so it never
+        disagrees with the table in use."""
+        return self.routes.max_routes
+
+    @property
+    def max_seen_destinations(self) -> int:
+        """The effective source-table cap (highest sequence
+        number remembered per destination): the
+        `max_seen_destinations` constructor option, or the
+        injected table's own cap when `route_table` was passed
+        in (mirrors `maxSeenDestinations` in the
+        JavaScript/Kotlin nodes). Read from the table, so it
+        never disagrees with the table in use."""
+        return self.routes.max_seen_destinations
 
     @property
     def signing_pubkey(self) -> bytes:
