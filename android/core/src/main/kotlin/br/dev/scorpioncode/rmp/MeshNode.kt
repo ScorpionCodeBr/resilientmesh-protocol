@@ -147,6 +147,42 @@ const val MAX_CONTACT_KEYS = 1024
  * missing binding is harmless — the send floods, as before. */
 const val MAX_PEER_BINDINGS = 256
 
+/** Largest payment-intent amount this node will originate, in
+ * integer cents (10^15 cents). A local bound, checked before the
+ * intent is signed, sent or queued: an unbounded amount is a
+ * promise nobody can settle, and every implementation must refuse
+ * the same values so an intent one node originates is never one
+ * another node would have refused to create. */
+const val MAX_PAYMENT_AMOUNT_CENTS = 1_000_000_000_000_000L
+
+/** Largest payment-intent memo this node will originate, in UTF-8
+ * bytes (not characters: a memo of multibyte characters reaches
+ * the bound sooner). Checked before signing/sending/queueing, so
+ * an oversized memo never occupies the store-and-forward queue. */
+const val MAX_PAYMENT_MEMO_BYTES = 1000
+
+/** A unicast destination is a node id: exactly 64 lowercase hex
+ * characters. The broadcast destination "*" is not a unicast
+ * destination and is refused by the unicast send APIs. */
+private val UNICAST_DESTINATION_REGEX = Regex("^[0-9a-f]{64}$")
+
+/** A payment currency code: 3 to 8 uppercase letters or digits. */
+private val PAYMENT_CURRENCY_REGEX = Regex("^[A-Z0-9]{3,8}$")
+
+/**
+ * Refuse a malformed unicast [destination] before any key lookup,
+ * signing, sending or queueing: a destination that can never be a
+ * node id would otherwise sit in the store-and-forward queue until
+ * expiry, occupying a slot a deliverable packet could have used.
+ * The offending value is not echoed in the message — it may be
+ * arbitrarily long.
+ */
+private fun requireUnicastDestination(destination: String) {
+    require(UNICAST_DESTINATION_REGEX.matches(destination)) {
+        "destination must be exactly 64 lowercase hex characters"
+    }
+}
+
 /**
  * One store-and-forward queue entry, as [MeshNode.pending]
  * snapshots it. [relay] distinguishes a packet this node
@@ -1376,6 +1412,7 @@ class MeshNode(
      * from its beacon and no explicit key is given.
      */
     fun sendText(destination: String, text: String, encryptTo: ByteArray? = null): RmpPacket {
+        requireUnicastDestination(destination)
         val payload = textPayload(text, encryptionKeyFor(destination, encryptTo))
         val packet = createPacket(PacketType.TEXT, destination, payload)
         send(packet)
@@ -1396,6 +1433,7 @@ class MeshNode(
         maxAttempts: Int = DEFAULT_MAX_ATTEMPTS,
         ackWaitS: Double = DEFAULT_ACK_WAIT_S,
     ): Pair<RmpPacket, DeliveryResult> {
+        requireUnicastDestination(destination)
         val payload = textPayload(text, encryptionKeyFor(destination, encryptTo))
         val packet = createPacket(PacketType.TEXT, destination, payload)
         return packet to sendReliable(packet, maxAttempts = maxAttempts, ackWaitS = ackWaitS)
@@ -1494,6 +1532,7 @@ class MeshNode(
 
     /** Send a location (latitude/longitude) to a node. */
     fun sendLocation(destination: String, latitude: Double, longitude: Double, note: String = ""): RmpPacket {
+        requireUnicastDestination(destination)
         val packet = createPacket(
             PacketType.LOCATION,
             destination,
@@ -1565,8 +1604,13 @@ class MeshNode(
      * canonical JSON), and the packet signature covers the
      * transport, like every packet.
      *
-     * [amountCents] is integer cents (1500 = 15.00), always
-     * positive; [validDays] is how long the promise stays valid.
+     * [amountCents] is integer cents (1500 = 15.00), between 1
+     * and [MAX_PAYMENT_AMOUNT_CENTS]; [currency] is 3 to 8
+     * uppercase letters or digits; [memo] is at most
+     * [MAX_PAYMENT_MEMO_BYTES] UTF-8 bytes; [validDays] is how
+     * long the promise stays valid. All of these, and the payee
+     * being a node id (exactly 64 lowercase hex characters), are
+     * checked before anything is signed, sent or queued.
      * Like a text, an intent that reaches nobody is queued
      * store-and-forward and retried when a neighbor appears.
      */
@@ -1577,9 +1621,16 @@ class MeshNode(
         memo: String = "",
         validDays: Double = 7.0,
     ): RmpPacket {
-        require(payee.isNotEmpty()) { "payee must not be empty" }
-        require(amountCents > 0) { "amountCents must be positive, got $amountCents" }
-        require(currency.isNotEmpty()) { "currency must not be empty" }
+        requireUnicastDestination(payee)
+        require(amountCents in 1..MAX_PAYMENT_AMOUNT_CENTS) {
+            "amountCents must be between 1 and $MAX_PAYMENT_AMOUNT_CENTS, got $amountCents"
+        }
+        require(PAYMENT_CURRENCY_REGEX.matches(currency)) {
+            "currency must be 3 to 8 uppercase letters or digits"
+        }
+        require(memo.toByteArray(Charsets.UTF_8).size <= MAX_PAYMENT_MEMO_BYTES) {
+            "memo must be at most $MAX_PAYMENT_MEMO_BYTES UTF-8 bytes"
+        }
         require(validDays.isFinite() && validDays > 0) {
             "validDays must be positive and finite, got $validDays"
         }

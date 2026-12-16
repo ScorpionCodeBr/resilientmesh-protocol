@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -32,6 +33,72 @@ from pathlib import Path
 from rmp import crypto
 from rmp.identity import Identity
 from rmp.packet import Packet, PacketType, _b64decode
+
+#: Largest amount a locally created payment intent may promise, in
+#: cents. A local bound, not a settlement rule: without it a typo or
+#: a hostile caller could mint intents for absurd sums that every
+#: relay then stores and forwards. The same bound applies in every
+#: implementation.
+MAX_PAYMENT_AMOUNT_CENTS = 1_000_000_000_000_000
+
+#: Largest memo a locally created payment intent may carry, in UTF-8
+#: bytes (not characters). Same bound in every implementation.
+MAX_PAYMENT_MEMO_BYTES = 1000
+
+_NODE_ID_PATTERN = re.compile(r"[0-9a-f]{64}")
+_CURRENCY_PATTERN = re.compile(r"[A-Z0-9]{3,8}")
+
+
+def validate_unicast_destination(
+    destination: object, field: str = "destination"
+) -> None:
+    """Reject a malformed unicast destination before anything is
+    looked up, resolved, stored or sent.
+
+    A node_id is exactly 64 lowercase hex characters. Anything else
+    — empty, ``"*"`` (broadcast has its own APIs), uppercase, the
+    wrong length, non-hex, not a string at all — can never be
+    delivered, so accepting it would only let malformed strings
+    occupy the store-and-forward queue. Shared by the node's
+    unicast send APIs and `create_intent` so the rule cannot drift
+    between them. Raises ValueError.
+    """
+    if not isinstance(destination, str) or not _NODE_ID_PATTERN.fullmatch(destination):
+        raise ValueError(f"{field} must be exactly 64 lowercase hex characters")
+
+
+def validate_payment_fields(
+    amount_cents: object, currency: object, memo: object
+) -> None:
+    """Reject out-of-bounds payment fields before an intent is
+    created, stored or sent (see the MAX_PAYMENT_* constants).
+    Shared by `create_intent` and the node's `send_payment_intent`
+    so direct and node callers get the same bounds. Raises
+    ValueError.
+    """
+    if (
+        isinstance(amount_cents, bool)
+        or not isinstance(amount_cents, int)
+        or not 1 <= amount_cents <= MAX_PAYMENT_AMOUNT_CENTS
+    ):
+        raise ValueError(
+            "amount_cents must be an integer between 1 and "
+            f"{MAX_PAYMENT_AMOUNT_CENTS}"
+        )
+    if not isinstance(currency, str) or not _CURRENCY_PATTERN.fullmatch(currency):
+        raise ValueError("currency must match ^[A-Z0-9]{3,8}$")
+    if not isinstance(memo, str):
+        raise ValueError(
+            f"memo must be a string of at most {MAX_PAYMENT_MEMO_BYTES} UTF-8 bytes"
+        )
+    try:
+        memo_bytes = len(memo.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ValueError("memo must be encodable as UTF-8") from None
+    if memo_bytes > MAX_PAYMENT_MEMO_BYTES:
+        raise ValueError(
+            f"memo must be at most {MAX_PAYMENT_MEMO_BYTES} UTF-8 bytes"
+        )
 
 
 @dataclass
@@ -250,11 +317,15 @@ def create_intent(
     payer: Identity, payee_node_id: str, amount_cents: int,
     currency: str = "BRL", memo: str = "", valid_days: float = 7.0,
 ) -> PaymentIntent:
-    """Create and sign a new payment intent."""
-    if amount_cents <= 0:
-        raise ValueError("the amount must be positive")
-    if not currency:
-        raise ValueError("the currency must not be empty")
+    """Create and sign a new payment intent.
+
+    The payee must be a well-formed node_id and the amount,
+    currency and memo within the local bounds (see
+    `validate_unicast_destination` and `validate_payment_fields`);
+    anything else raises ValueError before the intent exists.
+    """
+    validate_unicast_destination(payee_node_id, field="payee")
+    validate_payment_fields(amount_cents, currency, memo)
     if not math.isfinite(valid_days) or valid_days <= 0:
         raise ValueError("the validity must be a positive number of days")
     now = time.time()

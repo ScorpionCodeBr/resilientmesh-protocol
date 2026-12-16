@@ -416,7 +416,7 @@ def cmd_node(args) -> int:
                     text = parts[1]
                     try:
                         packet = node.send_text(dest, text)
-                    except RuntimeError as exc:
+                    except (RuntimeError, ValueError) as exc:
                         print(f"(message refused: {exc})")
                     else:
                         print("(message queued for retry — delivery not confirmed yet)"

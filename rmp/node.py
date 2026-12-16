@@ -67,7 +67,12 @@ from rmp.packet import (
     PacketType,
     _b64decode,
 )
-from rmp.payment import create_intent, is_authentic_payment_intent
+from rmp.payment import (
+    create_intent,
+    is_authentic_payment_intent,
+    validate_payment_fields,
+    validate_unicast_destination,
+)
 from rmp.presence import (
     DEFAULT_BEACON_INTERVAL_S,
     DEFAULT_MAX_NEIGHBORS,
@@ -1553,7 +1558,14 @@ class Node:
         When `encrypt_to` is not given and the destination's X25519
         key was learned from its beacon (v0.5), the message is
         encrypted automatically.
+
+        The destination must be a well-formed node_id (exactly 64
+        lowercase hex characters; ``"*"`` is broadcast, with its own
+        APIs) — anything else raises ValueError before the
+        encryption-key lookup, rotation resolution, store or send,
+        so a malformed address never occupies the queue.
         """
+        validate_unicast_destination(destination)
         payload = self._text_payload(
             text, self._encryption_key_for(destination, encrypt_to)
         )
@@ -1588,7 +1600,10 @@ class Node:
 
         Like `send_text`, encrypts automatically when the destination's
         key was learned from its beacon and no explicit key is given.
+        A malformed destination raises ValueError before anything is
+        looked up, stored or sent (see `send_text`).
         """
+        validate_unicast_destination(destination)
         payload = self._text_payload(
             text, self._encryption_key_for(destination, encrypt_to)
         )
@@ -1738,7 +1753,12 @@ class Node:
     def send_location(
         self, destination: str, latitude: float, longitude: float, note: str = ""
     ) -> Packet:
-        """Send a location (latitude/longitude) to a node."""
+        """Send a location (latitude/longitude) to a node.
+
+        A malformed destination raises ValueError before anything is
+        stored or sent (see `send_text`).
+        """
+        validate_unicast_destination(destination)
         # Reject coordinates the wire format itself cannot carry
         # (NaN/Infinity are malformed JSON, SPEC section 2.2) or that
         # are outside WGS84, instead of minting a packet every
@@ -1829,7 +1849,14 @@ class Node:
         later, when an external system settles the queue online.
         Receivers deliver it only when the intent's signature
         verifies as this node's commitment to them (see `_deliver`).
+
+        The payee must be a well-formed node_id and the amount,
+        currency and memo within the local payment bounds (see
+        `rmp.payment`); anything else raises ValueError before the
+        rotation chain is resolved or anything is stored or sent.
         """
+        validate_unicast_destination(payee, field="payee")
+        validate_payment_fields(amount_cents, currency, memo)
         # The payee follows the rotation chain, like every other
         # destination: an intent addressed to a retired address
         # names the current one, so payee == packet destination at

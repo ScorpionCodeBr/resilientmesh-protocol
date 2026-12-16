@@ -1850,6 +1850,66 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `local destination and payment validation bounds`() {
+        // Hidden-client finding: a malformed destination used to be
+        // signed, sent and queued store-and-forward until expiry,
+        // occupying the store for a node id that can never exist,
+        // and a payment amount/currency/memo had no local bound.
+        // Every unicast API now refuses locally, before key lookup,
+        // signing, sending or queueing — so the store is untouched
+        // by every refusal below. No transport: a valid send queues,
+        // which is what makes the store size a meaningful witness.
+        assertEquals(1_000_000_000_000_000L, MAX_PAYMENT_AMOUNT_CENTS)
+        assertEquals(1000, MAX_PAYMENT_MEMO_BYTES)
+        val alice = MeshNode(identity = Identity.generate("alice"))
+        val bobId = Identity.generate("bob").nodeId
+        val storeBefore = alice.store.size()
+        val invalidDestinations = listOf(
+            "",
+            "*",
+            "AB".repeat(32), // uppercase hex is not a node id
+            "a".repeat(63),
+            "a".repeat(65),
+            "g".repeat(64), // right length, not hex
+        )
+        for (destination in invalidDestinations) {
+            assertThrows<IllegalArgumentException> { alice.sendText(destination, "hi") }
+            assertThrows<IllegalArgumentException> { alice.sendTextReliable(destination, "hi") }
+            assertThrows<IllegalArgumentException> { alice.sendLocation(destination, 0.0, 0.0) }
+            assertThrows<IllegalArgumentException> { alice.sendPaymentIntent(destination, 1500) }
+        }
+        for (amount in listOf(0L, -1L, 1_000_000_000_000_001L)) {
+            assertThrows<IllegalArgumentException> { alice.sendPaymentIntent(bobId, amount) }
+        }
+        for (currency in listOf("", "BR", "brl", "BRL!", "ABCDEFGHI")) {
+            assertThrows<IllegalArgumentException> {
+                alice.sendPaymentIntent(bobId, 1500, currency = currency)
+            }
+        }
+        assertThrows<IllegalArgumentException> {
+            alice.sendPaymentIntent(bobId, 1500, memo = "a".repeat(1001))
+        }
+        assertEquals(storeBefore, alice.store.size())
+        // Boundary values succeed: the amount cap itself, an
+        // 8-character alphanumeric currency, and a memo of exactly
+        // 1000 UTF-8 bytes (500 two-byte characters — the bound is
+        // bytes, not characters).
+        val packet = alice.sendPaymentIntent(
+            bobId,
+            1_000_000_000_000_000L,
+            currency = "ABC12345",
+            memo = "é".repeat(500),
+        )
+        assertEquals(bobId, packet.destination)
+        @Suppress("UNCHECKED_CAST")
+        val intent = packet.payload["intent"] as Map<String, JsonValue>
+        assertEquals(1_000_000_000_000_000L, intent["amount"])
+        assertEquals("ABC12345", intent["currency"])
+        assertEquals("é".repeat(500), intent["memo"])
+        assertEquals(storeBefore + 1, alice.store.size())
+    }
+
+    @Test
     fun `official key rotation moves trust`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "official")

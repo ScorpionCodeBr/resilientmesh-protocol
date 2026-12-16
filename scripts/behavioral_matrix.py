@@ -159,6 +159,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "oversized packet frame rejected at receiver cap"),
         "Rust": (f"{RS}/node.rs", "oversized_packet_frame_rejected_at_receiver_cap"),
     },
+    "local destination and payment validation bounds": {
+        "Python": (f"{PY}/test_payment.py", "test_local_destination_and_payment_validation_bounds"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "local destination and payment validation bounds"),
+        "JavaScript": (f"{JS}/test-node.mjs", "local destination and payment validation bounds"),
+        "Rust": (f"{RS}/node.rs", "local_destination_and_payment_validation_bounds"),
+    },
     "corrupt store file quarantined, evidence preserved": {
         "Python": (f"{PY}/test_store.py", "test_store_corrupt_file_is_quarantined_and_store_stays_usable"),
         "Kotlin": (f"{KT}/PacketStoreTest.kt", "corrupt file is quarantined and the store stays usable"),

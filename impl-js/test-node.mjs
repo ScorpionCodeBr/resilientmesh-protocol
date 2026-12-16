@@ -32,6 +32,8 @@ import { Identity } from "./identity.mjs";
 import {
   MAX_ACK_BREADCRUMBS,
   MAX_PACKET_BYTES,
+  MAX_PAYMENT_AMOUNT_CENTS,
+  MAX_PAYMENT_MEMO_BYTES,
   MAX_SEEN_PACKETS,
   MAX_TRACKED_PACKETS,
   MAX_TRACKED_ORIGINS,
@@ -515,6 +517,70 @@ check("expired payment intent is dropped; invalid arguments throw", () => {
   assert.throws(() => a.sendPaymentIntent(b.nodeId, 100, "BRL", "", 0));
   assert.throws(() => a.sendPaymentIntent(b.nodeId, 100, "BRL", "", NaN));
 });
+
+await checkAsync(
+  "local destination and payment validation bounds reject before the store",
+  async () => {
+    assert.equal(MAX_PAYMENT_AMOUNT_CENTS, 1_000_000_000_000_000);
+    assert.equal(MAX_PAYMENT_MEMO_BYTES, 1000);
+    // Alone (no transmit): anything actually sent would be queued
+    // in store-and-forward, so the store size proves rejection
+    // happened before store/send.
+    const a = new MeshNode({ name: "A" });
+    const b = new MeshNode({ name: "B" });
+    assert.equal(a.store.size, 0);
+    const badDestinations = [
+      "",
+      "*", // broadcast is not a unicast destination
+      "AB".repeat(32), // uppercase hex
+      "a".repeat(63),
+      "a".repeat(65),
+      "g".repeat(64), // non-hex
+      42, // non-string
+      null,
+    ];
+    for (const bad of badDestinations) {
+      assert.throws(() => a.sendText(bad, "hi"), TypeError);
+      assert.throws(() => a.sendLocation(bad, 1.5, 2.5), TypeError);
+      assert.throws(() => a.sendPaymentIntent(bad, 100), TypeError);
+      await assert.rejects(() => a.sendTextReliable(bad, "hi"), TypeError);
+    }
+    for (const bad of [0, -1, 1_000_000_000_000_001, 1.5, NaN])
+      assert.throws(() => a.sendPaymentIntent(b.nodeId, bad), TypeError);
+    for (const bad of ["", "BR", "brl", "BRL!", "ABCDEFGHI"])
+      assert.throws(
+        () => a.sendPaymentIntent(b.nodeId, 100, bad),
+        TypeError,
+      );
+    assert.throws(
+      () => a.sendPaymentIntent(b.nodeId, 100, "BRL", "x".repeat(1001)),
+      TypeError,
+    );
+    assert.throws(
+      () => a.sendPaymentIntent(b.nodeId, 100, "BRL", "é".repeat(501)),
+      TypeError,
+    ); // 1002 UTF-8 bytes
+    assert.throws(
+      () => a.sendPaymentIntent(b.nodeId, 100, "BRL", 42),
+      TypeError,
+    );
+    assert.equal(a.store.size, 0); // nothing malformed occupied the store
+    // Boundary values succeed: amount at the cap, 8-char currency,
+    // memo of exactly 1000 UTF-8 bytes (500 two-byte characters).
+    const memo = "é".repeat(500);
+    assert.equal(new TextEncoder().encode(memo).length, 1000);
+    const packet = a.sendPaymentIntent(
+      b.nodeId,
+      1_000_000_000_000_000,
+      "ABC12345",
+      memo,
+    );
+    assert.equal(packet.payload.intent.amount, 1_000_000_000_000_000);
+    assert.equal(packet.payload.intent.currency, "ABC12345");
+    assert.equal(packet.payload.intent.memo, memo);
+    assert.equal(a.store.size, 1); // alone, so the valid intent queued
+  },
+);
 
 check("location unicast and SOS coordinates reach the peer intact", () => {
   const a = new MeshNode({ name: "A" });

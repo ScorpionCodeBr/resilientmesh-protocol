@@ -36,7 +36,7 @@ pub mod transport;
 pub use identity::{load_or_create_identity, Identity};
 pub use node::{
     DeliveryResult, KeyRegistry, MeshNode, ReliableOptions, RevocationOutcome, RotationOutcome,
-    MAX_PACKET_BYTES,
+    MAX_PACKET_BYTES, MAX_PAYMENT_AMOUNT_CENTS, MAX_PAYMENT_MEMO_BYTES,
 };
 pub use store::{PacketStore, DEFAULT_MAX_AGE_SECONDS, DEFAULT_MAX_PACKETS};
 pub use transport::{

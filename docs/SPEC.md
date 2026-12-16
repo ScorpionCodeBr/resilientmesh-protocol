@@ -1625,7 +1625,19 @@ What RMP does **NOT** do — and no honest protocol promises offline:
 Intent rules: value in **cents (integer)**, currency as a code
 (`BRL`, `USD`...), unique `intent_id` (avoids settling twice), validity
 (default 7 days). The queue rejects an intent with an invalid signature,
-expired, or duplicated. Any document saying RMP "validates offline
+expired, or duplicated.
+
+Local creation bounds (every implementation, before anything is stored
+or sent): a unicast destination — text, reliable text, location and
+the payment payee alike — must be a node_id, exactly 64 lowercase hex
+characters (`"*"` belongs to the broadcast APIs, not to unicast); the
+amount is an integer of 1 to `MAX_PAYMENT_AMOUNT_CENTS`
+(1,000,000,000,000,000) cents; the currency matches `[A-Z0-9]{3,8}`;
+the memo is at most `MAX_PAYMENT_MEMO_BYTES` (1,000) UTF-8 bytes.
+A malformed destination or an unbounded amount/currency/memo is a
+local caller error and must never occupy store-and-forward or the
+mesh. These are creation-side bounds: the delivery gate below is what
+a receiver enforces on intents other nodes created. Any document saying RMP "validates offline
 transactions" is wrong — see SECURITY.md.
 
 The intent is signed twice. The intent's own Ed25519 signature covers

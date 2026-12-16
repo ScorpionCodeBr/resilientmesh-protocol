@@ -194,3 +194,79 @@ def test_intencao_vencida_nao_entrega_e_valor_invalido_recusado():
         a.send_payment_intent(b.node_id, 0)
     with pytest.raises(ValueError):
         a.send_payment_intent(b.node_id, 1500, valid_days=0)
+
+
+def test_local_destination_and_payment_validation_bounds():
+    """Malformed destinations and out-of-bounds payment fields are
+    refused locally, before anything occupies the store.
+
+    The oracle is the literal cross-implementation bound, written
+    out here rather than imported: a unicast destination is exactly
+    64 lowercase hex characters, the amount is an integer in
+    1..10**15 cents, the currency matches ^[A-Z0-9]{3,8}$, and the
+    memo is at most 1000 UTF-8 bytes.
+    """
+    from rmp.node import Node
+
+    sender = Node(Identity.generate("ana"))
+    other = Identity.generate("bia")
+    store_before = len(sender.store)
+
+    invalid_destinations = [
+        "",
+        "*",  # broadcast has its own APIs; unicast refuses it
+        "AB" * 32,  # uppercase 64-hex
+        "a" * 63,
+        "a" * 65,
+        "g" * 64,  # non-hex
+        None,
+        123,  # not a string
+    ]
+    for destination in invalid_destinations:
+        with pytest.raises(ValueError):
+            sender.send_text(destination, "hi")
+        with pytest.raises(ValueError):
+            sender.send_text_reliable(destination, "hi")
+        with pytest.raises(ValueError):
+            sender.send_location(destination, 0.0, 0.0)
+        with pytest.raises(ValueError):
+            sender.send_payment_intent(destination, 1500)
+        with pytest.raises(ValueError):
+            create_intent(sender.identity, destination, 1500)
+
+    for amount in [0, -1, 10**15 + 1, 1.5, True]:
+        with pytest.raises(ValueError):
+            sender.send_payment_intent(other.node_id, amount)
+        with pytest.raises(ValueError):
+            create_intent(sender.identity, other.node_id, amount)
+
+    for currency in ["", "BR", "brl", "BRL!", "ABCDEFGHI", None]:
+        with pytest.raises(ValueError):
+            sender.send_payment_intent(other.node_id, 1500, currency=currency)
+        with pytest.raises(ValueError):
+            create_intent(sender.identity, other.node_id, 1500, currency=currency)
+
+    for memo in ["x" * 1001, "é" * 501, 123, None]:
+        with pytest.raises(ValueError):
+            sender.send_payment_intent(other.node_id, 1500, memo=memo)
+        with pytest.raises(ValueError):
+            create_intent(sender.identity, other.node_id, 1500, memo=memo)
+
+    # No refusal above stored (or sent) anything.
+    assert len(sender.store) == store_before
+
+    # Boundary values are accepted: the amount cap, an 8-character
+    # currency, and a memo of exactly 1000 UTF-8 bytes ("é" is two
+    # bytes), addressed to a real other node.
+    packet = sender.send_payment_intent(
+        other.node_id, 10**15, currency="ABC12345", memo="é" * 500
+    )
+    assert packet.destination == other.node_id
+    intent = PaymentIntent.from_packet(packet)
+    assert intent.amount == 10**15
+    assert intent.currency == "ABC12345"
+    assert intent.memo == "é" * 500
+    assert len(intent.memo.encode("utf-8")) == 1000
+    # The lower boundary works too, through the direct API.
+    smallest = create_intent(sender.identity, other.node_id, 1, currency="ABC")
+    assert smallest.amount == 1

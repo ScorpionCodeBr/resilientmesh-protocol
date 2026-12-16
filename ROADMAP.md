@@ -2463,6 +2463,17 @@ limiting against DoS; no PKI/automatic key exchange.
   (88/88 cells). Simulation only — no radio claim (426 Python
   tests, 66 JS wire checks + 73 node checks + 8 transport checks,
   332 Kotlin `:core` tests, 143 Rust tests).
+* **Local destination/payment validation (Dec/2026):** the
+  hidden-clients gate's local-validation finding closed in all four
+  implementations: unicast destinations (text, reliable text,
+  location, payment payee) must be exactly 64 lowercase hex
+  characters, and payment creation is bounded before anything is
+  stored or sent — amount 1..1,000,000,000,000,000 cents, currency
+  `[A-Z0-9]{3,8}`, memo at most 1,000 UTF-8 bytes (SPEC section 8).
+  Pinned by the 23rd behavioral-matrix case (92/92 cells).
+  Simulation only — no radio claim (427 Python tests, 66 JS wire
+  checks + 74 node checks + 8 transport checks, 333 Kotlin `:core`
+  tests, 144 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

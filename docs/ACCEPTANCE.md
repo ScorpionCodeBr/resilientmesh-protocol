@@ -81,8 +81,14 @@ no radio or field claim anywhere in this gate.
   `lastLoadError` record what happened; the next save writes a fresh
   file and leaves the quarantined evidence untouched. Pinned by the
   22nd behavioral-matrix case (88/88 cells).
-- **Local validation gaps:** malformed destination strings occupy
-  the store; payment amount/currency/memo unbounded locally.
+- ~~**Local validation gaps.**~~ Fixed in a following round, in all
+  four implementations: unicast destinations (text, reliable text,
+  location, payment payee) must be exactly 64 lowercase hex
+  characters, and payment creation is bounded locally — amount
+  1..1,000,000,000,000,000 cents, currency `[A-Z0-9]{3,8}`, memo at
+  most 1,000 UTF-8 bytes (SPEC section 8) — refused before anything
+  reaches the store. Pinned by the 23rd behavioral-matrix case
+  (92/92 cells).
 - **Docs:** `docs/CONFORMANCE_AUDIT.md` is a dated 2026-12-15
   snapshot whose verdict reads as current; Rust has no
   example/binary target; Kotlin has no README quickstart; package

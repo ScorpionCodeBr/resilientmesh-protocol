@@ -96,7 +96,8 @@ def test_tcp_loopback_dois_nos_conversam():
 def test_no_sem_transporte_nao_quebra():
     """A node with no medium and no TCP: sending doesn't blow up, it just reaches nobody."""
     node = Node(Identity.generate("lonely"))
-    pkt = node.send_text("nobody", "hi?")
+    # A well-formed node_id that belongs to nobody reachable.
+    pkt = node.send_text("0" * 64, "hi?")
     assert pkt.packet_id is not None
     assert node.inbox == []
 

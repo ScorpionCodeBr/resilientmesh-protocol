@@ -214,6 +214,26 @@ export const DEFAULT_MAX_ATTEMPTS = 3;
 const MAX_SEEN_REVOCATIONS = 256;
 const MAX_RESOLVE_HOPS = 16;
 const MAX_REASON_LEN = 32;
+// Local unicast/payment validation bounds: a malformed
+// destination or an unbounded payment field is rejected before
+// any key lookup, send, or store-and-forward queueing, so bad
+// local input never occupies the store. A unicast destination
+// is exactly a node id (64 lowercase hex chars); "*" is only
+// for the broadcast APIs (sendSos/sendBroadcast).
+export const MAX_PAYMENT_AMOUNT_CENTS = 1_000_000_000_000_000;
+export const MAX_PAYMENT_MEMO_BYTES = 1000;
+const UNICAST_DESTINATION_RE = /^[0-9a-f]{64}$/;
+const PAYMENT_CURRENCY_RE = /^[A-Z0-9]{3,8}$/;
+
+function validateUnicastDestination(destination, what = "destination") {
+  if (
+    typeof destination !== "string" ||
+    !UNICAST_DESTINATION_RE.test(destination)
+  )
+    throw new TypeError(
+      `${what} must be exactly 64 lowercase hex characters`,
+    );
+}
 
 const X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
 const E2EE_INFO = Buffer.from("rmp-v1-e2ee", "utf8");
@@ -1697,6 +1717,7 @@ export class MeshNode {
   // confidential) otherwise. options.encrypt === false forces the
   // readable form.
   sendText(destination, text, options = {}) {
+    validateUnicastDestination(destination);
     return this._send(
       this._createPacket(
         "TEXT",
@@ -1710,6 +1731,7 @@ export class MeshNode {
   // rmp/node.py send_location. The note defaults to "" exactly as
   // in the reference, so the payload shape matches on the wire.
   sendLocation(destination, latitude, longitude, note = "") {
+    validateUnicastDestination(destination);
     return this._send(
       this._createPacket("LOCATION", destination, {
         latitude,
@@ -1790,14 +1812,24 @@ export class MeshNode {
     memo = "",
     validDays = 7,
   ) {
-    if (typeof payee !== "string" || payee.length === 0)
-      throw new TypeError("payee must be a non-empty string");
-    if (!Number.isSafeInteger(amountCents) || amountCents <= 0)
-      throw new TypeError("amountCents must be a positive safe integer");
-    if (typeof currency !== "string" || currency.length === 0)
-      throw new TypeError("currency must be a non-empty string");
-    if (typeof memo !== "string")
-      throw new TypeError("memo must be a string");
+    validateUnicastDestination(payee, "payee");
+    if (
+      !Number.isInteger(amountCents) ||
+      amountCents < 1 ||
+      amountCents > MAX_PAYMENT_AMOUNT_CENTS
+    )
+      throw new TypeError(
+        `amountCents must be an integer from 1 to ${MAX_PAYMENT_AMOUNT_CENTS}`,
+      );
+    if (typeof currency !== "string" || !PAYMENT_CURRENCY_RE.test(currency))
+      throw new TypeError("currency must match ^[A-Z0-9]{3,8}$");
+    if (
+      typeof memo !== "string" ||
+      new TextEncoder().encode(memo).length > MAX_PAYMENT_MEMO_BYTES
+    )
+      throw new TypeError(
+        `memo must be a string of at most ${MAX_PAYMENT_MEMO_BYTES} UTF-8 bytes`,
+      );
     if (
       typeof validDays !== "number" ||
       !Number.isFinite(validDays) ||
@@ -1842,6 +1874,7 @@ export class MeshNode {
   // note}. Only a fragmented unicast packet takes the reliable
   // path; anything else is sent best-effort and the result says so.
   async sendTextReliable(destination, text, options = {}) {
+    validateUnicastDestination(destination);
     const packet = this._createPacket(
       "TEXT",
       destination,

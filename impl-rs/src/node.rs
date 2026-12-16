@@ -243,6 +243,14 @@ pub const MAX_SEEN_REVOCATIONS: usize = 256;
 /// plaintext; a forgotten distant key is re-learned from that
 /// node's next beacon in range.
 pub const MAX_CONTACT_KEYS: usize = 1_024;
+/// Largest payment-intent amount, in cents, this node will sign
+/// locally. A larger amount is rejected before anything is
+/// stored or sent, so a malformed local request cannot occupy
+/// the store-and-forward queue.
+pub const MAX_PAYMENT_AMOUNT_CENTS: i64 = 1_000_000_000_000_000;
+/// Longest payment-intent memo, in UTF-8 bytes, this node will
+/// sign locally.
+pub const MAX_PAYMENT_MEMO_BYTES: usize = 1000;
 
 const E2EE_INFO: &[u8] = b"rmp-v1-e2ee";
 
@@ -264,6 +272,24 @@ pub type NodeResult<T> = std::result::Result<T, NodeError>;
 
 fn fail<T>(message: impl Into<String>) -> NodeResult<T> {
     Err(NodeError(message.into()))
+}
+
+/// A unicast destination is a node id: exactly 64 lowercase hex
+/// characters. The broadcast destination `"*"` is not a unicast
+/// destination and is rejected here; broadcasts go through
+/// `send_broadcast`/`send_sos`. Callers validate before any
+/// store, send, or key lookup, so a malformed destination never
+/// occupies the store-and-forward queue.
+fn validate_unicast_destination(destination: &str) -> NodeResult<()> {
+    if destination.len() == 64
+        && destination
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(())
+    } else {
+        fail("destination must be exactly 64 lowercase hex characters")
+    }
 }
 
 fn random_bytes<const N: usize>() -> NodeResult<[u8; N]> {
@@ -3455,6 +3481,7 @@ impl MeshNode {
         text: &str,
         encryption: Encryption,
     ) -> NodeResult<Packet> {
+        validate_unicast_destination(destination)?;
         let packet = self.build_text_packet(destination, text, encryption)?;
         Ok(self.send(packet))
     }
@@ -3472,10 +3499,12 @@ impl MeshNode {
     /// rounds, stores the packet in store-and-forward, and reports
     /// which fragments stayed unconfirmed.
     ///
-    /// Only fragmented unicast packets take the reliable path. A
-    /// packet that fits one frame, and any broadcast (no single
-    /// receiver to ACK it), is sent best-effort exactly like
-    /// `send_text`, and the result says so (`delivered` false,
+    /// Only fragmented unicast packets take the reliable path;
+    /// the destination must be a node id (exactly 64 lowercase
+    /// hex characters — `"*"` is rejected, broadcasts have no
+    /// single receiver to ACK them). A packet that fits one
+    /// frame is sent best-effort exactly like `send_text`, and
+    /// the result says so (`delivered` false,
     /// `attempts` 0, a note): there are no fragments to
     /// retransmit, and nothing to ACK that the sender does not
     /// already know. A text too long to fragment (over 128
@@ -3487,6 +3516,7 @@ impl MeshNode {
         encryption: Encryption,
         options: ReliableOptions,
     ) -> NodeResult<(Packet, DeliveryResult)> {
+        validate_unicast_destination(destination)?;
         let packet = self.build_text_packet(destination, text, encryption)?;
         let result = self.send_reliable(packet.clone(), options)?;
         Ok((packet, result))
@@ -3680,6 +3710,7 @@ impl MeshNode {
         longitude: f64,
         note: &str,
     ) -> NodeResult<Packet> {
+        validate_unicast_destination(destination)?;
         let payload = text_map(vec![
             ("latitude", Value::Float(latitude)),
             ("longitude", Value::Float(longitude)),
@@ -3772,11 +3803,28 @@ impl MeshNode {
         memo: &str,
         valid_days: f64,
     ) -> NodeResult<Packet> {
+        validate_unicast_destination(payee)?;
         if amount_cents <= 0 {
             return fail("the amount must be positive");
         }
-        if currency.is_empty() {
-            return fail("the currency must not be empty");
+        if amount_cents > MAX_PAYMENT_AMOUNT_CENTS {
+            return fail(format!(
+                "the amount must be at most {MAX_PAYMENT_AMOUNT_CENTS} cents"
+            ));
+        }
+        if !(3..=8).contains(&currency.len())
+            || !currency
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return fail(
+                "the currency must be 3 to 8 uppercase letters or digits",
+            );
+        }
+        if memo.len() > MAX_PAYMENT_MEMO_BYTES {
+            return fail(format!(
+                "the memo must be at most {MAX_PAYMENT_MEMO_BYTES} UTF-8 bytes"
+            ));
         }
         if !valid_days.is_finite() || valid_days <= 0.0 {
             return fail("valid_days must be a positive finite number");
@@ -5605,6 +5653,74 @@ mod tests {
                 .is_err());
         }
         assert_eq!(a_frames.borrow().len(), 0); // nothing was sent
+    }
+
+    #[test]
+    fn local_destination_and_payment_validation_bounds() {
+        assert_eq!(MAX_PAYMENT_AMOUNT_CENTS, 1_000_000_000_000_000);
+        assert_eq!(MAX_PAYMENT_MEMO_BYTES, 1000);
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let b = plain_node("B", 2);
+        // No transmit path: a valid send queues in the store, so
+        // the store size below proves rejected requests never
+        // occupy it.
+        a.transmit = None;
+        a.send_text(&b.node_id.clone(), "queued", Encryption::Plain)
+            .unwrap();
+        assert_eq!(a.pending().len(), 1);
+        let invalid_destinations = [
+            String::new(),
+            "*".to_string(),
+            "A".repeat(64), // uppercase hex
+            "a".repeat(63),
+            "a".repeat(65),
+            "g".repeat(64), // non-hex
+        ];
+        for destination in &invalid_destinations {
+            assert!(a
+                .send_text(destination, "hi", Encryption::Plain)
+                .is_err());
+            assert!(a
+                .send_text_reliable(
+                    destination,
+                    "hi",
+                    Encryption::Plain,
+                    ReliableOptions::default(),
+                )
+                .is_err());
+            assert!(a.send_location(destination, 0.0, 0.0, "").is_err());
+            assert!(a
+                .send_payment_intent(destination, 1500, "BRL", "", 7.0)
+                .is_err());
+        }
+        for amount in [0, -1, 1_000_000_000_000_001] {
+            assert!(a
+                .send_payment_intent(&b.node_id, amount, "BRL", "", 7.0)
+                .is_err());
+        }
+        for currency in ["", "BR", "brl", "BRL!", "ABCDEFGHI"] {
+            assert!(a
+                .send_payment_intent(&b.node_id, 1500, currency, "", 7.0)
+                .is_err());
+        }
+        assert!(a
+            .send_payment_intent(&b.node_id, 1500, "BRL", &"x".repeat(1001), 7.0)
+            .is_err());
+        // Nothing above was stored or sent.
+        assert_eq!(a.pending().len(), 1);
+        assert!(a_frames.borrow().is_empty());
+        // Boundary values succeed: the amount cap, an 8-character
+        // currency, and a memo of exactly 1000 UTF-8 bytes
+        // (500 two-byte characters).
+        a.send_payment_intent(
+            &b.node_id,
+            1_000_000_000_000_000,
+            "ABC12345",
+            &"é".repeat(500),
+            7.0,
+        )
+        .unwrap();
+        assert_eq!(a.pending().len(), 2);
     }
 
     #[test]
@@ -7475,13 +7591,12 @@ mod tests {
         // another origin's packet and is relayed, not eaten.
         a.receive(&signed_ack(&x, &packet.packet_id, 1, vec![0], MAX_ACK_TTL));
         assert_eq!(drain(&a_frames).len(), 1);
-        // A broadcast has nobody to ACK it: best-effort, whole.
-        let (_, result) = a
+        // "*" is not a unicast destination: rejected before
+        // anything is sent (broadcasts use `send_broadcast`).
+        assert!(a
             .send_text_reliable("*", &long_text(), Encryption::Plain, reliable_now())
-            .unwrap();
-        assert_eq!(result.attempts, 0);
-        assert!(result.note.contains("broadcast"));
-        assert_eq!(drain(&a_frames).len(), 1);
+            .is_err());
+        assert!(drain(&a_frames).is_empty());
     }
 
     #[test]
