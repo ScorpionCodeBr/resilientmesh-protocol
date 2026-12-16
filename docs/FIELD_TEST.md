@@ -1337,7 +1337,10 @@
 > sha256 `18afdb2ee84f35a399b65009b51c52db58368ec8100d7f51073cfdaecd1a141a`.
 > Verified before the rebuild: 358 Python tests and 302 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
-> SUCCESSFUL.
+> SUCCESSFUL. **This APK predates the payment-intent send/gate core
+> change** (306 Kotlin `:core` tests verified 2026-12-15; two
+> rebuild attempts timed out under CPU contention) — rebuild before
+> a field test that exercises payment intents.
 > Do not use an older APK copy (the previous 2026-12-15 build
 > predates the broadcast send API; the one before it predates the
 > official-announcement delivery-gate fix; the one

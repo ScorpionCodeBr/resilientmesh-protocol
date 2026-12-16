@@ -6,7 +6,7 @@
 > was installed on this machine (platform 34, build-tools 34.0.0,
 > platform-tools, cmdline-tools under `~/workspace/.toolchain/android-sdk/`;
 > Gradle 8.5 under `~/workspace/.toolchain/gradle-8.5/`). What *was* compiled
-> and tested here is the `:core` module (pure Kotlin/JVM, 302 tests
+> and tested here is the `:core` module (pure Kotlin/JVM, 306 tests
 > — see below) plus the full `:app` module (BLE + Wi-Fi Direct + UI).
 > The `:app` module is written against the Android SDK 34 APIs and
 > still carries `VERIFY IN ANDROID STUDIO` markers where a signature
@@ -68,8 +68,13 @@ java -jar junit-platform-console-standalone-1.10.2.jar \
 
 In Android Studio the same tests run as the `:core` unit tests
 (`./gradlew :core:test`). They also run here via the Gradle build
-(see the one-command rebuild above): verified 2026-12-15, 302 tests,
-0 failures — 300 plus 1 official-announcement delivery-gate test
+(see the one-command rebuild above): verified 2026-12-15, 306 tests,
+0 failures — 302 plus 4 payment-intent tests (SPEC section 8:
+sendPaymentIntent double-signs the intent, and a forged, inflated
+or expired intent is counted in `paymentDropped` and never
+delivered locally, relaying continues); before that, 302 — 300 plus
+1 official-announcement delivery-gate test and 1 broadcast-send
+test
 (SPEC section 9: an official claim from an untrusted key is
 counted and never delivered locally, relaying continues); before
 that, 300 — 298 plus 2 rotation-persistence tests (a rotation
@@ -131,7 +136,7 @@ android/
   settings.gradle.kts / build.gradle.kts / gradle.properties
   gradle/wrapper/gradle-wrapper.properties   (Gradle 8.5)
   core/            pure Kotlin/JVM port of rmp/ (packet, CBOR, crypto,
-                   fragment, ACK, presence, limits, MeshNode) + 302 tests
+                   fragment, ACK, presence, limits, MeshNode) + 306 tests
   core/README.md   wire-format contract (read before touching :core)
   app/             Android app: BLE + Wi-Fi Direct transports,
                    foreground MeshService, one-screen UI
