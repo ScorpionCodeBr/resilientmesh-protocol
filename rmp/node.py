@@ -907,6 +907,38 @@ class Node:
         self._send(packet)
         return packet
 
+    def send_broadcast(
+        self, text: str, category: str = "alert", official: bool = False
+    ) -> Packet:
+        """Send a BROADCAST packet: every node receives and relays it.
+
+        A plain broadcast (``official=False``, the default) claims
+        nothing and is delivered without any trust list. With
+        ``official=True`` this node's key claims the official channel
+        (SPEC section 9): receivers deliver it as an official
+        announcement only when this key is on their trusted-official
+        list — configured out of band — and otherwise count and drop
+        it locally while still relaying it. Signing the claim does
+        not make it official; the receivers' trust lists decide.
+        Like an SOS, a broadcast that reaches nobody is queued in
+        store-and-forward and retried when a neighbor appears.
+        """
+        packet = self._create_packet(
+            PacketType.BROADCAST,
+            BROADCAST_DESTINATION,
+            {"text": text, "category": category, "official": official},
+        )
+        self._send(packet)
+        return packet
+
+    def send_official_announcement(
+        self, text: str, category: str = "alert"
+    ) -> Packet:
+        """Send an official announcement signed with this node's key
+        (SPEC section 9; see `send_broadcast`). Delivered as official
+        only at nodes that trust this key out of band."""
+        return self.send_broadcast(text, category=category, official=True)
+
     def decrypt_text(self, packet: Packet) -> str:
         """Decrypt the text of an encrypted TEXT packet, addressed to this node."""
         payload = packet.payload

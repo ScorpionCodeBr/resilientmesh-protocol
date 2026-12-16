@@ -3161,6 +3161,39 @@ impl MeshNode {
         Ok(self.send(packet))
     }
 
+    /// Send a BROADCAST packet, mirroring rmp/node.py
+    /// `send_broadcast`: every node receives and relays it. A plain
+    /// broadcast (`official` false) claims nothing and is delivered
+    /// without any trust list. With `official` true this node's key
+    /// claims the official channel (SPEC section 9): receivers
+    /// deliver it as an official announcement only when this key is
+    /// on their trusted-official list, and otherwise count and drop
+    /// it locally while still relaying it. Signing the claim does
+    /// not make it official; the receivers' trust lists decide.
+    /// Like an SOS, a broadcast that reaches nobody is queued and
+    /// retried when a neighbor appears.
+    pub fn send_broadcast(
+        &mut self,
+        text: &str,
+        category: &str,
+        official: bool,
+    ) -> NodeResult<Packet> {
+        let payload = text_map(vec![
+            ("text", Value::Text(text.to_string())),
+            ("category", Value::Text(category.to_string())),
+            ("official", Value::Bool(official)),
+        ]);
+        let packet = self.create_packet("BROADCAST", BROADCAST_DESTINATION, payload)?;
+        Ok(self.send(packet))
+    }
+
+    /// Send an official announcement signed with this node's key
+    /// (SPEC section 9; see `send_broadcast`). Delivered as official
+    /// only at nodes that trust this key out of band.
+    pub fn send_official_announcement(&mut self, text: &str, category: &str) -> NodeResult<Packet> {
+        self.send_broadcast(text, category, true)
+    }
+
     /// Decrypt an encrypted TEXT packet addressed to this node
     /// (error when it was not encrypted for this node or was
     /// altered), or return the readable text of a plain one.
@@ -4446,15 +4479,7 @@ mod tests {
         let mut c = plain_node("C", 3);
         c.trust_official_key(official.signing_pubkey());
         let announce = |node: &mut MeshNode, text: &str| {
-            let payload = text_map(vec![
-                ("text", Value::Text(text.to_string())),
-                ("category", Value::Text("alert".to_string())),
-                ("official", Value::Bool(true)),
-            ]);
-            let packet = node
-                .create_packet("BROADCAST", BROADCAST_DESTINATION, payload)
-                .unwrap();
-            node.send(packet);
+            node.send_official_announcement(text, "alert").unwrap();
         };
         // Forged: delivered nowhere, counted at both nodes crossed.
         announce(&mut impostor, "Flee via the bridge! (lie)");
@@ -4477,6 +4502,17 @@ mod tests {
         assert_eq!(b.official_dropped(), 2);
         assert_eq!(c.inbox().len(), 1);
         assert_eq!(c.inbox()[0].text.as_deref(), Some("Shelter open at the gym."));
+        // A plain broadcast claiming nothing official needs no trust.
+        b.send_broadcast("neighborhood meeting at 18h", "info", false)
+            .unwrap();
+        let plain = b_frames.borrow()[2].clone();
+        assert_eq!(c.receive(&plain), ReceiveStatus::Relayed);
+        assert_eq!(c.inbox().len(), 2);
+        assert_eq!(
+            c.inbox()[1].text.as_deref(),
+            Some("neighborhood meeting at 18h")
+        );
+        assert_eq!(c.official_dropped(), 1); // only the forged claim
     }
 
     #[test]

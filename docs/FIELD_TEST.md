@@ -1325,15 +1325,22 @@
 > an untrusted official claim is counted in `officialDropped` and
 > never delivered locally, relaying continues for downstream nodes
 > that may trust a different official — inference from the code,
-> not a phone measurement) —
-> 7,575,812 bytes,
-> md5 `78d697486fdb180f26bf4554f41aa44d`,
-> sha256 `9c45e3d17074f01a6d720b853950dfa0536774696a23589d73ec3dc7d4f50416`.
-> Verified before the rebuild: 356 Python tests and 301 Kotlin
+> not a phone measurement), and the broadcast send API (no node
+> could originate a BROADCAST through its public API, so an
+> authority running a node had no way to announce; every core now
+> exposes sendBroadcast/sendOfficialAnnouncement, plain needs no
+> trust, the official claim is delivered only where the sender's
+> key is trusted — inference from the code, not a phone
+> measurement) —
+> 7,855,232 bytes,
+> md5 `593803d70e4bf755232f8e4d3916d0be`,
+> sha256 `18afdb2ee84f35a399b65009b51c52db58368ec8100d7f51073cfdaecd1a141a`.
+> Verified before the rebuild: 358 Python tests and 302 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL.
 > Do not use an older APK copy (the previous 2026-12-15 build
-> predates the official-announcement delivery-gate fix; the one
+> predates the broadcast send API; the one before it predates the
+> official-announcement delivery-gate fix; the one
 > before it predates the rotation-persistence fix; the one before it predates
 > the queue-persistence fix; the 2026-12-15 10:08 build predates
 > the peer-handle directed-send change; the 2026-12-15 08:57 build predates

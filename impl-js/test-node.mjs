@@ -265,14 +265,7 @@ check("official announcement delivered only from a trusted key, relayed regardle
   linkNodes(official, b);
   linkNodes(impostor, b);
   linkNodes(b, c);
-  const announce = (from, text) =>
-    from._send(
-      from._createPacket("BROADCAST", "*", {
-        text,
-        category: "alert",
-        official: true,
-      }),
-    );
+  const announce = (from, text) => from.sendOfficialAnnouncement(text);
   // Forged: signed by a key nobody trusts — delivered nowhere,
   // counted at both nodes it crossed.
   announce(impostor, "Flee via the bridge! (lie)");
@@ -287,13 +280,7 @@ check("official announcement delivered only from a trusted key, relayed regardle
   assert.equal(b.officialDropped, 2);
   assert.deepEqual(c.inbox.map((e) => e.text), ["Shelter open at the gym."]);
   // A plain broadcast claiming nothing official needs no trust.
-  b._send(
-    b._createPacket("BROADCAST", "*", {
-      text: "neighborhood meeting at 18h",
-      category: "info",
-      official: false,
-    }),
-  );
+  b.sendBroadcast("neighborhood meeting at 18h", "info");
   assert.deepEqual(c.inbox.map((e) => e.text), [
     "Shelter open at the gym.",
     "neighborhood meeting at 18h",

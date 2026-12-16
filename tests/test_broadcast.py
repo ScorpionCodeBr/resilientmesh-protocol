@@ -109,3 +109,41 @@ def test_broadcast_comum_continua_entregue():
     a._transmit(pkt)
     assert any(p.packet_id == pkt.packet_id for p in b.inbox)
     assert b.official_dropped == 0
+
+
+def test_no_envia_broadcast_e_anuncio_oficial_pela_api_publica():
+    """A node originates broadcasts through the public API — no
+    private _transmit/mark_seen injection. Plain broadcast needs no
+    trust; the official claim is delivered only where this node's
+    key is trusted, and relayed (undelivered) in between."""
+    _m, a, b, c = make_chain()
+    c.trusted_official_keys.add(a.identity.public_key_bytes)
+
+    plain = a.send_broadcast("neighborhood meeting at 18h", category="info")
+    assert plain.payload == {
+        "text": "neighborhood meeting at 18h",
+        "category": "info",
+        "official": False,
+    }
+    assert any(p.packet_id == plain.packet_id for p in b.inbox)
+    assert any(p.packet_id == plain.packet_id for p in c.inbox)
+    assert not a.is_queued(plain.packet_id)  # reached B, so not stored
+
+    official = a.send_official_announcement("Shelter open at the gym.")
+    assert official.payload["official"] is True
+    assert official.payload["category"] == "alert"
+    # B trusts nobody: counted, not delivered, but relayed to C.
+    assert not any(p.packet_id == official.packet_id for p in b.inbox)
+    assert b.official_dropped == 1
+    recebido = next(p for p in c.inbox if p.packet_id == official.packet_id)
+    assert is_authentic_official_broadcast(
+        recebido, {a.identity.public_key_bytes}
+    ) is True
+
+
+def test_broadcast_sem_vizinho_fica_na_fila():
+    """An announcement sent with nobody in range is queued in
+    store-and-forward, like an SOS, instead of vanishing."""
+    solo = make_node("solo")  # no medium: reaches nobody
+    packet = solo.send_official_announcement("Flood alert.")
+    assert solo.is_queued(packet.packet_id)

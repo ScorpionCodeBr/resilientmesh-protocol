@@ -1581,7 +1581,14 @@ network — see SECURITY.md).
 Implementation: `rmp/broadcast.py` (signing and the authenticity check);
 the delivery gate itself is in each node's delivery path
 (`rmp/node.py`, `impl-js/node.mjs`, `impl-rs/src/node.rs`,
-`android/core/.../MeshNode.kt`).
+`android/core/.../MeshNode.kt`). Sending is part of every node's public
+API — `send_broadcast` / `send_official_announcement` (and their
+camelCase/Rust spellings), plus `/broadcast` and `/official` in the
+Python CLI: a node holding the official identity announces with its
+own key, a plain broadcast claims nothing, and a broadcast that
+reaches nobody is queued in store-and-forward like an SOS. Signing an
+official claim does not make it official — the receivers' trust lists
+decide, exactly as above.
 
 ---
 

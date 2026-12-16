@@ -884,6 +884,39 @@ class MeshNode(
         return packet
     }
 
+    /**
+     * Send a BROADCAST packet: every node receives and relays it.
+     * A plain broadcast ([official] false, the default) claims
+     * nothing and is delivered without any trust list. With
+     * [official] true this node's key claims the official channel
+     * (SPEC section 9): receivers deliver it as an official
+     * announcement only when this key is on their trusted-official
+     * list, and otherwise count and drop it locally while still
+     * relaying it. Signing the claim does not make it official;
+     * the receivers' trust lists decide. Like an SOS, a broadcast
+     * that reaches nobody is queued and retried when a neighbor
+     * appears.
+     */
+    fun sendBroadcast(text: String, category: String = "alert", official: Boolean = false): RmpPacket {
+        val packet = createPacket(
+            PacketType.BROADCAST,
+            BROADCAST_DESTINATION,
+            linkedMapOf<String, JsonValue>(
+                "text" to text, "category" to category, "official" to official,
+            ),
+        )
+        send(packet)
+        return packet
+    }
+
+    /**
+     * Send an official announcement signed with this node's key
+     * (SPEC section 9; see [sendBroadcast]). Delivered as official
+     * only at nodes that trust this key out of band.
+     */
+    fun sendOfficialAnnouncement(text: String, category: String = "alert"): RmpPacket =
+        sendBroadcast(text, category, official = true)
+
     /** Decrypt the text of an encrypted TEXT packet, addressed to this node. */
     fun decryptText(packet: RmpPacket): String {
         val payload = packet.payload

@@ -1464,6 +1464,29 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `node sends plain broadcast and official announcement`() {
+        // The public send path (no hand-built packet): plain needs
+        // no trust; the official claim is delivered only where this
+        // node's key is trusted, relayed undelivered in between.
+        val medium = FakeMedium()
+        val official = wifiNode("official", medium, "bob")
+        val bob = wifiNode("bob", medium, "official", "carol") // trusts nobody
+        val carol = wifiNode("carol", medium, "bob")
+        carol.trustedOfficialKeys.add(official.identity.publicKeyBytes.toHex())
+        val plain = official.sendBroadcast("neighborhood meeting at 18h", "info")
+        assertEquals(false, plain.payload["official"])
+        assertEquals(1, bob.inbox.size)
+        assertEquals(1, carol.inbox.size)
+        val announcement = official.sendOfficialAnnouncement("Shelter open at the gym.")
+        assertEquals(true, announcement.payload["official"])
+        assertEquals("alert", announcement.payload["category"])
+        assertEquals(1, bob.inbox.size) // counted, not delivered
+        assertEquals(1, bob.officialDropped)
+        assertEquals(2, carol.inbox.size) // relayed through bob, trusted here
+        assertEquals("Shelter open at the gym.", carol.inbox[1].payload["text"])
+    }
+
+    @Test
     fun `official key rotation moves trust`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "official")

@@ -12,6 +12,10 @@ Usage:
         Start a real node (TCP localhost) and open an interactive prompt:
         /msg <node_id> <text>    send text to a node
         /sos <text>              send SOS as broadcast
+        /broadcast <text>        send a plain broadcast to everyone
+        /official <text>         send an official announcement (SPEC
+                                 section 9: delivered as official only
+                                 at nodes trusting this node's key)
         /inbox                   show received messages
         /peers                   show known neighbors
         /quit                    exit
@@ -96,7 +100,8 @@ def cmd_node(args) -> int:
     print(f"  listening on TCP 127.0.0.1:{args.port}")
     if args.peer:
         print(f"  TCP peers: {', '.join(args.peer)}")
-    print("Commands: /msg <node_id> <text> | /sos <text> | /inbox | /peers | /quit")
+    print("Commands: /msg <node_id> <text> | /sos <text> | /broadcast <text> | "
+          "/official <text> | /inbox | /peers | /quit")
     print("rmp> ", end="", flush=True)
 
     try:
@@ -125,6 +130,18 @@ def cmd_node(args) -> int:
             elif line.startswith("/sos "):
                 node.send_sos(line[5:].strip())
                 print("(SOS sent as broadcast)")
+            elif line.startswith("/broadcast "):
+                packet = node.send_broadcast(line[11:].strip())
+                print("(broadcast queued — no neighbor reached yet)"
+                      if node.is_queued(packet.packet_id)
+                      else "(broadcast sent)")
+            elif line.startswith("/official "):
+                packet = node.send_official_announcement(line[10:].strip())
+                print("(official announcement queued — no neighbor reached yet; "
+                      "delivered as official only where this key is trusted)"
+                      if node.is_queued(packet.packet_id)
+                      else "(official announcement sent; delivered as official "
+                           "only where this key is trusted)")
             elif line.startswith("/msg "):
                 parts = line[5:].split(" ", 1)
                 if len(parts) != 2:
@@ -134,7 +151,8 @@ def cmd_node(args) -> int:
                     node.send_text(dest, text)
                     print(f"(sent to {dest[:8]}...)")
             else:
-                print("unknown command. Try /msg, /sos, /inbox, /peers or /quit.")
+                print("unknown command. Try /msg, /sos, /broadcast, /official, "
+                      "/inbox, /peers or /quit.")
             print("rmp> ", end="", flush=True)
     except KeyboardInterrupt:
         print("\nExiting...")

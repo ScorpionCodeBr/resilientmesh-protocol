@@ -6,7 +6,7 @@
 > was installed on this machine (platform 34, build-tools 34.0.0,
 > platform-tools, cmdline-tools under `~/workspace/.toolchain/android-sdk/`;
 > Gradle 8.5 under `~/workspace/.toolchain/gradle-8.5/`). What *was* compiled
-> and tested here is the `:core` module (pure Kotlin/JVM, 301 tests
+> and tested here is the `:core` module (pure Kotlin/JVM, 302 tests
 > — see below) plus the full `:app` module (BLE + Wi-Fi Direct + UI).
 > The `:app` module is written against the Android SDK 34 APIs and
 > still carries `VERIFY IN ANDROID STUDIO` markers where a signature
@@ -20,8 +20,8 @@
 > ```bash
 > ~/workspace/.toolchain/build-rmp.sh :core:test :app:assembleDebug
 > # APK: android/app/build/outputs/apk/debug/app-debug.apk
-> # Verified 2026-12-15: BUILD SUCCESSFUL, 7,575,812 bytes,
-> # sha256 9c45e3d17074f01a6d720b853950dfa0536774696a23589d73ec3dc7d4f50416,
+> # Verified 2026-12-15: BUILD SUCCESSFUL, 7,855,232 bytes,
+> # sha256 18afdb2ee84f35a399b65009b51c52db58368ec8100d7f51073cfdaecd1a141a,
 > # package br.dev.scorpioncode.rmp 0.6.0, minSdk 33, targetSdk 34,
 > # apksigner v2 verified, launchable MainActivity.
 > ```
@@ -68,7 +68,7 @@ java -jar junit-platform-console-standalone-1.10.2.jar \
 
 In Android Studio the same tests run as the `:core` unit tests
 (`./gradlew :core:test`). They also run here via the Gradle build
-(see the one-command rebuild above): verified 2026-12-15, 301 tests,
+(see the one-command rebuild above): verified 2026-12-15, 302 tests,
 0 failures — 300 plus 1 official-announcement delivery-gate test
 (SPEC section 9: an official claim from an untrusted key is
 counted and never delivered locally, relaying continues); before
@@ -131,7 +131,7 @@ android/
   settings.gradle.kts / build.gradle.kts / gradle.properties
   gradle/wrapper/gradle-wrapper.properties   (Gradle 8.5)
   core/            pure Kotlin/JVM port of rmp/ (packet, CBOR, crypto,
-                   fragment, ACK, presence, limits, MeshNode) + 301 tests
+                   fragment, ACK, presence, limits, MeshNode) + 302 tests
   core/README.md   wire-format contract (read before touching :core)
   app/             Android app: BLE + Wi-Fi Direct transports,
                    foreground MeshService, one-screen UI

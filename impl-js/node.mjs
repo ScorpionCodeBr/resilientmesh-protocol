@@ -1317,6 +1317,34 @@ export class MeshNode {
     );
   }
 
+  // Send a BROADCAST packet, mirroring rmp/node.py send_broadcast:
+  // every node receives and relays it. A plain broadcast
+  // (official=false, the default) claims nothing and is delivered
+  // without any trust list. With official=true this node's key
+  // claims the official channel (SPEC section 9): receivers deliver
+  // it as an official announcement only when this key is on their
+  // trusted-official list, and otherwise count and drop it locally
+  // while still relaying it. Signing the claim does not make it
+  // official; the receivers' trust lists decide. Like an SOS, a
+  // broadcast that reaches nobody is queued and retried when a
+  // neighbor appears.
+  sendBroadcast(text, category = "alert", official = false) {
+    return this._send(
+      this._createPacket("BROADCAST", BROADCAST_DESTINATION, {
+        text,
+        category,
+        official,
+      }),
+    );
+  }
+
+  // Send an official announcement signed with this node's key
+  // (SPEC section 9; see sendBroadcast). Delivered as official
+  // only at nodes that trust this key out of band.
+  sendOfficialAnnouncement(text, category = "alert") {
+    return this.sendBroadcast(text, category, true);
+  }
+
   // Send a text with ACK and retransmission (SPEC section 6.6,
   // rmp/node.py send_text_reliable). Async because attempts wait
   // `ackWaitMs` (doubled each round) for ACKs to travel; on the

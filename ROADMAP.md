@@ -1815,6 +1815,18 @@ limiting against DoS; no PKI/automatic key exchange.
   label (CLI and Android screen label only the gated claim); the CLI
   gained `--official-key` to configure trust out of band. Simulation
   only — no radio claim.
+* **Broadcasts sendable through the public API (Dec/2026):** the
+  official channel could sign an announcement and every node gated
+  its delivery, but no node could *originate* a BROADCAST through
+  its public API — tests injected packets through private transmit
+  helpers, and an authority running a node (or the CLI) had no way
+  to announce at all. All four implementations now expose
+  `send_broadcast`/`send_official_announcement` (camelCase in
+  JS/Kotlin), the CLI gained `/broadcast` and `/official`, a plain
+  broadcast needs no trust, the official claim is delivered only
+  where the sender's key is trusted (relayed undelivered in
+  between), and a broadcast reaching nobody queues in
+  store-and-forward like an SOS. Simulation only — no radio claim.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a
