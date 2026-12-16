@@ -1,0 +1,87 @@
+# Acceptance gate — hidden rigorous clients (2026-12-16)
+
+Three independent client personas exercised the published tree
+(`a8cf393`) from clean copies, without editing it: (1) a common user
+installing from zero using only `README.md`, (2) a rigorous
+technician probing for breakage/abuse, (3) a hurried user measuring
+ease of use. This page records what they found, what was fixed in
+the same round, and what remains open. Simulation/loopback only —
+no radio or field claim anywhere in this gate.
+
+## Grades (before fixes)
+
+- Common user: **5/10** — demo excellent; documented full suite
+  failed in a clean clone and the two-node TCP example stopped
+  before the first message.
+- Hurried user: **6/10** — "understand → demo" 9/10, "actually use
+  it" 4/10.
+- Rigorous technician: core cryptography/protocol held (forgery,
+  replay, spoofed origin, tampered timestamp, TTL abuse all
+  rejected); failures were at the edges, listed below.
+
+## Findings fixed in this round
+
+1. **CLI never beaconed.** `rmp/cli.py` never called
+   `start_beaconing()`, so `/peers` stayed empty and automatic E2EE
+   key learning never happened in the documented TCP example. The
+   CLI now beacons (immediate first beacon, then every 30 s) and
+   stops cleanly on exit.
+2. **`keygen` silently overwrote an existing identity.** It now
+   refuses and requires `--force`.
+3. **Misleading delivery feedback.** "Queued — no neighbor reached
+   yet" was printed for messages that had in fact been delivered
+   over TCP (queued copy kept because delivery was unconfirmed).
+   Wording is now "queued for retry — delivery not confirmed yet",
+   and the README explains it.
+4. **Clean-clone suite failure.** The Kotlin interop tests ran a
+   build script that hardcodes the main checkout, so a fresh clone
+   built another tree and failed 10 times (~35 s each). Outside the
+   main checkout that script is no longer a build route (clean skip
+   without a Gradle route), and a build failure is reported once.
+5. **Identity file validation.** Swapped/duplicated key types and
+   junk outside the PEM blocks loaded silently and failed later;
+   `Identity.load` now requires Ed25519 then X25519 and nothing else.
+6. **Terminal injection.** Peer text printed raw could forge a
+   local `[OFFICIAL ANNOUNCEMENT]` line or emit ANSI escapes; CLI
+   output now escapes control characters.
+7. **Local API nonsense.** `receive(None)` raised instead of
+   returning `"invalid"`; `send_location` minted packets with
+   NaN/out-of-WGS84 coordinates receivers must drop. Both fixed.
+8. **Usability:** `/help` in the REPL, `--name` on `node` (the
+   identity file stores keys only), `/peers` shows full node_ids
+   and explains beacon timing, `/msg` accepts a neighbor name or
+   unique id prefix, clean CLI errors instead of tracebacks, port
+   range validated, README two-terminal flow completed through the
+   first delivered message, demo example labeled an excerpt,
+   stale v0.6/version text corrected, JS quickstart snippet added
+   (verified running), `android/BUILD.md` no longer tells a fresh
+   clone to run a `gradlew` that does not exist.
+
+## Findings recorded, not yet fixed (next rounds)
+
+- **No receiver packet-size cap / byte budget.** A valid signed
+  5 MB text is delivered; the 1 MB fragment-reassembly cap is
+  bypassed by unfragmented packets and the rate limiter counts
+  packets, not bytes (~300 MB/min per identity worst case). This
+  is a wire/acceptance rule, so it must land in all four
+  implementations with shared vectors and a SPEC change — not as a
+  Python-only patch.
+- **TCP loopback slowloris:** no socket timeout or connection cap
+  on the loopback listener (bind is `127.0.0.1` only).
+- **Corrupt store file** opens empty silently; the next save
+  overwrites the evidence. Quarantine to `.corrupt` + surface it.
+- **Local validation gaps:** malformed destination strings occupy
+  the store; payment amount/currency/memo unbounded locally.
+- **Docs:** `docs/CONFORMANCE_AUDIT.md` is a dated 2026-12-15
+  snapshot whose verdict reads as current; Rust has no
+  example/binary target; Kotlin has no README quickstart; package
+  versions (Python 0.5.0, Rust 0.1.0, Android 0.6.0) still differ
+  from the v1.0 freeze-candidate protocol label.
+
+## Verdict
+
+The gate **found real flaws and they were fixed or recorded**; it
+does not by itself close v1.0. Remaining closing gates: the
+packet-size/byte-budget parity change above, a final adversarial
+pass after it, re-running these personas against the fixed tree,
+and the formal spec freeze.

@@ -1732,6 +1732,16 @@ class Node:
         self, destination: str, latitude: float, longitude: float, note: str = ""
     ) -> Packet:
         """Send a location (latitude/longitude) to a node."""
+        # Reject coordinates the wire format itself cannot carry
+        # (NaN/Infinity are malformed JSON, SPEC section 2.2) or that
+        # are outside WGS84, instead of minting a packet every
+        # receiver must drop — or worse, delivering nonsense.
+        import math
+
+        if not (math.isfinite(latitude) and -90.0 <= latitude <= 90.0):
+            raise ValueError(f"latitude out of range: {latitude!r}")
+        if not (math.isfinite(longitude) and -180.0 <= longitude <= 180.0):
+            raise ValueError(f"longitude out of range: {longitude!r}")
         packet = self._create_packet(
             PacketType.LOCATION,
             destination,
@@ -1857,6 +1867,9 @@ class Node:
         discarded silently — no reply to the sender, so as not to give
         information to attackers.
         """
+        if not isinstance(raw, (bytes, bytearray)):
+            return "invalid"
+        raw = bytes(raw)
         with self._lock:
             # ACK frames first: they are not packets — record them
             # (sender side) and flood them onward (see _handle_ack).

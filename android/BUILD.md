@@ -38,11 +38,12 @@
   (inference from the platform API levels, not a phone
   measurement). One phone with BLE and one with Wi-Fi
   Direct at minimum — ideally both with both radios.
-- The Gradle wrapper downloads Gradle 8.5 on first run (internet
-  required). There is no `gradlew` binary in the repo, only
-  `gradle/wrapper/gradle-wrapper.properties`; run `./gradlew` from
-  `android/` and let the wrapper fetch it, or open the `android/`
-  folder in Android Studio and let it do the same.
+- There is **no `gradlew` script in the repo yet** (only
+  `gradle/wrapper/gradle-wrapper.properties`), so `./gradlew` does
+  not work from a fresh clone. Open the `android/` folder in
+  Android Studio (it generates/uses its own wrapper and downloads
+  Gradle 8.5, internet required), or install Gradle 8.5 yourself
+  and run `gradle` in place of `./gradlew` below.
 
 ## Build the core only (no Android SDK needed)
 

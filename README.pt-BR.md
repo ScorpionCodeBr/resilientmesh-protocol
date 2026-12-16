@@ -47,10 +47,17 @@ Este é um projeto **Open-Source** focado na especificação, arquitetura e impl
 
 ## 🚀 Como rodar (3 comandos)
 
+Você precisa de Python 3.11+ e internet no primeiro `pip install`
+(no Windows, troque `.venv/bin/` por `.venv\Scripts\`):
+
 ```bash
+git clone https://github.com/ScorpionCodeBr/resilientmesh-protocol.git
+cd resilientmesh-protocol
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # suíte completa — todos passam
-.venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward, fragmentação LoRa, entrega confiável, beacons de presença e E2EE automático, rotação e revogação de chaves, roteamento distance-vector, fragmentos roteados
+.venv/bin/python scripts/demo_mesh.py   # demo primeiro: ~3 s, 11 cenários
+.venv/bin/python -m pytest -q           # suíte completa (minutos; os testes
+                                        # de interop Kotlin são pulados sem
+                                        # JDK 17 / rota Gradle)
 ```
 
 A demo mostra 3 nós em linha (A — B — C), em que **A não alcança C
@@ -62,11 +69,27 @@ Dois nós **reais** conversando por TCP (dois terminais):
 ```bash
 # terminal 1
 .venv/bin/python -m rmp.cli keygen --out ana.pem --name Ana
-.venv/bin/python -m rmp.cli node --identity ana.pem --port 9001 --peer 127.0.0.1:9002
+.venv/bin/python -m rmp.cli node --identity ana.pem --name Ana --port 9001 --peer 127.0.0.1:9002
 # terminal 2
 .venv/bin/python -m rmp.cli keygen --out bia.pem --name Bia
-.venv/bin/python -m rmp.cli node --identity bia.pem --port 9002 --peer 127.0.0.1:9001
+.venv/bin/python -m rmp.cli node --identity bia.pem --name Bia --port 9002 --peer 127.0.0.1:9001
 ```
+
+Depois, no terminal da Ana (beacons imediatos ao iniciar, depois a
+cada 30 s; a Bia aparece em `/peers` em segundos):
+
+```
+rmp> /peers
+rmp> /msg Bia olá da Ana
+rmp> /sos preciso de ajuda no abrigo
+rmp> /help
+rmp> /quit
+```
+
+`/msg` também aceita prefixo único do `node_id`. "Queued for retry —
+delivery not confirmed yet" significa exatamente isso: guardado e
+retentado, não falhou. `keygen` recusa sobrescrever identidade
+existente (`--force` só para substituir de verdade).
 
 ---
 

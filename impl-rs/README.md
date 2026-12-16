@@ -11,6 +11,15 @@ cd impl-rs
 cargo test
 ```
 
+## Quickstart
+
+The crate is a library (`MeshNode` in `src/node.rs`); the smallest
+working usage is the node unit tests at the bottom of that file —
+`MeshNode::generate(name)`, wire `node.transmit` to a neighbor's
+`receive`, exchange beacons with `send_beacon()`, then
+`send_text(destination, text)`. There is no binary/example target
+yet; that gap is recorded in `docs/ACCEPTANCE.md`.
+
 The integration suite (`tests/vectors.rs`) consumes the same
 `android/core/src/test/resources/vectors.json` as the Python,
 Kotlin and JavaScript suites: every packet (both encodings),

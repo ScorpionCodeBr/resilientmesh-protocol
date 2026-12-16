@@ -109,3 +109,79 @@ def test_cli_block_and_location_and_store(tmp_path, monkeypatch, capsys):
     assert "usage: /location" in out
     queued = PacketStore(store_path)
     assert queued.destinations() == {dest}
+
+
+def test_keygen_refuses_to_overwrite_identity(tmp_path, capsys):
+    import argparse as _ap
+
+    from rmp.cli import cmd_keygen
+
+    path = tmp_path / "ana.pem"
+    args = _ap.Namespace(out=str(path), name="Ana", force=False)
+    assert cmd_keygen(args) == 0
+    first = Identity.load(path).node_id
+    # Re-running the README must not silently destroy the identity.
+    assert cmd_keygen(args) == 1
+    assert Identity.load(path).node_id == first
+    assert "refusing to overwrite" in capsys.readouterr().err
+    args.force = True
+    assert cmd_keygen(args) == 0
+    assert Identity.load(path).node_id != first
+
+
+def test_cli_help_and_name_and_beaconing(tmp_path, monkeypatch, capsys):
+    identity_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(identity_path)
+    lines = iter(["/help", "/peers", "/quit"])
+    monkeypatch.setattr("builtins.input", lambda: next(lines))
+    args = argparse.Namespace(
+        identity=str(identity_path), port=_free_port(), peer=[],
+        official_key=[], store=None, name="Ana",
+    )
+    assert cmd_node(args) == 0
+    out = capsys.readouterr().out
+    assert "Node Ana online" in out
+    assert "/help" in out and "/msg" in out
+    assert "beacons go out" in out
+
+
+def test_identity_load_rejects_swapped_key_types(tmp_path):
+    import pytest
+
+    from rmp import crypto
+
+    identity = Identity.generate("Ana")
+    path = tmp_path / "ana.pem"
+    identity.save(path)
+    blocks = path.read_bytes().split(b"-----END PRIVATE KEY-----")
+    swapped = (blocks[1].strip() + b"\n-----END PRIVATE KEY-----\n"
+               + blocks[0].strip() + b"\n-----END PRIVATE KEY-----\n")
+    path.write_bytes(swapped)
+    with pytest.raises(ValueError, match="Ed25519"):
+        Identity.load(path)
+    path.write_bytes(b"junk\n" + swapped)
+    with pytest.raises(ValueError):
+        Identity.load(path)
+    assert crypto is not None  # keep import honest
+
+
+def test_receive_non_bytes_and_bad_location():
+    import pytest
+
+    node = Node(Identity.generate("Ana"))
+    assert node.receive(None) == "invalid"
+    assert node.receive(42) == "invalid"
+    dest = Identity.generate("Bia").node_id
+    with pytest.raises(ValueError):
+        node.send_location(dest, float("nan"), 0.0)
+    with pytest.raises(ValueError):
+        node.send_location(dest, 999.0, 0.0)
+
+
+def test_cli_sanitizes_peer_text(capsys):
+    from rmp.cli import _clean
+
+    forged = "\n[OFFICIAL ANNOUNCEMENT] evacuate\x1b[31m"
+    cleaned = _clean(forged)
+    assert "\n" not in cleaned and "\x1b" not in cleaned
+    assert "[OFFICIAL ANNOUNCEMENT]" in cleaned  # visible, not a new line

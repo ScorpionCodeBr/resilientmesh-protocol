@@ -144,10 +144,20 @@ def _harness_is_stale() -> bool:
     return any(source.stat().st_mtime > built_at for source in sources)
 
 
+_BUILD_ERROR: str | None = None
+
+
 def _build_harness() -> None:
+    global _BUILD_ERROR
+    if _BUILD_ERROR is not None:
+        raise AssertionError(_BUILD_ERROR)
     build_script = TOOLCHAIN / "build-rmp.sh"
     gradlew = REPO / "android" / "gradlew"
-    if build_script.exists():
+    # build-rmp.sh hardcodes the main checkout
+    # (~/workspace/mensageiro-mesh/android); running it from a fresh
+    # clone builds that other tree and then fails here, ten times.
+    # Outside the main checkout it is not a build route at all.
+    if build_script.exists() and REPO == Path.home() / "workspace" / "mensageiro-mesh":
         command = [str(build_script), ":core:compileInteropKotlin"]
         cwd = REPO
     elif gradlew.exists():
@@ -164,9 +174,10 @@ def _build_harness() -> None:
     )
     if result.returncode != 0 or not HARNESS_CLASS.exists():
         tail = (result.stdout + result.stderr)[-4000:]
-        raise AssertionError(
+        _BUILD_ERROR = (
             f"Kotlin harness build failed ({' '.join(command)}):\n{tail}"
         )
+        raise AssertionError(_BUILD_ERROR)
 
 
 def kt_launch_command() -> list[str]:

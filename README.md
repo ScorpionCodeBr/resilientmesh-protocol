@@ -62,10 +62,17 @@ This is an **open-source** project focused on the specification, architecture, a
 
 ## 🚀 How to run (3 commands)
 
+You need Python 3.11+ and internet for the first `pip install`
+(on Windows, replace `.venv/bin/` with `.venv\Scripts\`):
+
 ```bash
+git clone https://github.com/ScorpionCodeBr/resilientmesh-protocol.git
+cd resilientmesh-protocol
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q           # full suite — all passing
-.venv/bin/python scripts/demo_mesh.py   # demo: A -> B -> C, SOS, store-and-forward, LoRa fragmentation + reliable delivery + presence beacons and automatic E2EE + key rotation and revocation + distance-vector routing + routed fragments
+.venv/bin/python scripts/demo_mesh.py   # demo first: ~3 s, 11 scenarios
+.venv/bin/python -m pytest -q           # full suite (minutes; the Kotlin
+                                        # interop tests skip cleanly when
+                                        # no JDK 17 / Gradle route exists)
 ```
 
 The demo shows 3 nodes in a line (A — B — C), where **A cannot reach C
@@ -73,7 +80,7 @@ directly**: the message reaches C by passing through B (multi-hop), the SOS
 reaches everyone, and an offline node receives the stored message when it comes back.
 
 <details>
-<summary>Example output (what you should see)</summary>
+<summary>Example output (excerpt — the real demo runs 11 scenarios)</summary>
 
 ```
 Topology: A (0 m) --- B (60 m) --- C (120 m) | Wi-Fi range: 100 m
@@ -106,11 +113,30 @@ Two **real** nodes talking over TCP (two terminals):
 ```bash
 # terminal 1
 .venv/bin/python -m rmp.cli keygen --out ana.pem --name Ana
-.venv/bin/python -m rmp.cli node --identity ana.pem --port 9001 --peer 127.0.0.1:9002
+.venv/bin/python -m rmp.cli node --identity ana.pem --name Ana --port 9001 --peer 127.0.0.1:9002
 # terminal 2
 .venv/bin/python -m rmp.cli keygen --out bia.pem --name Bia
-.venv/bin/python -m rmp.cli node --identity bia.pem --port 9002 --peer 127.0.0.1:9001
+.venv/bin/python -m rmp.cli node --identity bia.pem --name Bia --port 9002 --peer 127.0.0.1:9001
 ```
+
+Then, in Ana's terminal (beacons are immediate at start, then every
+30 s, so Bia appears in `/peers` within seconds):
+
+```
+rmp> /peers
+  <bia's full node_id> Bia
+rmp> /msg Bia hello from Ana
+(sent to ...)
+rmp> /sos need help at the shelter
+(SOS sent as broadcast)
+rmp> /help
+rmp> /quit
+```
+
+`/msg` also accepts a unique `node_id` prefix. "Queued for retry —
+delivery not confirmed yet" means exactly that: the packet is stored
+and retried, not that it failed. `keygen` refuses to overwrite an
+existing identity file (use `--force` only to really replace it).
 
 ---
 
@@ -212,8 +238,9 @@ The protocol operates in a hybrid and adaptive way, optimizing the use of the av
 > retransmitted: the receiver ACKs the fragments it holds and the
 > sender resends only the missing ones (up to 3 attempts), so the
 > same 500-character text over lossy LoRa arrives 10/10 times
-> instead of 6/10. Real BLE and Wi-Fi Direct (Android) are the
-> remaining v0.6 work — see [`ROADMAP.md`](ROADMAP.md).
+> instead of 6/10. Real BLE and Wi-Fi Direct exist in the Android
+> app (v0.6, compiles, never run on a phone) — see
+> [`ROADMAP.md`](ROADMAP.md).
 
 ---
 

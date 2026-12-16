@@ -2425,6 +2425,19 @@ limiting against DoS; no PKI/automatic key exchange.
   Simulation only — no radio claim (411 Python tests, 66 JS wire
   checks + 71 node checks + 8 transport checks, 328 Kotlin `:core`
   tests, 141 Rust tests).
+* **Hidden rigorous clients gate (Dec/2026):** three personas
+  (common user installing from zero by the README only, rigorous
+  technician, hurried user) exercised a clean copy; grades 5/10 and
+  6/10 before fixes. Real flaws found and fixed the same round: the
+  CLI never beaconed (neighbors undiscoverable in the documented
+  example), `keygen` silently overwrote identities, delivery
+  feedback claimed "no neighbor reached" for delivered messages,
+  the Kotlin interop tests failed 10x in a fresh clone, identity
+  files accepted swapped key types, peer text could forge terminal
+  labels. Recorded open: receiver packet-size/byte budget (needs a
+  four-implementation parity change), TCP slowloris caps, corrupt
+  store quarantine. Full record: `docs/ACCEPTANCE.md`. Simulation
+  only — no radio claim.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

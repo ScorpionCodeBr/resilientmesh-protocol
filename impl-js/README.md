@@ -13,6 +13,19 @@ node impl-js/test-node.mjs   # node behavior, in simulation
 node impl-js/test-transport.mjs  # emulated medium + real loopback TCP
 ```
 
+## Quickstart (two nodes, in memory)
+
+```js
+import { MeshNode, linkNodes } from "./impl-js/node.mjs";
+
+const ana = new MeshNode({ name: "Ana" });
+const bia = new MeshNode({ name: "Bia" });
+linkNodes(ana, bia);
+ana.sendBeacon(); bia.sendBeacon();   // discover + learn E2EE keys
+ana.sendText(bia.nodeId, "hello");    // encrypted automatically
+console.log(bia.inbox.at(-1).text); // "hello"
+```
+
 ## Wire layer (`rmp.mjs`)
 
 - Canonical CBOR encode (RFC 8949 deterministic encoding: shortest

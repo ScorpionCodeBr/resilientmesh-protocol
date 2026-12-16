@@ -132,16 +132,37 @@ class Identity:
         data = Path(path).read_bytes()
         keys = []
         # The file has two PEM blocks concatenated; split and load one by one.
+        # Anything outside the two blocks is rejected: silently ignoring
+        # junk (or accepting swapped/duplicated key types) loaded a file
+        # whose node_id came from the wrong key and only failed later,
+        # far from the cause (hidden-client gate, 2026-12-16).
         for block in data.split(b"-----END PRIVATE KEY-----"):
             block = block.strip()
             if not block:
                 continue
+            if not block.startswith(b"-----BEGIN PRIVATE KEY-----"):
+                raise ValueError(f"invalid identity file: {path}")
             block += b"\n-----END PRIVATE KEY-----\n"
             keys.append(
                 serialization.load_pem_private_key(block, password=None)
             )
         if len(keys) != 2:
             raise ValueError(f"invalid identity file: {path}")
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PrivateKey,
+        )
+        from cryptography.hazmat.primitives.asymmetric.x25519 import (
+            X25519PrivateKey,
+        )
+
+        if not isinstance(keys[0], Ed25519PrivateKey) or not isinstance(
+            keys[1], X25519PrivateKey
+        ):
+            raise ValueError(
+                f"invalid identity file: {path} "
+                "(expected an Ed25519 signing key, then an X25519 "
+                "encryption key)"
+            )
         return cls(keys[0], keys[1], name=name)
 
     def __repr__(self) -> str:  # pragma: no cover - debugging
