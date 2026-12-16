@@ -1,12 +1,12 @@
 # RMP v0.6 — Building the Android app
 
-> **Honest status (updated 2026-12-15): the app COMPILES here now —
+> **Honest status (updated 2026-12-16): the app COMPILES here now —
 > `:app:assembleDebug` succeeded and produced a signed debug APK
 > (see below). It has still never run on a phone.** An Android SDK
 > was installed on this machine (platform 34, build-tools 34.0.0,
 > platform-tools, cmdline-tools under `~/workspace/.toolchain/android-sdk/`;
 > Gradle 8.5 under `~/workspace/.toolchain/gradle-8.5/`). What *was* compiled
-> and tested here is the `:core` module (pure Kotlin/JVM, 307 tests
+> and tested here is the `:core` module (pure Kotlin/JVM, 311 tests
 > — see below) plus the full `:app` module (BLE + Wi-Fi Direct + UI).
 > The `:app` module is written against the Android SDK 34 APIs and
 > still carries `VERIFY IN ANDROID STUDIO` markers where a signature
@@ -20,8 +20,8 @@
 > ```bash
 > ~/workspace/.toolchain/build-rmp.sh :core:test :app:assembleDebug
 > # APK: android/app/build/outputs/apk/debug/app-debug.apk
-> # Verified 2026-12-15: BUILD SUCCESSFUL, 7,855,232 bytes,
-> # sha256 18afdb2ee84f35a399b65009b51c52db58368ec8100d7f51073cfdaecd1a141a,
+> # Verified 2026-12-16: BUILD SUCCESSFUL, 7,585,524 bytes,
+> # sha256 65367c1564b60cadc879d8629d83831fabec33674dc7236bcb27f38c0b507ae0,
 > # package br.dev.scorpioncode.rmp 0.6.0, minSdk 33, targetSdk 34,
 > # apksigner v2 verified, launchable MainActivity.
 > ```

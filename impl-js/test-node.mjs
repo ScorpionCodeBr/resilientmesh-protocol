@@ -1943,6 +1943,16 @@ check("routeTo: public query mirrors the Rust node", () => {
   assert.equal(route.destination, b.nodeId);
   assert.equal(route.nextHop, b.nodeId);
   assert.equal(a.routeTo("0".repeat(64)), null);
+  // allRoutes: the whole live table, sorted by destination.
+  const snapshot = a.allRoutes();
+  assert.deepEqual(
+    snapshot.map((r) => r.destination),
+    snapshot.map((r) => r.destination).sort(),
+  );
+  assert.ok(snapshot.some((r) => r.destination === b.nodeId));
+  snapshot.length = 0; // a snapshot: mutating it leaves the table alone
+  assert.ok(a.allRoutes().length > 0);
+  assert.deepEqual(new MeshNode({ name: "solo" }).allRoutes(), []);
 });
 
 

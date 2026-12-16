@@ -2938,6 +2938,10 @@ class MeshNodeTest {
         assertEquals(b.nodeId, route?.destination)
         assertEquals(b.nodeId, route?.nextHop)
         assertNull(a.routeTo("0".repeat(64)))
+        // allRoutes: the whole live table, sorted by destination.
+        val snapshot = a.allRoutes()
+        assertEquals(snapshot.map { it.destination }.sorted(), snapshot.map { it.destination })
+        assertTrue(snapshot.any { it.destination == b.nodeId })
         a.stop()
         b.stop()
     }

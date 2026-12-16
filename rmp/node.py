@@ -708,6 +708,15 @@ class Node:
             return None
         return self._route_to(destination)
 
+    def all_routes(self):
+        """All live routes, sorted by destination (mirrors the Rust
+        node's ``routes``; named ``all_routes`` here because
+        ``routes`` is the route table itself). Expired routes are
+        pruned first, silently — no retraction is advertised. The
+        returned list is a snapshot: mutating it does not touch the
+        table. An empty list means unicast floods."""
+        return self.routes.all_routes()
+
     @staticmethod
     def _official_key_bytes(pubkey: bytes) -> bytes:
         """Validate an official key argument: the raw 32-byte

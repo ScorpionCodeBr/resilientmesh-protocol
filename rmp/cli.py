@@ -176,7 +176,7 @@ def cmd_node(args) -> int:
                 for neighbor in sorted(node.neighbors):
                     print(f"  {neighbor[:16]}...")
             elif line == "/routes":
-                routes = node.routes.all_routes()
+                routes = node.all_routes()
                 if not routes:
                     print("(no routes known yet — unicast floods)")
                 for route in sorted(routes, key=lambda r: r.destination):

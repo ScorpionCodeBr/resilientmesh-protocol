@@ -1332,15 +1332,13 @@
 > trust, the official claim is delivered only where the sender's
 > key is trusted — inference from the code, not a phone
 > measurement) —
-> 7,855,232 bytes,
-> md5 `593803d70e4bf755232f8e4d3916d0be`,
-> sha256 `18afdb2ee84f35a399b65009b51c52db58368ec8100d7f51073cfdaecd1a141a`.
-> Verified before the rebuild: 358 Python tests and 302 Kotlin
-> `:core` tests pass, `:core:test :app:assembleDebug` BUILD
-> SUCCESSFUL. **This APK predates the payment-intent send/gate core
-> change** (306 Kotlin `:core` tests verified 2026-12-15; two
-> rebuild attempts timed out under CPU contention) — rebuild before
-> a field test that exercises payment intents.
+> 7,585,524 bytes,
+> md5 `5c4c28b7c9d099f99409dc49dac83e8b`,
+> sha256 `65367c1564b60cadc879d8629d83831fabec33674dc7236bcb27f38c0b507ae0`.
+> Verified before the rebuild (2026-12-16): 377 Python tests and
+> 311 Kotlin `:core` tests pass, `:core:test :app:assembleDebug`
+> BUILD SUCCESSFUL. This APK includes the payment-intent send/gate
+> core change and everything through the `allRoutes` query parity.
 > Do not use an older APK copy (the previous 2026-12-15 build
 > predates the broadcast send API; the one before it predates the
 > official-announcement delivery-gate fix; the one

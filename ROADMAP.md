@@ -1945,6 +1945,15 @@ limiting against DoS; no PKI/automatic key exchange.
   again, and another neighbor's acceptance does not clear it.
   Simulation only — no radio claim (58 JS node checks, 86 Rust
   library tests).
+* **Whole route-table query parity (Dec/2026):** the Rust node
+  exposed `routes()` (every live route, sorted by destination),
+  but Python, JavaScript and Kotlin only had the single-destination
+  `route_to`/`routeTo` query plus the raw table, so an operator
+  could not list the whole table without poking internals. All
+  three now expose `all_routes`/`allRoutes` with the Rust
+  semantics (expired routes pruned first, silently; snapshot list;
+  empty means unicast floods), and the Python CLI's `/routes` now
+  reads through the public query. Simulation only — no radio claim.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

@@ -67,6 +67,15 @@ def test_route_to_public_query():
     assert route.destination == c.node_id
     assert route.next_hop == b.node_id
     assert a.route_to("0" * 64) is None  # unknown destination
+    # all_routes: the whole live table, sorted by destination.
+    snapshot = a.all_routes()
+    assert [r.destination for r in snapshot] == sorted(
+        r.destination for r in snapshot
+    )
+    assert c.node_id in [r.destination for r in snapshot]
+    snapshot.clear()  # a snapshot: mutating it leaves the table alone
+    assert a.all_routes()
+    assert make_node("solo").all_routes() == []  # unicast would flood
 
 
 def test_identity_state_queries_mirror_rust_node():

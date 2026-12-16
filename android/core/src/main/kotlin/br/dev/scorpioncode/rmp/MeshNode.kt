@@ -727,6 +727,15 @@ class MeshNode(
         return routeToInternal(destination)
     }
 
+    /**
+     * All live routes, sorted by destination (mirrors the Rust
+     * node's `routes`; named [allRoutes] here because [routes] is
+     * the route table itself). Expired routes are pruned first,
+     * silently — no retraction is advertised. The returned list is
+     * a snapshot. An empty list means unicast floods.
+     */
+    fun allRoutes(): List<Route> = routes.allRoutes()
+
     private fun officialKeyHex(pubkey: ByteArray): String {
         // The raw 32-byte Ed25519 public key, as the Rust node's
         // [u8; 32] parameter enforces by type. Returns hex, the

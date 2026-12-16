@@ -1131,6 +1131,16 @@ export class MeshNode {
   // neighbor's key is forgotten when the neighbor expires; a
   // rotation-learned key is a contact key and stays (bounded,
   // oldest forgotten first), as in the Python reference.
+  // All live routes, sorted by destination (mirrors the Rust
+  // node's routes(); named allRoutes here because `routes` is the
+  // route table itself). Expired routes are pruned first, silently
+  // — no retraction is advertised. The returned array is a
+  // snapshot: mutating it does not touch the table. An empty array
+  // means unicast floods.
+  allRoutes() {
+    return this.routes.allRoutes(this._now());
+  }
+
   // The live route to destination, or null when unknown, expired,
   // or the destination is this node itself (mirrors the Rust
   // node's route_to). The destination follows the rotation chain
