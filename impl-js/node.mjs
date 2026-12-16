@@ -135,6 +135,8 @@ import {
 } from "./rmp.mjs";
 
 import {
+  DEFAULT_MAX_ROUTES,
+  DEFAULT_MAX_SEEN_DESTINATIONS,
   DEFAULT_ROUTE_UPDATE_INTERVAL_MS,
   INFINITY_METRIC,
   LINK_QUALITY_WINDOW,
@@ -183,7 +185,7 @@ const MAX_SEEN_ROTATIONS = 256;
 export const MAX_TRACKED_PACKETS = 64;
 const MAX_SEEN_ACKS = 1_000;
 const MAX_COMPLETED_FRAGMENTS = 256;
-const MAX_LAST_ACK_SENT = 256;
+export const MAX_LAST_ACK_SENT = 256;
 const MAX_SENT_PACKETS = 1_000;
 // Fragment return paths remembered for routed ACKs (rmp/node.py
 // MAX_ACK_BREADCRUMBS): (packet_id, destination) -> the neighbor
@@ -297,6 +299,12 @@ export class MeshNode {
       maxNeighbors = MAX_NEIGHBORS,
       maxHeardNeighbors = MAX_HEARD_NEIGHBORS,
       maxInbox = MAX_INBOX_MESSAGES,
+      maxLastAckSent = MAX_LAST_ACK_SENT,
+      maxContactKeys = MAX_CONTACT_KEYS,
+      maxRotations = MAX_ROTATIONS,
+      maxRevocations = MAX_REVOCATIONS,
+      maxRoutes = DEFAULT_MAX_ROUTES,
+      maxSeenDestinations = DEFAULT_MAX_SEEN_DESTINATIONS,
       maxPending = null,
       maxFrameBytes = null,
       trustedOfficialKeys = [],
@@ -310,6 +318,12 @@ export class MeshNode {
       ["maxNeighbors", maxNeighbors],
       ["maxHeardNeighbors", maxHeardNeighbors],
       ["maxInbox", maxInbox],
+      ["maxLastAckSent", maxLastAckSent],
+      ["maxContactKeys", maxContactKeys],
+      ["maxRotations", maxRotations],
+      ["maxRevocations", maxRevocations],
+      ["maxRoutes", maxRoutes],
+      ["maxSeenDestinations", maxSeenDestinations],
     ]) {
       if (!Number.isInteger(cap) || cap < 1)
         throw new TypeError(`${what} must be a positive integer`);
@@ -353,6 +367,18 @@ export class MeshNode {
     this.maxNeighbors = maxNeighbors;
     this.maxHeardNeighbors = maxHeardNeighbors;
     this.maxInbox = maxInbox;
+    // Table caps the other nodes take as constructor options too
+    // (Python max_last_ack_sent/max_contact_keys, the registry's
+    // max_rotations/max_revocations, the route table's
+    // max_routes/max_seen_destinations; Rust NodeOptions carries
+    // all six): a small-memory deployment can shrink them, and a
+    // test can reach eviction without flooding a thousand entries.
+    this.maxLastAckSent = maxLastAckSent;
+    this.maxContactKeys = maxContactKeys;
+    this.maxRotations = maxRotations;
+    this.maxRevocations = maxRevocations;
+    this.maxRoutes = maxRoutes;
+    this.maxSeenDestinations = maxSeenDestinations;
     // Largest frame the caller's transport carries (200 for LoRa);
     // null means frames are unbounded and packets go out whole.
     // Oversized packets fragment when this is set (SPEC 6.5).
@@ -428,7 +454,11 @@ export class MeshNode {
     // destination -> next hop, sequence number, metric. A unicast
     // packet with a known route is sent to its next hop instead of
     // flooded; without a route it floods as before.
-    this.routes = new RouteTable(this.nodeId, { now: this._now });
+    this.routes = new RouteTable(this.nodeId, {
+      now: this._now,
+      maxRoutes,
+      maxSeenDestinations,
+    });
     // Sequence number of the route-update frames this node sends
     // (one per frame, never reused): delivery records name frames
     // by packetId, so a reused id would make two frames look like
@@ -651,7 +681,7 @@ export class MeshNode {
   _rememberContactKey(nodeId, key) {
     this._contactKeys.delete(nodeId); // refresh moves it to newest
     this._contactKeys.set(nodeId, Buffer.from(key));
-    while (this._contactKeys.size > MAX_CONTACT_KEYS) {
+    while (this._contactKeys.size > this.maxContactKeys) {
       // A current neighbor's key is never evicted by a rotation
       // flood; only when every remembered key is a neighbor's does
       // the oldest go (rmp/node.py _remember_contact_key).
@@ -808,7 +838,7 @@ export class MeshNode {
     if (announcement.timestamp_us > (this._now() + MAX_FUTURE_SKEW_MS) * 1000)
       return "future-timestamp";
     if (this.isRevoked(announcement.old_node_id)) return "revoked-origin";
-    while (this._rotations.size >= MAX_ROTATIONS)
+    while (this._rotations.size >= this.maxRotations)
       this._rotations.delete(this._rotations.keys().next().value);
     this._rotations.set(announcement.old_node_id, announcement.new_node_id);
     return "applied";
@@ -819,7 +849,7 @@ export class MeshNode {
     if (!revocation.verify(trusted)) return "bad-signature";
     if (revocation.timestamp_us > (this._now() + MAX_FUTURE_SKEW_MS) * 1000)
       return "future-timestamp";
-    while (this._revocations.size >= MAX_REVOCATIONS)
+    while (this._revocations.size >= this.maxRevocations)
       this._revocations.delete(this._revocations.keys().next().value);
     this._revocations.set(revocation.node_id, revocation);
     return "applied";
@@ -2060,7 +2090,7 @@ export class MeshNode {
             );
             this._lastAckSent.delete(key);
             this._lastAckSent.set(key, receivedKey);
-            while (this._lastAckSent.size > MAX_LAST_ACK_SENT)
+            while (this._lastAckSent.size > this.maxLastAckSent)
               this._lastAckSent.delete(this._lastAckSent.keys().next().value);
           }
         }

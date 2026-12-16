@@ -2172,4 +2172,59 @@ check("storeError: save failure recorded, still thrown, clears", () => {
   });
 });
 
+check("table caps are constructor options, as in the other nodes", () => {
+  const dflt = new MeshNode({ name: "defaults" });
+  assert.equal(dflt.maxLastAckSent, 256);
+  assert.equal(dflt.maxContactKeys, 1024);
+  assert.equal(dflt.maxRotations, 1024);
+  assert.equal(dflt.maxRevocations, 1024);
+  assert.equal(dflt.maxRoutes, 1024);
+  assert.equal(dflt.maxSeenDestinations, 1024);
+  for (const cap of [
+    "maxLastAckSent",
+    "maxContactKeys",
+    "maxRotations",
+    "maxRevocations",
+    "maxRoutes",
+    "maxSeenDestinations",
+  ]) {
+    assert.throws(
+      () => new MeshNode({ [cap]: 0 }),
+      new RegExp(`${cap} must be a positive integer`),
+    );
+  }
+  // The route caps reach the route table the node actually uses.
+  const routed = new MeshNode({ maxRoutes: 3, maxSeenDestinations: 2 });
+  assert.equal(routed.routes.maxRoutes, 3);
+  assert.equal(routed.routes.maxSeenDestinations, 2);
+  // A one-entry rotation registry forgets the oldest announcement:
+  // the first retired address stops resolving, the second still does.
+  const a = new MeshNode({ name: "A", maxRotations: 1, maxRevocations: 1 });
+  const b = new MeshNode({ name: "B" });
+  const c = new MeshNode({ name: "C" });
+  const bOld = b.nodeId;
+  assert.equal(a.receive(b.rotateIdentity()), "rotation");
+  assert.equal(a.resolve(bOld), b.nodeId);
+  const cOld = c.nodeId;
+  assert.equal(a.receive(c.rotateIdentity()), "rotation");
+  assert.equal(a.resolve(bOld), bOld); // evicted, as after expiry
+  assert.equal(a.resolve(cOld), c.nodeId);
+  // Same for revocations: only the newest dead key is remembered.
+  assert.equal(a.receive(b.revokeSelf()), "revocation");
+  assert.equal(a.isRevoked(b.nodeId), true);
+  assert.equal(a.receive(c.revokeSelf()), "revocation");
+  assert.equal(a.isRevoked(b.nodeId), false); // evicted
+  assert.equal(a.isRevoked(c.nodeId), true);
+  // A one-entry contact-key table keeps only the newest learned key
+  // (rotation announcements teach keys for non-neighbors here).
+  const keys = new MeshNode({ name: "keys", maxContactKeys: 1 });
+  const d = new MeshNode({ name: "D" });
+  const e = new MeshNode({ name: "E" });
+  assert.equal(keys.receive(d.rotateIdentity()), "rotation");
+  assert.ok(keys.knownEncryptionKey(d.nodeId).equals(d.encryptionPubkey));
+  assert.equal(keys.receive(e.rotateIdentity()), "rotation");
+  assert.equal(keys.knownEncryptionKey(d.nodeId), null); // evicted
+  assert.ok(keys.knownEncryptionKey(e.nodeId).equals(e.encryptionPubkey));
+});
+
 console.log(`\n${checks} checks passed`);

@@ -2063,6 +2063,18 @@ limiting against DoS; no PKI/automatic key exchange.
   from the mutating call as before, and the Python CLI's
   `/pending` prints the warning. Simulation only — no radio
   claim.
+* **JavaScript table-cap options (Dec/2026):** the JavaScript node
+  hardcoded six table caps the other nodes take as constructor
+  options — `maxLastAckSent` and `maxContactKeys` (Python/Kotlin/
+  Rust), `maxRotations`/`maxRevocations` (the key registry's caps)
+  and `maxRoutes`/`maxSeenDestinations` (the route table's, which
+  the JavaScript `RouteTable` already accepted but the node never
+  passed through) — so a small-memory deployment could not shrink
+  them and a test could not reach eviction without flooding a
+  thousand entries. All six are now validated positive-integer
+  options with the same defaults, wired to the tables they bound
+  (eviction behavior unchanged). Simulation only — no radio claim
+  (62 JavaScript node checks).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a
