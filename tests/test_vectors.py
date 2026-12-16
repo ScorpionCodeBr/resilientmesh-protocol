@@ -47,6 +47,7 @@ def test_vectors_file_shape():
     assert len(VECTORS["rotations"]) == 1
     assert len(VECTORS["revocations"]) == 2
     assert len(VECTORS["route_updates"]) == 2
+    assert len(VECTORS["negative_cases"]) == 21
 
 
 def test_vector_keys_derive_the_vector_node_ids():
@@ -250,3 +251,17 @@ def test_decoder_still_accepts_the_pre_canonical_spelling():
     packet = Packet.from_bytes(legacy)
     assert packet.verify(crypto.verify_signature)
     assert packet.to_cbor() == canonical
+
+
+def test_every_shared_negative_case_is_rejected():
+    """The same SPEC 2.2 malformed bytes judged by all four suites."""
+    import pytest
+
+    for case in VECTORS["negative_cases"]:
+        raw = (
+            bytes.fromhex(case["hex"])
+            if case["encoding"] == "cbor"
+            else case["text"].encode("utf-8")
+        )
+        with pytest.raises(ValueError):
+            Packet.from_bytes(raw)

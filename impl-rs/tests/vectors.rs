@@ -82,6 +82,7 @@ fn vectors_file_shape() {
     assert_eq!(v["rotations"].as_array().unwrap().len(), 1);
     assert_eq!(v["revocations"].as_array().unwrap().len(), 2);
     assert_eq!(v["route_updates"].as_array().unwrap().len(), 2);
+    assert_eq!(v["negative_cases"].as_array().unwrap().len(), 21);
 }
 
 #[test]
@@ -650,4 +651,23 @@ fn coerced_ack_total_is_malformed() {
     };
     set_key(&mut entries, 3, Value::text("6"));
     assert!(decode_ack(&encode_cbor(&Value::Map(entries)).unwrap()).is_err());
+}
+
+#[test]
+fn every_shared_negative_case_is_rejected() {
+    // Exact SPEC 2.2 malformed bytes judged by all four suites, not
+    // local mutations that can drift apart implementation by
+    // implementation.
+    for case in vectors()["negative_cases"].as_array().unwrap() {
+        let raw = if case["encoding"] == "cbor" {
+            hex(&case["hex"])
+        } else {
+            case["text"].as_str().unwrap().as_bytes().to_vec()
+        };
+        assert!(
+            Packet::from_bytes(&raw).is_err(),
+            "shared negative case {} must be rejected",
+            case["name"].as_str().unwrap()
+        );
+    }
 }

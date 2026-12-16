@@ -2409,6 +2409,22 @@ limiting against DoS; no PKI/automatic key exchange.
   the shared vectors and the behavioral matrix. Simulation only
   — no radio claim (410 Python tests, 71 JS node checks, 327
   Kotlin `:core` tests, 140 Rust tests).
+* **Shared negative conformance vectors (Dec/2026):** the SPEC 2.2
+  malformed-frame rules are no longer only local mutations in each
+  suite: `vectors.json` now carries `negative_cases`, 21 exact
+  malformed packet frames (repeated CBOR/JSON keys, trailing bytes,
+  indefinite lengths, tags, `undefined`, invalid UTF-8, deep nesting,
+  coerced/out-of-range TTL, missing signature, unknown fields,
+  non-canonical base64 and the rest) generated deterministically
+  from the first positive packet and rejected by all four
+  implementations. The shared cases exposed a real divergence:
+  Python and Kotlin accepted an unknown packet key/field (and a
+  missing JSON signature) that JavaScript and Rust rejected; the
+  packet field set is now exact in both encodings everywhere
+  (CBOR keys 1–9, the ten JSON v1 fields), stated in SPEC 2.2.
+  Simulation only — no radio claim (411 Python tests, 66 JS wire
+  checks + 71 node checks + 8 transport checks, 328 Kotlin `:core`
+  tests, 141 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

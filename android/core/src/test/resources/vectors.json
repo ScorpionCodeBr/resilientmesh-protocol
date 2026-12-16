@@ -127,6 +127,155 @@
     "bob_node_id": "6c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f030765",
     "bob_signing_pubkey_hex": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce"
   },
+  "negative_cases": [
+    {
+      "encoding": "cbor",
+      "frame": "packet",
+      "hex": "aa010202000350aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa045820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370558206c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f0307650605071b00066209f7177000086b48656c6c6f2c20426f6221095840997eed2e879cb4ef706eb5bb1fc4023db0f8c0b7859a76bc331397ce4be3bf0372114d0c5f037259705c848949bcad84eef181dcd411b3cfe47e3b8384ff41080600",
+      "name": "repeated_cbor_map_key",
+      "rule": "a repeated CBOR map key is malformed"
+    },
+    {
+      "encoding": "cbor",
+      "frame": "packet",
+      "hex": "a9010202000350aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa045820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370558206c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f0307650605071b00066209f7177000086b48656c6c6f2c20426f6221095840997eed2e879cb4ef706eb5bb1fc4023db0f8c0b7859a76bc331397ce4be3bf0372114d0c5f037259705c848949bcad84eef181dcd411b3cfe47e3b8384ff410800",
+      "name": "trailing_bytes_after_cbor_frame",
+      "rule": "a CBOR frame is exactly one value"
+    },
+    {
+      "encoding": "cbor",
+      "frame": "packet",
+      "hex": "bf010202000350aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa045820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370558206c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f0307650605071b00066209f7177000086b48656c6c6f2c20426f6221095840997eed2e879cb4ef706eb5bb1fc4023db0f8c0b7859a76bc331397ce4be3bf0372114d0c5f037259705c848949bcad84eef181dcd411b3cfe47e3b8384ff4108ff",
+      "name": "indefinite_length_cbor_map",
+      "rule": "indefinite-length CBOR is malformed"
+    },
+    {
+      "encoding": "cbor",
+      "frame": "packet",
+      "hex": "a9010202000350aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa045820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370558206c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f03076506c105071b00066209f7177000086b48656c6c6f2c20426f6221095840997eed2e879cb4ef706eb5bb1fc4023db0f8c0b7859a76bc331397ce4be3bf0372114d0c5f037259705c848949bcad84eef181dcd411b3cfe47e3b8384ff4108",
+      "name": "cbor_tag_wrapping_ttl",
+      "rule": "a CBOR tag wrapping a field is malformed"
+    },
+    {
+      "encoding": "cbor",
+      "frame": "packet",
+      "hex": "a9010202000350aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa045820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370558206c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f0307650605071b00066209f7177000086b48656c6c6f2c20426f622109f7",
+      "name": "undefined_signature",
+      "rule": "undefined is not a second spelling of null"
+    },
+    {
+      "encoding": "cbor",
+      "frame": "packet",
+      "hex": "a9010202000350aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa045820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370558206c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f0307650605071b00066209f71770000862fffe095840997eed2e879cb4ef706eb5bb1fc4023db0f8c0b7859a76bc331397ce4be3bf0372114d0c5f037259705c848949bcad84eef181dcd411b3cfe47e3b8384ff4108",
+      "name": "invalid_utf8_text",
+      "rule": "CBOR text must be valid UTF-8"
+    },
+    {
+      "encoding": "cbor",
+      "frame": "packet",
+      "hex": "818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818181818101",
+      "name": "cbor_nesting_deeper_than_64",
+      "rule": "CBOR nesting deeper than 64 levels is malformed"
+    },
+    {
+      "encoding": "cbor",
+      "frame": "packet",
+      "hex": "a9010202000350aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa045820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370558206c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f030765066135071b00066209f7177000086b48656c6c6f2c20426f6221095840997eed2e879cb4ef706eb5bb1fc4023db0f8c0b7859a76bc331397ce4be3bf0372114d0c5f037259705c848949bcad84eef181dcd411b3cfe47e3b8384ff4108",
+      "name": "coerced_ttl_text",
+      "rule": "ttl is a CBOR integer, never coerced from text"
+    },
+    {
+      "encoding": "cbor",
+      "frame": "packet",
+      "hex": "a9010202000350aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa045820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370558206c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f03076506f94500071b00066209f7177000086b48656c6c6f2c20426f6221095840997eed2e879cb4ef706eb5bb1fc4023db0f8c0b7859a76bc331397ce4be3bf0372114d0c5f037259705c848949bcad84eef181dcd411b3cfe47e3b8384ff4108",
+      "name": "coerced_ttl_float",
+      "rule": "ttl is a CBOR integer, never coerced from a float"
+    },
+    {
+      "encoding": "cbor",
+      "frame": "packet",
+      "hex": "a9010202000350aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa045820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370558206c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f03076506f5071b00066209f7177000086b48656c6c6f2c20426f6221095840997eed2e879cb4ef706eb5bb1fc4023db0f8c0b7859a76bc331397ce4be3bf0372114d0c5f037259705c848949bcad84eef181dcd411b3cfe47e3b8384ff4108",
+      "name": "coerced_ttl_boolean",
+      "rule": "ttl is a CBOR integer, never coerced from a boolean"
+    },
+    {
+      "encoding": "cbor",
+      "frame": "packet",
+      "hex": "a9010202000350aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa045820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370558206c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f030765061a80000000071b00066209f7177000086b48656c6c6f2c20426f6221095840997eed2e879cb4ef706eb5bb1fc4023db0f8c0b7859a76bc331397ce4be3bf0372114d0c5f037259705c848949bcad84eef181dcd411b3cfe47e3b8384ff4108",
+      "name": "ttl_outside_signed_32_bit",
+      "rule": "ttl fits a signed 32-bit integer"
+    },
+    {
+      "encoding": "cbor",
+      "frame": "packet",
+      "hex": "a8010202000350aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa045820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370558206c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f0307650605071b00066209f7177000086b48656c6c6f2c20426f6221",
+      "name": "missing_signature_key",
+      "rule": "a missing signature key is not unsigned"
+    },
+    {
+      "encoding": "cbor",
+      "frame": "packet",
+      "hex": "aa010202000350aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa045820d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370558206c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f0307650605071b00066209f7177000086b48656c6c6f2c20426f6221095840997eed2e879cb4ef706eb5bb1fc4023db0f8c0b7859a76bc331397ce4be3bf0372114d0c5f037259705c848949bcad84eef181dcd411b3cfe47e3b8384ff41080a01",
+      "name": "unknown_packet_key",
+      "rule": "unknown packet keys are malformed"
+    },
+    {
+      "encoding": "json",
+      "frame": "packet",
+      "name": "repeated_json_key",
+      "rule": "a repeated JSON object key is malformed",
+      "text": "{\"destination\": \"6c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f030765\", \"origin\": \"10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\", \"origin_pubkey\": \"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=\", \"packet_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"payload\": {\"encrypted\": false, \"text\": \"Hello, Bob!\"}, \"signature\": \"mX7tLoectO9wbrW7H8QCPbD4wLeFmna8MxOXzkvjvwNyEU0MXwNyWXBchIlJvK2E7vGB3NQRs8/kfjuDhP9BCA==\", \"timestamp\": \"2026-12-07T12:00:00+00:00\", \"ttl\": 5, \"ttl\": 0, \"type\": \"TEXT\", \"version\": 1}"
+    },
+    {
+      "encoding": "json",
+      "frame": "packet",
+      "name": "repeated_nested_json_key",
+      "rule": "a repeated nested JSON object key is malformed",
+      "text": "{\"destination\": \"6c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f030765\", \"origin\": \"10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\", \"origin_pubkey\": \"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=\", \"packet_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"payload\": {\"encrypted\": false, \"encrypted\": true, \"text\": \"Hello, Bob!\"}, \"signature\": \"mX7tLoectO9wbrW7H8QCPbD4wLeFmna8MxOXzkvjvwNyEU0MXwNyWXBchIlJvK2E7vGB3NQRs8/kfjuDhP9BCA==\", \"timestamp\": \"2026-12-07T12:00:00+00:00\", \"ttl\": 5, \"type\": \"TEXT\", \"version\": 1}"
+    },
+    {
+      "encoding": "json",
+      "frame": "packet",
+      "name": "nan_literal_in_json",
+      "rule": "NaN is not JSON",
+      "text": "{\"destination\": \"6c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f030765\", \"origin\": \"10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\", \"origin_pubkey\": \"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=\", \"packet_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"payload\": {\"encrypted\": false, \"text\": \"Hello, Bob!\"}, \"signature\": \"mX7tLoectO9wbrW7H8QCPbD4wLeFmna8MxOXzkvjvwNyEU0MXwNyWXBchIlJvK2E7vGB3NQRs8/kfjuDhP9BCA==\", \"timestamp\": \"2026-12-07T12:00:00+00:00\", \"ttl\": NaN, \"type\": \"TEXT\", \"version\": 1}"
+    },
+    {
+      "encoding": "json",
+      "frame": "packet",
+      "name": "float_spelled_ttl_in_json",
+      "rule": "ttl is a JSON integer, never a float spelling",
+      "text": "{\"destination\": \"6c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f030765\", \"origin\": \"10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\", \"origin_pubkey\": \"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=\", \"packet_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"payload\": {\"encrypted\": false, \"text\": \"Hello, Bob!\"}, \"signature\": \"mX7tLoectO9wbrW7H8QCPbD4wLeFmna8MxOXzkvjvwNyEU0MXwNyWXBchIlJvK2E7vGB3NQRs8/kfjuDhP9BCA==\", \"timestamp\": \"2026-12-07T12:00:00+00:00\", \"ttl\": 5.0, \"type\": \"TEXT\", \"version\": 1}"
+    },
+    {
+      "encoding": "json",
+      "frame": "packet",
+      "name": "noncanonical_base64_signature",
+      "rule": "base64 fields use the canonical spelling only",
+      "text": "{\"destination\": \"6c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f030765\", \"origin\": \"10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\", \"origin_pubkey\": \"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=\", \"packet_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"payload\": {\"encrypted\": false, \"text\": \"Hello, Bob!\"}, \"signature\": \"mX7tLoectO9wbrW7H8QCPbD4wLeFmna8MxOXzkvjvwNyEU0MXwNyWXBchIlJvK2E7vGB3NQRs8/kfjuDhP9BCA===\", \"timestamp\": \"2026-12-07T12:00:00+00:00\", \"ttl\": 5, \"type\": \"TEXT\", \"version\": 1}"
+    },
+    {
+      "encoding": "json",
+      "frame": "packet",
+      "name": "empty_string_signature",
+      "rule": "an empty signature string is not null",
+      "text": "{\"destination\": \"6c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f030765\", \"origin\": \"10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\", \"origin_pubkey\": \"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=\", \"packet_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"payload\": {\"encrypted\": false, \"text\": \"Hello, Bob!\"}, \"signature\": \"\", \"timestamp\": \"2026-12-07T12:00:00+00:00\", \"ttl\": 5, \"type\": \"TEXT\", \"version\": 1}"
+    },
+    {
+      "encoding": "json",
+      "frame": "packet",
+      "name": "unknown_json_field",
+      "rule": "unknown JSON packet fields are malformed",
+      "text": "{\"destination\": \"6c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f030765\", \"origin\": \"10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\", \"origin_pubkey\": \"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=\", \"packet_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"payload\": {\"encrypted\": false, \"text\": \"Hello, Bob!\"}, \"signature\": \"mX7tLoectO9wbrW7H8QCPbD4wLeFmna8MxOXzkvjvwNyEU0MXwNyWXBchIlJvK2E7vGB3NQRs8/kfjuDhP9BCA==\", \"timestamp\": \"2026-12-07T12:00:00+00:00\", \"ttl\": 5, \"type\": \"TEXT\", \"version\": 1, \"extra\": 1}"
+    },
+    {
+      "encoding": "json",
+      "frame": "packet",
+      "name": "missing_json_signature",
+      "rule": "a missing JSON signature field is not unsigned",
+      "text": "{\"destination\": \"6c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f030765\", \"origin\": \"10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\", \"origin_pubkey\": \"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=\", \"packet_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"payload\": {\"encrypted\": false, \"text\": \"Hello, Bob!\"}, \"timestamp\": \"2026-12-07T12:00:00+00:00\", \"ttl\": 5, \"type\": \"TEXT\", \"version\": 1}"
+    }
+  ],
   "packets": [
     {
       "canonical_signing_bytes": "{\"destination\":\"6c8f8607dbe87077a62a2990ce07d94aaf749df76f87b98eb786a6d10f030765\",\"origin\":\"10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"origin_pubkey\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=\",\"packet_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"payload\":{\"encrypted\":false,\"text\":\"Hello, Bob!\"},\"timestamp\":\"2026-12-07T12:00:00+00:00\",\"type\":\"TEXT\"}",

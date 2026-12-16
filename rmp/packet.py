@@ -219,6 +219,15 @@ class Packet:
                 raise ValueError(f"{name} is not an integer in range")
             return value
 
+        expected = {
+            "version", "type", "packet_id", "origin", "origin_pubkey",
+            "destination", "ttl", "timestamp", "payload", "signature",
+        }
+        if set(data) != expected:
+            # JS/Rust require this exact field set. An unknown field
+            # or a missing signature is a second spelling of the
+            # packet, not an extension this version can relay.
+            raise ValueError("JSON packet fields must match the v1 field set")
         try:
             version = _int_field("version")
             if version != PROTOCOL_VERSION:

@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -42,6 +43,7 @@ class VectorsTest {
         assertEquals(1, (vectors["rotations"] as List<*>).size)
         assertEquals(2, (vectors["revocations"] as List<*>).size)
         assertEquals(2, (vectors["route_updates"] as List<*>).size)
+        assertEquals(21, (vectors["negative_cases"] as List<*>).size)
     }
 
     @Test
@@ -311,6 +313,27 @@ class VectorsTest {
         val retract = decodeRouteUpdate(hex(updateVectors[1], "hex"))
         assertEquals(155, encodeRouteUpdate(retract).size)
         assertEquals(INFINITY_METRIC, retract.entries[0].metric)
+    }
+
+    @Test
+    fun `every shared negative case is rejected`() {
+        // Exact SPEC 2.2 malformed bytes judged by all four suites,
+        // not local mutations that can drift apart implementation by
+        // implementation.
+        @Suppress("UNCHECKED_CAST")
+        val cases = vectors["negative_cases"] as List<Map<String, JsonValue>>
+        for (case in cases) {
+            val raw = if (case["encoding"] == "cbor") {
+                hex(case, "hex")
+            } else {
+                (case["text"] as String).toByteArray(Charsets.UTF_8)
+            }
+            assertThrows(
+                IllegalArgumentException::class.java,
+                { RmpPacket.fromBytes(raw) },
+                "shared negative case ${case["name"]} must be rejected",
+            )
+        }
     }
 
     @Test

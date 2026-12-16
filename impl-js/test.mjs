@@ -74,6 +74,7 @@ check("vectors file shape", () => {
   assert.equal(vectors.rotations.length, 1);
   assert.equal(vectors.revocations.length, 2);
   assert.equal(vectors.route_updates.length, 2);
+  assert.equal(vectors.negative_cases.length, 21);
 });
 
 check("vector keys derive the vector node ids", () => {
@@ -273,6 +274,18 @@ function expectMalformed(name, fn) {
 }
 
 const goodPacket = Buffer.from(vectors.packets[0].cbor_hex, "hex");
+
+// The shared negative vectors: exact SPEC 2.2 malformed bytes that
+// Python, Kotlin and Rust must reject too, not local mutations that
+// can drift apart suite by suite.
+for (const negative of vectors.negative_cases) {
+  expectMalformed(`shared negative case ${negative.name} is malformed`, () => {
+    const raw = negative.encoding === "cbor"
+      ? Buffer.from(negative.hex, "hex")
+      : Buffer.from(negative.text, "utf8");
+    Packet.fromBytes(raw);
+  });
+}
 
 expectMalformed("repeated CBOR map key is malformed", () => {
   // {1: 2, 1: 2} — a second spelling of the version.

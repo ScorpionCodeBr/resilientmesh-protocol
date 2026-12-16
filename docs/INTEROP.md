@@ -28,6 +28,7 @@ It contains, for two fixed identities (Alice, Bob):
 | `rotations` | One signed key-rotation announcement |
 | `revocations` | Self-revocation and official revocation |
 | `route_updates` | Signed route advertisement and retraction |
+| `negative_cases` | 21 malformed packet frames (SPEC 2.2) every implementation must reject |
 
 Every entry carries both the wire bytes (hex) and the decoded fields,
 including the exact signing bytes and signature, so an implementation
@@ -55,9 +56,10 @@ For every vector, an implementation must:
    when the Python suite started consuming them; see below.)
 4. **Reject** what the SPEC calls malformed: repeated map keys,
    coerced field types, trailing bytes, indefinite lengths, tags,
-   non-canonical base64, and the rest of SPEC section 2.2. The
-   vectors pin the positive cases; the negative cases live in each
-   implementation's test suite.
+   non-canonical base64, unknown or missing packet fields, and the
+   rest of SPEC section 2.2. The `negative_cases` section pins 21 of
+   those malformed packet frames as exact shared bytes; each suite
+   also keeps its own wider negative tests.
 
 Decoders accept the pre-canonical CBOR spelling (construction-order
 maps) so older frames still verify and relay; encoders write only
@@ -76,7 +78,7 @@ All four implementations consume the same file in their test suites:
 The JavaScript implementation (`impl-js/`, Dec/2026) is the third,
 independent one: written from the SPEC and these vectors rather than
 by transliterating the Python or Kotlin code, it decodes, verifies
-and re-encodes every vector byte-identically — 45 checks, including
+and re-encodes every vector byte-identically — 66 checks, including
 the SPEC 2.2 negative cases (repeated keys, trailing bytes,
 indefinite lengths, tags, `undefined`, invalid UTF-8, coerced field
 types, non-canonical base64).
@@ -89,7 +91,7 @@ plus a node that started with the same honest scope as
 `impl-js/node.mjs` (below) and now also routes, fragments and
 ACKs reliably, and rotates and revokes keys, depending on
 `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `hkdf`,
-`sha2` and `getrandom` — 140 tests (44 vector and negative-case
+`sha2` and `getrandom` — 141 tests (45 vector and negative-case
 checks mirroring the JavaScript suite, 11 codec unit tests, 74
 node unit tests, 3 identity tests, 2 store tests, 6 transport
 tests), all passing against the

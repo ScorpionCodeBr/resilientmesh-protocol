@@ -320,6 +320,11 @@ def decode_packet(raw: bytes) -> Packet:
         raise ValueError(f"packet is not valid CBOR: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError("CBOR packet is not a map")
+    if set(data) != set(range(1, 10)):
+        # JS/Rust already reject unknown packet keys. Accepting one
+        # here would relay a second, unsigned spelling of the packet
+        # that those nodes drop, so the key set is exact (SPEC 2.2).
+        raise ValueError("CBOR packet keys must be exactly 1 through 9")
     try:
         version = _exact_int(data[_KEY_VERSION], "version")
         if version != CBOR_VERSION:

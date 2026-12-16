@@ -223,6 +223,16 @@ class RmpPacket(
 
         /** Rebuild a packet from a dictionary (raises on a missing field or unknown type). */
         fun fromDict(data: Map<String, JsonValue>): RmpPacket {
+            val expected = setOf(
+                "version", "type", "packet_id", "origin", "origin_pubkey",
+                "destination", "ttl", "timestamp", "payload", "signature",
+            )
+            if (data.keys != expected) {
+                // JS/Rust require this exact field set. An unknown
+                // field or a missing signature is a second spelling
+                // of the packet, not an extension this version relays.
+                throw IllegalArgumentException("JSON packet fields must match the v1 field set")
+            }
             try {
                 val version = (data["version"] as? Number)?.toLongExact("version")
                     ?: throw IllegalArgumentException("missing version")
@@ -339,6 +349,13 @@ object PacketCodec {
             throw IllegalArgumentException("packet is not valid CBOR: ${e.message}", e)
         }
         if (data !is CborValue.Map) throw IllegalArgumentException("CBOR packet is not a map")
+        val keys = data.entries.map { (it.first as? CborValue.IntVal)?.value }.toSet()
+        if (keys != (1L..9L).toSet()) {
+            // JS/Rust already reject unknown packet keys. Accepting
+            // one here would relay a second, unsigned spelling of
+            // the packet that those nodes drop (SPEC 2.2).
+            throw IllegalArgumentException("CBOR packet keys must be exactly 1 through 9")
+        }
         try {
             val version = (data.getInt(KEY_VERSION) as? CborValue.IntVal)?.value
                 ?: throw IllegalArgumentException("missing version")

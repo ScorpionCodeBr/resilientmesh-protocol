@@ -25,6 +25,8 @@ import json
 import sys
 from pathlib import Path
 
+import cbor2
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
@@ -138,6 +140,160 @@ def build_packet(
     return packet
 
 
+def negative_cases(packet: dict) -> list[dict]:
+    """Shared SPEC 2.2 malformed packet frames.
+
+    Every case is derived deterministically from the first positive
+    packet vector. All four implementations must reject the exact same
+    bytes; keeping the mutations here prevents each suite from quietly
+    testing a slightly different negative contract.
+    """
+    raw = bytes.fromhex(packet["cbor_hex"])
+    text = packet["json"]
+    structure = cbor2.loads(raw)
+
+    def mutated(key: int, value: object) -> bytes:
+        data = dict(structure)
+        data[key] = value
+        return cbor2.dumps(data, canonical=True)
+
+    def without(key: int) -> bytes:
+        data = dict(structure)
+        del data[key]
+        return cbor2.dumps(data, canonical=True)
+
+    def cbor(name: str, frame: bytes, rule: str) -> dict:
+        return {
+            "name": name,
+            "frame": "packet",
+            "encoding": "cbor",
+            "hex": frame.hex(),
+            "rule": rule,
+        }
+
+    def json_case(name: str, frame: str, rule: str) -> dict:
+        return {
+            "name": name,
+            "frame": "packet",
+            "encoding": "json",
+            "text": frame,
+            "rule": rule,
+        }
+
+    signature = json.loads(text)["signature"]
+    return [
+        cbor(
+            "repeated_cbor_map_key",
+            bytes([0xAA]) + raw[1:] + bytes([0x06, 0x00]),
+            "a repeated CBOR map key is malformed",
+        ),
+        cbor(
+            "trailing_bytes_after_cbor_frame",
+            raw + b"\x00",
+            "a CBOR frame is exactly one value",
+        ),
+        cbor(
+            "indefinite_length_cbor_map",
+            b"\xbf" + raw[1:] + b"\xff",
+            "indefinite-length CBOR is malformed",
+        ),
+        cbor(
+            "cbor_tag_wrapping_ttl",
+            raw.replace(b"\x06\x05\x07", b"\x06\xc1\x05\x07", 1),
+            "a CBOR tag wrapping a field is malformed",
+        ),
+        cbor(
+            "undefined_signature",
+            raw[:-67] + b"\x09\xf7",
+            "undefined is not a second spelling of null",
+        ),
+        cbor(
+            "invalid_utf8_text",
+            raw.replace(b"\x6bHello, Bob!", b"\x62\xff\xfe", 1),
+            "CBOR text must be valid UTF-8",
+        ),
+        cbor(
+            "cbor_nesting_deeper_than_64",
+            b"\x81" * 65 + b"\x01",
+            "CBOR nesting deeper than 64 levels is malformed",
+        ),
+        cbor(
+            "coerced_ttl_text",
+            mutated(6, "5"),
+            "ttl is a CBOR integer, never coerced from text",
+        ),
+        cbor(
+            "coerced_ttl_float",
+            mutated(6, 5.0),
+            "ttl is a CBOR integer, never coerced from a float",
+        ),
+        cbor(
+            "coerced_ttl_boolean",
+            mutated(6, True),
+            "ttl is a CBOR integer, never coerced from a boolean",
+        ),
+        cbor(
+            "ttl_outside_signed_32_bit",
+            mutated(6, 2**31),
+            "ttl fits a signed 32-bit integer",
+        ),
+        cbor(
+            "missing_signature_key",
+            without(9),
+            "a missing signature key is not unsigned",
+        ),
+        cbor(
+            "unknown_packet_key",
+            mutated(10, 1),
+            "unknown packet keys are malformed",
+        ),
+        json_case(
+            "repeated_json_key",
+            text.replace('"ttl": 5', '"ttl": 5, "ttl": 0', 1),
+            "a repeated JSON object key is malformed",
+        ),
+        json_case(
+            "repeated_nested_json_key",
+            text.replace(
+                '"encrypted": false',
+                '"encrypted": false, "encrypted": true',
+                1,
+            ),
+            "a repeated nested JSON object key is malformed",
+        ),
+        json_case(
+            "nan_literal_in_json",
+            text.replace('"ttl": 5', '"ttl": NaN', 1),
+            "NaN is not JSON",
+        ),
+        json_case(
+            "float_spelled_ttl_in_json",
+            text.replace('"ttl": 5', '"ttl": 5.0', 1),
+            "ttl is a JSON integer, never a float spelling",
+        ),
+        json_case(
+            "noncanonical_base64_signature",
+            text.replace(signature, signature + "=", 1),
+            "base64 fields use the canonical spelling only",
+        ),
+        json_case(
+            "empty_string_signature",
+            text.replace(f'"{signature}"', '""', 1),
+            "an empty signature string is not null",
+        ),
+        json_case(
+            "unknown_json_field",
+            text.replace('"version": 1}', '"version": 1, "extra": 1}', 1),
+            "unknown JSON packet fields are malformed",
+        ),
+        json_case(
+            "missing_json_signature",
+            text.replace(f'"signature": "{signature}", ', "", 1),
+            "a missing JSON signature field is not unsigned",
+        ),
+    ]
+
+
 def main() -> None:
     alice = make_identity(ALICE_SIGN_SEED, ALICE_ENC_SEED, "Alice")
     bob = make_identity(BOB_SIGN_SEED, BOB_ENC_SEED, "Bob")
@@ -167,6 +323,7 @@ def main() -> None:
         "rotations": [],
         "revocations": [],
         "route_updates": [],
+        "negative_cases": [],
     }
 
     packets = vectors["packets"]
@@ -482,10 +639,12 @@ def main() -> None:
         },
     ]
 
+    vectors["negative_cases"] = negative_cases(packets[0])
+
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(vectors, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"wrote {OUT_PATH} ({OUT_PATH.stat().st_size} bytes)")
-    print(f"  packets: {len(packets)}, fragments: {len(frags)}, acks: 2, beacons: 2, rotations: 1, revocations: 2, route_updates: 2")
+    print(f"  packets: {len(packets)}, fragments: {len(frags)}, acks: 2, beacons: 2, rotations: 1, revocations: 2, route_updates: 2, negative_cases: {len(vectors['negative_cases'])}")
     print(f"  long packet CBOR: {len(long_cbor)} bytes -> {len(frags)} fragments")
     print(f"  rotation frame: {len(rotation.to_bytes())} bytes, self-revocation: {len(self_rev.to_bytes())} bytes")
     print(f"  route update (2 entries): {len(encode_route_update(update_two))} bytes, retraction: {len(encode_route_update(update_retract))} bytes")
