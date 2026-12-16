@@ -1122,6 +1122,49 @@ def test_last_ack_sent_capped_and_cleared_on_completion():
         make_node("D", max_last_ack_sent=0)
 
 
+def test_dedup_remember_caps_are_constructor_options():
+    """The six dedup/remember tables were hardcoded in every node;
+    they are now validated constructor options with the same
+    defaults, readable on the node (mirrors the camelCase options
+    in the JavaScript/Kotlin nodes and the Rust NodeOptions)."""
+    defaults = make_node("defaults")
+    assert defaults.max_completed_fragments == 256
+    assert defaults.max_seen_rotations == 256
+    assert defaults.max_seen_revocations == 256
+    assert defaults.max_ack_breadcrumbs == 256
+    assert defaults.max_sent_packets == 1_000
+    assert defaults.max_seen_acks == 1_000
+    for name in (
+        "max_completed_fragments",
+        "max_seen_rotations",
+        "max_seen_revocations",
+        "max_ack_breadcrumbs",
+        "max_sent_packets",
+        "max_seen_acks",
+    ):
+        for bad in (0, -1):
+            with pytest.raises(ValueError, match=f"{name} must be >= 1"):
+                make_node("bad", **{name: bad})
+    capped = make_node(
+        "capped",
+        max_completed_fragments=11,
+        max_seen_rotations=12,
+        max_seen_revocations=13,
+        max_ack_breadcrumbs=14,
+        max_sent_packets=2,
+        max_seen_acks=16,
+    )
+    assert capped.max_completed_fragments == 11
+    assert capped.max_seen_rotations == 12
+    assert capped.max_seen_revocations == 13
+    assert capped.max_ack_breadcrumbs == 14
+    assert capped.max_sent_packets == 2
+    assert capped.max_seen_acks == 16
+    # The sent-packets cap is enforced oldest-first via send_text.
+    sent = [capped.send_text("ee" * 32, f"msg {i}") for i in range(3)]
+    assert list(capped._sent_packet_ids) == [p.packet_id for p in sent[1:]]
+
+
 def test_rate_limited_completion_is_not_acked_as_delivered():
     """A verified packet the router drops must not draw a complete ACK.
 

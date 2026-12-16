@@ -261,6 +261,12 @@ class Node:
         identity_path: str | None = None,
         max_inbox_messages: int = MAX_INBOX_MESSAGES,
         max_last_ack_sent: int = MAX_LAST_ACK_SENT,
+        max_completed_fragments: int = MAX_COMPLETED_FRAGMENTS,
+        max_seen_rotations: int = MAX_SEEN_ROTATIONS,
+        max_seen_revocations: int = MAX_SEEN_REVOCATIONS,
+        max_ack_breadcrumbs: int = MAX_ACK_BREADCRUMBS,
+        max_sent_packets: int = MAX_SENT_PACKETS,
+        max_seen_acks: int = MAX_SEEN_ACKS,
         max_heard_neighbors: int = MAX_HEARD_NEIGHBORS,
         max_contact_keys: int = MAX_CONTACT_KEYS,
         max_tcp_known_ids: int = MAX_TCP_KNOWN_IDS,
@@ -281,6 +287,21 @@ class Node:
             raise ValueError(
                 f"max_last_ack_sent must be >= 1, got {max_last_ack_sent}"
             )
+        # The dedup/remember table caps as node options (mirrors
+        # the camelCase options in the JavaScript and Kotlin
+        # nodes and the NodeOptions fields in the Rust node): a
+        # small-memory deployment can shrink them, and a test can
+        # reach eviction without flooding hundreds of entries.
+        for _name, _cap in (
+            ("max_completed_fragments", max_completed_fragments),
+            ("max_seen_rotations", max_seen_rotations),
+            ("max_seen_revocations", max_seen_revocations),
+            ("max_ack_breadcrumbs", max_ack_breadcrumbs),
+            ("max_sent_packets", max_sent_packets),
+            ("max_seen_acks", max_seen_acks),
+        ):
+            if _cap < 1:
+                raise ValueError(f"{_name} must be >= 1, got {_cap}")
         if max_heard_neighbors < 1:
             raise ValueError(
                 f"max_heard_neighbors must be >= 1, got {max_heard_neighbors}"
@@ -416,6 +437,12 @@ class Node:
         self.inbox: list[Packet] = []  # messages delivered to this node
         self.max_inbox_messages = max_inbox_messages
         self.max_last_ack_sent = max_last_ack_sent
+        self.max_completed_fragments = max_completed_fragments
+        self.max_seen_rotations = max_seen_rotations
+        self.max_seen_revocations = max_seen_revocations
+        self.max_ack_breadcrumbs = max_ack_breadcrumbs
+        self.max_sent_packets = max_sent_packets
+        self.max_seen_acks = max_seen_acks
         self.max_heard_neighbors = max_heard_neighbors
         self.max_contact_keys = max_contact_keys
         self.max_tcp_known_ids = max_tcp_known_ids
@@ -1099,7 +1126,7 @@ class Node:
         first); a forgotten packet only means a very late ACK is
         forwarded once, which is harmless."""
         self._sent_packet_ids.setdefault(packet_id, set()).add(destination)
-        while len(self._sent_packet_ids) > MAX_SENT_PACKETS:
+        while len(self._sent_packet_ids) > self.max_sent_packets:
             self._sent_packet_ids.pop(next(iter(self._sent_packet_ids)))
 
     def _text_payload(self, text: str, encrypt_to: bytes | None) -> dict:
@@ -1910,13 +1937,13 @@ class Node:
     def _remember_rotation(self, key: tuple[str, str]) -> None:
         """Remember a forwarded rotation (bounded flood deduplication)."""
         self._seen_rotations[key] = None
-        while len(self._seen_rotations) > MAX_SEEN_ROTATIONS:
+        while len(self._seen_rotations) > self.max_seen_rotations:
             self._seen_rotations.pop(next(iter(self._seen_rotations)))
 
     def _remember_revocation(self, node_id: str) -> None:
         """Remember a forwarded revocation (bounded flood deduplication)."""
         self._seen_revocations[node_id] = None
-        while len(self._seen_revocations) > MAX_SEEN_REVOCATIONS:
+        while len(self._seen_revocations) > self.max_seen_revocations:
             self._seen_revocations.pop(next(iter(self._seen_revocations)))
 
     def _handle_rotation(self, raw: bytes) -> None:
@@ -2071,7 +2098,7 @@ class Node:
     def _remember_ack(self, key: tuple[str, bytes, bytes]) -> None:
         """Remember a forwarded ACK (bounded flood deduplication)."""
         self._seen_acks[key] = None
-        while len(self._seen_acks) > MAX_SEEN_ACKS:
+        while len(self._seen_acks) > self.max_seen_acks:
             self._seen_acks.pop(next(iter(self._seen_acks)))
 
     def _remember_breadcrumb(
@@ -2098,7 +2125,7 @@ class Node:
         key = (packet_id, destination)
         if key not in self._ack_breadcrumbs:
             self._ack_breadcrumbs[key] = from_node
-            while len(self._ack_breadcrumbs) > MAX_ACK_BREADCRUMBS:
+            while len(self._ack_breadcrumbs) > self.max_ack_breadcrumbs:
                 self._ack_breadcrumbs.pop(next(iter(self._ack_breadcrumbs)))
 
     def _send_ack(self, ack: Ack, next_hop: str | None = None) -> None:
@@ -2218,7 +2245,7 @@ class Node:
         self._completed_fragments[(packet_id, total)] = tuple(
             hashlib.sha256(chunk).digest() for chunk in chunks
         )
-        while len(self._completed_fragments) > MAX_COMPLETED_FRAGMENTS:
+        while len(self._completed_fragments) > self.max_completed_fragments:
             self._completed_fragments.pop(next(iter(self._completed_fragments)))
 
     def _remember_last_ack(

@@ -304,6 +304,12 @@ export class MeshNode {
       maxHeardNeighbors = MAX_HEARD_NEIGHBORS,
       maxInbox = MAX_INBOX_MESSAGES,
       maxLastAckSent = MAX_LAST_ACK_SENT,
+      maxCompletedFragments = MAX_COMPLETED_FRAGMENTS,
+      maxSeenRotations = MAX_SEEN_ROTATIONS,
+      maxSeenRevocations = MAX_SEEN_REVOCATIONS,
+      maxAckBreadcrumbs = MAX_ACK_BREADCRUMBS,
+      maxSentPackets = MAX_SENT_PACKETS,
+      maxSeenAcks = MAX_SEEN_ACKS,
       maxContactKeys = MAX_CONTACT_KEYS,
       maxRotations = MAX_ROTATIONS,
       maxRevocations = MAX_REVOCATIONS,
@@ -327,6 +333,12 @@ export class MeshNode {
       ["maxHeardNeighbors", maxHeardNeighbors],
       ["maxInbox", maxInbox],
       ["maxLastAckSent", maxLastAckSent],
+      ["maxCompletedFragments", maxCompletedFragments],
+      ["maxSeenRotations", maxSeenRotations],
+      ["maxSeenRevocations", maxSeenRevocations],
+      ["maxAckBreadcrumbs", maxAckBreadcrumbs],
+      ["maxSentPackets", maxSentPackets],
+      ["maxSeenAcks", maxSeenAcks],
       ["maxContactKeys", maxContactKeys],
       ["maxRotations", maxRotations],
       ["maxRevocations", maxRevocations],
@@ -392,6 +404,16 @@ export class MeshNode {
     // all six): a small-memory deployment can shrink them, and a
     // test can reach eviction without flooding a thousand entries.
     this.maxLastAckSent = maxLastAckSent;
+    // Dedup/remember table caps, readable like the caps above
+    // (Python max_completed_fragments/max_seen_rotations/
+    // max_seen_revocations/max_ack_breadcrumbs/max_sent_packets/
+    // max_seen_acks; Kotlin and Rust carry the same six).
+    this.maxCompletedFragments = maxCompletedFragments;
+    this.maxSeenRotations = maxSeenRotations;
+    this.maxSeenRevocations = maxSeenRevocations;
+    this.maxAckBreadcrumbs = maxAckBreadcrumbs;
+    this.maxSentPackets = maxSentPackets;
+    this.maxSeenAcks = maxSeenAcks;
     this.maxContactKeys = maxContactKeys;
     this.maxRotations = maxRotations;
     this.maxRevocations = maxRevocations;
@@ -772,7 +794,7 @@ export class MeshNode {
     if (this.identityPath !== null) newIdentity.save(this.identityPath);
     this._rotationHistory.push(announcement);
     this._beaconCounter = 0;
-    this._rememberSeen(this._seenRotations, `${oldNodeId}:${this.nodeId}`, MAX_SEEN_ROTATIONS);
+    this._rememberSeen(this._seenRotations, `${oldNodeId}:${this.nodeId}`, this.maxSeenRotations);
     this._transmitFrame(frame);
     return frame;
   }
@@ -810,7 +832,7 @@ export class MeshNode {
       throw new Error("own revocation was rejected by the registry");
     this.trustedOfficialKeys.delete(this.signingPubkey.toString("hex"));
     this._revokedSelf = true;
-    this._rememberSeen(this._seenRevocations, this.nodeId, MAX_SEEN_REVOCATIONS);
+    this._rememberSeen(this._seenRevocations, this.nodeId, this.maxSeenRevocations);
     this._transmitFrame(frame);
     return frame;
   }
@@ -842,7 +864,7 @@ export class MeshNode {
       this.routes.removeVia(revocation.node_id);
       this.trustedOfficialKeys.delete(target.toString("hex"));
     }
-    this._rememberSeen(this._seenRevocations, revocation.node_id, MAX_SEEN_REVOCATIONS);
+    this._rememberSeen(this._seenRevocations, revocation.node_id, this.maxSeenRevocations);
     this._transmitFrame(frame);
     return frame;
   }
@@ -893,7 +915,7 @@ export class MeshNode {
     // forged copy racing ahead cannot poison the seen set and block
     // the genuine announcement (rmp/node.py _handle_rotation).
     if (result !== "applied" && result !== "duplicate") return "invalid";
-    this._rememberSeen(this._seenRotations, key, MAX_SEEN_ROTATIONS);
+    this._rememberSeen(this._seenRotations, key, this.maxSeenRotations);
     if (result !== "applied") return "rotation";
     this._contactKeys.delete(announcement.old_node_id);
     this._rememberContactKey(announcement.new_node_id, announcement.new_enc_pubkey);
@@ -916,7 +938,7 @@ export class MeshNode {
     if (this._seenRevocations.has(revocation.node_id)) return "revocation";
     const result = this._applyRevocation(revocation);
     if (result !== "applied" && result !== "duplicate") return "invalid";
-    this._rememberSeen(this._seenRevocations, revocation.node_id, MAX_SEEN_REVOCATIONS);
+    this._rememberSeen(this._seenRevocations, revocation.node_id, this.maxSeenRevocations);
     if (result !== "applied") return "revocation";
     this.neighbors.delete(revocation.node_id);
     this._heardNeighbors.delete(revocation.node_id);
@@ -1099,7 +1121,7 @@ export class MeshNode {
     if (!destinations) {
       destinations = new Set();
       this._sentPacketIds.set(packetId, destinations);
-      while (this._sentPacketIds.size > MAX_SENT_PACKETS)
+      while (this._sentPacketIds.size > this.maxSentPackets)
         this._sentPacketIds.delete(this._sentPacketIds.keys().next().value);
     }
     destinations.add(destination);
@@ -1924,7 +1946,7 @@ export class MeshNode {
     const key = `${packetId}:${destination}`;
     if (!this._ackBreadcrumbs.has(key)) {
       this._ackBreadcrumbs.set(key, fromNode);
-      while (this._ackBreadcrumbs.size > MAX_ACK_BREADCRUMBS)
+      while (this._ackBreadcrumbs.size > this.maxAckBreadcrumbs)
         this._ackBreadcrumbs.delete(this._ackBreadcrumbs.keys().next().value);
     }
   }
@@ -1958,7 +1980,7 @@ export class MeshNode {
     this._rememberSeen(
       this._seenAcks,
       `${packetId}:${bitmap.toString("hex")}:${this.signingPubkey.toString("hex")}`,
-      MAX_SEEN_ACKS,
+      this.maxSeenAcks,
     );
     const meta = { packetId };
     if (nextHop !== null && this._transmitFrameTo(frame, nextHop, meta) > 0)
@@ -2027,7 +2049,7 @@ export class MeshNode {
     if (!ack.verifySigner()) return "dropped"; // forged: unremembered
     const key = `${ack.packet_id}:${ack.bitmap.toString("hex")}:${ack.signer_pubkey.toString("hex")}`;
     if (this._seenAcks.has(key)) return "dropped";
-    this._rememberSeen(this._seenAcks, key, MAX_SEEN_ACKS);
+    this._rememberSeen(this._seenAcks, key, this.maxSeenAcks);
     if (ack.ttl <= 1) return "dropped"; // last hop
     const forwarded = encodeAck({ ...ack, ttl: ack.ttl - 1 });
     const meta = { packetId: ack.packet_id };
@@ -2189,7 +2211,7 @@ export class MeshNode {
             createHash("sha256").update(chunk).digest(),
           ),
         );
-        while (this._completedFragments.size > MAX_COMPLETED_FRAGMENTS)
+        while (this._completedFragments.size > this.maxCompletedFragments)
           this._completedFragments.delete(
             this._completedFragments.keys().next().value,
           );

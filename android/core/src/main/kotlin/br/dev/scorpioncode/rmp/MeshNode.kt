@@ -180,6 +180,12 @@ class MeshNode(
     routeTable: RouteTable? = null,
     val maxInboxMessages: Int = MAX_INBOX_MESSAGES,
     val maxLastAckSent: Int = MAX_LAST_ACK_SENT,
+    val maxCompletedFragments: Int = MAX_COMPLETED_FRAGMENTS,
+    val maxSeenRotations: Int = MAX_SEEN_ROTATIONS,
+    val maxSeenRevocations: Int = MAX_SEEN_REVOCATIONS,
+    val maxAckBreadcrumbs: Int = MAX_ACK_BREADCRUMBS,
+    val maxSentPackets: Int = MAX_SENT_PACKETS,
+    val maxSeenAcks: Int = MAX_SEEN_ACKS,
     val maxHeardNeighbors: Int = MAX_HEARD_NEIGHBORS,
     val maxContactKeys: Int = MAX_CONTACT_KEYS,
     val maxPeerBindings: Int = MAX_PEER_BINDINGS,
@@ -243,6 +249,31 @@ class MeshNode(
         }
         require(maxLastAckSent >= 1) {
             "maxLastAckSent must be >= 1, got $maxLastAckSent"
+        }
+        // The dedup/remember table caps as node options (mirrors
+        // the Python max_completed_fragments/max_seen_rotations/
+        // max_seen_revocations/max_ack_breadcrumbs/
+        // max_sent_packets/max_seen_acks, the JavaScript camelCase
+        // options and the Rust NodeOptions fields): a small-memory
+        // deployment can shrink them, and a test can reach
+        // eviction without flooding hundreds of entries.
+        require(maxCompletedFragments >= 1) {
+            "maxCompletedFragments must be >= 1, got $maxCompletedFragments"
+        }
+        require(maxSeenRotations >= 1) {
+            "maxSeenRotations must be >= 1, got $maxSeenRotations"
+        }
+        require(maxSeenRevocations >= 1) {
+            "maxSeenRevocations must be >= 1, got $maxSeenRevocations"
+        }
+        require(maxAckBreadcrumbs >= 1) {
+            "maxAckBreadcrumbs must be >= 1, got $maxAckBreadcrumbs"
+        }
+        require(maxSentPackets >= 1) {
+            "maxSentPackets must be >= 1, got $maxSentPackets"
+        }
+        require(maxSeenAcks >= 1) {
+            "maxSeenAcks must be >= 1, got $maxSeenAcks"
         }
         require(maxHeardNeighbors >= 1) {
             "maxHeardNeighbors must be >= 1, got $maxHeardNeighbors"
@@ -564,6 +595,10 @@ class MeshNode(
     // ACK for the same id signed by another destination answers
     // another origin's packet and must be relayed, not eaten here.
     private val sentPacketIds = LinkedHashMap<String, MutableSet<String>>()
+
+    /** Originated packets currently remembered (diagnostics/tests). */
+    internal val sentPacketCount: Int
+        get() = synchronized(lock) { sentPacketIds.size }
 
     // Key rotations and revocations this node knows about (v0.7, see
     // Rotation.kt): which old addresses moved where, and which keys
@@ -1043,7 +1078,7 @@ class MeshNode(
     private fun noteSent(packetId: String, destination: String) {
         synchronized(lock) {
             sentPacketIds.getOrPut(packetId) { HashSet() }.add(destination)
-            while (sentPacketIds.size > MAX_SENT_PACKETS) {
+            while (sentPacketIds.size > maxSentPackets) {
                 sentPacketIds.remove(sentPacketIds.keys.first())
             }
         }
@@ -1861,14 +1896,14 @@ class MeshNode(
 
     private fun rememberRotation(key: Pair<String, String>) {
         seenRotations[key] = Unit
-        while (seenRotations.size > MAX_SEEN_ROTATIONS) {
+        while (seenRotations.size > maxSeenRotations) {
             seenRotations.remove(seenRotations.keys.first())
         }
     }
 
     private fun rememberRevocation(nodeId: String) {
         seenRevocations[nodeId] = Unit
-        while (seenRevocations.size > MAX_SEEN_REVOCATIONS) {
+        while (seenRevocations.size > maxSeenRevocations) {
             seenRevocations.remove(seenRevocations.keys.first())
         }
     }
@@ -2123,7 +2158,7 @@ class MeshNode(
 
     private fun rememberAck(key: Triple<String, String, String>) {
         seenAcks[key] = Unit
-        while (seenAcks.size > MAX_SEEN_ACKS) {
+        while (seenAcks.size > maxSeenAcks) {
             seenAcks.remove(seenAcks.keys.first())
         }
     }
@@ -2148,7 +2183,7 @@ class MeshNode(
         val key = packetId to destination
         if (key !in ackBreadcrumbs) {
             ackBreadcrumbs[key] = fromNode
-            while (ackBreadcrumbs.size > MAX_ACK_BREADCRUMBS) {
+            while (ackBreadcrumbs.size > maxAckBreadcrumbs) {
                 ackBreadcrumbs.remove(ackBreadcrumbs.keys.first())
             }
         }
@@ -2257,7 +2292,7 @@ class MeshNode(
         completedFragments[packetId to total] = chunks.map {
             java.security.MessageDigest.getInstance("SHA-256").digest(it)
         }
-        while (completedFragments.size > MAX_COMPLETED_FRAGMENTS) {
+        while (completedFragments.size > maxCompletedFragments) {
             completedFragments.remove(completedFragments.keys.first())
         }
     }

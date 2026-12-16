@@ -2199,6 +2199,26 @@ limiting against DoS; no PKI/automatic key exchange.
   values are readable on the node either way (eviction and
   block behavior unchanged). Simulation only — no radio claim
   (63 JS node checks, 133 Rust tests).
+* **Dedup/remember table cap node options in all four nodes
+  (Dec/2026):** the completed-fragments, seen-rotations,
+  seen-revocations and ack-breadcrumbs tables (256 each) and
+  the sent-packets and seen-acks tables (1,000 each) were
+  hardcoded in the Python, JavaScript, Kotlin and Rust nodes,
+  unlike the other table caps — so a small-memory deployment
+  could not shrink them, and a test could not reach eviction
+  without flooding hundreds of entries.
+  `max_completed_fragments`/`max_seen_rotations`/
+  `max_seen_revocations`/`max_ack_breadcrumbs`/
+  `max_sent_packets`/`max_seen_acks` (Python and Rust
+  `NodeOptions`) and the camelCase equivalents
+  `maxCompletedFragments`/`maxSeenRotations`/
+  `maxSeenRevocations`/`maxAckBreadcrumbs`/`maxSentPackets`/
+  `maxSeenAcks` (JavaScript and Kotlin) are now validated
+  constructor options (>= 1) with the same defaults, and the
+  effective values are readable on the node (oldest-first
+  eviction behavior unchanged). Simulation only — no radio
+  claim (388 Python tests, 64 JS node checks, 320 Kotlin
+  `:core` tests, 134 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

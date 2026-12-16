@@ -2231,6 +2231,54 @@ check("table caps are constructor options, as in the other nodes", () => {
   assert.ok(keys.knownEncryptionKey(e.nodeId).equals(e.encryptionPubkey));
 });
 
+check("dedup/remember caps are constructor options, as in the other nodes", () => {
+  const dflt = new MeshNode({ name: "defaults" });
+  assert.equal(dflt.maxCompletedFragments, 256);
+  assert.equal(dflt.maxSeenRotations, 256);
+  assert.equal(dflt.maxSeenRevocations, 256);
+  assert.equal(dflt.maxAckBreadcrumbs, 256);
+  assert.equal(dflt.maxSentPackets, 1_000);
+  assert.equal(dflt.maxSeenAcks, 1_000);
+  for (const cap of [
+    "maxCompletedFragments",
+    "maxSeenRotations",
+    "maxSeenRevocations",
+    "maxAckBreadcrumbs",
+    "maxSentPackets",
+    "maxSeenAcks",
+  ]) {
+    for (const bad of [0, -1, 1.5]) {
+      assert.throws(
+        () => new MeshNode({ [cap]: bad }),
+        new RegExp(`${cap} must be a positive integer`),
+      );
+    }
+  }
+  const capped = new MeshNode({
+    name: "capped",
+    maxCompletedFragments: 11,
+    maxSeenRotations: 12,
+    maxSeenRevocations: 13,
+    maxAckBreadcrumbs: 14,
+    maxSentPackets: 2,
+    maxSeenAcks: 16,
+  });
+  assert.equal(capped.maxCompletedFragments, 11);
+  assert.equal(capped.maxSeenRotations, 12);
+  assert.equal(capped.maxSeenRevocations, 13);
+  assert.equal(capped.maxAckBreadcrumbs, 14);
+  assert.equal(capped.maxSentPackets, 2);
+  assert.equal(capped.maxSeenAcks, 16);
+  // The sent-packets cap is enforced oldest-first via sendText.
+  const sent = [0, 1, 2].map((i) =>
+    capped.sendText("ee".repeat(32), `msg ${i}`),
+  );
+  assert.deepEqual(
+    [...capped._sentPacketIds.keys()],
+    sent.slice(1).map((p) => p.packet_id),
+  );
+});
+
 check("rate-limiter parameters are constructor options, as in Python/Kotlin", () => {
   // The Python/Kotlin nodes take a configured RateLimiter
   // (max_packets/window/block/max_tracked_senders); the JS node

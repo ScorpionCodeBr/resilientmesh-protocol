@@ -500,6 +500,19 @@ pub struct NodeOptions {
     /// ~153 bytes and are not sent when they exceed the cap.
     pub max_frame_bytes: usize,
     pub max_last_ack_sent: usize,
+    /// Dedup/remember table caps (mirrors the Python
+    /// `max_completed_fragments`/`max_seen_rotations`/
+    /// `max_seen_revocations`/`max_ack_breadcrumbs`/
+    /// `max_sent_packets`/`max_seen_acks` and the JavaScript/
+    /// Kotlin camelCase options): a small-memory deployment can
+    /// shrink them, and a test can reach eviction without
+    /// flooding hundreds of entries. Each must be >= 1.
+    pub max_completed_fragments: usize,
+    pub max_seen_rotations: usize,
+    pub max_seen_revocations: usize,
+    pub max_ack_breadcrumbs: usize,
+    pub max_sent_packets: usize,
+    pub max_seen_acks: usize,
     /// Rotations the key registry keeps (oldest forgotten first).
     pub max_rotations: usize,
     /// Revocations the key registry keeps (oldest forgotten first).
@@ -569,6 +582,12 @@ impl Default for NodeOptions {
             max_seen_destinations: MAX_SEEN_DESTINATIONS,
             max_frame_bytes: usize::MAX,
             max_last_ack_sent: MAX_LAST_ACK_SENT,
+            max_completed_fragments: MAX_COMPLETED_FRAGMENTS,
+            max_seen_rotations: MAX_SEEN_ROTATIONS,
+            max_seen_revocations: MAX_SEEN_REVOCATIONS,
+            max_ack_breadcrumbs: MAX_ACK_BREADCRUMBS,
+            max_sent_packets: MAX_SENT_PACKETS,
+            max_seen_acks: MAX_SEEN_ACKS,
             max_rotations: DEFAULT_MAX_ROTATIONS,
             max_revocations: DEFAULT_MAX_REVOCATIONS,
             max_contact_keys: MAX_CONTACT_KEYS,
@@ -1577,6 +1596,12 @@ pub struct MeshNode {
     max_inbox: usize,
     max_frame_bytes: usize,
     max_last_ack_sent: usize,
+    max_completed_fragments: usize,
+    max_seen_rotations: usize,
+    max_seen_revocations: usize,
+    max_ack_breadcrumbs: usize,
+    max_sent_packets: usize,
+    max_seen_acks: usize,
     max_contact_keys: usize,
     rate_limit_packets: usize,
     rate_limit_window_ms: i64,
@@ -1753,6 +1778,12 @@ impl MeshNode {
             ("max_seen_destinations", options.max_seen_destinations),
             ("max_frame_bytes", options.max_frame_bytes),
             ("max_last_ack_sent", options.max_last_ack_sent),
+            ("max_completed_fragments", options.max_completed_fragments),
+            ("max_seen_rotations", options.max_seen_rotations),
+            ("max_seen_revocations", options.max_seen_revocations),
+            ("max_ack_breadcrumbs", options.max_ack_breadcrumbs),
+            ("max_sent_packets", options.max_sent_packets),
+            ("max_seen_acks", options.max_seen_acks),
             ("max_rotations", options.max_rotations),
             ("max_revocations", options.max_revocations),
             ("max_contact_keys", options.max_contact_keys),
@@ -1852,6 +1883,12 @@ impl MeshNode {
             max_inbox: options.max_inbox,
             max_frame_bytes: options.max_frame_bytes,
             max_last_ack_sent: options.max_last_ack_sent,
+            max_completed_fragments: options.max_completed_fragments,
+            max_seen_rotations: options.max_seen_rotations,
+            max_seen_revocations: options.max_seen_revocations,
+            max_ack_breadcrumbs: options.max_ack_breadcrumbs,
+            max_sent_packets: options.max_sent_packets,
+            max_seen_acks: options.max_seen_acks,
             max_contact_keys: options.max_contact_keys,
             rate_limit_packets: options.rate_limit_packets,
             rate_limit_window_ms: options.rate_limit_window_ms,
@@ -1981,6 +2018,32 @@ impl MeshNode {
         self.rate_limit_max_tracked_origins
     }
 
+    /// The effective dedup/remember table caps, readable as in
+    /// the other nodes.
+    pub fn max_completed_fragments(&self) -> usize {
+        self.max_completed_fragments
+    }
+
+    pub fn max_seen_rotations(&self) -> usize {
+        self.max_seen_rotations
+    }
+
+    pub fn max_seen_revocations(&self) -> usize {
+        self.max_seen_revocations
+    }
+
+    pub fn max_ack_breadcrumbs(&self) -> usize {
+        self.max_ack_breadcrumbs
+    }
+
+    pub fn max_sent_packets(&self) -> usize {
+        self.max_sent_packets
+    }
+
+    pub fn max_seen_acks(&self) -> usize {
+        self.max_seen_acks
+    }
+
     pub fn short_id(&self) -> &str {
         &self.node_id[..8]
     }
@@ -2072,7 +2135,7 @@ impl MeshNode {
             return;
         }
         self.seen_rotations.push_back(key);
-        while self.seen_rotations.len() > MAX_SEEN_ROTATIONS {
+        while self.seen_rotations.len() > self.max_seen_rotations {
             self.seen_rotations.pop_front();
         }
     }
@@ -2082,7 +2145,7 @@ impl MeshNode {
             return;
         }
         self.seen_revocations.push_back(node_id);
-        while self.seen_revocations.len() > MAX_SEEN_REVOCATIONS {
+        while self.seen_revocations.len() > self.max_seen_revocations {
             self.seen_revocations.pop_front();
         }
     }
@@ -3172,7 +3235,7 @@ impl MeshNode {
                 .sent_packet_ids
                 .push((packet_id.to_string(), vec![destination.to_string()])),
         }
-        while self.sent_packet_ids.len() > MAX_SENT_PACKETS {
+        while self.sent_packet_ids.len() > self.max_sent_packets {
             self.sent_packet_ids.remove(0);
         }
     }
@@ -3860,7 +3923,7 @@ impl MeshNode {
 
     fn remember_seen_ack(&mut self, key: (String, Vec<u8>, Vec<u8>)) {
         self.seen_acks.push_back(key);
-        while self.seen_acks.len() > MAX_SEEN_ACKS {
+        while self.seen_acks.len() > self.max_seen_acks {
             self.seen_acks.pop_front();
         }
     }
@@ -3879,7 +3942,7 @@ impl MeshNode {
         let key = (packet_id.to_string(), destination.to_string());
         if !self.ack_breadcrumbs.iter().any(|(k, _)| k == &key) {
             self.ack_breadcrumbs.push((key, from_node.to_string()));
-            while self.ack_breadcrumbs.len() > MAX_ACK_BREADCRUMBS {
+            while self.ack_breadcrumbs.len() > self.max_ack_breadcrumbs {
                 self.ack_breadcrumbs.remove(0);
             }
         }
@@ -3895,7 +3958,7 @@ impl MeshNode {
                 .map(|chunk| Sha256::digest(chunk).into())
                 .collect(),
         ));
-        while self.completed_fragments.len() > MAX_COMPLETED_FRAGMENTS {
+        while self.completed_fragments.len() > self.max_completed_fragments {
             self.completed_fragments.remove(0);
         }
     }
@@ -5683,6 +5746,111 @@ mod tests {
         assert_eq!(capped.receive(&first_frames[1]), ReceiveStatus::RateLimited);
         assert_eq!(capped.receive(&second_frame), ReceiveStatus::Delivered);
         assert_eq!(capped.receive(&first_frames[2]), ReceiveStatus::Delivered);
+    }
+
+    #[test]
+    fn dedup_remember_caps_are_constructor_options() {
+        // The six dedup/remember tables were hardcoded in every
+        // node; they are now validated NodeOptions with the same
+        // defaults, readable on the node (mirrors the Python
+        // max_* options and the JavaScript/Kotlin camelCase
+        // options). Negative values do not type-check for usize,
+        // so zero is the rejection case here.
+        let defaults = plain_node("defaults", 9);
+        assert_eq!(defaults.max_completed_fragments(), MAX_COMPLETED_FRAGMENTS);
+        assert_eq!(defaults.max_completed_fragments(), 256);
+        assert_eq!(defaults.max_seen_rotations(), MAX_SEEN_ROTATIONS);
+        assert_eq!(defaults.max_seen_rotations(), 256);
+        assert_eq!(defaults.max_seen_revocations(), MAX_SEEN_REVOCATIONS);
+        assert_eq!(defaults.max_seen_revocations(), 256);
+        assert_eq!(defaults.max_ack_breadcrumbs(), MAX_ACK_BREADCRUMBS);
+        assert_eq!(defaults.max_ack_breadcrumbs(), 256);
+        assert_eq!(defaults.max_sent_packets(), MAX_SENT_PACKETS);
+        assert_eq!(defaults.max_sent_packets(), 1_000);
+        assert_eq!(defaults.max_seen_acks(), MAX_SEEN_ACKS);
+        assert_eq!(defaults.max_seen_acks(), 1_000);
+        for (options, message) in [
+            (
+                NodeOptions {
+                    max_completed_fragments: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "max_completed_fragments must be a positive integer",
+            ),
+            (
+                NodeOptions {
+                    max_seen_rotations: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "max_seen_rotations must be a positive integer",
+            ),
+            (
+                NodeOptions {
+                    max_seen_revocations: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "max_seen_revocations must be a positive integer",
+            ),
+            (
+                NodeOptions {
+                    max_ack_breadcrumbs: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "max_ack_breadcrumbs must be a positive integer",
+            ),
+            (
+                NodeOptions {
+                    max_sent_packets: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "max_sent_packets must be a positive integer",
+            ),
+            (
+                NodeOptions {
+                    max_seen_acks: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "max_seen_acks must be a positive integer",
+            ),
+        ] {
+            let error = MeshNode::from_seeds(options, seed(9), seed(109))
+                .err()
+                .expect("invalid dedup/remember cap must be rejected");
+            assert_eq!(error.to_string(), message);
+        }
+        let options = NodeOptions {
+            max_completed_fragments: 11,
+            max_seen_rotations: 12,
+            max_seen_revocations: 13,
+            max_ack_breadcrumbs: 14,
+            max_sent_packets: 2,
+            max_seen_acks: 16,
+            ..NodeOptions::named("capped")
+        };
+        let (mut capped, _, _) = capturing_node_with(options, 3);
+        assert_eq!(capped.max_completed_fragments(), 11);
+        assert_eq!(capped.max_seen_rotations(), 12);
+        assert_eq!(capped.max_seen_revocations(), 13);
+        assert_eq!(capped.max_ack_breadcrumbs(), 14);
+        assert_eq!(capped.max_sent_packets(), 2);
+        assert_eq!(capped.max_seen_acks(), 16);
+        // The sent-packets cap is enforced oldest-first via send_text.
+        let destination = "ee".repeat(32);
+        let mut sent = Vec::new();
+        for i in 0..3 {
+            sent.push(
+                capped
+                    .send_text(&destination, &format!("msg {i}"), Encryption::Plain)
+                    .unwrap()
+                    .packet_id,
+            );
+        }
+        let remembered: Vec<&str> = capped
+            .sent_packet_ids
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(remembered, vec![sent[1].as_str(), sent[2].as_str()]);
     }
 
     // -- distance-vector routing (SPEC section 4.7) --------------------

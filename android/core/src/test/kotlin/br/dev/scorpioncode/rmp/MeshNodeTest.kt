@@ -2924,6 +2924,62 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `dedup remember caps are constructor options`() {
+        // The six dedup/remember tables were hardcoded in every
+        // node; they are now validated constructor options with
+        // the same defaults, readable on the node (mirrors the
+        // Python max_* options, the JavaScript camelCase options
+        // and the Rust NodeOptions).
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(256, defaults.maxCompletedFragments)
+        assertEquals(256, defaults.maxSeenRotations)
+        assertEquals(256, defaults.maxSeenRevocations)
+        assertEquals(256, defaults.maxAckBreadcrumbs)
+        assertEquals(1000, defaults.maxSentPackets)
+        assertEquals(1000, defaults.maxSeenAcks)
+        defaults.stop()
+        for (bad in listOf(0, -1)) {
+            assertThrows<IllegalArgumentException> {
+                MeshNode(Identity.generate("bad"), maxCompletedFragments = bad)
+            }
+            assertThrows<IllegalArgumentException> {
+                MeshNode(Identity.generate("bad"), maxSeenRotations = bad)
+            }
+            assertThrows<IllegalArgumentException> {
+                MeshNode(Identity.generate("bad"), maxSeenRevocations = bad)
+            }
+            assertThrows<IllegalArgumentException> {
+                MeshNode(Identity.generate("bad"), maxAckBreadcrumbs = bad)
+            }
+            assertThrows<IllegalArgumentException> {
+                MeshNode(Identity.generate("bad"), maxSentPackets = bad)
+            }
+            assertThrows<IllegalArgumentException> {
+                MeshNode(Identity.generate("bad"), maxSeenAcks = bad)
+            }
+        }
+        val capped = MeshNode(
+            identity = Identity.generate("capped"),
+            maxCompletedFragments = 11,
+            maxSeenRotations = 12,
+            maxSeenRevocations = 13,
+            maxAckBreadcrumbs = 14,
+            maxSentPackets = 2,
+            maxSeenAcks = 16,
+        )
+        assertEquals(11, capped.maxCompletedFragments)
+        assertEquals(12, capped.maxSeenRotations)
+        assertEquals(13, capped.maxSeenRevocations)
+        assertEquals(14, capped.maxAckBreadcrumbs)
+        assertEquals(2, capped.maxSentPackets)
+        assertEquals(16, capped.maxSeenAcks)
+        // The sent-packets cap is enforced oldest-first via sendText.
+        repeat(3) { capped.sendText("ee".repeat(32), "msg $it") }
+        assertEquals(2, capped.sentPacketCount)
+        capped.stop()
+    }
+
+    @Test
     fun `packet-heard neighbor expires by silence`() {
         // A neighbor learned from a packet alone (no beacon) used
         // to stay "current" forever: it was in neither the presence
