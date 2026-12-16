@@ -1260,6 +1260,46 @@ class MeshNodeTest {
         assertFalse(alice.nodeId in bob.neighbors)
     }
 
+    @Test
+    fun `heardNeighbors lists only packet-heard and query prunes expired`() {
+        // Mirrors the JavaScript/Rust query: ids heard from directly
+        // by packet alone, sorted, expired pruned by the query
+        // itself; a beacon neighbor is in neighborInfos, not here,
+        // and an accepted beacon moves a heard sender out.
+        var nowMs = 1_000_000L
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val carol = wifiNode("carol", medium, "bob")
+        val bob = MeshNode(
+            identity = Identity.generate("bob"),
+            transports = listOf(FakeTransport("wifi-direct", 1_000_000, medium, "bob")),
+            presence = NeighborTable(
+                beaconIntervalS = 10.0, missedIntervals = 3, clock = { nowMs },
+            ),
+        )
+        medium.link("bob", "alice")
+        medium.link("bob", "carol")
+        alice.sendText(bob.nodeId, "hi, no beacon")
+        carol.sendText(bob.nodeId, "hi too")
+        assertEquals(
+            listOf(alice.nodeId, carol.nodeId).sorted(),
+            bob.heardNeighbors(),
+        )
+        assertEquals(emptyList<NeighborInfo>(), bob.neighborInfos())
+        // An accepted beacon takes over Alice's entry.
+        alice.sendBeacon()
+        assertEquals(listOf(carol.nodeId), bob.heardNeighbors())
+        assertEquals(
+            listOf(alice.nodeId),
+            bob.neighborInfos().map { it.nodeId },
+        )
+        // Past expiry the query itself prunes: no explicit
+        // pruneNeighbors call, yet nobody is listed as current.
+        nowMs += 31_000L
+        assertEquals(emptyList<String>(), bob.heardNeighbors())
+        assertFalse(carol.nodeId in bob.neighbors)
+    }
+
     // -- key rotation and revocation (v0.7, SPEC section 4.6) ----------
 
     @Test

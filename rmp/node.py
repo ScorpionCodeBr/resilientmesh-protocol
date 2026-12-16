@@ -1423,7 +1423,7 @@ class Node:
         list and its entries are snapshot copies: mutating them does
         not touch the table. Neighbors heard from packets alone (no
         accepted beacon yet) are not listed; they are in
-        ``neighbors`` only."""
+        `heard_neighbors`."""
         self.prune_neighbors()
         return [
             replace(info, reception=type(info.reception)(
@@ -1431,6 +1431,19 @@ class Node:
             for info in sorted(
                 self.presence.all(), key=lambda info: info.node_id)
         ]
+
+    def heard_neighbors(self) -> list[str]:
+        """Node ids heard from directly by packet alone (no accepted
+        beacon yet), sorted — mirrors the JavaScript node's
+        ``heardNeighbors`` and the Rust node's ``heard_neighbors``.
+        Expired entries are pruned first, as in `neighbor_infos`, so
+        a sender silent past the horizon is never listed as current.
+        Beacon neighbors are not listed here; they are in
+        `neighbor_infos`. A snapshot: mutating it does not touch the
+        table. (The plain ``neighbors`` set mixes both kinds and
+        prunes nothing, so it can list a long-gone peer.)"""
+        self.prune_neighbors()
+        return sorted(self._heard_neighbors)
 
     def known_encryption_key(self, node_id: str) -> bytes | None:
         """The X25519 public key learned from `node_id`'s beacon, or

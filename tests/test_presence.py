@@ -263,6 +263,42 @@ def test_neighbor_infos_snapshot_and_query_prunes_expired():
     assert a.node_id not in b.neighbors
 
 
+def test_heard_neighbors_query_lists_only_packet_heard_and_prunes():
+    """`heard_neighbors` mirrors the JavaScript/Rust query: ids heard
+    from directly by packet alone, sorted, expired pruned by the
+    query itself. A beacon neighbor is not listed (it is in
+    `neighbor_infos`), and an accepted beacon moves a heard sender
+    out of the list. The plain `neighbors` set mixes both kinds."""
+    clock = FakeClock()
+    a = make_node("A")
+    c = make_node("C")
+    b = make_node(
+        "B", presence=NeighborTable(
+            beacon_interval_s=10.0, missed_intervals=3, clock=clock
+        )
+    )
+    packet = a.send_text(b.node_id, "hi, no beacon")
+    b.receive(packet.to_bytes(), from_node=a.node_id)
+    packet_c = c.send_text(b.node_id, "hi too")
+    b.receive(packet_c.to_bytes(), from_node=c.node_id)
+    assert b.heard_neighbors() == sorted([a.node_id, c.node_id])
+    assert b.neighbor_infos() == []
+    # Snapshot: mutating the list does not touch the table.
+    heard = b.heard_neighbors()
+    heard.clear()
+    assert b.heard_neighbors() == sorted([a.node_id, c.node_id])
+    # An accepted beacon takes over a's entry: a leaves the heard
+    # list and appears in neighbor_infos instead.
+    b.receive(a.send_beacon().to_bytes(), from_node=a.node_id)
+    assert b.heard_neighbors() == [c.node_id]
+    assert [info.node_id for info in b.neighbor_infos()] == [a.node_id]
+    # Past expiry the query itself prunes: no explicit
+    # prune_neighbors call, yet nobody is listed as current.
+    clock.advance(31.0)
+    assert b.heard_neighbors() == []
+    assert c.node_id not in b.neighbors
+
+
 def test_packet_heard_neighbor_expires_by_silence():
     """A neighbor learned from a packet alone (no beacon) used to
     stay "current" forever: it was in neither the presence table

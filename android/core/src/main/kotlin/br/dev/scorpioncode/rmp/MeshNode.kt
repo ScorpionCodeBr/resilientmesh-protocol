@@ -745,13 +745,29 @@ class MeshNode(
      * the expiry horizon is never listed as current. The returned
      * list and its entries are snapshot copies. Neighbors heard
      * from packets alone (no accepted beacon yet) are not listed;
-     * they are in [neighbors] only.
+     * they are in [heardNeighbors].
      */
     fun neighborInfos(): List<NeighborInfo> {
         pruneNeighbors()
         return presence.all()
             .sortedBy { it.nodeId }
             .map { it.copy(encryptionPubkey = it.encryptionPubkey.copyOf()) }
+    }
+
+    /**
+     * Node ids heard from directly by packet alone (no accepted
+     * beacon yet), sorted — mirrors the JavaScript node's
+     * `heardNeighbors` and the Rust node's `heard_neighbors`.
+     * Expired entries are pruned first, as in [neighborInfos], so a
+     * sender silent past the horizon is never listed as current.
+     * Beacon neighbors are not listed here; they are in
+     * [neighborInfos]. A snapshot. (The plain [neighbors] set mixes
+     * both kinds and prunes nothing, so it can list a long-gone
+     * peer.)
+     */
+    fun heardNeighbors(): List<String> {
+        pruneNeighbors()
+        return synchronized(lock) { heardNeighbors.keys.sorted() }
     }
 
     private fun officialKeyHex(pubkey: ByteArray): String {

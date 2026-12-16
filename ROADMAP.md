@@ -1995,6 +1995,20 @@ limiting against DoS; no PKI/automatic key exchange.
   transport-reported sender teaches — never a relayed or forged
   origin. Simulation only — no radio claim (60 JS node checks,
   87 Rust library tests).
+* **Heard-neighbor query parity (Dec/2026):** the query above
+  existed only in JavaScript and Rust — in Python and Kotlin the
+  packet-heard set was private, so "who spoke to me directly
+  without beaconing yet?" could only be approximated by
+  subtracting `neighbor_infos` from the plain `neighbors` set,
+  which mixes both kinds and prunes nothing, so a long-gone sender
+  read as current until a beacon round happened to prune it (the
+  CLI's `/peers` did exactly that subtraction). Both now expose
+  `heard_neighbors()`/`heardNeighbors()` with the same contract
+  (packet-heard only, sorted, snapshot, expired pruned by the
+  query itself, an accepted beacon moving the sender to
+  `neighbor_infos`), and `/peers` reads through it. Simulation
+  only — no radio claim (379 Python tests, 313 Kotlin `:core`
+  tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

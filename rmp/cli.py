@@ -172,8 +172,7 @@ def cmd_node(args) -> int:
                           f"{pkt.payload.get('text', pkt.payload)}")
             elif line == "/peers":
                 infos = node.neighbor_infos()
-                heard_only = sorted(
-                    node.neighbors - {info.node_id for info in infos})
+                heard_only = node.heard_neighbors()
                 if not infos and not heard_only:
                     print("(no known neighbors yet)")
                 for info in infos:
