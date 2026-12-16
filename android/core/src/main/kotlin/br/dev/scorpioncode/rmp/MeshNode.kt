@@ -147,6 +147,18 @@ const val MAX_CONTACT_KEYS = 1024
  * missing binding is harmless — the send floods, as before. */
 const val MAX_PEER_BINDINGS = 256
 
+/**
+ * One store-and-forward queue entry, as [MeshNode.pending]
+ * snapshots it. [relay] distinguishes a packet this node
+ * originated (retried at its stored TTL) from one it was
+ * relaying (retried with one hop spent, as it would have gone
+ * out); it is derived from the packet's origin, not stored — a
+ * packet whose origin is this node (current id or a retired
+ * alias) was originated here (mirrors the Rust node's
+ * `PendingEntry`).
+ */
+data class PendingEntry(val packet: RmpPacket, val relay: Boolean)
+
 class MeshNode(
     // var, not val: key rotation (v0.7, see `rotateIdentity`) swaps
     // the whole identity for a fresh one.
@@ -2550,6 +2562,32 @@ class MeshNode(
      */
     fun isQueued(packetId: String): Boolean = store.contains(packetId, nodeId)
 
+    /**
+     * Snapshot of the store-and-forward queue, oldest first.
+     * Reading prunes expired entries (and rewrites the store file
+     * when it does), as `store.size()` does. A snapshot: mutating
+     * it changes nothing (mirrors the Rust node's `pending` and
+     * the JavaScript node's `pending`).
+     */
+    val pending: List<PendingEntry>
+        get() = synchronized(lock) {
+            store.allPending().map { packet ->
+                PendingEntry(
+                    packet = packet,
+                    relay = packet.origin != nodeId &&
+                        packet.origin !in oldNodeIdsBacking,
+                )
+            }
+        }
+
+    /**
+     * Queued packets evicted to make room (oldest first) since this
+     * node was created. Expiry does not count here, so a shortened
+     * queue is never read as the whole record.
+     */
+    val pendingDropped: Int
+        get() = store.evicted
+
     /** Retry all stored packets, for every destination that has something pending. Returns {destination: [delivered packet_ids]}. */
     fun retryPending(): Map<String, List<String>> {
         val result = LinkedHashMap<String, List<String>>()
@@ -2865,6 +2903,16 @@ class PacketStore(
     private val entries = LinkedHashMap<Pair<String, String>, Entry>()
 
     /**
+     * Queued packets evicted to make room (oldest first) since this
+     * store was created. Expiry does not count here; the node's
+     * `pendingDropped` reads this (mirrors the JavaScript/Rust
+     * stores' `evicted`).
+     */
+    @Volatile
+    var evicted: Int = 0
+        private set
+
+    /**
      * The last save failure, if the file could not be written (the
      * in-memory queue still holds the packets; only a restart would
      * lose them). The reference raises a save failure from the
@@ -3035,6 +3083,7 @@ class PacketStore(
         if (entries.size >= maxPackets) {
             val oldest = entries.minByOrNull { it.value.storedAtMs }?.key ?: return false
             entries.remove(oldest)
+            evicted += 1
         }
         entries[key] = Entry(packet.destination, packet, clockMs())
         save()

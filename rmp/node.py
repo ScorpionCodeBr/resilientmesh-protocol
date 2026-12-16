@@ -20,7 +20,7 @@ import hashlib
 import json
 import threading
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Callable
 
 from rmp import crypto
@@ -218,6 +218,21 @@ def _encode_for_profile(packet: Packet, profile, json_raw: bytes) -> bytes:
     if len(json_raw) <= profile.max_payload_bytes:
         return json_raw
     return packet.to_cbor()
+
+
+@dataclass(frozen=True)
+class PendingEntry:
+    """One store-and-forward queue entry, as `Node.pending`
+    snapshots it. `relay` distinguishes a packet this node
+    originated (retried at its stored TTL) from one it was
+    relaying (retried with one hop spent, as it would have gone
+    out); it is derived from the packet's origin, not stored — a
+    packet whose origin is this node (current id or a retired
+    alias) was originated here (mirrors the Rust node's
+    `PendingEntry` and the JavaScript node's `pending`)."""
+
+    packet: Packet
+    relay: bool
 
 
 class Node:
@@ -2338,6 +2353,29 @@ class Node:
         happened. Only this node's own packet counts: another
         origin's stored packet reusing the id is not this send."""
         return self.store.contains(packet_id, self.node_id)
+
+    @property
+    def pending(self) -> tuple[PendingEntry, ...]:
+        """Snapshot of the store-and-forward queue, oldest first.
+        Reading prunes expired entries (and rewrites the store
+        file when it does), as `len(store)` does. A snapshot:
+        mutating it changes nothing."""
+        with self._lock:
+            return tuple(
+                PendingEntry(
+                    packet=packet,
+                    relay=packet.origin != self.node_id
+                    and packet.origin not in self._old_node_ids,
+                )
+                for packet in self.store.all_pending()
+            )
+
+    @property
+    def pending_dropped(self) -> int:
+        """Queued packets evicted to make room (oldest first) since
+        this node was created. Expiry does not count here, so a
+        shortened queue is never read as the whole record."""
+        return self.store.evicted
 
     def retry_pending(self) -> dict[str, list[str]]:
         """Retry all stored packets, for every destination that has

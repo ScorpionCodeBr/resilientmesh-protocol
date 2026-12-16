@@ -367,3 +367,36 @@ def test_store_packet_id_reused_by_another_origin():
     assert not store.contains(genuine.packet_id, a.node_id)
     assert store.contains(genuine.packet_id, attacker.node_id)
     assert len(store) == 1
+
+
+def test_pending_snapshot_and_eviction_count():
+    """Node.pending/pending_dropped parity (JS/Rust already had
+    them): the snapshot names own vs relay copies, evictions to
+    make room are counted, expiry is not."""
+    lonely = make_node("lonely", store=PacketStore(max_packets=2))
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    first = lonely.send_text(b.node_id, "one")
+    assert [(e.packet.packet_id, e.relay) for e in lonely.pending] == [
+        (first.packet_id, False)  # originated here
+    ]
+    assert lonely.pending_dropped == 0
+    # A relay copy (another origin) queued here reads as relay.
+    lonely.store.add(_packet(a, b.node_id))
+    assert [e.relay for e in lonely.pending] == [False, True]
+    # A third packet evicts the oldest and the drop is counted.
+    lonely.send_text(b.node_id, "two")
+    assert len(lonely.pending) == 2
+    assert lonely.pending_dropped == 1
+    assert first.packet_id not in [e.packet.packet_id for e in lonely.pending]
+
+
+def test_pending_expiry_is_not_counted_as_dropped():
+    store = PacketStore(max_age_seconds=0.05)
+    node = make_node("expiring", store=store)
+    b = Identity.generate("B")
+    node.send_text(b.node_id, "soon gone")
+    assert len(node.pending) == 1
+    time.sleep(0.1)
+    assert node.pending == ()
+    assert node.pending_dropped == 0

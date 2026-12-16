@@ -1065,6 +1065,44 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `pending snapshot names own and relay copies and counts evictions`() {
+        // pending/pendingDropped parity (JS/Rust already had them):
+        // the snapshot names own vs relay copies, evictions to make
+        // room are counted, expiry is not.
+        val medium = FakeMedium()
+        val lonely = MeshNode(
+            identity = Identity.generate("lonely"),
+            transports = listOf(
+                FakeTransport("wifi-direct", 1_000_000, medium, "lonely"),
+            ),
+            store = PacketStore(maxPackets = 2),
+        )
+        val bob = Identity.generate("bob")
+        val first = lonely.sendText(bob.nodeId, "one")
+        assertEquals(
+            listOf(first.packetId to false),
+            lonely.pending.map { it.packet.packetId to it.relay },
+        )
+        assertEquals(0, lonely.pendingDropped)
+        // A relay copy (another origin) queued here reads as relay.
+        val alice = Identity.generate("alice")
+        val relayPacket = RmpPacket(
+            type = PacketType.TEXT,
+            origin = alice.nodeId,
+            originPubkey = alice.publicKeyBytes,
+            destination = bob.nodeId,
+            payload = linkedMapOf("text" to "stored"),
+        ).sign { alice.sign(it) }
+        lonely.store.add(relayPacket)
+        assertEquals(listOf(false, true), lonely.pending.map { it.relay })
+        // A third packet evicts the oldest and the drop is counted.
+        lonely.sendText(bob.nodeId, "two")
+        assertEquals(2, lonely.pending.size)
+        assertEquals(1, lonely.pendingDropped)
+        assertTrue(lonely.pending.none { it.packet.packetId == first.packetId })
+    }
+
+    @Test
     fun `queued packet retries on beacon round when radio returns`() {
         // Destination already known, send queued because the path
         // was down, path comes back: no new-neighbor event ever

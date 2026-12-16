@@ -1919,6 +1919,20 @@ limiting against DoS; no PKI/automatic key exchange.
   retirement-ordered snapshots of retired addresses and announced
   rotations. Simulation only — no radio claim (375 Python tests,
   57 JS node checks, 310 Kotlin `:core` tests).
+* **Pending-queue query parity (Dec/2026):** the JavaScript and
+  Rust nodes exposed their store-and-forward queue — `pending`
+  (snapshot, oldest first, own vs relay copy named) and
+  `pendingDropped`/`pending_dropped` (packets evicted to make
+  room) — but the Python reference and the Kotlin port kept
+  theirs behind the raw store, and neither store even counted
+  evictions, so an operator could not ask "what is still queued,
+  and was anything thrown away to make room?" without poking
+  internals. Both now mirror the same semantics (`PendingEntry`
+  with the derived relay flag — a retired alias still counts as
+  own; reading prunes expired entries; expiry never counts as
+  dropped), and the Python CLI gained `/pending`. Simulation
+  only — no radio claim (377 Python tests, 311 Kotlin `:core`
+  tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

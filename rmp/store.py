@@ -50,6 +50,11 @@ class PacketStore:
         self.max_age_seconds = max_age_seconds
         self.max_packets = max_packets
         self._entries: dict[str, dict] = {}
+        # Queued packets evicted to make room (oldest first) since
+        # this store was created. Expiry does not count here; the
+        # node's `pending_dropped` reads this (mirrors the
+        # JavaScript/Rust stores' `evicted`).
+        self.evicted = 0
         if self.path and self.path.exists():
             self._load()
 
@@ -208,6 +213,7 @@ class PacketStore:
             return
         oldest = min(self._entries, key=lambda pid: self._entries[pid]["stored_at"])
         del self._entries[oldest]
+        self.evicted += 1
 
     def destinations(self) -> Iterable[str]:
         """Destinations with packets awaiting delivery."""

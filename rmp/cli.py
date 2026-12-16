@@ -149,7 +149,7 @@ def cmd_node(args) -> int:
           "/revoke-other <pubkey_hex> [reason] | /rotate | "
           "/revoke-self [reason] | /block <node_id> [reason] | "
           "/location <node_id> <lat> <lon> [note] | "
-          "/inbox | /peers | /routes | /quit")
+          "/inbox | /peers | /routes | /pending | /quit")
     print("rmp> ", end="", flush=True)
 
     try:
@@ -182,6 +182,18 @@ def cmd_node(args) -> int:
                 for route in sorted(routes, key=lambda r: r.destination):
                     print(f"  {route.destination[:16]}... via "
                           f"{route.next_hop[:16]}... metric {route.metric}")
+            elif line == "/pending":
+                pending = node.pending
+                if not pending:
+                    print("(nothing queued)")
+                for entry in pending:
+                    kind = "relay" if entry.relay else "own"
+                    print(f"  [{entry.packet.type}] {kind} to "
+                          f"{entry.packet.destination[:16]}... "
+                          f"id {entry.packet.packet_id[:8]}")
+                if node.pending_dropped:
+                    print(f"  ({node.pending_dropped} queued packet(s) "
+                          f"were evicted to make room)")
             elif line.startswith("/sos "):
                 try:
                     packet = node.send_sos(line[5:].strip())
@@ -311,7 +323,7 @@ def cmd_node(args) -> int:
             else:
                 print("unknown command. Try /msg, /sos, /broadcast, /official, "
                       "/pay, /revoke-other, /rotate, /revoke-self, /block, "
-                      "/location, /inbox, /peers, /routes or /quit.")
+                      "/location, /inbox, /peers, /routes, /pending or /quit.")
             print("rmp> ", end="", flush=True)
     except KeyboardInterrupt:
         print("\nExiting...")
