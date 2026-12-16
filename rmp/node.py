@@ -48,7 +48,13 @@ from rmp.fragment import (
     needs_fragmentation,
 )
 from rmp.identity import Identity
-from rmp.limits import RateLimiter
+from rmp.limits import (
+    DEFAULT_BLOCK_S,
+    DEFAULT_MAX_PACKETS as DEFAULT_RATE_LIMIT_PACKETS,
+    DEFAULT_MAX_TRACKED_SENDERS,
+    DEFAULT_WINDOW_S,
+    RateLimiter,
+)
 from rmp.packet import BROADCAST_DESTINATION, DEFAULT_TTL, Packet, PacketType, _b64decode
 from rmp.payment import create_intent, is_authentic_payment_intent
 from rmp.presence import (
@@ -282,6 +288,10 @@ class Node:
         max_pending: int | None = None,
         store_max_age_seconds: int | None = None,
         trusted_official_keys: Iterable[bytes] | None = None,
+        rate_limit_packets: int | None = None,
+        rate_limit_window_s: float | None = None,
+        rate_limit_block_s: float | None = None,
+        rate_limit_max_tracked_origins: int | None = None,
     ):
         if max_inbox_messages < 1:
             raise ValueError(
@@ -434,6 +444,66 @@ class Node:
             raise ValueError(
                 "max_pending/store_max_age_seconds belong on the "
                 "PacketStore passed as store"
+            )
+        # The per-origin rate-limiter parameters as node options
+        # (mirrors `rateLimitPackets`/`rateLimitWindowMs`/
+        # `rateLimitBlockMs`/`rateLimitMaxTrackedOrigins` in the
+        # JavaScript node and the `NodeOptions.rate_limit_*`
+        # fields in the Rust node; Python takes seconds, as the
+        # limiter itself does): a deployment can tune the DoS
+        # budget without building a whole RateLimiter just to set
+        # four numbers. With an injected limiter the parameters
+        # belong on that limiter, so passing both is refused
+        # instead of one silently winning (the `max_neighbors`
+        # rule above). Validation mirrors `rmp/limits.py`: a
+        # budget and a tracked-origin cap of at least 1, a window
+        # above 0, and a block of 0 allowed (drop without block).
+        if rate_limit_packets is not None and (
+            isinstance(rate_limit_packets, bool)
+            or not isinstance(rate_limit_packets, int)
+            or rate_limit_packets < 1
+        ):
+            raise ValueError(
+                "rate_limit_packets must be >= 1, "
+                f"got {rate_limit_packets!r}"
+            )
+        if rate_limit_window_s is not None and (
+            isinstance(rate_limit_window_s, bool)
+            or not isinstance(rate_limit_window_s, (int, float))
+            or not rate_limit_window_s > 0
+        ):
+            raise ValueError(
+                "rate_limit_window_s must be > 0, "
+                f"got {rate_limit_window_s!r}"
+            )
+        if rate_limit_block_s is not None and (
+            isinstance(rate_limit_block_s, bool)
+            or not isinstance(rate_limit_block_s, (int, float))
+            or not rate_limit_block_s >= 0
+        ):
+            raise ValueError(
+                "rate_limit_block_s must be >= 0, "
+                f"got {rate_limit_block_s!r}"
+            )
+        if rate_limit_max_tracked_origins is not None and (
+            isinstance(rate_limit_max_tracked_origins, bool)
+            or not isinstance(rate_limit_max_tracked_origins, int)
+            or rate_limit_max_tracked_origins < 1
+        ):
+            raise ValueError(
+                "rate_limit_max_tracked_origins must be >= 1, "
+                f"got {rate_limit_max_tracked_origins!r}"
+            )
+        if rate_limiter is not None and (
+            rate_limit_packets is not None
+            or rate_limit_window_s is not None
+            or rate_limit_block_s is not None
+            or rate_limit_max_tracked_origins is not None
+        ):
+            raise ValueError(
+                "rate_limit_packets/rate_limit_window_s/"
+                "rate_limit_block_s/rate_limit_max_tracked_origins "
+                "belong on the RateLimiter passed as rate_limiter"
             )
         self.identity = identity
         # Where the current identity persists (the PEM file the
@@ -702,12 +772,42 @@ class Node:
         # only by a genuine, unrelayed packet (see
         # `_on_tcp_receive`).
         self._tcp_known_ids: dict[str, None] = {}
+        # The per-origin rate limiter (SPEC section 4.5): the
+        # injected one, or the node's own built from the
+        # `rate_limit_*` options above. Kept on the node (the
+        # router holds the same object) so the effective
+        # parameters are readable below.
+        self.rate_limiter = (
+            rate_limiter if rate_limiter is not None
+            else RateLimiter(
+                max_packets=(
+                    rate_limit_packets
+                    if rate_limit_packets is not None
+                    else DEFAULT_RATE_LIMIT_PACKETS
+                ),
+                window_s=(
+                    rate_limit_window_s
+                    if rate_limit_window_s is not None
+                    else DEFAULT_WINDOW_S
+                ),
+                block_s=(
+                    rate_limit_block_s
+                    if rate_limit_block_s is not None
+                    else DEFAULT_BLOCK_S
+                ),
+                max_tracked_senders=(
+                    rate_limit_max_tracked_origins
+                    if rate_limit_max_tracked_origins is not None
+                    else DEFAULT_MAX_TRACKED_SENDERS
+                ),
+            )
+        )
         self.router = Router(
             node_id=self.node_id,
             deliver_fn=self._deliver,
             transmit_fn=self._transmit,
             store=self.store,
-            rate_limiter=rate_limiter,
+            rate_limiter=self.rate_limiter,
         )
         if medium is not None:
             medium.register(self, 0.0, 0.0)
@@ -812,6 +912,43 @@ class Node:
         JavaScript/Kotlin nodes). Read from the store, so it
         never disagrees with the store in use."""
         return self.store.max_age_seconds
+
+    @property
+    def rate_limit_packets(self) -> int:
+        """The effective per-origin packet budget: the
+        `rate_limit_packets` constructor option, or the injected
+        limiter's own budget when `rate_limiter` was passed in
+        (mirrors `rateLimitPackets` in the JavaScript node).
+        Read from the limiter, so it never disagrees with the
+        limiter in use."""
+        return self.rate_limiter.max_packets
+
+    @property
+    def rate_limit_window_s(self) -> float:
+        """The effective rate-limit window, in seconds: the
+        `rate_limit_window_s` constructor option, or the
+        injected limiter's own window when `rate_limiter` was
+        passed in (mirrors `rateLimitWindowMs` in the
+        JavaScript node). Read from the limiter."""
+        return self.rate_limiter.window_s
+
+    @property
+    def rate_limit_block_s(self) -> float:
+        """The effective rate-limit block, in seconds: the
+        `rate_limit_block_s` constructor option, or the injected
+        limiter's own block when `rate_limiter` was passed in
+        (mirrors `rateLimitBlockMs` in the JavaScript node).
+        Read from the limiter."""
+        return self.rate_limiter.block_s
+
+    @property
+    def rate_limit_max_tracked_origins(self) -> int:
+        """The effective cap on origins the rate limiter tracks:
+        the `rate_limit_max_tracked_origins` constructor option,
+        or the injected limiter's own cap when `rate_limiter`
+        was passed in (mirrors `rateLimitMaxTrackedOrigins` in
+        the JavaScript node). Read from the limiter."""
+        return self.rate_limiter.max_tracked_senders
 
     @property
     def signing_pubkey(self) -> bytes:

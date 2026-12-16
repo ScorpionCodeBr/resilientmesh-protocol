@@ -239,6 +239,93 @@ def test_max_neighbors_e_opcao_do_no():
     assert [info.node_id for info in node.neighbor_infos()] == [first.node_id]
 
 
+def test_rate_limit_e_opcao_do_no():
+    """The per-origin rate-limiter parameters were node options
+    in the JavaScript and Rust nodes (rateLimitPackets/
+    rateLimitWindowMs/rateLimitBlockMs/rateLimitMaxTrackedOrigins
+    and NodeOptions.rate_limit_*) but only reachable by injecting
+    a whole RateLimiter here and in Kotlin: a deployment could
+    not tune the DoS budget via the node options. They are now
+    validated constructor options wired into the limiter the
+    node creates; with an injected limiter the parameters belong
+    on that limiter, so passing both is refused instead of one
+    silently winning."""
+    from rmp.limits import RateLimiter
+
+    defaults = Node(Identity.generate("Defaults"))
+    assert defaults.rate_limit_packets == 30
+    assert defaults.rate_limit_window_s == 60.0
+    assert defaults.rate_limit_block_s == 300.0
+    assert defaults.rate_limit_max_tracked_origins == 1024
+    assert defaults.rate_limiter is defaults.router.rate_limiter
+    for kwargs in (
+        {"rate_limit_packets": 0},
+        {"rate_limit_packets": True},
+        {"rate_limit_window_s": 0},
+        {"rate_limit_window_s": "60"},
+        {"rate_limit_block_s": -1},
+        {"rate_limit_max_tracked_origins": 0},
+    ):
+        with pytest.raises(ValueError):
+            Node(Identity.generate("C"), **kwargs)
+    with pytest.raises(ValueError):
+        Node(
+            Identity.generate("C"),
+            rate_limiter=RateLimiter(max_packets=2),
+            rate_limit_packets=1,
+        )
+    # A zero block is allowed, as in the limiter itself.
+    assert Node(
+        Identity.generate("C"), rate_limit_block_s=0
+    ).rate_limit_block_s == 0
+    # An injected limiter keeps its own parameters, and the node
+    # reports them.
+    injected = Node(
+        Identity.generate("Injected"),
+        rate_limiter=RateLimiter(
+            max_packets=2, window_s=10, block_s=20,
+            max_tracked_senders=3,
+        ),
+    )
+    assert injected.rate_limit_packets == 2
+    assert injected.rate_limit_window_s == 10
+    assert injected.rate_limit_block_s == 20
+    assert injected.rate_limit_max_tracked_origins == 3
+    # A two-packet budget is enforced: the third valid packet
+    # from the same origin inside the window is rate-limited
+    # and never reaches the inbox.
+    node = Node(
+        Identity.generate("A"),
+        rate_limit_packets=2,
+        rate_limit_window_s=60,
+        rate_limit_block_s=60,
+        rate_limit_max_tracked_origins=4,
+    )
+    assert node.rate_limit_packets == 2
+    assert node.rate_limiter.max_packets == 2
+    peer = Identity.generate("Peer")
+    for _ in range(2):
+        pkt = Packet(
+            type=PacketType.TEXT,
+            origin=peer.node_id,
+            origin_pubkey=peer.public_key_bytes,
+            destination=node.node_id,
+            payload={"text": "hi"},
+        )
+        pkt.sign(peer.sign)
+        assert node.receive(pkt.to_bytes()) == "delivered"
+    pkt = Packet(
+        type=PacketType.TEXT,
+        origin=peer.node_id,
+        origin_pubkey=peer.public_key_bytes,
+        destination=node.node_id,
+        payload={"text": "hi"},
+    )
+    pkt.sign(peer.sign)
+    assert node.receive(pkt.to_bytes()) == "rate_limited"
+    assert len(node.inbox) == 2
+
+
 def test_neighbor_expiry_e_opcao_do_no():
     """Neighbor expiry was hardcoded at 90 s in the JavaScript and
     Rust nodes and only reachable by injecting a whole

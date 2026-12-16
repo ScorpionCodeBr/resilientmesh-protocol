@@ -3398,6 +3398,106 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `rate limit parameters are constructor options`() {
+        // The per-origin rate-limiter parameters were node
+        // options in the JavaScript and Rust nodes
+        // (rateLimitPackets/rateLimitWindowMs/rateLimitBlockMs/
+        // rateLimitMaxTrackedOrigins and NodeOptions.rate_limit_*)
+        // but only reachable by injecting a whole RateLimiter
+        // here and in Python: a deployment could not tune the
+        // DoS budget via the node options.
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(DEFAULT_MAX_PACKETS_PER_ORIGIN, defaults.rateLimitPackets)
+        assertEquals(30, defaults.rateLimitPackets)
+        assertEquals(DEFAULT_RATE_WINDOW_MS, defaults.rateLimitWindowMs)
+        assertEquals(60_000L, defaults.rateLimitWindowMs)
+        assertEquals(DEFAULT_RATE_BLOCK_MS, defaults.rateLimitBlockMs)
+        assertEquals(300_000L, defaults.rateLimitBlockMs)
+        assertEquals(
+            DEFAULT_MAX_TRACKED_SENDERS,
+            defaults.rateLimitMaxTrackedOrigins,
+        )
+        assertEquals(1024, defaults.rateLimitMaxTrackedOrigins)
+        assertTrue(defaults.rateLimiter === defaults.router.rateLimiter)
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), rateLimitPackets = 0)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), rateLimitWindowMs = 0)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), rateLimitBlockMs = -1)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                rateLimitMaxTrackedOrigins = 0,
+            )
+        }
+        // With an injected limiter the parameters belong on
+        // that limiter: passing both is refused instead of one
+        // silently winning.
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                rateLimiter = RateLimiter(maxPackets = 2),
+                rateLimitPackets = 1,
+            )
+        }
+        // A zero block is allowed, as in the limiter itself.
+        val zeroBlock = MeshNode(
+            identity = Identity.generate("carol"),
+            rateLimitBlockMs = 0,
+        )
+        assertEquals(0L, zeroBlock.rateLimitBlockMs)
+        zeroBlock.stop()
+        // An injected limiter keeps its own parameters, and
+        // the node reports them.
+        val injected = MeshNode(
+            identity = Identity.generate("injected"),
+            rateLimiter = RateLimiter(
+                maxPackets = 2,
+                windowMs = 10_000,
+                blockMs = 20_000,
+                maxTrackedSenders = 3,
+            ),
+        )
+        assertEquals(2, injected.rateLimitPackets)
+        assertEquals(10_000L, injected.rateLimitWindowMs)
+        assertEquals(20_000L, injected.rateLimitBlockMs)
+        assertEquals(3, injected.rateLimitMaxTrackedOrigins)
+        // A two-packet budget is enforced: the third valid
+        // packet from the same origin inside the window is
+        // rate-limited and never reaches the inbox.
+        val node = MeshNode(
+            identity = Identity.generate("a"),
+            rateLimitPackets = 2,
+            rateLimitWindowMs = 60_000,
+            rateLimitBlockMs = 60_000,
+            rateLimitMaxTrackedOrigins = 4,
+        )
+        assertEquals(2, node.rateLimitPackets)
+        assertEquals(2, node.rateLimiter.maxPackets)
+        val peer = Identity.generate("peer")
+        repeat(2) {
+            val packet = RmpPacket(
+                PacketType.TEXT, peer.nodeId, peer.publicKeyBytes,
+                node.nodeId, linkedMapOf("text" to "hi"),
+            ).sign { peer.sign(it) }
+            assertEquals("delivered", node.receive(packet.toJsonBytes()))
+        }
+        val third = RmpPacket(
+            PacketType.TEXT, peer.nodeId, peer.publicKeyBytes,
+            node.nodeId, linkedMapOf("text" to "hi"),
+        ).sign { peer.sign(it) }
+        assertEquals("rate_limited", node.receive(third.toJsonBytes()))
+        assertEquals(2, node.inbox.size)
+        defaults.stop()
+        injected.stop()
+        node.stop()
+    }
+
+    @Test
     fun `neighbor expiry is a constructor option`() {
         // Neighbor expiry was hardcoded at 90 s in the JavaScript
         // and Rust nodes and only reachable by injecting a whole

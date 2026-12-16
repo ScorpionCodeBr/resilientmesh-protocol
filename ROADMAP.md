@@ -2262,6 +2262,31 @@ limiting against DoS; no PKI/automatic key exchange.
   unchanged, packet-heard neighbors included). Simulation only
   — no radio claim (390 Python tests, 66 JS node checks, 322
   Kotlin `:core` tests, 136 Rust tests).
+* **Rate-limiter parameters as node options in Python and
+  Kotlin (Dec/2026):** the per-origin rate limiter's budget,
+  window, block and tracked-origin cap were constructor
+  options in the JavaScript and Rust nodes
+  (`rateLimitPackets`/`rateLimitWindowMs`/`rateLimitBlockMs`/
+  `rateLimitMaxTrackedOrigins`, `NodeOptions.rate_limit_*`)
+  but only reachable by injecting a whole `RateLimiter` in
+  Python and Kotlin, so a deployment could not tune the DoS
+  budget (a denser mesh may want a tighter budget, a test a
+  two-packet one) via the node options.
+  `rate_limit_packets`/`rate_limit_window_s`/
+  `rate_limit_block_s`/`rate_limit_max_tracked_origins`
+  (Python, seconds) and the camelCase millisecond forms
+  (Kotlin) are now validated constructor options with the
+  same defaults (30 packets / 60 s window / 300 s block /
+  1,024 tracked origins; a zero block stays allowed, as in
+  the limiter itself), wired into the limiter the node
+  creates; where the limiter can be injected, the parameters
+  belong on that limiter, so passing both is refused instead
+  of one silently winning (the `max_neighbors` rule), and
+  the readable `rate_limit_*`/`rateLimit*` properties report
+  the effective values either way (limiter behavior
+  unchanged). Simulation only — no radio claim (391 Python
+  tests, 66 JS node checks, 323 Kotlin `:core` tests, 136
+  Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

@@ -252,6 +252,23 @@ class MeshNode(
     // calls do. The readable set (hex) is the
     // `trustedOfficialKeys` property.
     trustedOfficialKeys: Collection<ByteArray> = emptyList(),
+    // The per-origin rate-limiter parameters as node options
+    // (mirrors `rateLimitPackets`/`rateLimitWindowMs`/
+    // `rateLimitBlockMs`/`rateLimitMaxTrackedOrigins` in the
+    // JavaScript node and the `NodeOptions.rate_limit_*` fields
+    // in the Rust node): a deployment can tune the DoS budget
+    // without building a whole RateLimiter just to set four
+    // numbers. Null keeps the defaults; with an injected
+    // `rateLimiter` the parameters belong on that limiter, so
+    // passing both is refused instead of one silently winning
+    // (the `maxNeighbors` rule above). The readable effective
+    // values are the `rateLimitPackets`/`rateLimitWindowMs`/
+    // `rateLimitBlockMs`/`rateLimitMaxTrackedOrigins`
+    // properties.
+    rateLimitPackets: Int? = null,
+    rateLimitWindowMs: Long? = null,
+    rateLimitBlockMs: Long? = null,
+    rateLimitMaxTrackedOrigins: Int? = null,
 ) {
     init {
         require(maxInboxMessages >= 1) {
@@ -348,6 +365,35 @@ class MeshNode(
                 "official key must be the raw 32-byte Ed25519 public key"
             }
         }
+        // Validation mirrors Limits.kt: a budget and a
+        // tracked-origin cap of at least 1, a window above 0,
+        // and a block of 0 allowed (drop without block).
+        require(rateLimitPackets == null || rateLimitPackets >= 1) {
+            "rateLimitPackets must be >= 1, got $rateLimitPackets"
+        }
+        require(rateLimitWindowMs == null || rateLimitWindowMs > 0) {
+            "rateLimitWindowMs must be > 0, got $rateLimitWindowMs"
+        }
+        require(rateLimitBlockMs == null || rateLimitBlockMs >= 0) {
+            "rateLimitBlockMs must be >= 0, got $rateLimitBlockMs"
+        }
+        require(
+            rateLimitMaxTrackedOrigins == null ||
+                rateLimitMaxTrackedOrigins >= 1,
+        ) {
+            "rateLimitMaxTrackedOrigins must be >= 1, " +
+                "got $rateLimitMaxTrackedOrigins"
+        }
+        require(
+            rateLimiter == null ||
+                (rateLimitPackets == null && rateLimitWindowMs == null &&
+                    rateLimitBlockMs == null &&
+                    rateLimitMaxTrackedOrigins == null),
+        ) {
+            "rateLimitPackets/rateLimitWindowMs/rateLimitBlockMs/" +
+                "rateLimitMaxTrackedOrigins belong on the " +
+                "RateLimiter passed as rateLimiter"
+        }
     }
 
     /** Neighbors discovered by signed presence beacon: direct
@@ -404,6 +450,36 @@ class MeshNode(
      * in. Read from the store, so it never disagrees with the
      * store in use. */
     val storeMaxAgeSeconds: Int get() = store.maxAgeSeconds
+
+    /** The effective per-origin packet budget: the
+     * `rateLimitPackets` constructor option, or the injected
+     * limiter's own budget when `rateLimiter` was passed in
+     * (mirrors `rateLimitPackets` in the JavaScript node).
+     * Read from the limiter, so it never disagrees with the
+     * limiter in use. */
+    val rateLimitPackets: Int get() = rateLimiter.maxPackets
+
+    /** The effective rate-limit window, in milliseconds: the
+     * `rateLimitWindowMs` constructor option, or the injected
+     * limiter's own window when `rateLimiter` was passed in
+     * (mirrors `rateLimitWindowMs` in the JavaScript node).
+     * Read from the limiter. */
+    val rateLimitWindowMs: Long get() = rateLimiter.windowMs
+
+    /** The effective rate-limit block, in milliseconds: the
+     * `rateLimitBlockMs` constructor option, or the injected
+     * limiter's own block when `rateLimiter` was passed in
+     * (mirrors `rateLimitBlockMs` in the JavaScript node).
+     * Read from the limiter. */
+    val rateLimitBlockMs: Long get() = rateLimiter.blockMs
+
+    /** The effective cap on origins the rate limiter tracks:
+     * the `rateLimitMaxTrackedOrigins` constructor option, or
+     * the injected limiter's own cap when `rateLimiter` was
+     * passed in (mirrors `rateLimitMaxTrackedOrigins` in the
+     * JavaScript node). Read from the limiter. */
+    val rateLimitMaxTrackedOrigins: Int
+        get() = rateLimiter.maxTrackedSenders
 
     val nodeId: String get() = identity.nodeId
     val shortId: String get() = identity.shortId
@@ -663,12 +739,25 @@ class MeshNode(
     private val seenRotations = LinkedHashMap<Pair<String, String>, Unit>()
     private val seenRevocations = LinkedHashMap<String, Unit>()
 
+    // The per-origin rate limiter (SPEC section 4.5): the
+    // injected one, or the node's own built from the
+    // `rateLimit*` options above. Kept on the node (the router
+    // holds the same object) so the effective parameters are
+    // readable through the `rateLimit*` properties.
+    val rateLimiter: RateLimiter = rateLimiter ?: RateLimiter(
+        maxPackets = rateLimitPackets ?: DEFAULT_MAX_PACKETS_PER_ORIGIN,
+        windowMs = rateLimitWindowMs ?: DEFAULT_RATE_WINDOW_MS,
+        blockMs = rateLimitBlockMs ?: DEFAULT_RATE_BLOCK_MS,
+        maxTrackedSenders = rateLimitMaxTrackedOrigins
+            ?: DEFAULT_MAX_TRACKED_SENDERS,
+    )
+
     val router = Router(
         nodeId = nodeId,
         deliverFn = ::deliver,
         transmitFn = ::transmit,
         store = this.store,
-        rateLimiter = rateLimiter ?: RateLimiter(),
+        rateLimiter = this.rateLimiter,
     )
 
     // Distance-vector routes (v0.7, see Routing.kt): destination ->
