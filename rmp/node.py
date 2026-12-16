@@ -53,6 +53,7 @@ from rmp.packet import BROADCAST_DESTINATION, DEFAULT_TTL, Packet, PacketType, _
 from rmp.payment import create_intent, is_authentic_payment_intent
 from rmp.presence import (
     DEFAULT_BEACON_INTERVAL_S,
+    DEFAULT_MAX_NEIGHBORS,
     Beacon,
     NeighborTable,
     is_beacon,
@@ -255,6 +256,7 @@ class Node:
         max_heard_neighbors: int = MAX_HEARD_NEIGHBORS,
         max_contact_keys: int = MAX_CONTACT_KEYS,
         max_tcp_known_ids: int = MAX_TCP_KNOWN_IDS,
+        max_neighbors: int | None = None,
     ):
         if max_inbox_messages < 1:
             raise ValueError(
@@ -275,6 +277,23 @@ class Node:
         if max_tcp_known_ids < 1:
             raise ValueError(
                 f"max_tcp_known_ids must be >= 1, got {max_tcp_known_ids}"
+            )
+        # The beacon-neighbor table cap as a node option (mirrors
+        # `maxNeighbors` in the JavaScript node and
+        # `NodeOptions.max_neighbors` in the Rust node): a
+        # small-memory deployment can shrink it without building a
+        # whole NeighborTable just to set one number. With an
+        # injected table the cap belongs on that table, so passing
+        # both is refused instead of one silently winning (the
+        # JavaScript node's store/maxPending rule).
+        if max_neighbors is not None and max_neighbors < 1:
+            raise ValueError(
+                f"max_neighbors must be >= 1, got {max_neighbors}"
+            )
+        if presence is not None and max_neighbors is not None:
+            raise ValueError(
+                "max_neighbors belongs on the NeighborTable passed "
+                "as presence"
             )
         self.identity = identity
         # Where the current identity persists (the PEM file the
@@ -320,7 +339,16 @@ class Node:
         # presence.py): direct radio range, with expiry. `neighbors`
         # above is kept as the plain set for backward compatibility and
         # is kept in sync with this table (see prune_neighbors).
-        self.presence = presence if presence is not None else NeighborTable()
+        self.presence = (
+            presence if presence is not None
+            else NeighborTable(
+                max_neighbors=(
+                    max_neighbors
+                    if max_neighbors is not None
+                    else DEFAULT_MAX_NEIGHBORS
+                )
+            )
+        )
         # Neighbors learned from packets alone (no accepted beacon
         # yet), node_id -> last-heard time on the presence clock,
         # longest-silent first. Bounded and expiring (see
@@ -475,6 +503,15 @@ class Node:
     @property
     def short_id(self) -> str:
         return self.identity.short_id
+
+    @property
+    def max_neighbors(self) -> int:
+        """The effective beacon-neighbor table cap: the
+        `max_neighbors` constructor option, or the injected
+        table's own cap when `presence` was passed in (mirrors
+        `maxNeighbors` in the JavaScript/Kotlin nodes). Read from
+        the table, so it never disagrees with the table in use."""
+        return self.presence.max_neighbors
 
     @property
     def signing_pubkey(self) -> bytes:

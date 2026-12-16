@@ -2086,6 +2086,23 @@ limiting against DoS; no PKI/automatic key exchange.
   validated constructor options with the same defaults, wired into
   the registry the node creates (eviction behavior unchanged).
   Simulation only — no radio claim (315 Kotlin `:core` tests).
+* **Neighbor-cap node options in Python and Kotlin (Dec/2026):**
+  the JavaScript node (`maxNeighbors`) and the Rust node
+  (`NodeOptions.max_neighbors`) take the beacon-neighbor table
+  cap as a node constructor option, but the Python `Node` and
+  the Kotlin `MeshNode` did not — there the cap was only
+  reachable by constructing and injecting a whole
+  `NeighborTable`, unlike the other table caps — so a
+  small-memory deployment could not shrink it via the node
+  options. `max_neighbors`/`maxNeighbors` are now validated
+  constructor options with the same default (256), wired into
+  the table the node creates; with an injected table the cap
+  belongs on that table, so passing both is refused instead of
+  one silently winning (the JavaScript store/`maxPending`
+  rule), and the readable `max_neighbors`/`maxNeighbors`
+  reports the effective cap either way (table-full behavior
+  unchanged). Simulation only — no radio claim (383 Python
+  tests, 316 Kotlin `:core` tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

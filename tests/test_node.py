@@ -8,6 +8,7 @@ import pytest
 from rmp import crypto
 from rmp.identity import Identity
 from rmp.node import MAX_INBOX_MESSAGES, MAX_TCP_KNOWN_IDS, Node
+from rmp.presence import DEFAULT_MAX_NEIGHBORS, Beacon, NeighborTable
 from rmp.transports import SimulatedMedium
 from rmp.packet import Packet, PacketType
 from scripts.demo_mesh import run_demo
@@ -192,3 +193,47 @@ def test_tcp_known_ids_tem_teto_e_esquece_o_mais_antigo():
     ]
     with pytest.raises(ValueError):
         Node(Identity.generate("B"), max_tcp_known_ids=0)
+
+
+def test_max_neighbors_e_opcao_do_no():
+    """The beacon-neighbor cap was only reachable by injecting a
+    whole NeighborTable, unlike the JavaScript/Rust node options
+    (maxNeighbors / NodeOptions.max_neighbors) and the other caps
+    here: a small-memory deployment could not shrink it via the
+    node options. It is now a validated constructor option wired
+    into the table the node creates; with an injected table the
+    cap belongs on that table, so passing both is refused instead
+    of one silently winning."""
+    defaults = Node(Identity.generate("Defaults"))
+    assert DEFAULT_MAX_NEIGHBORS == 256
+    assert defaults.max_neighbors == 256
+    assert defaults.presence.max_neighbors == 256
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), max_neighbors=0)
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), max_neighbors=-1)
+    with pytest.raises(ValueError):
+        Node(
+            Identity.generate("C"),
+            presence=NeighborTable(max_neighbors=2),
+            max_neighbors=1,
+        )
+    # An injected table keeps its own cap, and the node reports it.
+    injected = Node(
+        Identity.generate("Injected"),
+        presence=NeighborTable(max_neighbors=2),
+    )
+    assert injected.max_neighbors == 2
+    # A one-neighbor table takes the first beacon and refuses the
+    # second distinct neighbor (table-full): it never appears as
+    # a neighbor here.
+    node = Node(Identity.generate("A"), max_neighbors=1)
+    assert node.max_neighbors == 1
+    assert node.presence.max_neighbors == 1
+    first = Identity.generate("First")
+    second = Identity.generate("Second")
+    assert node.receive(Beacon.create(first, counter=1).to_bytes()) == "beacon"
+    assert first.node_id in node.presence
+    assert node.receive(Beacon.create(second, counter=1).to_bytes()) == "beacon"
+    assert second.node_id not in node.presence
+    assert [info.node_id for info in node.neighbor_infos()] == [first.node_id]

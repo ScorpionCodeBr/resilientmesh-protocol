@@ -165,7 +165,11 @@ class MeshNode(
     var identity: Identity,
     val transports: List<RmpTransport> = emptyList(),
     val onMessage: ((RmpPacket) -> Unit)? = null,
-    val presence: NeighborTable = NeighborTable(),
+    // Injected for tests (a table sharing the test clock); the
+    // Python reference has the same parameter. Null creates the
+    // node's own table, capped by `maxNeighbors` below. The
+    // readable non-null table is the `presence` property.
+    presence: NeighborTable? = null,
     store: PacketStore? = null,
     // Where the current identity persists (the PEM file the caller
     // loaded it from), so `rotateIdentity` can re-save the new
@@ -181,6 +185,17 @@ class MeshNode(
     val maxPeerBindings: Int = MAX_PEER_BINDINGS,
     val maxRotations: Int = DEFAULT_MAX_ROTATIONS,
     val maxRevocations: Int = DEFAULT_MAX_REVOCATIONS,
+    // The beacon-neighbor table cap as a node option (mirrors
+    // `maxNeighbors` in the JavaScript node and
+    // `NodeOptions.max_neighbors` in the Rust node): a
+    // small-memory deployment can shrink it without building a
+    // whole NeighborTable just to set one number. Null keeps the
+    // default; with an injected `presence` table the cap belongs
+    // on that table, so passing both is refused instead of one
+    // silently winning (the JavaScript node's store/maxPending
+    // rule). The readable effective cap is the `maxNeighbors`
+    // property.
+    maxNeighbors: Int? = null,
     // Per-origin packet rate limiter (SPEC, section 4.5); injected
     // for tests (a limiter sharing the test clock). The Python
     // reference has the same parameter.
@@ -208,7 +223,27 @@ class MeshNode(
         require(maxRevocations >= 1) {
             "maxRevocations must be >= 1, got $maxRevocations"
         }
+        require(maxNeighbors == null || maxNeighbors >= 1) {
+            "maxNeighbors must be >= 1, got $maxNeighbors"
+        }
+        require(presence == null || maxNeighbors == null) {
+            "maxNeighbors belongs on the NeighborTable passed as presence"
+        }
     }
+
+    /** Neighbors discovered by signed presence beacon: direct
+     * radio range, with expiry. The injected table when one was
+     * passed, otherwise the node's own, capped by the
+     * `maxNeighbors` constructor option. */
+    val presence: NeighborTable = presence ?: NeighborTable(
+        maxNeighbors = maxNeighbors ?: DEFAULT_MAX_NEIGHBORS,
+    )
+
+    /** The effective beacon-neighbor table cap: the
+     * `maxNeighbors` constructor option, or the injected table's
+     * own cap when `presence` was passed in. Read from the
+     * table, so it never disagrees with the table in use. */
+    val maxNeighbors: Int get() = presence.maxNeighbors
 
     val nodeId: String get() = identity.nodeId
     val shortId: String get() = identity.shortId

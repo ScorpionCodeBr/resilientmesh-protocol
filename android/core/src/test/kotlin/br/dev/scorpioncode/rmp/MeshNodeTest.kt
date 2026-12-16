@@ -3183,4 +3183,61 @@ class MeshNodeTest {
         b.stop()
         c.stop()
     }
+
+    @Test
+    fun `neighbor cap is a constructor option`() {
+        // The beacon-neighbor cap was only reachable by injecting
+        // a whole NeighborTable, unlike the JavaScript/Rust node
+        // options (maxNeighbors / NodeOptions.max_neighbors) and
+        // the other caps here: a small-memory deployment could not
+        // shrink it via the node options.
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(DEFAULT_MAX_NEIGHBORS, defaults.maxNeighbors)
+        assertEquals(256, defaults.maxNeighbors)
+        assertEquals(DEFAULT_MAX_NEIGHBORS, defaults.presence.maxNeighbors)
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxNeighbors = 0)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxNeighbors = -1)
+        }
+        // With an injected table the cap belongs on that table:
+        // passing both is refused instead of one silently winning.
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                presence = NeighborTable(maxNeighbors = 2),
+                maxNeighbors = 1,
+            )
+        }
+        // An injected table keeps its own cap, and the node
+        // reports it.
+        val injected = MeshNode(
+            identity = Identity.generate("injected"),
+            presence = NeighborTable(maxNeighbors = 2),
+        )
+        assertEquals(2, injected.maxNeighbors)
+        // A one-neighbor table takes the first beacon and refuses
+        // the second distinct neighbor (table-full): it never
+        // appears as a neighbor here.
+        val node = MeshNode(
+            identity = Identity.generate("a"),
+            maxNeighbors = 1,
+        )
+        assertEquals(1, node.maxNeighbors)
+        assertEquals(1, node.presence.maxNeighbors)
+        val first = Identity.generate("first")
+        val second = Identity.generate("second")
+        assertEquals("beacon", node.receive(Beacon.create(first, 1).toBytes()))
+        assertTrue(first.nodeId in node.presence)
+        assertEquals("beacon", node.receive(Beacon.create(second, 1).toBytes()))
+        assertFalse(second.nodeId in node.presence)
+        assertEquals(
+            listOf(first.nodeId),
+            node.neighborInfos().map { it.nodeId },
+        )
+        defaults.stop()
+        injected.stop()
+        node.stop()
+    }
 }
