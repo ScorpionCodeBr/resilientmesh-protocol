@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.nio.file.Files
 import org.junit.jupiter.api.assertThrows
 
 // ---------------------------------------------------------------------------
@@ -1201,6 +1202,57 @@ class MeshNodeTest {
         ).sign { alice.identity.sign(it) }
         assertEquals("delivered", bob.receive(stale.toJsonBytes()))
         assertEquals(2, bob.inbox.size)
+    }
+
+    @Test
+    fun `rotation re-saves the identity file`() {
+        // MeshService loads identity.pem at start; without the node
+        // knowing that path, a rotation lived only in memory and
+        // STOP/START resurrected the retired key peers had just been
+        // told to stop using. The JavaScript/Rust nodes re-save on
+        // rotation; the Kotlin node now does too.
+        val dir = Files.createTempDirectory("rmp-rotate-persist")
+        val path = dir.resolve("identity.pem")
+        val identity = Identity.generate("Bob")
+        identity.save(path)
+        val node = MeshNode(identity = identity, identityPath = path)
+        val oldId = node.nodeId
+        val announcement = node.rotateIdentity()
+        assertTrue(node.nodeId != oldId)
+        assertEquals(announcement.newNodeId, node.nodeId)
+        // A restart loads the NEW identity, signing and encryption
+        // keys alike.
+        val reloaded = Identity.load(path)
+        assertEquals(node.nodeId, reloaded.nodeId)
+        assertTrue(
+            node.identity.encryptionPublicKeyBytes
+                .contentEquals(reloaded.encryptionPublicKeyBytes),
+        )
+        node.stop()
+    }
+
+    @Test
+    fun `rotation save failure throws before announcing`() {
+        // The save runs before the announcement broadcast (as in the
+        // JavaScript/Rust nodes): a failure surfaces to the caller
+        // with the rotation applied locally but not announced,
+        // instead of peers following a new address a restart would
+        // silently undo.
+        val dir = Files.createTempDirectory("rmp-rotate-save-failure")
+        val blocker = dir.resolve("blocker")
+        Files.writeString(blocker, "not a directory")
+        val medium = FakeMedium()
+        val transport = FakeTransport("wifi-direct", 1_000_000, medium, "bob")
+        val node = MeshNode(
+            identity = Identity.generate("Bob"),
+            transports = listOf(transport),
+            identityPath = blocker.resolve("identity.pem"),
+        )
+        val oldId = node.nodeId
+        assertThrows<Exception> { node.rotateIdentity() }
+        assertTrue(node.nodeId != oldId)
+        assertEquals(0, transport.broadcastCalls)
+        node.stop()
     }
 
     @Test

@@ -1459,7 +1459,7 @@ section should be repeated as fact on the basis of a field result.
   here, on the JVM, with cross-language test vectors
   (`android/scripts/gen_vectors.py` generates them from the real
   Python implementation; `VectorsTest` decodes and re-encodes every
-  one): **298 Kotlin `:core` tests**, plus the Python suite
+  one): **300 Kotlin `:core` tests**, plus the Python suite
   (section 11). The debug APK builds here (`android/BUILD.md`); it
   has never been installed or run on a phone.
 * **Transports.** `BleTransport` (advertising + GATT server/client,
@@ -1491,7 +1491,11 @@ section should be repeated as fact on the basis of a field result.
   to a JSON file in the reference format when given a path (the
   Android service passes `store.json` in the private files dir, so
   queued packets survive STOP/START and process death) and stays
-  in-memory without one, like the reference. Locking: `receive`
+  in-memory without one, like the reference. A key rotation
+  re-saves the new identity over `identity.pem` before the
+  announcement is broadcast (the node is told that path; a save
+  failure throws unannounced, as in the JavaScript/Rust nodes), so
+  a restart cannot resurrect the retired key. Locking: `receive`
   holds the node's lock while it processes a frame, including relaying a
   packet — two nodes relaying to each other on two threads could
   deadlock on each other's lock. Route-update broadcasts
@@ -2035,7 +2039,7 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 298 `:core` tests, `VectorsTest`, debug APK build |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 300 `:core` tests, `VectorsTest`, debug APK build |
 | JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 45 vector/negative checks, 49 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
 | Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 123 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 

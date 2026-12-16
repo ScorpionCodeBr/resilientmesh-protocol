@@ -6,7 +6,7 @@
 > was installed on this machine (platform 34, build-tools 34.0.0,
 > platform-tools, cmdline-tools under `~/workspace/.toolchain/android-sdk/`;
 > Gradle 8.5 under `~/workspace/.toolchain/gradle-8.5/`). What *was* compiled
-> and tested here is the `:core` module (pure Kotlin/JVM, 298 tests
+> and tested here is the `:core` module (pure Kotlin/JVM, 300 tests
 > — see below) plus the full `:app` module (BLE + Wi-Fi Direct + UI).
 > The `:app` module is written against the Android SDK 34 APIs and
 > still carries `VERIFY IN ANDROID STUDIO` markers where a signature
@@ -20,8 +20,8 @@
 > ```bash
 > ~/workspace/.toolchain/build-rmp.sh :core:test :app:assembleDebug
 > # APK: android/app/build/outputs/apk/debug/app-debug.apk
-> # Verified 2026-12-15: BUILD SUCCESSFUL, 7,574,840 bytes,
-> # sha256 4732a1458d665fa6cabda41ec094bee71835d73bcb38eaf186bb5b1e0c1e3e60,
+> # Verified 2026-12-15: BUILD SUCCESSFUL, 7,853,140 bytes,
+> # sha256 530765e90ff541ed10d644f05694d58b4bf9b1d8eca54a1f02389779bb36a663,
 > # package br.dev.scorpioncode.rmp 0.6.0, minSdk 33, targetSdk 34,
 > # apksigner v2 verified, launchable MainActivity.
 > ```
@@ -68,8 +68,11 @@ java -jar junit-platform-console-standalone-1.10.2.jar \
 
 In Android Studio the same tests run as the `:core` unit tests
 (`./gradlew :core:test`). They also run here via the Gradle build
-(see the one-command rebuild above): verified 2026-12-15, 298 tests,
-0 failures — 287 plus 11 store-and-forward persistence tests (the
+(see the one-command rebuild above): verified 2026-12-15, 300 tests,
+0 failures — 298 plus 2 rotation-persistence tests (a rotation
+re-saves `identity.pem` before announcing, so STOP/START cannot
+resurrect the retired key); before that, 298 — 287 plus 11
+store-and-forward persistence tests (the
 Kotlin `PacketStore` now persists the queue in the Python
 reference's JSON format, and `MeshService` passes `store.json` in
 the private files dir, so queued packets survive STOP/START and
@@ -125,7 +128,7 @@ android/
   settings.gradle.kts / build.gradle.kts / gradle.properties
   gradle/wrapper/gradle-wrapper.properties   (Gradle 8.5)
   core/            pure Kotlin/JVM port of rmp/ (packet, CBOR, crypto,
-                   fragment, ACK, presence, limits, MeshNode) + 298 tests
+                   fragment, ACK, presence, limits, MeshNode) + 300 tests
   core/README.md   wire-format contract (read before touching :core)
   app/             Android app: BLE + Wi-Fi Direct transports,
                    foreground MeshService, one-screen UI

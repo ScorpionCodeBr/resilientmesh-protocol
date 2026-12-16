@@ -42,6 +42,9 @@
 // - Identity is loaded from the app's private files dir, or generated
 //   and saved there (same PEM format as the Python reference, so an
 //   identity file can move between the Python node and the phone).
+//   The node is told that path, so a key rotation re-saves the new
+//   identity over it instead of STOP/START resurrecting the retired
+//   key.
 // - The store-and-forward queue persists to a JSON file in the same
 //   private files dir (the Python reference's store format), so
 //   queued packets survive STOP/START and process death instead of
@@ -352,9 +355,11 @@ class MeshService : Service() {
                     "this phone's Android version and model in the " +
                     "test record instead of debugging discovery."
             }
-            val identity = loadOrCreateIdentity()
+            val identityPath = Paths.get(filesDir.absolutePath, IDENTITY_FILE)
+            val identity = loadOrCreateIdentity(identityPath)
             val meshNode = MeshNode(
                 identity = identity,
+                identityPath = identityPath,
                 // Queued packets survive STOP/START and process
                 // death (see the header); a corrupt store file
                 // starts empty instead of failing the start.
@@ -484,8 +489,7 @@ class MeshService : Service() {
             "retries every ~30 s and recovers without STOP/START."
     }
 
-    private fun loadOrCreateIdentity(): Identity {
-        val path = Paths.get(filesDir.absolutePath, IDENTITY_FILE)
+    private fun loadOrCreateIdentity(path: java.nio.file.Path): Identity {
         return try {
             Identity.load(path)
         } catch (e: Exception) {

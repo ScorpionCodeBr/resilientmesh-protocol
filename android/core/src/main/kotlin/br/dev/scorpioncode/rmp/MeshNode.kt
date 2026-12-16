@@ -154,6 +154,10 @@ class MeshNode(
     val onMessage: ((RmpPacket) -> Unit)? = null,
     val presence: NeighborTable = NeighborTable(),
     store: PacketStore? = null,
+    // Where the current identity persists (the PEM file the caller
+    // loaded it from), so `rotateIdentity` can re-save the new
+    // identity over it; null keeps rotation in-memory only.
+    val identityPath: Path? = null,
     // Injected for tests (a table sharing the test clock); the
     // Python reference has the same parameter.
     routeTable: RouteTable? = null,
@@ -533,6 +537,19 @@ class MeshNode(
             // The route table moves to the new address too (see
             // `RouteTable.reidentify`).
             routes.reidentify(newIdentity.nodeId)
+            // With an identityPath, the file must name the CURRENT
+            // identity: saved before the announcement goes out, so a
+            // restart after a crash here comes back as the new
+            // address instead of resurrecting the retired key the
+            // announcement just told peers to stop using (the alias
+            // itself is not persisted, as in the JavaScript/Rust
+            // nodes). A save failure throws with the rotation
+            // applied locally but not yet announced; the caller
+            // decides whether to retry by re-beaconing from the new
+            // identity. Without this, MeshService loaded identity.pem
+            // at start but a rotation never reached the file, so
+            // STOP/START silently undid it.
+            identityPath?.let { newIdentity.save(it) }
             beaconCounter = 0
             rotationHistory.add(announcement)
             rememberRotation(announcement.oldNodeId to announcement.newNodeId)

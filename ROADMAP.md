@@ -1130,6 +1130,22 @@ limiting against DoS; no PKI/automatic key exchange.
   Still never run on a phone — inference from the code, not a
   phone measurement.
 
+* **Key rotation persists on Android (Dec/2026):** `MeshService`
+  loaded `identity.pem` at start, but the Kotlin node never knew
+  that path, so `rotateIdentity` swapped the identity only in
+  memory — STOP/START or process death resurrected the retired key
+  the rotation announcement had just told peers to stop using,
+  while the JavaScript and Rust nodes re-save on rotation. The
+  Kotlin node now takes an optional `identityPath` (the service
+  passes `identity.pem` in the private files dir) and re-saves the
+  new identity over it before the announcement is broadcast, so a
+  crash mid-rotation restarts as the new address; a save failure
+  throws with the rotation applied locally but not announced,
+  mirroring the JavaScript/Rust nodes. The retired-address alias
+  itself is still not persisted, as in the other implementations.
+  2 new Kotlin `:core` tests (300 total). Still never run on a
+  phone — inference from the code, not a phone measurement.
+
 ## v0.7 — LoRa and scale
 
 * **Routing at scale:** ✅ evaluated in the Python reference

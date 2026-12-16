@@ -1314,15 +1314,20 @@
 > in-memory only, so STOP/START or process death erased every queued
 > packet; it now persists to `store.json` in the private files dir
 > in the Python reference's JSON format, atomic saves, corrupt file
-> starts empty — inference from the code, not a phone measurement) —
-> 7,574,840 bytes,
-> md5 `588ca4e9201313462843fec0083bdd68`,
-> sha256 `4732a1458d665fa6cabda41ec094bee71835d73bcb38eaf186bb5b1e0c1e3e60`.
-> Verified before the rebuild: 354 Python tests and 298 Kotlin
+> starts empty — inference from the code, not a phone measurement),
+> and key-rotation persistence (a rotation swapped the identity only
+> in memory, so STOP/START resurrected the retired key; the node now
+> re-saves `identity.pem` before announcing — inference from the
+> code, not a phone measurement) —
+> 7,853,140 bytes,
+> md5 `4c0d57ffedf2115e04802dfad042946a`,
+> sha256 `530765e90ff541ed10d644f05694d58b4bf9b1d8eca54a1f02389779bb36a663`.
+> Verified before the rebuild: 354 Python tests and 300 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL.
 > Do not use an older APK copy (the previous 2026-12-15 build
-> predates the queue-persistence fix; the 2026-12-15 10:08 build predates
+> predates the rotation-persistence fix; the one before it predates
+> the queue-persistence fix; the 2026-12-15 10:08 build predates
 > the peer-handle directed-send change; the 2026-12-15 08:57 build predates
 > the destination-aware reassembly fix; the 2026-12-15 07:57 build predates
 > the destination-aware ACK/fragment tables fix; the 2026-12-15
