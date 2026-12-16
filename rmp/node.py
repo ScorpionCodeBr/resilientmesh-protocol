@@ -64,6 +64,7 @@ from rmp.payment import create_intent, is_authentic_payment_intent
 from rmp.presence import (
     DEFAULT_BEACON_INTERVAL_S,
     DEFAULT_MAX_NEIGHBORS,
+    DEFAULT_MIN_BEACON_GAP_S,
     DEFAULT_NEIGHBOR_EXPIRY_S,
     Beacon,
     NeighborTable,
@@ -285,6 +286,7 @@ class Node:
         max_tcp_known_ids: int = MAX_TCP_KNOWN_IDS,
         max_neighbors: int | None = None,
         neighbor_expiry_s: float | None = None,
+        min_beacon_gap_s: float | None = None,
         max_routes: int | None = None,
         max_seen_destinations: int | None = None,
         route_expiry_s: float | None = None,
@@ -337,16 +339,19 @@ class Node:
             raise ValueError(
                 f"max_tcp_known_ids must be >= 1, got {max_tcp_known_ids}"
             )
-        # The beacon-neighbor table cap and expiry as node options
-        # (mirrors `maxNeighbors`/`neighborExpiryMs` in the
-        # JavaScript and Kotlin nodes and
-        # `NodeOptions.max_neighbors`/`neighbor_expiry_ms` in the
-        # Rust node): a deployment can shrink the cap or tune how
-        # long a neighbor survives silence without building a
-        # whole NeighborTable just to set two numbers. With an
-        # injected table the cap and expiry belong on that table,
-        # so passing both is refused instead of one silently
-        # winning (the JavaScript node's store/maxPending rule).
+        # The beacon-neighbor table cap, expiry and minimum
+        # accepted-beacon gap as node options (mirrors
+        # `maxNeighbors`/`neighborExpiryMs`/`minBeaconGapMs` in
+        # the JavaScript and Kotlin nodes and
+        # `NodeOptions.max_neighbors`/`neighbor_expiry_ms`/
+        # `min_beacon_gap_ms` in the Rust node): a deployment can
+        # shrink the cap, tune how long a neighbor survives
+        # silence, or tune the beacon rate limit (0 disables it)
+        # without building a whole NeighborTable just to set
+        # three numbers. With an injected table these belong on
+        # that table, so passing both is refused instead of one
+        # silently winning (the JavaScript node's
+        # store/maxPending rule).
         if max_neighbors is not None and max_neighbors < 1:
             raise ValueError(
                 f"max_neighbors must be >= 1, got {max_neighbors}"
@@ -360,12 +365,23 @@ class Node:
                 "neighbor_expiry_s must be > 0, "
                 f"got {neighbor_expiry_s!r}"
             )
-        if presence is not None and (
-            max_neighbors is not None or neighbor_expiry_s is not None
+        if min_beacon_gap_s is not None and (
+            isinstance(min_beacon_gap_s, bool)
+            or not isinstance(min_beacon_gap_s, (int, float))
+            or not min_beacon_gap_s >= 0
         ):
             raise ValueError(
-                "max_neighbors/neighbor_expiry_s belong on the "
-                "NeighborTable passed as presence"
+                "min_beacon_gap_s must be >= 0, "
+                f"got {min_beacon_gap_s!r}"
+            )
+        if presence is not None and (
+            max_neighbors is not None
+            or neighbor_expiry_s is not None
+            or min_beacon_gap_s is not None
+        ):
+            raise ValueError(
+                "max_neighbors/neighbor_expiry_s/min_beacon_gap_s "
+                "belong on the NeighborTable passed as presence"
             )
         # The route-table caps and expiry as node options
         # (mirrors `maxRoutes`/`maxSeenDestinations`/
@@ -628,6 +644,11 @@ class Node:
                     neighbor_expiry_s
                     if neighbor_expiry_s is not None
                     else DEFAULT_NEIGHBOR_EXPIRY_S
+                ),
+                min_beacon_gap_s=(
+                    min_beacon_gap_s
+                    if min_beacon_gap_s is not None
+                    else DEFAULT_MIN_BEACON_GAP_S
                 ),
             )
         )
@@ -905,6 +926,18 @@ class Node:
         from the table, so it never disagrees with the table in
         use."""
         return self.presence.expiry_s
+
+    @property
+    def min_beacon_gap_s(self) -> float:
+        """The effective minimum gap, in seconds, between two
+        accepted beacons from the same sender (the beacon rate
+        limit; 0 disables it). The `min_beacon_gap_s`
+        constructor option, or the injected table's own gap
+        when `presence` was passed in (mirrors
+        `minBeaconGapMs` in the JavaScript/Kotlin nodes). Read
+        from the table, so it never disagrees with the table in
+        use."""
+        return self.presence.min_beacon_gap_s
 
     @property
     def max_routes(self) -> int:

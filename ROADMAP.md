@@ -2323,6 +2323,35 @@ limiting against DoS; no PKI/automatic key exchange.
   queued for store-and-forward where the node queues it).
   Simulation only — no radio claim (393 Python tests, 68 JS
   node checks, 325 Kotlin `:core` tests, 138 Rust tests).
+* **Beacon min-gap node option + JavaScript beacon acceptance
+  parity (Dec/2026):** the minimum gap between accepted beacons
+  from one sender (SPEC 4.4) was hardcoded at 500 ms in the
+  Rust node, only reachable by injecting a whole neighbor table
+  in Python and Kotlin, and missing in JavaScript — which also
+  lacked the rate limit itself and kept the stricter
+  no-restart beacon rule, so a restarted neighbor was
+  rediscovered only after its entry expired there.
+  `min_beacon_gap_s` (Python, seconds),
+  `minBeaconGapMs` (JavaScript/Kotlin, milliseconds) and the
+  `NodeOptions.min_beacon_gap_ms` field (Rust) are now
+  validated constructor options with the same default (0.5 s;
+  0 disables the limit), wired into the neighbor table each
+  node creates; where the table can be injected, the gap
+  belongs on that table, so passing both is refused instead
+  of one silently winning (the `max_neighbors` rule), and the
+  readable `min_beacon_gap_s`/`minBeaconGapMs` values report
+  the effective gap. The JavaScript node now enforces the
+  SPEC 4.4 acceptance rules like the other three: the rate
+  limit runs before signature verification, measured from the
+  last accepted beacon per sender (only an accepted beacon
+  advances it, tracked senders capped at 1,024, rate-limited
+  frames return `invalid`), and a restarted node's lower
+  counter with a newer signed timestamp is accepted with a
+  fresh reception window, not treated as a new neighbor for
+  the store-and-forward retry; an equal counter is still a
+  replay. Simulation only — no radio claim (394 Python tests,
+  70 JS node checks, 326 Kotlin `:core` tests, 139 Rust
+  tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

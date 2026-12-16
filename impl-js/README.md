@@ -66,7 +66,13 @@ in simulation, mirroring the reference node's core behavior
 - Signed presence beacons with strictly increasing counters:
   replayed, forged or far-future beacons are rejected, neighbors
   (with their X25519 keys) expire after 90 s of silence, the table
-  is capped at 256, and beacons are never relayed.
+  is capped at 256, and beacons are never relayed. A restarted
+  node's beacon (lower counter, newer signed timestamp) is
+  accepted with a fresh reception window, and a beacon arriving
+  less than 500 ms after the last *accepted* beacon from the same
+  node is dropped before verification, with only accepted beacons
+  advancing that clock (SPEC section 4.4; the `minBeaconGapMs`
+  constructor option tunes or disables the gap).
 - `sendText` encrypts end to end (X25519 ephemeral + HKDF-SHA256 +
   ChaCha20-Poly1305, the Python envelope) when the recipient's key
   is known from its beacon or passed explicitly, and sends readable

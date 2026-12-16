@@ -32,6 +32,7 @@ import {
   MAX_ACK_BREADCRUMBS,
   MAX_TRACKED_PACKETS,
   MAX_TRACKED_ORIGINS,
+  MIN_BEACON_GAP_MS,
   MeshNode,
   RATE_LIMIT_BLOCK_MS,
   RATE_LIMIT_PACKETS,
@@ -1637,7 +1638,9 @@ check("failed directed send floods with TTL restarted; return copy is a duplicat
 });
 
 check("ETX: beacon gaps price the link into the route metric", () => {
-  const { node: a } = capturingNode({ name: "A" });
+  // minBeaconGapMs 0: this check feeds two beacons back to back
+  // to measure the counter gap, not the SPEC 4.4 rate limit.
+  const { node: a } = capturingNode({ name: "A", minBeaconGapMs: 0 });
   const { node: b, frames: bOut } = capturingNode({ name: "B" });
   for (let i = 0; i < 4; i++) b.sendBeacon();
   assert.equal(a.receive(bOut[0]), "beacon"); // counter 1
@@ -2286,6 +2289,115 @@ check("neighbor expiry is a constructor option, as in the other nodes", () => {
   nowMs += 2_000;
   assert.deepEqual(a.pruneNeighbors(), [b.nodeId]);
   assert.equal(a.knownEncryptionKey(b.nodeId), null);
+});
+
+check("min beacon gap is a constructor option; beacons are rate-limited", () => {
+  // The minimum gap between accepted beacons from one sender
+  // (SPEC 4.4) was missing here entirely — no rate limit at
+  // all — while Python/Kotlin reached it only by injecting a
+  // whole neighbor table and Rust hardcoded 500 ms. It is now
+  // a validated constructor option (0 disables the limit),
+  // enforced before signature verification, measured from the
+  // last ACCEPTED beacon: only an accepted beacon advances it.
+  const dflt = new MeshNode({ name: "defaults" });
+  assert.equal(MIN_BEACON_GAP_MS, 500);
+  assert.equal(dflt.minBeaconGapMs, 500);
+  for (const bad of [-1, 1.5, "500", true]) {
+    assert.throws(
+      () => new MeshNode({ minBeaconGapMs: bad }),
+      /minBeaconGapMs must be a non-negative integer/,
+    );
+  }
+  let nowMs = 1_700_000_000_000;
+  const a = new MeshNode({ name: "A", now: () => nowMs });
+  const { node: b, frames: bFrames } = capturingNode({
+    name: "B",
+    now: () => nowMs,
+  });
+  b.sendBeacon(); // counter 1, accepted at t
+  assert.equal(a.receive(bFrames[0]), "beacon");
+  assert.equal(a.neighbors.get(b.nodeId).counter, 1);
+  b.sendBeacon(); // counter 2, inside the gap
+  assert.equal(a.receive(bFrames[1]), "invalid");
+  assert.equal(a.neighbors.get(b.nodeId).counter, 1);
+  // Past the gap the same frame is accepted: the rate-limited
+  // arrival neither consumed it nor advanced the limiter.
+  nowMs += 600;
+  assert.equal(a.receive(bFrames[1]), "beacon");
+  assert.equal(a.neighbors.get(b.nodeId).counter, 2);
+  // A forged beacon naming B does not advance the limiter: it
+  // arrives 400 ms after the accepted beacon and is rejected,
+  // and the genuine next beacon at +600 ms is still accepted
+  // (had the forgery advanced the clock, it would be inside
+  // the gap and rate-limited).
+  b.sendBeacon(); // counter 3, the genuine frame
+  const forged = Buffer.from(bFrames[2]);
+  forged[forged.length - 1] ^= 0xff; // break the signature
+  nowMs += 400;
+  assert.equal(a.receive(forged), "invalid");
+  nowMs += 200;
+  assert.equal(a.receive(bFrames[2]), "beacon");
+  assert.equal(a.neighbors.get(b.nodeId).counter, 3);
+  // A zero gap disables the limit: back-to-back beacons pass.
+  const open = new MeshNode({ name: "open", now: () => nowMs, minBeaconGapMs: 0 });
+  assert.equal(open.minBeaconGapMs, 0);
+  assert.equal(open.receive(bFrames[0]), "beacon");
+  assert.equal(open.receive(bFrames[1]), "beacon");
+  assert.equal(open.neighbors.get(b.nodeId).counter, 2);
+});
+
+check("restarted node beacon is accepted; replay is not", () => {
+  // SPEC 4.4 restart acceptance, as in the Python/Kotlin/Rust
+  // nodes: a restarted node's counter resets to 1, and its
+  // lower counter with a newer signed timestamp is a new
+  // incarnation, not a replay. This node used to keep the
+  // stricter rule and rediscover a restart only after expiry.
+  let nowMs = 1_700_000_000_000;
+  const a = new MeshNode({ name: "A", now: () => nowMs });
+  const identity = Identity.generate("B");
+  const { node: b, frames: bFrames } = capturingNode({
+    name: "B",
+    identity,
+    now: () => nowMs,
+  });
+  for (let i = 0; i < 3; i++) {
+    b.sendBeacon(); // counters 1, 2, 3
+    assert.equal(a.receive(bFrames[i]), "beacon");
+    nowMs += 600; // past the min beacon gap each round
+  }
+  assert.equal(a.neighbors.get(b.nodeId).counter, 3);
+  assert.deepEqual(a.neighbors.get(b.nodeId).reception, [true, true, true]);
+  // B restarts: same identity, counter back to 1, newer signed
+  // timestamp. Accepted, reception window fresh, and not a new
+  // neighbor for the store-and-forward retry.
+  let retries = 0;
+  a.retryPending = () => {
+    retries += 1;
+    return 0;
+  };
+  const { node: b2, frames: b2Frames } = capturingNode({
+    name: "B",
+    identity,
+    now: () => nowMs,
+  });
+  b2.sendBeacon(); // counter 1 again, timestamp newer
+  assert.equal(a.receive(b2Frames[0]), "beacon");
+  assert.equal(a.neighbors.get(b.nodeId).counter, 1);
+  assert.deepEqual(a.neighbors.get(b.nodeId).reception, [true]);
+  assert.equal(retries, 0);
+  // The restarted sequence continues normally...
+  nowMs += 600;
+  b2.sendBeacon(); // counter 2
+  assert.equal(a.receive(b2Frames[1]), "beacon");
+  assert.equal(a.neighbors.get(b.nodeId).counter, 2);
+  // ...while a replay of the counter-1 frame (lower counter,
+  // older timestamp) and of the counter-2 frame (equal counter)
+  // are both rejected, judged past the rate-limit gap so the
+  // replay rule is what refuses them.
+  nowMs += 600;
+  assert.equal(a.receive(b2Frames[0]), "invalid");
+  assert.equal(a.receive(b2Frames[1]), "invalid");
+  assert.equal(a.neighbors.get(b.nodeId).counter, 2);
 });
 
 check("dedup/remember caps are constructor options, as in the other nodes", () => {

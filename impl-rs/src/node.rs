@@ -483,6 +483,12 @@ pub struct NodeOptions {
     /// `neighbor_expiry_s` and the JavaScript/Kotlin nodes'
     /// `neighborExpiryMs`). Must be > 0.
     pub neighbor_expiry_ms: i64,
+    /// Minimum gap in milliseconds between two accepted
+    /// beacons from the same sender (the beacon rate limit,
+    /// SPEC 4.4; mirrors the Python node's `min_beacon_gap_s`
+    /// and the JavaScript/Kotlin nodes' `minBeaconGapMs`).
+    /// Must be >= 0; 0 disables the limit.
+    pub min_beacon_gap_ms: i64,
     /// Packet-heard neighbors remembered (see `MAX_HEARD_NEIGHBORS`).
     pub max_heard_neighbors: usize,
     pub max_inbox: usize,
@@ -609,6 +615,7 @@ impl Default for NodeOptions {
             name: String::new(),
             max_neighbors: MAX_NEIGHBORS,
             neighbor_expiry_ms: NEIGHBOR_EXPIRY_MS,
+            min_beacon_gap_ms: MIN_BEACON_GAP_MS,
             max_heard_neighbors: MAX_HEARD_NEIGHBORS,
             max_inbox: MAX_INBOX_MESSAGES,
             max_pending: MAX_PENDING_PACKETS,
@@ -1632,6 +1639,7 @@ pub struct MeshNode {
 
     max_neighbors: usize,
     neighbor_expiry_ms: i64,
+    min_beacon_gap_ms: i64,
     max_heard_neighbors: usize,
     max_inbox: usize,
     max_frame_bytes: usize,
@@ -1863,6 +1871,9 @@ impl MeshNode {
         if options.neighbor_expiry_ms <= 0 {
             return fail("neighbor_expiry_ms must be > 0");
         }
+        if options.min_beacon_gap_ms < 0 {
+            return fail("min_beacon_gap_ms must not be negative");
+        }
         if options.rate_limit_block_ms < 0 {
             return fail("rate_limit_block_ms must be >= 0");
         }
@@ -1943,6 +1954,7 @@ impl MeshNode {
             store,
             max_neighbors: options.max_neighbors,
             neighbor_expiry_ms: options.neighbor_expiry_ms,
+            min_beacon_gap_ms: options.min_beacon_gap_ms,
             max_heard_neighbors: options.max_heard_neighbors,
             max_inbox: options.max_inbox,
             max_frame_bytes: options.max_frame_bytes,
@@ -2123,6 +2135,15 @@ impl MeshNode {
     /// readable as in the other nodes.
     pub fn neighbor_expiry_ms(&self) -> i64 {
         self.neighbor_expiry_ms
+    }
+
+    /// The effective minimum gap, in milliseconds, between two
+    /// accepted beacons from the same sender (the beacon rate
+    /// limit; 0 disables it) — the
+    /// `NodeOptions.min_beacon_gap_ms` constructor option,
+    /// readable as in the other nodes.
+    pub fn min_beacon_gap_ms(&self) -> i64 {
+        self.min_beacon_gap_ms
     }
 
     /// The effective dedup/remember table caps, readable as in
@@ -3002,7 +3023,7 @@ impl MeshNode {
             .iter()
             .find(|(node_id, _)| node_id == &beacon.node_id)
         {
-            if now_ms - last_accepted < MIN_BEACON_GAP_MS {
+            if now_ms - last_accepted < self.min_beacon_gap_ms {
                 return ReceiveStatus::Invalid;
             }
         }
@@ -6098,6 +6119,58 @@ mod tests {
         a_clock.set(T0 + 6_000);
         assert_eq!(a.prune_neighbors(), vec![b.node_id.clone()]);
         assert_eq!(a.known_encryption_key(&b.node_id), None);
+    }
+
+    #[test]
+    fn min_beacon_gap_is_a_constructor_option() {
+        // The minimum gap between accepted beacons from one
+        // sender (SPEC 4.4) was hardcoded at 500 ms here, absent
+        // in JavaScript, and only reachable by injecting a whole
+        // neighbor table in Python and Kotlin: a deployment could
+        // not tune or disable the beacon rate limit via the node
+        // options.
+        let defaults = plain_node("defaults", 9);
+        assert_eq!(defaults.min_beacon_gap_ms(), MIN_BEACON_GAP_MS);
+        assert_eq!(defaults.min_beacon_gap_ms(), 500);
+        let error = MeshNode::from_seeds(
+            NodeOptions {
+                min_beacon_gap_ms: -1,
+                ..NodeOptions::named("bad")
+            },
+            seed(9),
+            seed(109),
+        )
+        .err()
+        .expect("negative min beacon gap must be rejected");
+        assert_eq!(error.to_string(), "min_beacon_gap_ms must not be negative");
+        // A large gap is enforced on the node's own clock: the
+        // first beacon from a peer is accepted, a second fresh
+        // one at the same instant is rate-limited (invalid, the
+        // accepted counter unchanged).
+        let options = NodeOptions {
+            min_beacon_gap_ms: 60_000,
+            ..NodeOptions::named("A")
+        };
+        let (mut a, _, _a_clock) = capturing_node_with(options, 1);
+        assert_eq!(a.min_beacon_gap_ms(), 60_000);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        b.send_beacon().unwrap();
+        assert_eq!(a.receive(&b_frames.borrow()[0]), ReceiveStatus::Beacon);
+        assert_eq!(a.neighbors()[0].counter, 1);
+        b.send_beacon().unwrap();
+        assert_eq!(a.receive(&b_frames.borrow()[1]), ReceiveStatus::Invalid);
+        assert_eq!(a.neighbors()[0].counter, 1);
+        // A zero gap disables the limit: both beacons accepted.
+        let options = NodeOptions {
+            min_beacon_gap_ms: 0,
+            ..NodeOptions::named("C")
+        };
+        let (mut c, _, _c_clock) = capturing_node_with(options, 3);
+        assert_eq!(c.min_beacon_gap_ms(), 0);
+        assert_eq!(c.receive(&b_frames.borrow()[0]), ReceiveStatus::Beacon);
+        assert_eq!(c.neighbors()[0].counter, 1);
+        assert_eq!(c.receive(&b_frames.borrow()[1]), ReceiveStatus::Beacon);
+        assert_eq!(c.neighbors()[0].counter, 2);
     }
 
     #[test]

@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -134,7 +135,11 @@ def test_js_node_relays_encrypted_text_between_python_nodes():
 
         # A beacon replayed to the JS node is rejected, not relearned:
         # the fresh frame (counter advanced) is accepted once, the
-        # identical frame again is a replay.
+        # identical frame again is a replay. Wait past the JS node's
+        # 0.5 s minimum accepted-beacon gap (SPEC 4.4) since A's
+        # beacon in exchange_beacons, or the fresh frame would be
+        # rate-limited instead of accepted.
+        time.sleep(0.55)
         fresh_beacon = a.send_beacon().to_bytes()
         assert b.receive(fresh_beacon)["status"] == "beacon"
         assert b.receive(fresh_beacon)["status"] == "invalid"

@@ -479,6 +479,58 @@ def test_neighbor_expiry_e_opcao_do_no():
     assert peer.node_id not in node.presence
 
 
+def test_min_beacon_gap_e_opcao_do_no():
+    """The minimum gap between accepted beacons from one sender
+    (SPEC 4.4) was hardcoded at 0.5 s in the Rust node, absent in
+    JavaScript, and only reachable by injecting a whole
+    NeighborTable here and in Kotlin: a deployment could not
+    tune or disable the beacon rate limit via the node options.
+    It is now a validated constructor option (0 disables the
+    limit) wired into the table the node creates; with an
+    injected table the gap belongs on that table, so passing
+    both is refused instead of one silently winning."""
+    from rmp.presence import DEFAULT_MIN_BEACON_GAP_S
+
+    defaults = Node(Identity.generate("Defaults"))
+    assert DEFAULT_MIN_BEACON_GAP_S == 0.5
+    assert defaults.min_beacon_gap_s == 0.5
+    assert defaults.presence.min_beacon_gap_s == 0.5
+    for bad in (-1, -0.1, True, "0.5"):
+        with pytest.raises(ValueError):
+            Node(Identity.generate("C"), min_beacon_gap_s=bad)
+    with pytest.raises(ValueError):
+        Node(
+            Identity.generate("C"),
+            presence=NeighborTable(min_beacon_gap_s=5.0),
+            min_beacon_gap_s=1.0,
+        )
+    # An injected table keeps its own gap, and the node reports it.
+    injected = Node(
+        Identity.generate("Injected"),
+        presence=NeighborTable(min_beacon_gap_s=5.0),
+    )
+    assert injected.min_beacon_gap_s == 5.0
+    # A large gap is enforced: the first beacon from a peer is
+    # accepted, a second fresh one right after it is not (receive
+    # still reports "beacon", so the accepted counter is the
+    # evidence).
+    node = Node(Identity.generate("A"), min_beacon_gap_s=60.0)
+    assert node.min_beacon_gap_s == 60.0
+    assert node.presence.min_beacon_gap_s == 60.0
+    peer = Identity.generate("Peer")
+    assert node.receive(Beacon.create(peer, counter=1).to_bytes()) == "beacon"
+    assert node.neighbor_infos()[0].counter == 1
+    assert node.receive(Beacon.create(peer, counter=2).to_bytes()) == "beacon"
+    assert node.neighbor_infos()[0].counter == 1
+    # A zero gap disables the limit: both beacons are accepted.
+    open_node = Node(Identity.generate("B"), min_beacon_gap_s=0)
+    assert open_node.min_beacon_gap_s == 0
+    assert open_node.receive(Beacon.create(peer, counter=1).to_bytes()) == "beacon"
+    assert open_node.neighbor_infos()[0].counter == 1
+    assert open_node.receive(Beacon.create(peer, counter=2).to_bytes()) == "beacon"
+    assert open_node.neighbor_infos()[0].counter == 2
+
+
 def test_max_routes_e_opcao_do_no():
     """The route-table caps were only reachable by injecting a
     whole RouteTable, unlike the JavaScript/Rust node options

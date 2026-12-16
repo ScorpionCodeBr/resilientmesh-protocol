@@ -169,6 +169,9 @@ export const MAX_NEIGHBORS = 256;
 // 4.2; rmp/node.py MAX_HEARD_NEIGHBORS).
 export const MAX_HEARD_NEIGHBORS = 256;
 export const NEIGHBOR_EXPIRY_MS = 90_000; // 3 missed 30 s beacon rounds
+// Minimum gap between accepted beacons from one node (SPEC 4.4).
+export const MIN_BEACON_GAP_MS = 500;
+const MAX_TRACKED_BEACON_SENDERS = 1_024;
 export const MAX_FUTURE_SKEW_MS = 300_000;
 export const MAX_INBOX_MESSAGES = 1_000;
 export const MAX_PENDING_PACKETS = 500;
@@ -306,6 +309,7 @@ export class MeshNode {
       onMessage = null,
       maxNeighbors = MAX_NEIGHBORS,
       neighborExpiryMs = NEIGHBOR_EXPIRY_MS,
+      minBeaconGapMs = MIN_BEACON_GAP_MS,
       maxHeardNeighbors = MAX_HEARD_NEIGHBORS,
       maxInbox = MAX_INBOX_MESSAGES,
       maxLastAckSent = MAX_LAST_ACK_SENT,
@@ -382,6 +386,11 @@ export class MeshNode {
     // neighbor_expiry_s in seconds).
     if (!Number.isInteger(neighborExpiryMs) || neighborExpiryMs <= 0)
       throw new TypeError("neighborExpiryMs must be a positive integer");
+    // Minimum accepted-beacon gap (the beacon rate limit, SPEC
+    // 4.4), in whole milliseconds as in the Kotlin/Rust nodes
+    // (Python takes min_beacon_gap_s in seconds); 0 disables it.
+    if (!Number.isInteger(minBeaconGapMs) || minBeaconGapMs < 0)
+      throw new TypeError("minBeaconGapMs must be a non-negative integer");
     if (!Number.isInteger(rateLimitBlockMs) || rateLimitBlockMs < 0)
       throw new TypeError("rateLimitBlockMs must be a non-negative integer");
     if (maxPending !== null && (!Number.isInteger(maxPending) || maxPending < 1))
@@ -422,6 +431,7 @@ export class MeshNode {
     this.onMessage = onMessage;
     this.maxNeighbors = maxNeighbors;
     this.neighborExpiryMs = neighborExpiryMs;
+    this.minBeaconGapMs = minBeaconGapMs;
     this.maxHeardNeighbors = maxHeardNeighbors;
     this.maxInbox = maxInbox;
     // Table caps the other nodes take as constructor options too
@@ -521,6 +531,15 @@ export class MeshNode {
     // elsewhere. Counted so the drop is visible, never silent.
     this.paymentDropped = 0;
     this.neighbors = new Map(); // nodeId -> neighbor record (see _handleBeacon)
+    // Arrival time of the last ACCEPTED beacon per sender (the
+    // SPEC 4.4 rate limiter), longest-silent first, capped at
+    // MAX_TRACKED_BEACON_SENDERS. Only an accepted beacon writes
+    // here: a forged, replayed, future-dated or table-full frame
+    // must not renew the claimed sender's window, or a flood of
+    // forgeries naming a victim would suppress its genuine
+    // beacons (the node_id is unauthenticated until the signature
+    // verifies).
+    this._lastAcceptedBeacon = new Map();
     // Neighbors learned from packets alone (no accepted beacon
     // yet), nodeId -> last-heard ms, longest-silent first. Bounded
     // and expiring (see MAX_HEARD_NEIGHBORS); an accepted beacon
@@ -1394,8 +1413,16 @@ export class MeshNode {
     if (beacon.node_id === this.nodeId || this._aliases.has(beacon.node_id))
       return "beacon"; // own echo (current or retired alias), not a neighbor
     if (this.isRevoked(beacon.node_id)) return "dropped";
-    if (!beacon.verify()) return "invalid";
     const nowMs = this._now();
+    // Rate limit before verification (SPEC 4.4), measured from
+    // the last ACCEPTED beacon of the claimed sender. Only an
+    // accepted beacon advances that clock (below), so a flood of
+    // forgeries naming a victim cannot suppress its genuine
+    // beacons.
+    const lastAccepted = this._lastAcceptedBeacon.get(beacon.node_id);
+    if (lastAccepted !== undefined && nowMs - lastAccepted < this.minBeaconGapMs)
+      return "invalid";
+    if (!beacon.verify()) return "invalid";
     // Clock-skew guard: a beacon from the far future is not credible.
     // The signature already verified, so this is a real neighbor with
     // a wrong clock, not a forgery: name the skew (lastBeaconWarning)
@@ -1415,12 +1442,20 @@ export class MeshNode {
     }
     this.pruneNeighbors(nowMs);
     const existing = this.neighbors.get(beacon.node_id);
-    // The counter is strictly increasing per node; anything else is a
-    // replay of an old frame. (The Python reference also accepts a
-    // restarted node's lower counter when its signed timestamp is
-    // newer; this node keeps the stricter rule — an expired entry is
-    // forgotten, so a restart is rediscovered within the expiry.)
-    if (existing && beacon.counter <= existing.counter) return "invalid";
+    // The counter is strictly increasing per node; anything else
+    // is a replay of an old frame — with the restart exception
+    // (SPEC 4.4): a lower counter with a NEWER signed timestamp
+    // was signed after the last accepted beacon, so it is the
+    // same node announcing a new incarnation (its counter reset
+    // on restart), not a replay. An equal counter is never a
+    // restart — the restarted sequence passes below the old
+    // counter first.
+    const restarted =
+      existing !== undefined &&
+      beacon.counter < existing.counter &&
+      beacon.timestamp_us > existing.timestampUs;
+    if (existing && beacon.counter <= existing.counter && !restarted)
+      return "invalid";
     if (!existing && this.neighbors.size >= this.maxNeighbors)
       return "dropped"; // table full: strangers wait, neighbors stay
     // Link-quality measurement: the counter gap since the last
@@ -1428,9 +1463,11 @@ export class MeshNode {
     // keeps the last LINK_QUALITY_WINDOW expected beacons (missed
     // ones first, then this one received); a huge gap only fills
     // the window once — older misses fell off it anyway. A fresh
-    // neighbor starts with one received beacon (assumed good).
+    // or restarted neighbor starts with one received beacon
+    // (assumed good): the old incarnation's misses say nothing
+    // about this link now.
     let reception;
-    if (existing) {
+    if (existing && !restarted) {
       reception = [...(existing.reception ?? [true])];
       const missed = beacon.counter - existing.counter - 1;
       for (let i = 0; i < Math.min(missed, LINK_QUALITY_WINDOW); i++)
@@ -1455,6 +1492,16 @@ export class MeshNode {
       this._beaconWarningNode = null;
       this.lastBeaconWarning = "";
     }
+    // Accepted: this beacon — and only an accepted one —
+    // advances the rate-limiter clock. Refreshing moves the
+    // sender to the newest place, so the cap forgets the
+    // longest-silent sender first.
+    this._lastAcceptedBeacon.delete(beacon.node_id);
+    this._lastAcceptedBeacon.set(beacon.node_id, nowMs);
+    while (this._lastAcceptedBeacon.size > MAX_TRACKED_BEACON_SENDERS)
+      this._lastAcceptedBeacon.delete(
+        this._lastAcceptedBeacon.keys().next().value,
+      );
     this._rememberContactKey(beacon.node_id, beacon.encryption_pubkey);
     // The beacon table governs this neighbor's expiry now. A
     // sender already known by packet alone is not new: its
@@ -1463,7 +1510,8 @@ export class MeshNode {
     const wasHeard = this._heardNeighbors.delete(beacon.node_id);
     // A new neighbor is the first chance to hand over whatever was
     // stored while nobody was in range (flooding: any neighbor can
-    // carry it onward).
+    // carry it onward). A restarted neighbor is not new — it was
+    // already in the table — so it does not retrigger the retry.
     if (!existing && !wasHeard) this.retryPending();
     return "beacon";
   }

@@ -3706,6 +3706,67 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `min beacon gap is a constructor option`() {
+        // The minimum gap between accepted beacons from one
+        // sender (SPEC 4.4) was hardcoded at 500 ms in the Rust
+        // node, absent in JavaScript, and only reachable by
+        // injecting a whole NeighborTable here and in Python: a
+        // deployment could not tune or disable the beacon rate
+        // limit via the node options.
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(500L, defaults.minBeaconGapMs)
+        assertEquals(DEFAULT_MIN_BEACON_GAP_S, defaults.presence.minBeaconGapS)
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), minBeaconGapMs = -1)
+        }
+        // With an injected table the gap belongs on that table:
+        // passing both is refused instead of one silently winning.
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                presence = NeighborTable(minBeaconGapS = 5.0),
+                minBeaconGapMs = 1_000,
+            )
+        }
+        // An injected table keeps its own gap, and the node
+        // reports it.
+        val injected = MeshNode(
+            identity = Identity.generate("injected"),
+            presence = NeighborTable(minBeaconGapS = 5.0),
+        )
+        assertEquals(5_000L, injected.minBeaconGapMs)
+        // A large gap is enforced: the first beacon from a peer
+        // is accepted, a second fresh one right after it is not
+        // (receive still reports "beacon", so the accepted
+        // counter is the evidence).
+        val node = MeshNode(
+            identity = Identity.generate("a"),
+            minBeaconGapMs = 60_000,
+        )
+        assertEquals(60_000L, node.minBeaconGapMs)
+        assertEquals(60.0, node.presence.minBeaconGapS)
+        val peer = Identity.generate("peer")
+        assertEquals("beacon", node.receive(Beacon.create(peer, 1).toBytes()))
+        assertEquals(1, node.neighborInfos()[0].counter)
+        assertEquals("beacon", node.receive(Beacon.create(peer, 2).toBytes()))
+        assertEquals(1, node.neighborInfos()[0].counter)
+        // A zero gap disables the limit: both beacons accepted.
+        val openNode = MeshNode(
+            identity = Identity.generate("b"),
+            minBeaconGapMs = 0,
+        )
+        assertEquals(0L, openNode.minBeaconGapMs)
+        assertEquals("beacon", openNode.receive(Beacon.create(peer, 1).toBytes()))
+        assertEquals(1, openNode.neighborInfos()[0].counter)
+        assertEquals("beacon", openNode.receive(Beacon.create(peer, 2).toBytes()))
+        assertEquals(2, openNode.neighborInfos()[0].counter)
+        defaults.stop()
+        injected.stop()
+        node.stop()
+        openNode.stop()
+    }
+
+    @Test
     fun `route expiry is a constructor option`() {
         // Route expiry was hardcoded at 90 s in every node,
         // unlike the route-table caps: a deployment could not

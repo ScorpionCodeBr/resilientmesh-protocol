@@ -199,21 +199,26 @@ class MeshNode(
     val maxPeerBindings: Int = MAX_PEER_BINDINGS,
     val maxRotations: Int = DEFAULT_MAX_ROTATIONS,
     val maxRevocations: Int = DEFAULT_MAX_REVOCATIONS,
-    // The beacon-neighbor table cap and expiry as node options
-    // (mirrors `maxNeighbors`/`neighborExpiryMs` in the
-    // JavaScript node, `max_neighbors`/`neighbor_expiry_s` in
-    // the Python node and `NodeOptions.max_neighbors`/
-    // `neighbor_expiry_ms` in the Rust node): a deployment can
-    // shrink the cap or tune how long a neighbor survives
-    // silence without building a whole NeighborTable just to
-    // set two numbers. Null keeps the defaults; with an
-    // injected `presence` table the cap and expiry belong on
-    // that table, so passing both is refused instead of one
-    // silently winning (the JavaScript node's store/maxPending
-    // rule). The readable effective values are the
-    // `maxNeighbors`/`neighborExpiryMs` properties.
+    // The beacon-neighbor table cap, expiry and minimum
+    // accepted-beacon gap as node options (mirrors
+    // `maxNeighbors`/`neighborExpiryMs`/`minBeaconGapMs` in
+    // the JavaScript node, `max_neighbors`/
+    // `neighbor_expiry_s`/`min_beacon_gap_s` in the Python
+    // node and `NodeOptions.max_neighbors`/
+    // `neighbor_expiry_ms`/`min_beacon_gap_ms` in the Rust
+    // node): a deployment can shrink the cap, tune how long a
+    // neighbor survives silence, or tune the beacon rate limit
+    // (0 disables it) without building a whole NeighborTable
+    // just to set three numbers. Null keeps the defaults; with
+    // an injected `presence` table these belong on that table,
+    // so passing both is refused instead of one silently
+    // winning (the JavaScript node's store/maxPending rule).
+    // The readable effective values are the
+    // `maxNeighbors`/`neighborExpiryMs`/`minBeaconGapMs`
+    // properties.
     maxNeighbors: Int? = null,
     neighborExpiryMs: Long? = null,
+    minBeaconGapMs: Long? = null,
     // The route-table caps and expiry as node options
     // (mirrors `maxRoutes`/`maxSeenDestinations`/
     // `routeExpiryMs` in the JavaScript node,
@@ -352,12 +357,16 @@ class MeshNode(
         require(neighborExpiryMs == null || neighborExpiryMs > 0) {
             "neighborExpiryMs must be > 0, got $neighborExpiryMs"
         }
+        require(minBeaconGapMs == null || minBeaconGapMs >= 0) {
+            "minBeaconGapMs must be >= 0, got $minBeaconGapMs"
+        }
         require(
             presence == null ||
-                (maxNeighbors == null && neighborExpiryMs == null),
+                (maxNeighbors == null && neighborExpiryMs == null &&
+                    minBeaconGapMs == null),
         ) {
-            "maxNeighbors/neighborExpiryMs belong on the " +
-                "NeighborTable passed as presence"
+            "maxNeighbors/neighborExpiryMs/minBeaconGapMs belong " +
+                "on the NeighborTable passed as presence"
         }
         require(maxRoutes == null || maxRoutes >= 1) {
             "maxRoutes must be >= 1, got $maxRoutes"
@@ -448,6 +457,7 @@ class MeshNode(
      * `maxNeighbors` constructor option. */
     val presence: NeighborTable = presence ?: NeighborTable(
         maxNeighbors = maxNeighbors ?: DEFAULT_MAX_NEIGHBORS,
+        minBeaconGapS = (minBeaconGapMs ?: 500L) / 1000.0,
         expiryOverrideMs = neighborExpiryMs ?: DEFAULT_NEIGHBOR_EXPIRY_MS,
     )
 
@@ -463,6 +473,15 @@ class MeshNode(
      * when `presence` was passed in. Read from the table, so it
      * never disagrees with the table in use. */
     val neighborExpiryMs: Long get() = presence.expiryMs
+
+    /** The effective minimum gap, in milliseconds, between two
+     * accepted beacons from the same sender (the beacon rate
+     * limit; 0 disables it). The `minBeaconGapMs` constructor
+     * option, or the injected table's own gap when `presence`
+     * was passed in. Read from the table, so it never disagrees
+     * with the table in use. */
+    val minBeaconGapMs: Long
+        get() = (presence.minBeaconGapS * 1000).toLong()
 
     /** The effective route-table cap: the `maxRoutes`
      * constructor option, or the injected table's own cap when

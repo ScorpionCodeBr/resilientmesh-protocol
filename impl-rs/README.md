@@ -23,8 +23,8 @@ spelling, canonical base64, timestamp conversion, strict JSON),
 unit tests in `src/node.rs` pin the node behavior below, unit
 tests in `src/identity.rs`/`src/store.rs` pin the persistence
 formats and semantics, and unit tests in `src/transport.rs` pin
-the transports — 138 Rust tests in total (44 vector and
-negative-case checks, 11 codec unit tests, 72 node unit tests,
+the transports — 139 Rust tests in total (44 vector and
+negative-case checks, 11 codec unit tests, 73 node unit tests,
 3 identity tests, 2 store tests, 6 transport tests).
 
 ## Wire layer (`src/lib.rs`)
@@ -94,13 +94,12 @@ reliably, rotates and revokes keys, and persists:
 - Signed presence beacons: replayed, forged or far-future beacons
   are rejected, neighbors (with their X25519 keys) expire after
   90 s of silence, the table is capped at 256, and beacons are
-  never relayed. Where the JavaScript node and the Python
-  reference/SPEC differ, this node follows Python/SPEC: a
-  restarted node's beacon (lower counter, newer signed timestamp)
-  is accepted, and a beacon arriving less than 0.5 s after the last
-  *accepted* beacon from the same node is dropped before
-  verification, with only accepted beacons advancing that clock
-  (SPEC section 4.4).
+  never relayed. A restarted node's beacon (lower counter, newer
+  signed timestamp) is accepted, and a beacon arriving less than
+  0.5 s after the last *accepted* beacon from the same node is
+  dropped before verification, with only accepted beacons
+  advancing that clock (SPEC section 4.4;
+  `NodeOptions.min_beacon_gap_ms` tunes or disables the gap).
 - `send_text` encrypts end to end (ephemeral X25519 +
   HKDF-SHA256 with empty salt and info `rmp-v1-e2ee` +
   ChaCha20-Poly1305, 12-byte nonce, tag appended — the Python
