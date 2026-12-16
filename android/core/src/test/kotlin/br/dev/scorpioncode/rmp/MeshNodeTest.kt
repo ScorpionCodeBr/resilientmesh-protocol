@@ -3127,4 +3127,60 @@ class MeshNodeTest {
         b.stop()
         c.stop()
     }
+
+    @Test
+    fun `key registry caps are constructor options`() {
+        // The Kotlin node created its key registry with the default
+        // caps and offered no way to shrink them, unlike the
+        // JavaScript and Rust nodes (and Python, via its injected
+        // registry): a small-memory deployment could not bound the
+        // registry, and a test could not reach eviction without
+        // flooding a thousand entries.
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(DEFAULT_MAX_ROTATIONS, defaults.maxRotations)
+        assertEquals(DEFAULT_MAX_REVOCATIONS, defaults.maxRevocations)
+        assertEquals(1024, defaults.maxRotations)
+        assertEquals(1024, defaults.maxRevocations)
+        assertEquals(DEFAULT_MAX_ROTATIONS, defaults.keyRegistry.maxRotations)
+        assertEquals(DEFAULT_MAX_REVOCATIONS, defaults.keyRegistry.maxRevocations)
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxRotations = 0)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxRotations = -1)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxRevocations = 0)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxRevocations = -1)
+        }
+        // A one-entry registry forgets the oldest announcement: the
+        // first retired address stops resolving, the second still
+        // does. Same for revocations: only the newest dead key is
+        // remembered.
+        val a = MeshNode(
+            identity = Identity.generate("a"),
+            maxRotations = 1,
+            maxRevocations = 1,
+        )
+        val b = MeshNode(identity = Identity.generate("b"))
+        val c = MeshNode(identity = Identity.generate("c"))
+        val bOld = b.nodeId
+        assertEquals("rotation", a.receive(b.rotateIdentity().toBytes()))
+        assertEquals(b.nodeId, a.resolve(bOld))
+        val cOld = c.nodeId
+        assertEquals("rotation", a.receive(c.rotateIdentity().toBytes()))
+        assertEquals(bOld, a.resolve(bOld)) // evicted, as after expiry
+        assertEquals(c.nodeId, a.resolve(cOld))
+        assertEquals("revocation", a.receive(b.revokeSelf().toBytes()))
+        assertTrue(a.isRevoked(b.nodeId))
+        assertEquals("revocation", a.receive(c.revokeSelf().toBytes()))
+        assertFalse(a.isRevoked(b.nodeId)) // evicted
+        assertTrue(a.isRevoked(c.nodeId))
+        defaults.stop()
+        a.stop()
+        b.stop()
+        c.stop()
+    }
 }

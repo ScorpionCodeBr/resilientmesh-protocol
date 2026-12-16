@@ -179,6 +179,8 @@ class MeshNode(
     val maxHeardNeighbors: Int = MAX_HEARD_NEIGHBORS,
     val maxContactKeys: Int = MAX_CONTACT_KEYS,
     val maxPeerBindings: Int = MAX_PEER_BINDINGS,
+    val maxRotations: Int = DEFAULT_MAX_ROTATIONS,
+    val maxRevocations: Int = DEFAULT_MAX_REVOCATIONS,
     // Per-origin packet rate limiter (SPEC, section 4.5); injected
     // for tests (a limiter sharing the test clock). The Python
     // reference has the same parameter.
@@ -199,6 +201,12 @@ class MeshNode(
         }
         require(maxPeerBindings >= 1) {
             "maxPeerBindings must be >= 1, got $maxPeerBindings"
+        }
+        require(maxRotations >= 1) {
+            "maxRotations must be >= 1, got $maxRotations"
+        }
+        require(maxRevocations >= 1) {
+            "maxRevocations must be >= 1, got $maxRevocations"
         }
     }
 
@@ -430,7 +438,7 @@ class MeshNode(
     // are dead. A node that never hears a rotation keeps using the
     // old address — which still works, because the rotated node keeps
     // it as an alias (see `rotateIdentity`).
-    val keyRegistry = KeyRegistry()
+    val keyRegistry = KeyRegistry(maxRotations, maxRevocations)
 
     // True once this node's own identity was revoked (see
     // `revokeSelf`): a revoked node stops sending.

@@ -2075,6 +2075,17 @@ limiting against DoS; no PKI/automatic key exchange.
   options with the same defaults, wired to the tables they bound
   (eviction behavior unchanged). Simulation only — no radio claim
   (62 JavaScript node checks).
+* **Kotlin key-registry cap options (Dec/2026):** the Kotlin
+  `MeshNode` was the only node where the key-registry table caps
+  could not be set at all — it created its `KeyRegistry` internally
+  with the defaults, with no constructor option and no injection
+  point, unlike the JavaScript and Rust nodes (and Python, via its
+  injected registry) — so a small-memory deployment could not
+  shrink them and a test could not reach eviction without flooding
+  a thousand entries. `maxRotations`/`maxRevocations` are now
+  validated constructor options with the same defaults, wired into
+  the registry the node creates (eviction behavior unchanged).
+  Simulation only — no radio claim (315 Kotlin `:core` tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a
