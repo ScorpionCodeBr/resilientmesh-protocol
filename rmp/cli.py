@@ -149,7 +149,7 @@ def cmd_node(args) -> int:
           "/revoke-other <pubkey_hex> [reason] | /rotate | "
           "/revoke-self [reason] | /block <node_id> [reason] | "
           "/location <node_id> <lat> <lon> [note] | "
-          "/inbox | /peers | /routes | /pending | /quit")
+          "/whoami | /inbox | /peers | /routes | /pending | /quit")
     print("rmp> ", end="", flush=True)
 
     try:
@@ -164,7 +164,12 @@ def cmd_node(args) -> int:
                 continue
             if line in ("/quit", "/sair", "/exit"):
                 break
-            if line == "/inbox":
+            if line == "/whoami":
+                print(f"  node_id: {node.node_id}")
+                print(f"  signing_pubkey: {node.signing_pubkey.hex()}")
+                print(f"  encryption_pubkey: "
+                      f"{node.encryption_pubkey.hex()}")
+            elif line == "/inbox":
                 if not node.inbox:
                     print("(inbox empty)")
                 for pkt in node.inbox:
@@ -334,7 +339,7 @@ def cmd_node(args) -> int:
             else:
                 print("unknown command. Try /msg, /sos, /broadcast, /official, "
                       "/pay, /revoke-other, /rotate, /revoke-self, /block, "
-                      "/location, /inbox, /peers, /routes, /pending or /quit.")
+                      "/location, /whoami, /inbox, /peers, /routes, /pending or /quit.")
             print("rmp> ", end="", flush=True)
     except KeyboardInterrupt:
         print("\nExiting...")

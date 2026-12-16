@@ -2022,6 +2022,18 @@ limiting against DoS; no PKI/automatic key exchange.
   exactly this value, and a bumped generation wins on
   re-advertisement), and the CLI's `/routes` prints the own seqno
   and each route's seqno. Simulation only — no radio claim.
+* **Own-pubkey query parity (Dec/2026):** only the Rust and
+  JavaScript nodes exposed the node's own raw public keys at node
+  level (`signing_pubkey`/`signingPubkey`,
+  `encryption_pubkey`/`encryptionPubkey`); in Python and Kotlin an
+  operator who had to share the signing key for official trust or
+  revocation, or the encryption key for manual E2EE before any
+  beacon carried it, had to reach into the identity object. Both
+  now expose them with the same contract (raw 32 bytes, `node_id`
+  derived from the signing key, the encryption key exactly what a
+  peer learns from the beacon, both change on rotation; Kotlin
+  hands out a copy), and the Python CLI gained `/whoami` printing
+  node_id and both keys in hex. Simulation only — no radio claim.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

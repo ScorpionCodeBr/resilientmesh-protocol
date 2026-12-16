@@ -205,6 +205,22 @@ class MeshNode(
     val nodeId: String get() = identity.nodeId
     val shortId: String get() = identity.shortId
 
+    /**
+     * This node's raw 32-byte Ed25519 public key — the value others
+     * pass to [trustOfficialKey] / [revokeOther] and the key [nodeId]
+     * is derived from. Changes on rotation. A copy: mutating it
+     * changes nothing.
+     */
+    val signingPubkey: ByteArray get() = identity.publicKeyBytes.copyOf()
+
+    /**
+     * This node's raw 32-byte X25519 public key — what a peer needs
+     * for manual E2EE key exchange when no beacon has carried it
+     * yet. Changes on rotation. A copy.
+     */
+    val encryptionPubkey: ByteArray
+        get() = identity.encryptionPublicKeyBytes.copyOf()
+
     // Messages delivered to this node, oldest first. Written by
     // `deliver` on radio threads under the node lock; read through
     // the `inbox` snapshot below, never directly.

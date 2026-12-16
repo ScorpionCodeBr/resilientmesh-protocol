@@ -119,3 +119,25 @@ def test_identity_state_queries_mirror_rust_node():
     assert b.is_revoked_self is True
     assert b.revocation_for(b.node_id) is revocation
     assert a.revocation_for(b.node_id).reason == "compromised"
+
+
+def test_own_pubkey_queries_match_identity_and_rotate():
+    from rmp import crypto
+
+    _m, a, b, _c = make_chain()
+    assert len(b.signing_pubkey) == 32
+    assert len(b.encryption_pubkey) == 32
+    # node_id is derived from the signing key others would trust.
+    assert crypto.node_id_from_public_key(b.signing_pubkey) == b.node_id
+    # A peer that heard b's beacon learned exactly this encryption key.
+    b.send_beacon()
+    assert a.known_encryption_key(b.node_id) == b.encryption_pubkey
+    # The value trust_official_key takes is this same key.
+    a.trust_official_key(b.signing_pubkey)
+    assert a.is_trusted_official(b.signing_pubkey) is True
+
+    old_signing, old_encryption = b.signing_pubkey, b.encryption_pubkey
+    b.rotate_identity()
+    assert b.signing_pubkey != old_signing
+    assert b.encryption_pubkey != old_encryption
+    assert crypto.node_id_from_public_key(b.signing_pubkey) == b.node_id

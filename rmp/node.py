@@ -476,6 +476,21 @@ class Node:
     def short_id(self) -> str:
         return self.identity.short_id
 
+    @property
+    def signing_pubkey(self) -> bytes:
+        """This node's raw 32-byte Ed25519 public key — the value
+        others pass to `trust_official_key` / `revoke_other` and
+        the key `node_id` is derived from. Changes on rotation
+        (mirrors the Rust/JS nodes' signing_pubkey/signingPubkey)."""
+        return self.identity.public_key_bytes
+
+    @property
+    def encryption_pubkey(self) -> bytes:
+        """This node's raw 32-byte X25519 public key — what a peer
+        needs for manual E2EE key exchange when no beacon has
+        carried it yet. Changes on rotation."""
+        return self.identity.encryption_public_key_bytes
+
     def resolve(self, node_id: str) -> str:
         """Follow the rotation chain from `node_id` to the current
         address (v0.7, see `rmp/rotation.py`). Returns `node_id`

@@ -1332,10 +1332,10 @@
 > trust, the official claim is delivered only where the sender's
 > key is trusted — inference from the code, not a phone
 > measurement) —
-> 7,587,116 bytes,
+> 7,877,388 bytes,
 > md5 `3900945ab3a0980222654fb561d7466b`,
-> sha256 `3abb60795601f5238c4ffcabeae23da15075bccadd00d8216f82aee7f948d4dd`.
-> Verified before the rebuild (2026-12-16): 379 Python tests and
+> sha256 `33083d0786400801a5b3ad7b4a5bb5c099bad78eb9488a4489442c7479c5398f`.
+> Verified before the rebuild (2026-12-16): 380 Python tests and
 > 313 Kotlin `:core` tests pass, `:core:test :app:assembleDebug`
 > BUILD SUCCESSFUL. This APK includes the payment-intent send/gate
 > core change and everything through the `ownSeqno` query

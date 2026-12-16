@@ -3037,6 +3037,23 @@ class MeshNodeTest {
         assertEquals(2, b.ownSeqno)
         b.advertiseRoutes()
         assertEquals(2, a.routeTo(b.nodeId)?.seqno) // newer wins
+        // signingPubkey/encryptionPubkey: the node's own raw keys —
+        // nodeId derives from the signing key, and the encryption
+        // key is exactly what a peer learned from b's beacon.
+        assertEquals(32, b.signingPubkey.size)
+        assertEquals(32, b.encryptionPubkey.size)
+        assertEquals(b.nodeId, Crypto.nodeIdFromPublicKey(b.signingPubkey))
+        assertTrue(
+            a.knownEncryptionKey(b.nodeId)
+                ?.contentEquals(b.encryptionPubkey) == true,
+        )
+        // A copy: mutating the handed-out array changes nothing.
+        b.signingPubkey[0] = (b.signingPubkey[0] + 1).toByte()
+        assertEquals(b.nodeId, Crypto.nodeIdFromPublicKey(b.signingPubkey))
+        val oldSigning = b.signingPubkey
+        b.rotateIdentity()
+        assertFalse(oldSigning.contentEquals(b.signingPubkey))
+        assertEquals(b.nodeId, Crypto.nodeIdFromPublicKey(b.signingPubkey))
         a.stop()
         b.stop()
     }
