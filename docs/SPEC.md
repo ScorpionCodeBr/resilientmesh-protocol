@@ -447,7 +447,14 @@ frame (`rmp/presence.py`).
   that node — with one exception, the restart below. Replaying an
   old beacon — or the newest one twice — is rejected. A beacon
   dated more than 5 minutes in the future is also rejected
-  (clock-skew guard).
+  (clock-skew guard). Because that rejection happens after the
+  signature verifies, it is a real neighbor with a wrong clock,
+  not a forgery — and discovery then looks one-way with no radio
+  cause — so every implementation records it in
+  `last_beacon_warning` / `lastBeaconWarning`, naming the skew in
+  minutes and the fix (automatic date and time on both phones);
+  the warning clears when that neighbor's beacon is accepted
+  again, and another neighbor's acceptance does not clear it.
 * **Expiry by silence.** A neighbor stays listed while its beacons
   keep arriving; after 3 missed intervals (default 90 s) of silence
   it is removed — and its learned X25519 key is removed with it, so

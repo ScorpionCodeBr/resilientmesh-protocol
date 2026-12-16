@@ -220,6 +220,40 @@ check("beacon replay, forgery and future timestamps are rejected; beacons never 
   assert.equal(a.neighbors.has(ahead.nodeId), false);
 });
 
+check("future beacon sets the clock warning until accepted", () => {
+  // A phone whose clock is an hour ahead never appears as a neighbor
+  // here, while this phone appears normally on it: discovery looks
+  // one-way with no radio cause. The rejection must name the clock
+  // skew (lastBeaconWarning) instead of staying silent, and clear
+  // once that neighbor's beacon is accepted again (clock fixed).
+  const nowMs = 1_700_000_000_000;
+  const a = new MeshNode({ name: "A", now: () => nowMs });
+  let aheadNowMs = nowMs + 3_600_000;
+  const { node: ahead, frames: aheadFrames } = capturingNode({
+    name: "ahead",
+    now: () => aheadNowMs,
+  });
+  ahead.sendBeacon();
+  assert.equal(a.receive(aheadFrames[0]), "invalid");
+  assert.equal(a.neighbors.has(ahead.nodeId), false);
+  assert.match(a.lastBeaconWarning, /60 minutes ahead/);
+  assert.match(a.lastBeaconWarning, /automatic date and time/);
+  // Another neighbor being accepted does not clear it.
+  const { node: other, frames: otherFrames } = capturingNode({
+    name: "other",
+    now: () => nowMs,
+  });
+  other.sendBeacon();
+  assert.equal(a.receive(otherFrames[0]), "beacon");
+  assert.match(a.lastBeaconWarning, /60 minutes ahead/);
+  // Clock fixed: the same node's next beacon is accepted, clears it.
+  aheadNowMs = nowMs;
+  ahead.sendBeacon();
+  assert.equal(a.receive(aheadFrames[1]), "beacon");
+  assert.equal(a.neighbors.has(ahead.nodeId), true);
+  assert.equal(a.lastBeaconWarning, "");
+});
+
 check("neighbors expire after 90 s of silence, key included; table is capped", () => {
   let nowMs = 1_700_000_000_000;
   const a = new MeshNode({ name: "A", now: () => nowMs, maxNeighbors: 1 });

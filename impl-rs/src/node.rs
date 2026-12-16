@@ -1556,6 +1556,14 @@ pub struct MeshNode {
     // Oldest first; refreshing a neighbor moves it to the newest
     // place, so the cap and expiry judge the longest-silent first.
     neighbors: Vec<Neighbor>,
+    // Set when a neighbor's beacon is rejected as future-dated (its
+    // clock far ahead of this one's): discovery then looks one-way
+    // with no radio cause, so the rejection names the skew and the
+    // fix instead of staying silent. Cleared when that neighbor's
+    // beacon is accepted again. Same contract as the Python
+    // reference's `last_beacon_warning`.
+    last_beacon_warning: String,
+    beacon_warning_node: Option<String>,
 
     beacon_counter: u64,
     // (origin, packet_id) -> best TTL processed, or None if the
@@ -1788,6 +1796,8 @@ impl MeshNode {
             official_dropped: 0,
             payment_dropped: 0,
             neighbors: Vec::new(),
+            last_beacon_warning: String::new(),
+            beacon_warning_node: None,
             beacon_counter: 0,
             seen: HashMap::new(),
             seen_order: VecDeque::new(),
@@ -2217,6 +2227,15 @@ impl MeshNode {
 
     pub fn neighbors(&self) -> &[Neighbor] {
         &self.neighbors
+    }
+
+    /// The clock-skew warning from the last future-dated beacon
+    /// rejected here (empty when none stands): the neighbor whose
+    /// clock is far ahead never appears as a neighbor, and this
+    /// names the skew and the fix. Clears when that neighbor's
+    /// beacon is accepted again.
+    pub fn last_beacon_warning(&self) -> &str {
+        &self.last_beacon_warning
     }
 
     /// Snapshot of the store-and-forward queue, oldest first.
@@ -2675,8 +2694,22 @@ impl MeshNode {
         if !beacon.verify() {
             return ReceiveStatus::Invalid;
         }
-        // Clock-skew guard: a beacon from the far future is not credible.
+        // Clock-skew guard: a beacon from the far future is not
+        // credible. The signature already verified, so this is a
+        // real neighbor with a wrong clock, not a forgery: name the
+        // skew (`last_beacon_warning`) instead of rejecting silently.
         if beacon.timestamp_us > (now_ms + MAX_FUTURE_SKEW_MS) as i128 * 1000 {
+            let skew_minutes =
+                ((beacon.timestamp_us as f64 / 1_000_000.0 - now_ms as f64 / 1000.0) / 60.0)
+                    .round() as i64;
+            self.beacon_warning_node = Some(beacon.node_id.clone());
+            self.last_beacon_warning = format!(
+                "A neighbor's clock is about {skew_minutes} minutes \
+                 ahead of this phone's clock, so its beacons are \
+                 being rejected and it will not appear as a neighbor. \
+                 Set both phones to automatic date and time, then \
+                 wait for the next beacon round."
+            );
             return ReceiveStatus::Invalid;
         }
         self.prune_neighbors_at(now_ms);
@@ -2740,6 +2773,10 @@ impl MeshNode {
             last_seen_ms: now_ms,
             reception,
         });
+        if self.beacon_warning_node.as_deref() == Some(beacon.node_id.as_str()) {
+            self.beacon_warning_node = None;
+            self.last_beacon_warning.clear();
+        }
         self.remember_contact_key(&beacon.node_id, encryption_pubkey);
         // Accepted: this beacon — and only an accepted one —
         // advances the rate-limiter clock.
@@ -4606,6 +4643,40 @@ mod tests {
         let own_frame = own_frames.borrow()[0].clone();
         assert_eq!(a.receive(&own_frame), ReceiveStatus::Beacon);
         assert_eq!(a.neighbors().len(), 1);
+    }
+
+    #[test]
+    fn future_beacon_sets_clock_warning_until_accepted() {
+        // A phone whose clock is an hour ahead never appears as a
+        // neighbor here, while this phone appears normally on it:
+        // discovery looks one-way with no radio cause. The rejection
+        // must name the clock skew (`last_beacon_warning`) instead of
+        // staying silent, and clear once that neighbor's beacon is
+        // accepted again (the clock was fixed).
+        let (mut a, _, _) = capturing_node("A", 1);
+        let (mut ahead, ahead_frames, ahead_clock) = capturing_node("ahead", 6);
+        ahead_clock.set(T0 + 3_600_000);
+        ahead.send_beacon().unwrap();
+        let future = ahead_frames.borrow()[0].clone();
+        assert_eq!(a.receive(&future), ReceiveStatus::Invalid);
+        assert!(a.neighbors().iter().all(|n| n.node_id != ahead.node_id));
+        assert!(a.last_beacon_warning().contains("60 minutes ahead"));
+        assert!(a
+            .last_beacon_warning()
+            .contains("automatic date and time"));
+        // Another neighbor being accepted does not clear it.
+        let (mut other, other_frames, _) = capturing_node("other", 7);
+        other.send_beacon().unwrap();
+        let other_frame = other_frames.borrow()[0].clone();
+        assert_eq!(a.receive(&other_frame), ReceiveStatus::Beacon);
+        assert!(a.last_beacon_warning().contains("60 minutes ahead"));
+        // Clock fixed: the same node's next beacon clears it.
+        ahead_clock.set(T0);
+        ahead.send_beacon().unwrap();
+        let fixed = ahead_frames.borrow()[1].clone();
+        assert_eq!(a.receive(&fixed), ReceiveStatus::Beacon);
+        assert!(a.neighbors().iter().any(|n| n.node_id == ahead.node_id));
+        assert_eq!(a.last_beacon_warning(), "");
     }
 
     #[test]

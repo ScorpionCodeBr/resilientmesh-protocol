@@ -1933,6 +1933,18 @@ limiting against DoS; no PKI/automatic key exchange.
   dropped), and the Python CLI gained `/pending`. Simulation
   only — no radio claim (377 Python tests, 311 Kotlin `:core`
   tests).
+* **Clock-skew warning parity (Dec/2026):** the Python reference
+  and the Kotlin port recorded a future-dated beacon's rejection in
+  `last_beacon_warning` / `lastBeaconWarning` — a neighbor whose
+  clock is far ahead never appears, discovery looks one-way with no
+  radio cause, and the operator can fix a clock — but the
+  JavaScript and Rust nodes rejected it silently. Both now mirror
+  the same contract: the warning is set only after the signature
+  verifies (a forgery cannot raise it), names the skew in minutes
+  and the fix, clears when that neighbor's beacon is accepted
+  again, and another neighbor's acceptance does not clear it.
+  Simulation only — no radio claim (58 JS node checks, 86 Rust
+  library tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

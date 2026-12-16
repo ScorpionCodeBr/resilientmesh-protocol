@@ -399,6 +399,14 @@ export class MeshNode {
     // elsewhere. Counted so the drop is visible, never silent.
     this.paymentDropped = 0;
     this.neighbors = new Map(); // nodeId -> neighbor record (see _handleBeacon)
+    // Set when a neighbor's beacon is rejected as future-dated (its
+    // clock far ahead of this one's): discovery then looks one-way
+    // with no radio cause, so the rejection names the skew and the
+    // fix instead of staying silent. Cleared when that neighbor's
+    // beacon is accepted again. Same contract as the Python
+    // reference's last_beacon_warning.
+    this.lastBeaconWarning = "";
+    this._beaconWarningNode = null;
 
     this._beaconCounter = 0;
     this._beaconTimer = null;
@@ -1163,8 +1171,22 @@ export class MeshNode {
     if (!beacon.verify()) return "invalid";
     const nowMs = this._now();
     // Clock-skew guard: a beacon from the far future is not credible.
-    if (beacon.timestamp_us > (nowMs + MAX_FUTURE_SKEW_MS) * 1000)
+    // The signature already verified, so this is a real neighbor with
+    // a wrong clock, not a forgery: name the skew (lastBeaconWarning)
+    // instead of rejecting silently.
+    if (beacon.timestamp_us > (nowMs + MAX_FUTURE_SKEW_MS) * 1000) {
+      const skewMinutes = Math.round(
+        (beacon.timestamp_us / 1_000_000 - nowMs / 1000) / 60,
+      );
+      this._beaconWarningNode = beacon.node_id;
+      this.lastBeaconWarning =
+        `A neighbor's clock is about ${skewMinutes} minutes ` +
+        "ahead of this phone's clock, so its beacons are " +
+        "being rejected and it will not appear as a neighbor. " +
+        "Set both phones to automatic date and time, then " +
+        "wait for the next beacon round.";
       return "invalid";
+    }
     this.pruneNeighbors(nowMs);
     const existing = this.neighbors.get(beacon.node_id);
     // The counter is strictly increasing per node; anything else is a
@@ -1203,6 +1225,10 @@ export class MeshNode {
       lastSeenMs: nowMs,
       reception,
     });
+    if (this._beaconWarningNode === beacon.node_id) {
+      this._beaconWarningNode = null;
+      this.lastBeaconWarning = "";
+    }
     this._rememberContactKey(beacon.node_id, beacon.encryption_pubkey);
     // A new neighbor is the first chance to hand over whatever was
     // stored while nobody was in range (flooding: any neighbor can
