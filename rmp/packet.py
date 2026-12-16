@@ -45,6 +45,15 @@ PROTOCOL_VERSION = 1
 DEFAULT_TTL = 5
 BROADCAST_DESTINATION = "*"
 
+#: Receiver cap on one encoded packet frame, in bytes (SPEC 2.2).
+#: Aligned with the fragment-reassembly cap (MAX_REASSEMBLED_BYTES):
+#: a packet that could never arrive fragmented must not arrive whole
+#: either, or the reassembly cap is bypassed by unfragmented frames
+#: and the packet-count rate limiter becomes a byte flood. Frames
+#: over the cap are malformed at the receiver, rejected before
+#: parsing or signature verification, in all four implementations.
+MAX_PACKET_BYTES = 1_000_000
+
 
 class PacketType(str, Enum):
     """RMP v0.1 message types."""
@@ -189,6 +198,11 @@ class Packet:
     @classmethod
     def from_cbor(cls, raw: bytes) -> "Packet":
         """Rebuild a packet from its CBOR encoding (version 2)."""
+        if len(raw) > MAX_PACKET_BYTES:
+            raise ValueError(
+                f"packet frame of {len(raw)} bytes exceeds the "
+                f"{MAX_PACKET_BYTES}-byte receiver cap"
+            )
         from rmp.codec import decode_packet
 
         return decode_packet(raw)
@@ -263,7 +277,14 @@ class Packet:
 
         Auto-detects the encoding by the first byte: ``{`` is JSON
         (version 1), anything else is CBOR (version 2, see `rmp/codec.py`).
+        A frame over ``MAX_PACKET_BYTES`` is malformed (SPEC 2.2) and
+        is rejected before any parsing.
         """
+        if len(raw) > MAX_PACKET_BYTES:
+            raise ValueError(
+                f"packet frame of {len(raw)} bytes exceeds the "
+                f"{MAX_PACKET_BYTES}-byte receiver cap"
+            )
         from rmp.codec import is_cbor
 
         if is_cbor(raw):

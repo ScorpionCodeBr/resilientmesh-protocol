@@ -736,6 +736,44 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `oversized packet frame rejected at receiver cap`() {
+        // Receiver packet-size cap (SPEC 2.2): the cap value itself
+        // is part of the contract shared by all four
+        // implementations, so it is asserted against the literal,
+        // not against another constant in this codebase.
+        assertEquals(1_000_000, MAX_PACKET_BYTES)
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        // A genuinely valid signed packet — signature verifies —
+        // whose encoded frame is over the cap: size alone must
+        // reject it, with the malformed-frame verdict, and
+        // nothing is delivered.
+        val oversized = RmpPacket(
+            PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes, bob.nodeId,
+            linkedMapOf("encrypted" to false, "text" to "x".repeat(1_100_000)),
+        ).sign { alice.identity.sign(it) }
+        assertTrue(oversized.verify())
+        val oversizedFrame = oversized.toJsonBytes()
+        assertTrue(oversizedFrame.size > 1_000_000)
+        assertEquals("invalid", bob.receive(oversizedFrame))
+        assertTrue(bob.inbox.isEmpty())
+        // A large packet still under the cap behaves exactly as
+        // before the cap existed: delivered, text intact.
+        val largeText = "y".repeat(900_000)
+        val large = RmpPacket(
+            PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes, bob.nodeId,
+            linkedMapOf("encrypted" to false, "text" to largeText),
+        ).sign { alice.identity.sign(it) }
+        assertTrue(large.verify())
+        val largeFrame = large.toJsonBytes()
+        assertTrue(largeFrame.size <= 1_000_000)
+        assertEquals("delivered", bob.receive(largeFrame))
+        assertEquals(1, bob.inbox.size)
+        assertEquals(largeText, bob.inbox[0].payload["text"])
+    }
+
+    @Test
     fun `beacon discovery enables automatic e2ee`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "bob")

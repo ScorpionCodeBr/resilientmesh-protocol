@@ -151,6 +151,20 @@ one implementation relays while another drops it. The shared
 `negative_cases` conformance vectors pin these and the other
 malformed spellings below as exact bytes all four implementations
 reject.
+One encoded packet frame is at most **1,000,000 bytes**
+(`MAX_PACKET_BYTES`) at the receiver, in either encoding: a longer
+frame is malformed and must be rejected before parsing or signature
+verification, with the same silent drop as any malformed frame. The
+cap equals the fragment-reassembly cap (section 6.5), so a packet
+that could never arrive fragmented cannot arrive whole either —
+without it, an unfragmented multi-megabyte packet bypassed the
+reassembly cap and the per-origin packet-count rate limit (section
+4.5) became a byte flood. Every other frame type is already capped
+at 200 bytes. A sender whose packet would exceed the cap must not
+send it as one frame; in practice the fragmentation path already
+keeps reassembled packets at or under the same bound, so nothing
+legitimate is lost. The behavioral conformance matrix pins the same
+oversized-frame case in all four implementations.
 Field types in both encodings are exact and must never be coerced.
 In CBOR that means: version, type code, `ttl` and the timestamp are
 CBOR integers (not `2.0`, `"5"`, `5.9` or `true`; `ttl` also fits a
@@ -2152,7 +2166,7 @@ rate limiting (section 4.5), key rotation and revocation (section
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
 | Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 328 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 66 vector/negative checks, 71 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 66 vector/negative checks, 72 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
 | Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 141 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors

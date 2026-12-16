@@ -153,6 +153,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "poisoned reassembly draws a reset ACK"),
         "Rust": (f"{RS}/node.rs", "selective_retransmission_resends_only_missing"),
     },
+    "oversized packet frame rejected at receiver cap": {
+        "Python": (f"{PY}/test_node.py", "test_oversized_packet_frame_rejected_at_receiver_cap"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "oversized packet frame rejected at receiver cap"),
+        "JavaScript": (f"{JS}/test-node.mjs", "oversized packet frame rejected at receiver cap"),
+        "Rust": (f"{RS}/node.rs", "oversized_packet_frame_rejected_at_receiver_cap"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

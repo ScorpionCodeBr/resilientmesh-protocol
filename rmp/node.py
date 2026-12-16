@@ -59,7 +59,14 @@ from rmp.limits import (
     DEFAULT_WINDOW_S,
     RateLimiter,
 )
-from rmp.packet import BROADCAST_DESTINATION, DEFAULT_TTL, Packet, PacketType, _b64decode
+from rmp.packet import (
+    BROADCAST_DESTINATION,
+    DEFAULT_TTL,
+    MAX_PACKET_BYTES,
+    Packet,
+    PacketType,
+    _b64decode,
+)
 from rmp.payment import create_intent, is_authentic_payment_intent
 from rmp.presence import (
     DEFAULT_BEACON_INTERVAL_S,
@@ -1870,6 +1877,12 @@ class Node:
         if not isinstance(raw, (bytes, bytearray)):
             return "invalid"
         raw = bytes(raw)
+        if len(raw) > MAX_PACKET_BYTES:
+            # Receiver byte cap (SPEC 2.2), before any parsing: every
+            # other frame type is capped at 200 bytes and a packet
+            # frame over the reassembly cap could never have arrived
+            # fragmented, so nothing legitimate is lost.
+            return "invalid"
         with self._lock:
             # ACK frames first: they are not packets — record them
             # (sender side) and flood them onward (see _handle_ack).

@@ -174,6 +174,11 @@ export const MIN_BEACON_GAP_MS = 500;
 const MAX_TRACKED_BEACON_SENDERS = 1_024;
 export const MAX_FUTURE_SKEW_MS = 300_000;
 export const MAX_INBOX_MESSAGES = 1_000;
+// Receiver packet-size cap: a raw frame longer than this is
+// rejected as "invalid" at the receive() entry, before any
+// parsing or signature verification, so an oversized frame costs
+// no decode/verify work and is never delivered or relayed.
+export const MAX_PACKET_BYTES = 1_000_000;
 export const MAX_PENDING_PACKETS = 500;
 export const MAX_SEEN_PACKETS = 10_000;
 // Per-origin packet budget defaults (SPEC section 4.5): 30 valid
@@ -1998,11 +2003,16 @@ export class MeshNode {
   // accepted key announcements, "ack" for a fragment ACK recorded
   // or relayed, "route-update" for a route advertisement (applied
   // or silently ignored), and "fragment" for a fragment whose
-  // packet is not complete yet. Malformed or forged frames are
-  // dropped silently
+  // packet is not complete yet. A raw frame longer than
+  // MAX_PACKET_BYTES is "invalid" before any parsing or
+  // verification. Malformed or forged frames are dropped silently
   // — no reply, so as not to inform an attacker.
   receive(frame, fromNode = null) {
-    if (!(frame instanceof Uint8Array) || frame.length === 0)
+    if (
+      !(frame instanceof Uint8Array) ||
+      frame.length === 0 ||
+      frame.length > MAX_PACKET_BYTES
+    )
       return "invalid";
     frame = Buffer.from(frame);
     const sender =

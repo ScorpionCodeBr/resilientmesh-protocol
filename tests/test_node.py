@@ -854,3 +854,29 @@ def test_max_pending_e_opcao_do_no():
         second.packet_id
     ]
     assert node.pending_dropped == 1
+
+
+def test_oversized_packet_frame_rejected_at_receiver_cap():
+    """SPEC 2.2: a valid signed packet over the 1,000,000-byte
+    receiver cap is invalid before parsing — the fragment
+    reassembly cap cannot be bypassed by an unfragmented frame.
+    A large packet under the cap still delivers."""
+    from rmp.packet import MAX_PACKET_BYTES
+
+    assert MAX_PACKET_BYTES == 1_000_000
+    sender = make_node("Sender")
+    receiver = make_node("Receiver")
+    oversized = sender.send_text(receiver.node_id, "x" * 1_100_000)
+    frame = oversized.to_bytes()
+    assert len(frame) > 1_000_000
+    assert receiver.receive(frame, from_node=sender.node_id) == "invalid"
+    assert receiver.inbox == []
+    with pytest.raises(ValueError):
+        Packet.from_bytes(frame)
+    with pytest.raises(ValueError):
+        Packet.from_cbor(oversized.to_cbor())
+    large = sender.send_text(receiver.node_id, "y" * 900_000)
+    large_frame = large.to_bytes()
+    assert len(large_frame) <= 1_000_000
+    assert receiver.receive(large_frame, from_node=sender.node_id) == "delivered"
+    assert [p.packet_id for p in receiver.inbox] == [large.packet_id]

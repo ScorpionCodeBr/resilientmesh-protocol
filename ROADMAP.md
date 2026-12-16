@@ -2438,6 +2438,18 @@ limiting against DoS; no PKI/automatic key exchange.
   four-implementation parity change), TCP slowloris caps, corrupt
   store quarantine. Full record: `docs/ACCEPTANCE.md`. Simulation
   only — no radio claim.
+* **Receiver packet-size cap (Dec/2026):** the hidden-clients gate's
+  top recorded finding closed as a four-implementation parity
+  change: `MAX_PACKET_BYTES = 1,000,000` (SPEC 2.2) in Python,
+  Kotlin, JavaScript and Rust — any frame over the cap is rejected
+  before parsing, so the fragment-reassembly cap can no longer be
+  bypassed by an unfragmented multi-megabyte packet and the
+  packet-count rate limit has a byte bound. Pinned by the 21st
+  behavioral-matrix case (84/84 cells): a valid signed oversized
+  packet is rejected and a large under-cap packet still delivers,
+  in all four. Simulation only — no radio claim (417 Python tests,
+  66 JS wire checks + 72 node checks + 8 transport checks, 329
+  Kotlin `:core` tests, 142 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

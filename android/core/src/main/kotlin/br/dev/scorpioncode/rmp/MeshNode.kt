@@ -1639,7 +1639,8 @@ class MeshNode(
      * "route-update" when a route advertisement arrived, "rotation"
      * when a key rotation arrived, "revocation" when a key revocation
      * arrived, or "revoked" when a packet from a revoked origin was
-     * dropped.
+     * dropped. A raw frame longer than [MAX_PACKET_BYTES] is
+     * "invalid" before any parsing or verification (SPEC 2.2).
      *
      * Locking: this method holds the node's lock while it processes
      * the frame — including relaying a packet, which broadcasts
@@ -1679,6 +1680,13 @@ class MeshNode(
         transportIndex: Int?,
         peerHandle: String?,
     ): String {
+        // Receiver packet-size cap (SPEC 2.2, see MAX_PACKET_BYTES):
+        // any raw frame over the cap is malformed, rejected with
+        // the same "invalid" verdict as an unparseable frame,
+        // before any parsing or signature verification — the size
+        // alone decides, so an oversized frame costs no decode
+        // work and delivers, relays and stores nothing.
+        if (raw.size > MAX_PACKET_BYTES) return "invalid"
         var routeChanged: List<RouteEntry> = emptyList()
         val result = synchronized(lock) {
             // Resolve the radio handle inside the lock, against the

@@ -30,6 +30,7 @@ import { join } from "node:path";
 import { Identity } from "./identity.mjs";
 import {
   MAX_ACK_BREADCRUMBS,
+  MAX_PACKET_BYTES,
   MAX_SEEN_PACKETS,
   MAX_TRACKED_PACKETS,
   MAX_TRACKED_ORIGINS,
@@ -199,6 +200,30 @@ check("forged, tampered and malformed frames are dropped silently", () => {
   assert.equal(b.routes.size, 0);
   assert.equal(b.inbox.length, 0);
   assert.equal(out.length, 0); // no reply to any of it
+});
+
+check("oversized packet frame rejected at receiver cap", () => {
+  assert.equal(MAX_PACKET_BYTES, 1_000_000);
+  const { node: a, frames } = capturingNode({ name: "A" });
+  const { node: b, frames: out } = capturingNode({ name: "B" });
+  // A validly signed packet whose encoded frame exceeds the cap:
+  // rejected as malformed, before parsing/verifying, so nothing
+  // is delivered and nothing is relayed back out.
+  const oversized = a.sendText(b.nodeId, "x".repeat(1_100_000));
+  assert.equal(oversized.verify(), true);
+  assert.ok(frames[0].length > 1_000_000);
+  assert.equal(b.receive(frames[0]), "invalid");
+  assert.equal(b.inbox.length, 0);
+  assert.equal(out.length, 0);
+  // A large but under-cap valid packet is still delivered whole.
+  const largeText = "y".repeat(900_000);
+  const large = a.sendText(b.nodeId, largeText);
+  assert.equal(large.verify(), true);
+  assert.ok(frames[1].length > 900_000);
+  assert.ok(frames[1].length <= 1_000_000);
+  assert.equal(b.receive(frames[1]), "delivered");
+  assert.equal(b.inbox.length, 1);
+  assert.equal(b.inbox[0].text, largeText);
 });
 
 check("beacon replay, forgery and future timestamps are rejected; beacons never relay", () => {

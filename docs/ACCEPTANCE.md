@@ -59,13 +59,14 @@ no radio or field claim anywhere in this gate.
 
 ## Findings recorded, not yet fixed (next rounds)
 
-- **No receiver packet-size cap / byte budget.** A valid signed
-  5 MB text is delivered; the 1 MB fragment-reassembly cap is
-  bypassed by unfragmented packets and the rate limiter counts
-  packets, not bytes (~300 MB/min per identity worst case). This
-  is a wire/acceptance rule, so it must land in all four
-  implementations with shared vectors and a SPEC change — not as a
-  Python-only patch.
+- ~~**No receiver packet-size cap / byte budget.**~~ Fixed in the
+  following round: `MAX_PACKET_BYTES = 1,000,000` (SPEC 2.2) in all
+  four implementations — a frame over the cap is rejected before
+  parsing, pinned by the 21st behavioral-matrix case (valid signed
+  oversized packet rejected, large under-cap packet delivered, in
+  Python/Kotlin/JavaScript/Rust). The rate limiter still counts
+  packets, but the worst case is now bounded by the cap
+  (~30 MB/min per identity at the default 30 packets/min).
 - **TCP loopback slowloris:** no socket timeout or connection cap
   on the loopback listener (bind is `127.0.0.1` only).
 - **Corrupt store file** opens empty silently; the next save
@@ -81,7 +82,6 @@ no radio or field claim anywhere in this gate.
 ## Verdict
 
 The gate **found real flaws and they were fixed or recorded**; it
-does not by itself close v1.0. Remaining closing gates: the
-packet-size/byte-budget parity change above, a final adversarial
-pass after it, re-running these personas against the fixed tree,
-and the formal spec freeze.
+does not by itself close v1.0. Remaining closing gates: a final
+adversarial pass (after the packet-size cap above), re-running
+these personas against the fixed tree, and the formal spec freeze.

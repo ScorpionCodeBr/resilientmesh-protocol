@@ -24,6 +24,15 @@ const val CBOR_VERSION = 2
 const val DEFAULT_TTL = 5
 const val BROADCAST_DESTINATION = "*"
 
+/** Receiver cap on one encoded packet frame, in bytes (SPEC 2.2).
+ * Aligned with the fragment-reassembly cap ([MAX_REASSEMBLED_BYTES]):
+ * a packet that could never arrive fragmented must not arrive whole
+ * either, or the reassembly cap is bypassed by unfragmented frames
+ * and the packet-count rate limiter becomes a byte flood. Frames
+ * over the cap are malformed at the receiver, rejected before
+ * parsing or signature verification, in all four implementations. */
+const val MAX_PACKET_BYTES = 1_000_000
+
 enum class PacketType(val code: Int, val wireName: String) {
     TEXT(0, "TEXT"),
     LOCATION(1, "LOCATION"),

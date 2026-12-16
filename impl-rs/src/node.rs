@@ -147,6 +147,11 @@ pub const MAX_FUTURE_SKEW_MS: i64 = 300_000;
 /// Minimum gap between accepted beacons from one node (SPEC 4.4).
 pub const MIN_BEACON_GAP_MS: i64 = 500;
 pub const MAX_INBOX_MESSAGES: usize = 1_000;
+/// Receiver packet-size cap: a frame longer than this many bytes
+/// is rejected as malformed (`ReceiveStatus::Invalid`) at the
+/// receive entry, before any parsing or signature verification,
+/// so an oversized frame costs the receiver no decode work.
+pub const MAX_PACKET_BYTES: usize = 1_000_000;
 pub const MAX_PENDING_PACKETS: usize = crate::store::DEFAULT_MAX_PACKETS;
 pub const MAX_SEEN_PACKETS: usize = 10_000;
 // Per-origin packet budget defaults (SPEC section 4.5): 30 valid
@@ -3899,6 +3904,12 @@ impl MeshNode {
     /// for what was stored for it. Keys still come from beacons
     /// alone.
     pub fn receive_from(&mut self, frame: &[u8], from: Option<&str>) -> ReceiveStatus {
+        // Receiver packet-size cap, checked before any parsing or
+        // verification: an oversized frame is rejected exactly
+        // like a malformed one, whatever it carries.
+        if frame.len() > MAX_PACKET_BYTES {
+            return ReceiveStatus::Invalid;
+        }
         if frame.is_empty() {
             return ReceiveStatus::Invalid;
         }
@@ -5146,6 +5157,36 @@ mod tests {
         assert_eq!(b.receive(&ack_frame), ReceiveStatus::Ack);
         assert_eq!(b.inbox().len(), 0);
         assert_eq!(b_frames.borrow().len(), 0); // no reply to any of it
+    }
+
+    #[test]
+    fn oversized_packet_frame_rejected_at_receiver_cap() {
+        assert_eq!(MAX_PACKET_BYTES, 1_000_000);
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let mut b = plain_node("B", 2);
+        // A valid signed packet whose encoded frame exceeds the
+        // receiver cap: it parses and verifies on its own, so the
+        // rejection below is the size cap, not malformation.
+        a.send_text(
+            &b.node_id.clone(),
+            &"x".repeat(1_100_000),
+            Encryption::Plain,
+        )
+        .unwrap();
+        let oversized = a_frames.borrow()[0].clone();
+        assert!(oversized.len() > MAX_PACKET_BYTES);
+        assert!(Packet::from_bytes(&oversized).unwrap().verify());
+        assert_eq!(b.receive(&oversized), ReceiveStatus::Invalid);
+        // Nothing was delivered.
+        assert_eq!(b.inbox().len(), 0);
+        // A large packet still under the cap behaves as before.
+        a.send_text(&b.node_id.clone(), &"y".repeat(900_000), Encryption::Plain)
+            .unwrap();
+        let under_cap = a_frames.borrow()[1].clone();
+        assert!(under_cap.len() <= MAX_PACKET_BYTES);
+        assert_eq!(b.receive(&under_cap), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.inbox()[0].text.as_deref().map(str::len), Some(900_000));
     }
 
     #[test]
