@@ -136,9 +136,10 @@ were at the edges:
   never raises out of `receive()`, and terminal cleaning covers
   C1/bidi controls on every peer-supplied field printed. Pinned by
   `tests/test_payload_schema.py` (97 tests) and CLI tests.
-  **Parity debt recorded:** the same schema gate still has to land
-  in Kotlin/JavaScript/Rust with a shared behavioral-matrix case
-  before the interop sub-milestone can claim it.
+  **Parity closed in the following round:** the same schema gate
+  landed in Kotlin, JavaScript and Rust (each with its own signed-
+  malformed test suite), pinned by the 24th behavioral-matrix case
+  (96/96 cells).
 
 Remaining adversarial findings, recorded not yet fixed (next
 rounds, in order): fragment-ACK generation and rotation flooding

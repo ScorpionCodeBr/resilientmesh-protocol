@@ -1,7 +1,10 @@
 package br.dev.scorpioncode.rmp
 
 import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.nio.channels.FileChannel
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -181,6 +184,198 @@ private fun requireUnicastDestination(destination: String) {
     require(UNICAST_DESTINATION_REGEX.matches(destination)) {
         "destination must be exactly 64 lowercase hex characters"
     }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical packet fields and payload schema (mirrors
+// `_packet_schema_valid`/`_payload_schema_valid` in the Python
+// reference): a valid signature proves WHO signed a packet, not
+// that its fields mean anything. Without this gate a signed packet
+// with a non-canonical id/timestamp/destination, a
+// type/destination mismatch (a unicast SOS, a broadcast TEXT), or a
+// payload whose fields have the wrong types or out-of-range values
+// was delivered to the application, relayed and stored like a
+// genuine message — and remembered by deduplication, so it could
+// also block a later genuine packet reusing its id. The check runs
+// in `handlePacket`, before the revoked check, the neighbor note
+// and the router (dedup, rate limit, delivery, relay, store), so a
+// malformed packet is simply "invalid": not delivered, not stored,
+// not relayed, not remembered. It mirrors what the send APIs create
+// — including the bare `{"text": ...}` TEXT payload older
+// senders/tests use alongside `{"encrypted": false, "text": ...}` —
+// and the payment bounds `sendPaymentIntent` enforces at creation.
+// Extra payload fields are tolerated — a newer sender may add
+// some — but the fields this version reads must have the types and
+// ranges the send APIs produce. A field that is present with a
+// null value is not the same as an absent field with a default:
+// `{"note": null}` is malformed, a missing `note` is "".
+// ---------------------------------------------------------------------------
+
+/** A canonical packet_id: exactly 32 lowercase hex characters. */
+private val PACKET_ID_REGEX = Regex("^[0-9a-f]{32}$")
+
+/** ISO 8601 UTC with a "T" separator: the spellings the four
+ * implementations produce (`+00:00` from Python/Rust/Kotlin, `Z`
+ * from JavaScript), with or without fractional seconds. A naive
+ * timestamp or a non-zero offset is not UTC, however parseable;
+ * the calendar validity (February 30th) is checked separately in
+ * [timestampSchemaValid]. */
+private val TIMESTAMP_REGEX =
+    Regex("""^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|\+00:00|\+0000|\+00)$""")
+
+/** The encrypted-TEXT envelope fields (see `textPayload`). */
+private val ENVELOPE_FIELDS = listOf("ephemeral_pubkey", "nonce", "ciphertext")
+
+/**
+ * True when [timestamp] is a canonical UTC spelling (see
+ * [TIMESTAMP_REGEX]) naming a real calendar instant, as Python's
+ * `datetime.fromisoformat` judges it after the same pattern: year
+ * 0001-9999, a day that exists in its month (leap years counted),
+ * hour 00-23, minute and second 00-59 (no leap second). Checked
+ * field by field instead of with `OffsetDateTime.parse`, which
+ * accepts a proleptic year 0000 Python rejects.
+ */
+private fun timestampSchemaValid(timestamp: String): Boolean {
+    if (!TIMESTAMP_REGEX.matches(timestamp)) return false
+    // The pattern fixes every field's position and width.
+    val year = timestamp.substring(0, 4).toInt()
+    val month = timestamp.substring(5, 7).toInt()
+    val day = timestamp.substring(8, 10).toInt()
+    val hour = timestamp.substring(11, 13).toInt()
+    val minute = timestamp.substring(14, 16).toInt()
+    val second = timestamp.substring(17, 19).toInt()
+    if (year < 1 || month !in 1..12 || hour > 23 || minute > 59 || second > 59) {
+        return false
+    }
+    val leapYear = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    val daysInMonth = when (month) {
+        2 -> if (leapYear) 29 else 28
+        4, 6, 9, 11 -> 30
+        else -> 31
+    }
+    return day in 1..daysInMonth
+}
+
+/** A finite WGS84 coordinate: an integer or float (never a
+ * Boolean, which is not a coordinate) inside [low, high]. NaN and
+ * the infinities — which CBOR can carry even though JSON cannot
+ * spell them — are refused, as is a huge integer: converting it to
+ * a Double cannot overflow, it just lands outside the range. */
+private fun coordinateInRange(value: JsonValue, low: Double, high: Double): Boolean {
+    val number = when (value) {
+        is Long, is Int -> (value as Number).toDouble()
+        is Double -> value
+        is Float -> value.toDouble()
+        else -> return false
+    }
+    return number.isFinite() && number in low..high
+}
+
+/** The UTF-8 byte length of [text], or null when it has no UTF-8
+ * spelling (an unpaired surrogate, which a JSON `\uXXXX` escape can
+ * carry and Python's `memo.encode("utf-8")` refuses — the lenient
+ * `toByteArray` would silently count a replacement character
+ * instead). */
+private fun utf8ByteLength(text: String): Int? =
+    try {
+        Charsets.UTF_8.newEncoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .encode(CharBuffer.wrap(text))
+            .remaining()
+    } catch (e: CharacterCodingException) {
+        null
+    }
+
+/** The payload shape for [packet]'s type (see the block comment
+ * above). ACK is the reserved packet type (SPEC section 2): no API
+ * creates one, so only its unicast destination is checked (in
+ * [packetSchemaValid]). */
+private fun payloadSchemaValid(packet: RmpPacket): Boolean {
+    val payload = packet.payload
+    return when (packet.type) {
+        PacketType.TEXT -> {
+            val encrypted = if ("encrypted" in payload) payload["encrypted"] else false
+            when {
+                encrypted !is Boolean -> false
+                encrypted ->
+                    // The envelope XOR plaintext: an encrypted packet
+                    // carrying readable text as well is ambiguous
+                    // about which one the recipient should trust.
+                    "text" !in payload &&
+                        ENVELOPE_FIELDS.all { payload[it] is String }
+                else ->
+                    payload["text"] is String &&
+                        ENVELOPE_FIELDS.none { it in payload }
+            }
+        }
+        PacketType.SOS -> {
+            val hasLatitude = "latitude" in payload
+            val hasLongitude = "longitude" in payload
+            payload["text"] is String &&
+                hasLatitude == hasLongitude &&
+                (!hasLatitude || (
+                    coordinateInRange(payload["latitude"], -90.0, 90.0) &&
+                        coordinateInRange(payload["longitude"], -180.0, 180.0)
+                    ))
+        }
+        PacketType.LOCATION ->
+            coordinateInRange(payload["latitude"], -90.0, 90.0) &&
+                coordinateInRange(payload["longitude"], -180.0, 180.0) &&
+                ("note" !in payload || payload["note"] is String)
+        PacketType.BROADCAST ->
+            payload["text"] is String &&
+                ("official" !in payload || payload["official"] is Boolean)
+        PacketType.PAYMENT_INTENT -> {
+            val intent = payload["intent"] as? Map<*, *> ?: return false
+            // The creation bounds exactly (`sendPaymentIntent`):
+            // amount an integer in 1..10^15 (a float spelling of a
+            // whole number is not an integer amount), currency
+            // [A-Z0-9]{3,8}, memo at most 1000 UTF-8 bytes. The
+            // intent's own signature, payer/payee and expiry stay
+            // the delivery gate's business (`paymentIntentVerifies`).
+            val amount = when (val rawAmount = intent["amount"]) {
+                is Long -> rawAmount
+                is Int -> rawAmount.toLong()
+                else -> return false
+            }
+            val currency = intent["currency"] as? String ?: return false
+            val memo = when {
+                "memo" !in intent -> ""
+                intent["memo"] is String -> intent["memo"] as String
+                else -> return false
+            }
+            val memoBytes = utf8ByteLength(memo) ?: return false
+            amount in 1..MAX_PAYMENT_AMOUNT_CENTS &&
+                PAYMENT_CURRENCY_REGEX.matches(currency) &&
+                memoBytes <= MAX_PAYMENT_MEMO_BYTES
+        }
+        PacketType.ACK -> true
+    }
+}
+
+/** Canonical packet fields, type/destination consistency and
+ * payload schema for a received packet (see the block comment
+ * above). */
+private fun packetSchemaValid(packet: RmpPacket): Boolean {
+    if (!PACKET_ID_REGEX.matches(packet.packetId)) return false
+    // The origin is a node id, like a unicast destination.
+    if (!UNICAST_DESTINATION_REGEX.matches(packet.origin)) return false
+    if (packet.destination != BROADCAST_DESTINATION &&
+        !UNICAST_DESTINATION_REGEX.matches(packet.destination)
+    ) {
+        return false
+    }
+    if (packet.type == PacketType.SOS || packet.type == PacketType.BROADCAST) {
+        if (packet.destination != BROADCAST_DESTINATION) return false
+    } else if (packet.destination == BROADCAST_DESTINATION) {
+        // TEXT, LOCATION, PAYMENT_INTENT (and the reserved ACK) are
+        // unicast; a broadcast copy would be delivered to every
+        // node as if addressed to it.
+        return false
+    }
+    if (!timestampSchemaValid(packet.timestamp)) return false
+    return payloadSchemaValid(packet)
 }
 
 /**
@@ -1817,6 +2012,14 @@ class MeshNode(
     }
 
     private fun handlePacket(packet: RmpPacket, fromNode: String? = null): String {
+        // A packet whose canonical fields or payload schema are
+        // malformed is "invalid" before anything else (see
+        // `packetSchemaValid`): before the router, so it is never
+        // remembered by deduplication and cannot poison a later
+        // genuine packet reusing its id, never charged to the
+        // origin's rate-limit budget, and the sender is not recorded
+        // as a neighbor on its say-so.
+        if (!packetSchemaValid(packet)) return "invalid"
         // Packets from a revoked origin are dropped before anything
         // else (v0.7): not delivered, not relayed, not stored — and
         // the sender is not recorded as a neighbor, so nothing stored
@@ -2725,8 +2928,12 @@ class MeshNode(
         // breadcrumb (it answers each ACK straight to the delivering
         // neighbor), a broadcast has no ACK to route, and a packet
         // this node originated needs none either — its ACKs end in
-        // the tracker.
+        // the tracker. A schema-malformed packet records nothing
+        // either (see `packetSchemaValid`): it is invalid and not
+        // remembered, so its id cannot plant the return path a
+        // later genuine packet reusing that id would inherit.
         if (fromNode != null && fromNode != nodeId &&
+            packetSchemaValid(packet) &&
             synchronized(lock) { fromNode !in oldNodeIdsBacking } &&
             packet.destination != nodeId &&
             packet.destination != BROADCAST_DESTINATION &&
@@ -2803,9 +3010,10 @@ class MeshNode(
         // separate decision and continues, because a downstream
         // node may trust a different official key. Mirrors
         // rmp/node.py Node._deliver.
-        // The claim is truthiness, not just `true`: a JSON packet
-        // can carry official as 1 or "yes", and that still claims
-        // the channel (the Python/JS/Rust gates read it the same).
+        // The claim is truthiness, not just `true`, as defense in
+        // depth: the schema gate already refuses a non-Boolean
+        // `official` before routing, but this gate stands on its
+        // own, like the origin check below.
         val officialClaim = packet.payload["official"]
         val claimsOfficial = officialClaim != null &&
             officialClaim != false &&

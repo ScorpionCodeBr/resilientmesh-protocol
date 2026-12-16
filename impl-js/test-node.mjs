@@ -59,6 +59,7 @@ import {
 } from "./routing.mjs";
 import { SimulatedMedium, WIFI_DIRECT } from "./transport.mjs";
 import {
+  CborFloat,
   Packet,
   REASSEMBLY_MAX_CONCURRENT,
   REASSEMBLY_MAX_TOTAL_BYTES,
@@ -2863,6 +2864,563 @@ check("maxSeenPackets is a constructor option, as in the other nodes", () => {
   assert.equal(b.receive(frames[0]), "delivered");
   assert.equal(b._seen.size, 2);
   assert.equal(b.inbox.length, 4);
+});
+
+// Payload schema and canonical-field validation on receive
+// (F1/F2, mirroring tests/test_payload_schema.py): a valid
+// signature proves who signed a packet, not that its fields mean
+// anything. Every malformed packet below is properly signed by
+// its origin — the signature is not what rejects it (the
+// non-canonical-origin spellings are the exception: no signature
+// can make an uppercase origin match its key, and the gate runs
+// before verification either way). A malformed packet must be
+// "invalid" and leave no trace: not delivered, not relayed, not
+// stored, and not remembered by deduplication.
+const schemaSender = new MeshNode({ name: "schema sender" });
+
+function signedSchemaPacket(type, destination, payload, overrides = {}) {
+  const packet = new Packet({
+    type,
+    packet_id: "ab".repeat(16),
+    origin: schemaSender.nodeId,
+    origin_pubkey: schemaSender.signingPubkey,
+    destination,
+    ttl: 5,
+    timestamp: "2026-12-07T12:00:00+00:00",
+    payload,
+    signature: null,
+    ...overrides,
+  });
+  packet.signature = cryptoSign(
+    null,
+    packet.signingBytes(),
+    schemaSender._signingPrivateKey,
+  );
+  // The JSON frame is built lazily: a NaN coordinate has no JSON
+  // spelling, so that case takes packet.toCbor() instead and
+  // never touches frame.
+  return {
+    packet,
+    get frame() {
+      return Buffer.from(packet.toJson(), "utf8");
+    },
+  };
+}
+
+function assertSchemaInvalid(receiver, out, packet, frame, signed = true) {
+  if (signed) assert.equal(packet.verify(), true);
+  assert.equal(receiver.receive(frame), "invalid");
+  assert.equal(receiver.inbox.length, 0);
+  assert.equal(receiver.pending.length, 0);
+  assert.equal(receiver._seen.size, 0);
+  assert.equal(receiver._rate.size, 0); // not charged to the origin
+  assert.equal(out.length, 0); // not relayed either
+}
+
+check("malformed TEXT payloads are invalid; well-formed ones delivered", () => {
+  const malformed = [
+    {},
+    { text: 123 },
+    { text: null },
+    { encrypted: false },
+    { encrypted: false, text: 123 },
+    { encrypted: "yes", text: "hi" },
+    { encrypted: 1, text: "hi" },
+    { encrypted: null, text: "hi" },
+    // Envelope without the encrypted flag, and plaintext mixed
+    // with envelope fields: ambiguous, not one or the other.
+    { ephemeral_pubkey: "AA==", nonce: "AA==", ciphertext: "AA==" },
+    { text: "hi", ciphertext: "AA==" },
+    // Encrypted but missing / mistyped envelope fields, or
+    // carrying plaintext alongside the envelope.
+    { encrypted: true },
+    { encrypted: true, ephemeral_pubkey: "AA==", nonce: "AA==" },
+    {
+      encrypted: true,
+      ephemeral_pubkey: 7,
+      nonce: "AA==",
+      ciphertext: "AA==",
+    },
+    {
+      encrypted: true,
+      text: "hi",
+      ephemeral_pubkey: "AA==",
+      nonce: "AA==",
+      ciphertext: "AA==",
+    },
+  ];
+  for (const payload of malformed) {
+    const { node: receiver, frames: out } = capturingNode();
+    const { packet, frame } = signedSchemaPacket(
+      "TEXT",
+      receiver.nodeId,
+      payload,
+    );
+    assertSchemaInvalid(receiver, out, packet, frame);
+  }
+  const wellFormed = [
+    { text: "hi" }, // bare form older senders use
+    { encrypted: false, text: "hi" },
+    { text: "hi", future_field: 123 }, // extra fields tolerated
+    {
+      encrypted: true,
+      ephemeral_pubkey: "AA==",
+      nonce: "AA==",
+      ciphertext: "AA==",
+    },
+  ];
+  for (const payload of wellFormed) {
+    const receiver = new MeshNode();
+    const { packet, frame } = signedSchemaPacket(
+      "TEXT",
+      receiver.nodeId,
+      payload,
+    );
+    assert.equal(receiver.receive(frame), "delivered");
+    assert.deepEqual(
+      receiver.inbox.map((entry) => entry.packet.packet_id),
+      [packet.packet_id],
+    );
+  }
+  // The envelope form is delivered unreadable (the fake envelope
+  // does not decrypt), never as plaintext.
+  const receiver = new MeshNode();
+  const { frame } = signedSchemaPacket("TEXT", receiver.nodeId, {
+    encrypted: true,
+    ephemeral_pubkey: "AA==",
+    nonce: "AA==",
+    ciphertext: "AA==",
+  });
+  assert.equal(receiver.receive(frame), "delivered");
+  assert.equal(receiver.inbox[0].text, null);
+});
+
+check("malformed SOS/LOCATION/BROADCAST payloads are invalid", () => {
+  const malformedSos = [
+    {},
+    { text: 123 },
+    { text: "help", latitude: -16.68 }, // one coordinate only
+    { text: "help", longitude: -49.25 },
+    { text: "help", latitude: 90.1, longitude: 0.0 },
+    { text: "help", latitude: 0.0, longitude: -180.1 },
+    { text: "help", latitude: "north", longitude: 0.0 },
+    { text: "help", latitude: true, longitude: 0.0 },
+    { text: "help", latitude: null, longitude: 0.0 },
+    { text: "help", latitude: 10n ** 400n, longitude: 0.0 },
+  ];
+  for (const payload of malformedSos) {
+    const { node: receiver, frames: out } = capturingNode();
+    const { packet, frame } = signedSchemaPacket("SOS", "*", payload);
+    assertSchemaInvalid(receiver, out, packet, frame);
+  }
+  // NaN has no JSON spelling, but CBOR carries it as a float.
+  {
+    const { node: receiver, frames: out } = capturingNode();
+    const { packet } = signedSchemaPacket("SOS", "*", {
+      text: "help",
+      latitude: Number.NaN,
+      longitude: 0.0,
+    });
+    assertSchemaInvalid(receiver, out, packet, packet.toCbor());
+  }
+  const wellFormedSos = [
+    { text: "help" },
+    { text: "help", latitude: -16.68, longitude: -49.25 },
+    { text: "help", latitude: 90, longitude: -180 }, // WGS84 corners
+    { text: "help", latitude: -90.0, longitude: 180.0 },
+  ];
+  for (const payload of wellFormedSos) {
+    const receiver = new MeshNode();
+    const { packet, frame } = signedSchemaPacket("SOS", "*", payload);
+    assert.equal(receiver.receive(frame), "relayed");
+    assert.deepEqual(
+      receiver.inbox.map((entry) => entry.packet.packet_id),
+      [packet.packet_id],
+    );
+  }
+
+  const malformedLocation = [
+    {},
+    { latitude: -16.68 },
+    { longitude: -49.25 },
+    { latitude: -90.1, longitude: 0.0 },
+    { latitude: 0.0, longitude: 180.1 },
+    { latitude: null, longitude: 0.0 },
+    { latitude: 0.0, longitude: false },
+    { latitude: 0.0, longitude: 0.0, note: 123 },
+    { latitude: 0.0, longitude: 0.0, note: null },
+  ];
+  for (const payload of malformedLocation) {
+    const { node: receiver, frames: out } = capturingNode();
+    const { packet, frame } = signedSchemaPacket(
+      "LOCATION",
+      receiver.nodeId,
+      payload,
+    );
+    assertSchemaInvalid(receiver, out, packet, frame);
+  }
+  const wellFormedLocation = [
+    { latitude: -16.68, longitude: -49.25 },
+    { latitude: 0, longitude: 0, note: "" },
+    { latitude: 90.0, longitude: 180.0, note: "here" },
+  ];
+  for (const payload of wellFormedLocation) {
+    const receiver = new MeshNode();
+    const { packet, frame } = signedSchemaPacket(
+      "LOCATION",
+      receiver.nodeId,
+      payload,
+    );
+    assert.equal(receiver.receive(frame), "delivered");
+    assert.deepEqual(
+      receiver.inbox.map((entry) => entry.packet.packet_id),
+      [packet.packet_id],
+    );
+  }
+
+  const malformedBroadcast = [
+    {},
+    { text: 123 },
+    { text: "alert", official: "yes" },
+    { text: "alert", official: 1 },
+    { text: "alert", official: null },
+  ];
+  for (const payload of malformedBroadcast) {
+    const { node: receiver, frames: out } = capturingNode();
+    const { packet, frame } = signedSchemaPacket(
+      "BROADCAST",
+      "*",
+      payload,
+    );
+    assertSchemaInvalid(receiver, out, packet, frame);
+  }
+  const wellFormedBroadcast = [
+    { text: "alert" },
+    { text: "alert", category: "info", official: false },
+  ];
+  for (const payload of wellFormedBroadcast) {
+    const receiver = new MeshNode();
+    const { packet, frame } = signedSchemaPacket("BROADCAST", "*", payload);
+    assert.equal(receiver.receive(frame), "relayed");
+    assert.deepEqual(
+      receiver.inbox.map((entry) => entry.packet.packet_id),
+      [packet.packet_id],
+    );
+  }
+});
+
+check("malformed PAYMENT_INTENT payloads are invalid; bounds delivered", () => {
+  const intent = (overrides = {}) => ({
+    intent_id: "ab".repeat(16),
+    payer: schemaSender.nodeId,
+    payee: "cd".repeat(32),
+    amount: 1500,
+    currency: "BRL",
+    memo: "bread",
+    created_at: 1700000000.0,
+    expires_at: 4000000000.0,
+    signature: "AA==",
+    ...overrides,
+  });
+  const malformed = [
+    {},
+    { intent: "pay me" },
+    { intent: null },
+    { intent: intent({ amount: 0 }) },
+    { intent: intent({ amount: -1 }) },
+    { intent: intent({ amount: 1000000000000001 }) },
+    { intent: intent({ amount: true }) },
+    { intent: intent({ amount: new CborFloat(15.0) }) }, // float spelling
+    { intent: intent({ amount: "1500" }) },
+    { intent: intent({ currency: "brl" }) },
+    { intent: intent({ currency: "BR" }) },
+    { intent: intent({ currency: "BRLBRLBRL" }) },
+    { intent: intent({ currency: 123 }) },
+    { intent: intent({ memo: "x".repeat(1001) }) },
+    // 501 two-byte characters: over the byte bound, not the
+    // character count.
+    { intent: intent({ memo: "é".repeat(501) }) },
+    { intent: intent({ memo: 123 }) },
+    { intent: intent({ memo: null }) },
+    { intent: intent({ memo: "\ud800" }) }, // no UTF-8 spelling
+  ];
+  for (const payload of malformed) {
+    const { node: receiver, frames: out } = capturingNode();
+    const { packet, frame } = signedSchemaPacket(
+      "PAYMENT_INTENT",
+      receiver.nodeId,
+      payload,
+    );
+    assertSchemaInvalid(receiver, out, packet, frame);
+    assert.equal(receiver.paymentDropped, 0); // schema, not delivery gate
+  }
+  // At the creation bounds exactly, an authentic intent is
+  // delivered: amount 10^15, an 8-character currency, and a memo
+  // of 500 two-byte characters (1000 UTF-8 bytes).
+  {
+    const { node: payer, frames } = capturingNode({ name: "payer" });
+    const receiver = new MeshNode();
+    const packet = payer.sendPaymentIntent(
+      receiver.nodeId,
+      1000000000000000,
+      "ABC12345",
+      "é".repeat(500),
+    );
+    assert.equal(receiver.receive(frames[0]), "delivered");
+    assert.deepEqual(
+      receiver.inbox.map((entry) => entry.packet.packet_id),
+      [packet.packet_id],
+    );
+    assert.equal(receiver.paymentDropped, 0);
+  }
+  // The lower bound, a 3-character currency and an absent memo
+  // (which counts as "") are likewise well-formed.
+  {
+    const receiver = new MeshNode();
+    const fields = {
+      intent_id: "ab".repeat(16),
+      payer: schemaSender.nodeId,
+      payee: receiver.nodeId,
+      amount: 1,
+      currency: "AB1",
+      memo: "",
+      created_at: 1700000000,
+      expires_at: 4000000000,
+    };
+    const { memo: _omitted, ...wireFields } = fields;
+    const authentic = {
+      ...wireFields,
+      signature: cryptoSign(
+        null,
+        Buffer.from(canonicalJson(fields), "utf8"),
+        schemaSender._signingPrivateKey,
+      ).toString("base64"),
+    };
+    const { frame } = signedSchemaPacket("PAYMENT_INTENT", receiver.nodeId, {
+      intent: authentic,
+    });
+    assert.equal(receiver.receive(frame), "delivered");
+    assert.equal(receiver.inbox.length, 1);
+    assert.equal(receiver.paymentDropped, 0);
+  }
+});
+
+check("non-canonical packet fields and destinations are invalid", () => {
+  const overridesList = [
+    { packet_id: "AB".repeat(16) }, // uppercase
+    { packet_id: "ab".repeat(15) }, // too short
+    { packet_id: "ab".repeat(17) }, // too long
+    { packet_id: "zz".repeat(16) }, // not hex
+    { packet_id: "" },
+    { timestamp: "not a timestamp" },
+    { timestamp: "2026-12-07" }, // date only
+    { timestamp: "2026-12-07T12:00:00" }, // naive, not UTC
+    { timestamp: "2026-12-07T12:00:00-03:00" }, // not UTC
+    { timestamp: "2026-12-07T12:00:00+03:00" }, // not UTC
+    { timestamp: "2026-02-30T12:00:00+00:00" }, // no such day
+    { timestamp: "2026-02-29T12:00:00Z" }, // 2026 is not a leap year
+    { timestamp: "2026-13-07T12:00:00Z" }, // no such month
+    { timestamp: "2026-12-07T24:00:00Z" }, // no such hour
+    { timestamp: "2026-12-07T12:60:00Z" }, // no such minute
+    { timestamp: "2026-12-07T12:00:60Z" }, // no leap second here
+    { timestamp: "0000-12-07T12:00:00Z" }, // no year zero
+    { timestamp: "2026-12-07 12:00:00+00:00" }, // space separator
+    { timestamp: "2026-12-07T12:00:00z" }, // lowercase z
+  ];
+  for (const overrides of overridesList) {
+    const { node: receiver, frames: out } = capturingNode();
+    const { packet, frame } = signedSchemaPacket(
+      "TEXT",
+      receiver.nodeId,
+      { text: "hi" },
+      overrides,
+    );
+    assertSchemaInvalid(receiver, out, packet, frame);
+  }
+  // A non-canonical origin cannot verify against its key either;
+  // the gate still answers "invalid" before verification.
+  for (const origin of [schemaSender.nodeId.toUpperCase(), "ab".repeat(31)]) {
+    const { node: receiver, frames: out } = capturingNode();
+    const { packet, frame } = signedSchemaPacket(
+      "TEXT",
+      receiver.nodeId,
+      { text: "hi" },
+      { origin },
+    );
+    assertSchemaInvalid(receiver, out, packet, frame, false);
+  }
+  const destinations = ["AB".repeat(32), "ab".repeat(31), "not-a-node-id", ""];
+  for (const destination of destinations) {
+    const { node: receiver, frames: out } = capturingNode();
+    const { packet, frame } = signedSchemaPacket("TEXT", destination, {
+      text: "hi",
+    });
+    assertSchemaInvalid(receiver, out, packet, frame);
+  }
+  const canonicalTimestamps = [
+    "2026-12-07T12:00:00+00:00",
+    "2026-12-07T12:00:00.123456+00:00",
+    "2026-12-07T12:00:00Z",
+    "2026-12-07T12:00:00.123Z", // JavaScript's spelling
+    "2026-12-07T12:00:00+0000",
+    "2026-12-07T12:00:00+00",
+    "2028-02-29T23:59:59.123456789Z", // leap day, long fraction
+  ];
+  for (const timestamp of canonicalTimestamps) {
+    const receiver = new MeshNode();
+    const { frame } = signedSchemaPacket(
+      "TEXT",
+      receiver.nodeId,
+      { text: "hi" },
+      { timestamp },
+    );
+    assert.equal(receiver.receive(frame), "delivered");
+    assert.equal(receiver.inbox[0].text, "hi");
+  }
+});
+
+check("type/destination consistency: broadcast types broadcast, unicast types unicast", () => {
+  const broadcastTypes = [
+    ["SOS", { text: "help" }],
+    ["BROADCAST", { text: "alert" }],
+  ];
+  for (const [type, payload] of broadcastTypes) {
+    const { node: receiver, frames: out } = capturingNode();
+    const { packet, frame } = signedSchemaPacket(
+      type,
+      receiver.nodeId, // unicast: malformed for these types
+      payload,
+    );
+    assertSchemaInvalid(receiver, out, packet, frame);
+  }
+  const unicastTypes = [
+    ["TEXT", { text: "hi" }],
+    ["LOCATION", { latitude: 0.0, longitude: 0.0 }],
+    [
+      "PAYMENT_INTENT",
+      {
+        intent: {
+          intent_id: "ab".repeat(16),
+          payer: schemaSender.nodeId,
+          payee: "cd".repeat(32),
+          amount: 1500,
+          currency: "BRL",
+          memo: "bread",
+          created_at: 1700000000.0,
+          expires_at: 4000000000.0,
+          signature: "AA==",
+        },
+      },
+    ],
+    ["ACK", {}],
+  ];
+  for (const [type, payload] of unicastTypes) {
+    const { node: receiver, frames: out } = capturingNode();
+    const { packet, frame } = signedSchemaPacket(type, "*", payload);
+    assertSchemaInvalid(receiver, out, packet, frame);
+  }
+  // The reserved ACK type has no payload schema beyond its
+  // unicast destination: any object payload is well-formed.
+  const receiver = new MeshNode();
+  const { frame } = signedSchemaPacket("ACK", receiver.nodeId, {
+    anything: 1,
+  });
+  assert.equal(receiver.receive(frame), "delivered");
+  assert.equal(receiver.inbox.length, 1);
+});
+
+check("malformed packets are not relayed/stored and do not poison dedup", () => {
+  // Relay path: nobody in range, so a genuine packet would be
+  // stored — the malformed one is neither relayed nor stored,
+  // and the genuine packet reusing its id is accepted after it.
+  const elsewhere = new MeshNode({ name: "elsewhere" });
+  const relay = new MeshNode({ name: "relay" });
+  const relayed = [];
+  relay.transmit = (frame) => {
+    relayed.push(Buffer.from(frame));
+    return 0; // reached nobody
+  };
+  const malformed = signedSchemaPacket("TEXT", elsewhere.nodeId, {
+    text: 123,
+  });
+  assert.equal(relay.receive(malformed.frame), "invalid");
+  assert.equal(relayed.length, 0);
+  assert.equal(relay.pending.length, 0);
+  assert.equal(relay._seen.size, 0);
+  const genuine = signedSchemaPacket("TEXT", elsewhere.nodeId, {
+    text: "hi",
+  });
+  assert.equal(genuine.packet.packet_id, "ab".repeat(16));
+  assert.equal(relay.receive(genuine.frame), "stored");
+  assert.deepEqual(
+    relay.pending.map((entry) => entry.packet.packet_id),
+    ["ab".repeat(16)],
+  );
+
+  // Delivery path: the same id delivered after a malformed copy.
+  const receiver = new MeshNode();
+  const badCopy = signedSchemaPacket("TEXT", receiver.nodeId, { text: 123 });
+  assert.equal(receiver.receive(badCopy.frame), "invalid");
+  const goodCopy = signedSchemaPacket("TEXT", receiver.nodeId, {
+    text: "hi",
+  });
+  assert.equal(receiver.receive(goodCopy.frame), "delivered");
+  assert.deepEqual(
+    receiver.inbox.map((entry) => entry.text),
+    ["hi"],
+  );
+
+  // A non-canonical timestamp does not poison the id either.
+  const receiver2 = new MeshNode();
+  const badTime = signedSchemaPacket(
+    "TEXT",
+    receiver2.nodeId,
+    { text: "hi" },
+    { timestamp: "2026-12-07T12:00:00-03:00" },
+  );
+  assert.equal(receiver2.receive(badTime.frame), "invalid");
+  const goodTime = signedSchemaPacket("TEXT", receiver2.nodeId, {
+    text: "hi",
+  });
+  assert.equal(receiver2.receive(goodTime.frame), "delivered");
+  assert.equal(receiver2.inbox.length, 1);
+});
+
+check("schema-valid but untranscodable packet relays as JSON, else stored", () => {
+  // An encrypted envelope whose fields are strings (schema-valid)
+  // but not base64 cannot transcode JSON -> CBOR. The relay must
+  // not raise out of receive(): the JSON form relays where it
+  // fits, and where only fragments would fit nobody is reached
+  // and the packet is stored honestly (mirrors the Python
+  // node's transcode-failure tests).
+  const elsewhere = new MeshNode({ name: "elsewhere" });
+  const payload = {
+    encrypted: true,
+    ephemeral_pubkey: "not base64!",
+    nonce: "not base64!",
+    ciphertext: "not base64!",
+  };
+  const { node: relay, frames: out } = capturingNode({ name: "relay" });
+  const { frame } = signedSchemaPacket("TEXT", elsewhere.nodeId, payload);
+  assert.equal(relay.receive(frame), "relayed");
+  assert.equal(out.length, 1);
+  assert.equal(out[0][0], 0x7b); // "{" — the JSON form
+  assert.equal(Packet.fromBytes(out[0]).packet_id, "ab".repeat(16));
+
+  const { node: smallFrame, frames: smallOut } = capturingNode({
+    name: "small frame",
+    maxFrameBytes: 200,
+  });
+  assert.equal(smallFrame.receive(frame), "stored");
+  assert.equal(smallOut.length, 0);
+  assert.deepEqual(
+    smallFrame.pending.map((entry) => entry.packet.packet_id),
+    ["ab".repeat(16)],
+  );
+  // A retry hits the same transcode failure and still must not
+  // raise; the packet stays queued.
+  smallFrame.retryPending();
+  assert.equal(smallFrame.pending.length, 1);
 });
 
 console.log(`\n${checks} checks passed`);

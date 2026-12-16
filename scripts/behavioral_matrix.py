@@ -171,6 +171,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "persistence: store quarantine naming, empty and non-object"),
         "Rust": (f"{RS}/store.rs", "corrupt_quarantine_numbering_non_object_empty_valid_missing"),
     },
+    "signed malformed payload/schema invalid, unremembered": {
+        "Python": (f"{PY}/test_payload_schema.py", "test_malformed_text_payload_is_invalid"),
+        "Kotlin": (f"{KT}/PayloadSchemaTest.kt", "malformed text payload is invalid"),
+        "JavaScript": (f"{JS}/test-node.mjs", "malformed TEXT payloads are invalid; well-formed ones delivered"),
+        "Rust": (f"{RS}/node.rs", "malformed_text_payloads_are_invalid_and_unremembered"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

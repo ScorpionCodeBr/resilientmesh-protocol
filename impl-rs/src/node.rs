@@ -128,7 +128,7 @@ use crate::{
     canonical_json, decode_ack, decode_base64_canonical, decode_beacon, decode_cbor,
     decode_fragment, decode_revocation, decode_rotation, decode_route_update, encode_ack,
     encode_base64, encode_beacon, encode_fragment, encode_revocation, encode_rotation,
-    encode_route_update, fragment_bytes, micros_to_iso, needs_fragmentation,
+    encode_route_update, fragment_bytes, iso_to_micros, micros_to_iso, needs_fragmentation,
     node_id_from_public_key, to_hex, verify_signature, Ack, Beacon, FragmentReassembler, Packet,
     Revocation, Rotation, RouteEntry, RouteUpdate, Value, MAX_ACK_TTL, MAX_CONCURRENT_REASSEMBLIES,
     MAX_FRAGMENT_BYTES, MAX_REASSEMBLED_BYTES, REASSEMBLY_TIMEOUT_MS,
@@ -274,6 +274,15 @@ fn fail<T>(message: impl Into<String>) -> NodeResult<T> {
     Err(NodeError(message.into()))
 }
 
+/// Exactly `len` lowercase hex characters — the canonical
+/// spelling of a packet id (32) or a node id (64).
+fn lower_hex(text: &str, len: usize) -> bool {
+    text.len() == len
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// A unicast destination is a node id: exactly 64 lowercase hex
 /// characters. The broadcast destination `"*"` is not a unicast
 /// destination and is rejected here; broadcasts go through
@@ -281,15 +290,215 @@ fn fail<T>(message: impl Into<String>) -> NodeResult<T> {
 /// store, send, or key lookup, so a malformed destination never
 /// occupies the store-and-forward queue.
 fn validate_unicast_destination(destination: &str) -> NodeResult<()> {
-    if destination.len() == 64
-        && destination
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if lower_hex(destination, 64) {
         Ok(())
     } else {
         fail("destination must be exactly 64 lowercase hex characters")
     }
+}
+
+// Canonical packet fields and payload schema (adversarial
+// findings F1/F2, mirroring `rmp/node.py`
+// `_packet_schema_valid`/`_payload_schema_valid`): a valid
+// signature proves WHO signed a packet, not that its fields mean
+// anything. Without this gate a signed packet with a
+// non-canonical id/timestamp/destination, a type/destination
+// mismatch (a unicast SOS, a broadcast TEXT), or a payload whose
+// fields have the wrong types or out-of-range values was
+// delivered to the application, relayed and stored like a
+// genuine message — and remembered by deduplication, so it
+// could also block a later genuine packet reusing its id. The
+// check runs at the top of `handle_packet`, before the revoked
+// check, neighbor noting, deduplication, rate limiting,
+// delivery, relay and store, so a malformed packet is simply
+// invalid: not delivered, not stored, not relayed, not
+// remembered. It mirrors what the send APIs create — including
+// the bare `{"text": ...}` TEXT payload older senders use
+// alongside `{"encrypted": false, "text": ...}` — and the
+// payment bounds `send_payment_intent` enforces at creation.
+
+/// ISO 8601 UTC with a `T` separator: the spellings the four
+/// implementations produce (`+00:00` from Python/Rust/Kotlin, `Z`
+/// from JavaScript, plus the `+0000`/`+00` spellings the Python
+/// pattern accepts), with or without fractional seconds of any
+/// length. A naive timestamp or a non-zero offset is not UTC,
+/// however parseable. Calendar validity (February 30th, hour
+/// 24) is `iso_to_micros`'s, over the normalized spelling; the
+/// year-zero spelling it would accept is refused first, as
+/// Python's `datetime` has no year zero.
+fn timestamp_schema_valid(timestamp: &str) -> bool {
+    let bytes = timestamp.as_bytes();
+    if bytes.len() < 20 {
+        return false; // 19 date-time characters plus at least "Z"
+    }
+    let digits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18];
+    if !digits.iter().all(|&i| bytes[i].is_ascii_digit())
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || &timestamp[..4] == "0000"
+    {
+        return false;
+    }
+    let mut pos = 19;
+    let mut normalized_end = 19;
+    if bytes[pos] == b'.' {
+        pos += 1;
+        let start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == start {
+            return false; // a bare "." is not a fraction
+        }
+        // `iso_to_micros` reads at most six fractional digits;
+        // further digits cannot change calendar validity.
+        normalized_end = start + (pos - start).min(6);
+    }
+    if !matches!(&timestamp[pos..], "Z" | "+00:00" | "+0000" | "+00") {
+        return false;
+    }
+    iso_to_micros(&format!("{}Z", &timestamp[..normalized_end])).is_ok()
+}
+
+/// A finite WGS84 coordinate inside `[low, high]`: an integer or
+/// a float (a bool is its own `Value` variant here, never a
+/// coordinate). NaN and the infinities fail the finite check,
+/// and a huge integer is refused by comparison, not conversion.
+fn coordinate_in_range(value: Option<&Value>, low: f64, high: f64) -> bool {
+    match value {
+        Some(Value::Int(value)) => *value >= low as i128 && *value <= high as i128,
+        Some(Value::Float(value)) => value.is_finite() && low <= *value && *value <= high,
+        _ => false,
+    }
+}
+
+/// The payload shape for `packet.packet_type` (see the block
+/// comment above). Extra fields are tolerated — a newer sender
+/// may add some — but the fields this version reads must have
+/// the types and ranges the send APIs produce. ACK is the
+/// reserved packet type (SPEC section 2): no API creates one,
+/// so only its unicast destination is checked (in
+/// `packet_schema_valid`).
+fn payload_schema_valid(packet: &Packet) -> bool {
+    if !matches!(packet.payload, Value::Map(_)) {
+        return false;
+    }
+    let payload = &packet.payload;
+    let text_field = |key: &str| matches!(payload.get_text_key(key), Some(Value::Text(_)));
+    match packet.packet_type.as_str() {
+        "TEXT" => {
+            let encrypted = match payload.get_text_key("encrypted") {
+                None => false,
+                Some(Value::Bool(encrypted)) => *encrypted,
+                Some(_) => return false,
+            };
+            const ENVELOPE_FIELDS: [&str; 3] = ["ephemeral_pubkey", "nonce", "ciphertext"];
+            if encrypted {
+                // The envelope XOR plaintext: an encrypted packet
+                // carrying readable text as well is ambiguous
+                // about which one the recipient should trust.
+                payload.get_text_key("text").is_none()
+                    && ENVELOPE_FIELDS.iter().all(|field| text_field(field))
+            } else {
+                text_field("text")
+                    && ENVELOPE_FIELDS
+                        .iter()
+                        .all(|field| payload.get_text_key(field).is_none())
+            }
+        }
+        "SOS" => {
+            if !text_field("text") {
+                return false;
+            }
+            let latitude = payload.get_text_key("latitude");
+            let longitude = payload.get_text_key("longitude");
+            if latitude.is_none() != longitude.is_none() {
+                return false;
+            }
+            latitude.is_none()
+                || (coordinate_in_range(latitude, -90.0, 90.0)
+                    && coordinate_in_range(longitude, -180.0, 180.0))
+        }
+        "LOCATION" => {
+            coordinate_in_range(payload.get_text_key("latitude"), -90.0, 90.0)
+                && coordinate_in_range(payload.get_text_key("longitude"), -180.0, 180.0)
+                && matches!(payload.get_text_key("note"), None | Some(Value::Text(_)))
+        }
+        "BROADCAST" => {
+            text_field("text")
+                && matches!(
+                    payload.get_text_key("official"),
+                    None | Some(Value::Bool(_))
+                )
+        }
+        "PAYMENT_INTENT" => {
+            let Some(intent) = payload.get_text_key("intent") else {
+                return false;
+            };
+            if !matches!(intent, Value::Map(_)) {
+                return false;
+            }
+            // The creation bounds exactly: amount an integer in
+            // 1..=10^15, currency [A-Z0-9]{3,8}, memo at most
+            // 1000 UTF-8 bytes (absent counts as ""). The
+            // intent's own signature, payer/payee and expiry
+            // stay the delivery gate's business
+            // (`payment_intent_deliverable`).
+            let amount_valid = matches!(
+                intent.get_text_key("amount"),
+                Some(Value::Int(amount))
+                    if (1..=MAX_PAYMENT_AMOUNT_CENTS as i128).contains(amount)
+            );
+            let currency_valid = matches!(
+                intent.get_text_key("currency"),
+                Some(Value::Text(currency))
+                    if (3..=8).contains(&currency.len())
+                        && currency
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            );
+            let memo_valid = match intent.get_text_key("memo") {
+                None => true,
+                Some(Value::Text(memo)) => memo.len() <= MAX_PAYMENT_MEMO_BYTES,
+                Some(_) => false,
+            };
+            amount_valid && currency_valid && memo_valid
+        }
+        "ACK" => true,
+        _ => false,
+    }
+}
+
+/// Canonical packet fields, type/destination consistency and
+/// payload schema for a received packet (see the block comment
+/// above).
+fn packet_schema_valid(packet: &Packet) -> bool {
+    if !lower_hex(&packet.packet_id, 32) || !lower_hex(&packet.origin, 64) {
+        return false;
+    }
+    if packet.destination != BROADCAST_DESTINATION && !lower_hex(&packet.destination, 64) {
+        return false;
+    }
+    match packet.packet_type.as_str() {
+        "SOS" | "BROADCAST" => {
+            if packet.destination != BROADCAST_DESTINATION {
+                return false;
+            }
+        }
+        "TEXT" | "LOCATION" | "PAYMENT_INTENT" | "ACK" => {
+            // Unicast types (and the reserved ACK): a broadcast
+            // copy would be delivered to every node as if
+            // addressed to it.
+            if packet.destination == BROADCAST_DESTINATION {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    timestamp_schema_valid(&packet.timestamp) && payload_schema_valid(packet)
 }
 
 fn random_bytes<const N: usize>() -> NodeResult<[u8; N]> {
@@ -1457,11 +1666,6 @@ impl RouteTable {
 // the signature still verifies: the signature covers the semantic
 // fields, not the encoding.
 fn encode_packet(packet: &Packet) -> Option<Vec<u8>> {
-    let lower_hex = |s: &str, len: usize| {
-        s.len() == len
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
     let cbor_fits = lower_hex(&packet.packet_id, 32)
         && (packet.destination == BROADCAST_DESTINATION || lower_hex(&packet.destination, 64));
     if cbor_fits {
@@ -2817,11 +3021,6 @@ impl MeshNode {
     // so both must be in canonical hex form (the same condition
     // under which encode_packet chooses CBOR).
     fn fragmentable(packet: &Packet) -> bool {
-        let lower_hex = |s: &str, len: usize| {
-            s.len() == len
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        };
         lower_hex(&packet.packet_id, 32)
             && (packet.destination == BROADCAST_DESTINATION || lower_hex(&packet.destination, 64))
     }
@@ -4559,8 +4758,18 @@ impl MeshNode {
     }
 
     fn handle_packet(&mut self, packet: Packet, from: Option<&str>) -> ReceiveStatus {
+        // Canonical fields and payload schema first (see
+        // `packet_schema_valid`): a malformed signed packet is
+        // simply invalid — never delivered, relayed or stored,
+        // never remembered by deduplication (so it cannot poison
+        // a later genuine packet reusing its id), never charged
+        // to the origin's rate-limit budget, and the sender is
+        // not recorded as a neighbor on its say-so, as in Python.
+        if !packet_schema_valid(&packet) {
+            return ReceiveStatus::Invalid;
+        }
         // Packets from a revoked origin are dropped before
-        // anything else (SPEC section 4.6): not delivered, not
+        // routing (SPEC section 4.6): not delivered, not
         // relayed, not stored, and not remembered — the check
         // precedes deduplication, so even a duplicate copy of a
         // packet first seen before the revocation reads as
@@ -4922,6 +5131,56 @@ mod tests {
         packet.payload.get_text_key("encrypted") == Some(&Value::Bool(true))
     }
 
+    // A packet of any type/destination/payload, properly signed
+    // by `sender` — the payload-schema tests' malformed packets
+    // are rejected by the schema gate, not by their signature.
+    // The id is a fixed literal per call site so a genuine packet
+    // can deliberately reuse a malformed one's id.
+    fn signed_schema_packet(
+        sender: &MeshNode,
+        packet_type: &str,
+        destination: &str,
+        payload: Value,
+        id: u64,
+    ) -> Packet {
+        let mut packet = Packet {
+            packet_type: packet_type.to_string(),
+            packet_id: format!("{id:032x}"),
+            origin: sender.node_id.clone(),
+            origin_pubkey: sender.signing_pubkey().to_vec(),
+            destination: destination.to_string(),
+            ttl: DEFAULT_TTL,
+            timestamp: micros_to_iso(T0 as i128 * 1000),
+            payload,
+            signature: None,
+        };
+        resign_schema_packet(sender, &mut packet);
+        packet
+    }
+
+    fn resign_schema_packet(sender: &MeshNode, packet: &mut Packet) {
+        packet.signature = Some(
+            sender
+                .identity
+                .sign(&packet.signing_bytes().unwrap())
+                .to_vec(),
+        );
+    }
+
+    // The schema gate's whole promise for one frame: invalid,
+    // and not delivered, relayed, stored or remembered.
+    fn assert_schema_invalid_frame(receiver: &mut MeshNode, frames: &Frames, frame: &[u8]) {
+        assert_eq!(receiver.receive(frame), ReceiveStatus::Invalid);
+        assert!(receiver.inbox().is_empty(), "malformed packet delivered");
+        assert!(frames.borrow().is_empty(), "malformed packet relayed");
+        assert!(receiver.pending().is_empty(), "malformed packet stored");
+        assert!(receiver.seen.is_empty(), "malformed packet remembered");
+    }
+
+    fn assert_schema_invalid(receiver: &mut MeshNode, frames: &Frames, packet: &Packet) {
+        assert_schema_invalid_frame(receiver, frames, packet.to_json().unwrap().as_bytes());
+    }
+
     #[test]
     fn beacon_teaches_neighbor_and_key_text_auto_encrypts() {
         let (mut a, a_frames, _) = capturing_node("A", 1);
@@ -5205,6 +5464,662 @@ mod tests {
         assert_eq!(b.receive(&ack_frame), ReceiveStatus::Ack);
         assert_eq!(b.inbox().len(), 0);
         assert_eq!(b_frames.borrow().len(), 0); // no reply to any of it
+    }
+
+    // Payload schema and canonical-field validation on receive
+    // (F1/F2, mirroring tests/test_payload_schema.py): every
+    // malformed packet below is properly signed by its origin —
+    // the signature is not what rejects it. A valid signature
+    // proves who signed a packet, not that its fields mean
+    // anything.
+
+    #[test]
+    fn malformed_text_payloads_are_invalid_and_unremembered() {
+        let sender = plain_node("sender", 1);
+        let envelope = |extra: Vec<(&str, Value)>| {
+            let mut pairs = vec![
+                ("encrypted", Value::Bool(true)),
+                ("ephemeral_pubkey", Value::Text("AA==".to_string())),
+                ("nonce", Value::Text("AA==".to_string())),
+                ("ciphertext", Value::Text("AA==".to_string())),
+            ];
+            pairs.extend(extra);
+            text_map(pairs)
+        };
+        let malformed = vec![
+            text_map(vec![]),
+            text_map(vec![("text", Value::Int(123))]),
+            text_map(vec![("text", Value::Null)]),
+            text_map(vec![("encrypted", Value::Bool(false))]),
+            text_map(vec![
+                ("encrypted", Value::Bool(false)),
+                ("text", Value::Int(123)),
+            ]),
+            text_map(vec![
+                ("encrypted", Value::Text("yes".to_string())),
+                ("text", Value::Text("hi".to_string())),
+            ]),
+            text_map(vec![
+                ("encrypted", Value::Int(1)),
+                ("text", Value::Text("hi".to_string())),
+            ]),
+            // Envelope without the encrypted flag, and plaintext
+            // mixed with an envelope field: ambiguous, not one
+            // or the other.
+            text_map(vec![
+                ("ephemeral_pubkey", Value::Text("AA==".to_string())),
+                ("nonce", Value::Text("AA==".to_string())),
+                ("ciphertext", Value::Text("AA==".to_string())),
+            ]),
+            text_map(vec![
+                ("text", Value::Text("hi".to_string())),
+                ("ciphertext", Value::Text("AA==".to_string())),
+            ]),
+            // Encrypted but missing / mistyped envelope fields,
+            // or carrying plaintext alongside the envelope.
+            text_map(vec![("encrypted", Value::Bool(true))]),
+            text_map(vec![
+                ("encrypted", Value::Bool(true)),
+                ("ephemeral_pubkey", Value::Text("AA==".to_string())),
+                ("nonce", Value::Text("AA==".to_string())),
+            ]),
+            text_map(vec![
+                ("encrypted", Value::Bool(true)),
+                ("ephemeral_pubkey", Value::Int(7)),
+                ("nonce", Value::Text("AA==".to_string())),
+                ("ciphertext", Value::Text("AA==".to_string())),
+            ]),
+            envelope(vec![("text", Value::Text("hi".to_string()))]),
+        ];
+        for payload in malformed {
+            let (mut receiver, frames, _) = capturing_node("receiver", 2);
+            let packet =
+                signed_schema_packet(&sender, "TEXT", &receiver.node_id.clone(), payload, 1);
+            assert!(packet.verify(), "the signature is not the rejection");
+            assert_schema_invalid(&mut receiver, &frames, &packet);
+        }
+        // The well-formed shapes: the bare form older senders
+        // use, the explicit plaintext form, the envelope form,
+        // and an extra field a newer sender may add (tolerated).
+        let well_formed = vec![
+            text_map(vec![("text", Value::Text("hi".to_string()))]),
+            text_map(vec![
+                ("encrypted", Value::Bool(false)),
+                ("text", Value::Text("hi".to_string())),
+            ]),
+            envelope(vec![]),
+            text_map(vec![
+                ("text", Value::Text("hi".to_string())),
+                ("future_field", Value::Int(123)),
+            ]),
+        ];
+        for payload in well_formed {
+            let (mut receiver, _, _) = capturing_node("receiver", 2);
+            let packet =
+                signed_schema_packet(&sender, "TEXT", &receiver.node_id.clone(), payload, 1);
+            assert_eq!(
+                receiver.receive(packet.to_json().unwrap().as_bytes()),
+                ReceiveStatus::Delivered
+            );
+            assert_eq!(receiver.inbox().len(), 1);
+            assert_eq!(receiver.inbox()[0].packet.packet_id, packet.packet_id);
+        }
+    }
+
+    #[test]
+    fn malformed_sos_location_broadcast_payloads_are_invalid() {
+        let sender = plain_node("sender", 1);
+        let malformed_sos = vec![
+            text_map(vec![]),
+            text_map(vec![("text", Value::Int(123))]),
+            // One coordinate only, either way round.
+            text_map(vec![
+                ("text", Value::Text("help".to_string())),
+                ("latitude", Value::Float(-16.68)),
+            ]),
+            text_map(vec![
+                ("text", Value::Text("help".to_string())),
+                ("longitude", Value::Float(-49.25)),
+            ]),
+            text_map(vec![
+                ("text", Value::Text("help".to_string())),
+                ("latitude", Value::Float(90.1)),
+                ("longitude", Value::Float(0.0)),
+            ]),
+            text_map(vec![
+                ("text", Value::Text("help".to_string())),
+                ("latitude", Value::Float(0.0)),
+                ("longitude", Value::Float(-180.1)),
+            ]),
+            text_map(vec![
+                ("text", Value::Text("help".to_string())),
+                ("latitude", Value::Text("north".to_string())),
+                ("longitude", Value::Float(0.0)),
+            ]),
+            text_map(vec![
+                ("text", Value::Text("help".to_string())),
+                ("latitude", Value::Bool(true)),
+                ("longitude", Value::Float(0.0)),
+            ]),
+            // A huge integer coordinate: refused by comparison.
+            text_map(vec![
+                ("text", Value::Text("help".to_string())),
+                ("latitude", Value::Int(i128::MAX)),
+                ("longitude", Value::Float(0.0)),
+            ]),
+        ];
+        for payload in malformed_sos {
+            let (mut receiver, frames, _) = capturing_node("receiver", 2);
+            let packet = signed_schema_packet(&sender, "SOS", BROADCAST_DESTINATION, payload, 1);
+            assert_schema_invalid(&mut receiver, &frames, &packet);
+        }
+        // NaN has no JSON spelling, but CBOR carries it as a
+        // float; the same for an infinite LOCATION latitude.
+        let (mut receiver, frames, _) = capturing_node("receiver", 2);
+        let packet = signed_schema_packet(
+            &sender,
+            "SOS",
+            BROADCAST_DESTINATION,
+            text_map(vec![
+                ("text", Value::Text("help".to_string())),
+                ("latitude", Value::Float(f64::NAN)),
+                ("longitude", Value::Float(0.0)),
+            ]),
+            1,
+        );
+        assert_schema_invalid_frame(&mut receiver, &frames, &packet.to_cbor().unwrap());
+        let (mut receiver, frames, _) = capturing_node("receiver", 2);
+        let packet = signed_schema_packet(
+            &sender,
+            "LOCATION",
+            &receiver.node_id.clone(),
+            text_map(vec![
+                ("latitude", Value::Float(f64::INFINITY)),
+                ("longitude", Value::Float(0.0)),
+            ]),
+            1,
+        );
+        assert_schema_invalid_frame(&mut receiver, &frames, &packet.to_cbor().unwrap());
+
+        let malformed_location = vec![
+            text_map(vec![]),
+            text_map(vec![("latitude", Value::Float(-16.68))]),
+            text_map(vec![("longitude", Value::Float(-49.25))]),
+            text_map(vec![
+                ("latitude", Value::Float(-90.1)),
+                ("longitude", Value::Float(0.0)),
+            ]),
+            text_map(vec![
+                ("latitude", Value::Float(0.0)),
+                ("longitude", Value::Float(180.1)),
+            ]),
+            text_map(vec![
+                ("latitude", Value::Null),
+                ("longitude", Value::Float(0.0)),
+            ]),
+            text_map(vec![
+                ("latitude", Value::Float(0.0)),
+                ("longitude", Value::Bool(false)),
+            ]),
+            text_map(vec![
+                ("latitude", Value::Float(0.0)),
+                ("longitude", Value::Float(0.0)),
+                ("note", Value::Int(123)),
+            ]),
+            text_map(vec![
+                ("latitude", Value::Float(0.0)),
+                ("longitude", Value::Float(0.0)),
+                ("note", Value::Null),
+            ]),
+        ];
+        for payload in malformed_location {
+            let (mut receiver, frames, _) = capturing_node("receiver", 2);
+            let packet =
+                signed_schema_packet(&sender, "LOCATION", &receiver.node_id.clone(), payload, 1);
+            assert_schema_invalid(&mut receiver, &frames, &packet);
+        }
+
+        let malformed_broadcast = vec![
+            text_map(vec![]),
+            text_map(vec![("text", Value::Int(123))]),
+            text_map(vec![
+                ("text", Value::Text("alert".to_string())),
+                ("official", Value::Text("yes".to_string())),
+            ]),
+            text_map(vec![
+                ("text", Value::Text("alert".to_string())),
+                ("official", Value::Int(1)),
+            ]),
+            text_map(vec![
+                ("text", Value::Text("alert".to_string())),
+                ("official", Value::Null),
+            ]),
+        ];
+        for payload in malformed_broadcast {
+            let (mut receiver, frames, _) = capturing_node("receiver", 2);
+            let packet =
+                signed_schema_packet(&sender, "BROADCAST", BROADCAST_DESTINATION, payload, 1);
+            assert_schema_invalid(&mut receiver, &frames, &packet);
+        }
+
+        // Well-formed boundaries: coordinates at the WGS84
+        // edges (integers count), a missing note/official
+        // (defaults), and extra fields tolerated.
+        let well_formed = vec![
+            (
+                "SOS",
+                BROADCAST_DESTINATION.to_string(),
+                text_map(vec![("text", Value::Text("help".to_string()))]),
+                ReceiveStatus::Relayed,
+            ),
+            (
+                "SOS",
+                BROADCAST_DESTINATION.to_string(),
+                text_map(vec![
+                    ("text", Value::Text("help".to_string())),
+                    ("latitude", Value::Int(90)),
+                    ("longitude", Value::Int(-180)),
+                ]),
+                ReceiveStatus::Relayed,
+            ),
+            (
+                "LOCATION",
+                String::new(), // filled with the receiver below
+                text_map(vec![
+                    ("latitude", Value::Float(-90.0)),
+                    ("longitude", Value::Float(180.0)),
+                    ("note", Value::Text("here".to_string())),
+                ]),
+                ReceiveStatus::Delivered,
+            ),
+            (
+                "LOCATION",
+                String::new(),
+                text_map(vec![
+                    ("latitude", Value::Int(0)),
+                    ("longitude", Value::Int(0)),
+                ]),
+                ReceiveStatus::Delivered,
+            ),
+            (
+                "BROADCAST",
+                BROADCAST_DESTINATION.to_string(),
+                text_map(vec![("text", Value::Text("alert".to_string()))]),
+                ReceiveStatus::Relayed,
+            ),
+            (
+                "BROADCAST",
+                BROADCAST_DESTINATION.to_string(),
+                text_map(vec![
+                    ("text", Value::Text("alert".to_string())),
+                    ("category", Value::Text("info".to_string())),
+                    ("official", Value::Bool(false)),
+                ]),
+                ReceiveStatus::Relayed,
+            ),
+        ];
+        for (packet_type, destination, payload, expected) in well_formed {
+            let (mut receiver, _, _) = capturing_node("receiver", 2);
+            let destination = if destination.is_empty() {
+                receiver.node_id.clone()
+            } else {
+                destination
+            };
+            let packet = signed_schema_packet(&sender, packet_type, &destination, payload, 1);
+            assert_eq!(
+                receiver.receive(packet.to_json().unwrap().as_bytes()),
+                expected,
+                "{packet_type}"
+            );
+            assert_eq!(receiver.inbox().len(), 1, "{packet_type}");
+            assert_eq!(receiver.inbox()[0].packet.packet_id, packet.packet_id);
+        }
+    }
+
+    #[test]
+    fn malformed_payment_payloads_are_invalid_and_bounds_delivered() {
+        let sender = plain_node("sender", 1);
+        // An intent object in the shape `create_intent` produces,
+        // with the three creation-bound fields under test.
+        let intent_payload = |amount: Value, currency: Value, memo: Option<Value>| {
+            let mut intent = vec![
+                ("intent_id", Value::Text("ab".repeat(16))),
+                ("payer", Value::Text(sender.node_id.clone())),
+                ("payee", Value::Text("cd".repeat(32))),
+                ("amount", amount),
+                ("currency", currency),
+                ("created_at", Value::Float(1_700_000_000.0)),
+                ("expires_at", Value::Float(4_000_000_000.0)),
+                ("signature", Value::Text("AA==".to_string())),
+            ];
+            if let Some(memo) = memo {
+                intent.push(("memo", memo));
+            }
+            text_map(vec![("intent", text_map(intent))])
+        };
+        let brl = || Value::Text("BRL".to_string());
+        let bread = || Some(Value::Text("bread".to_string()));
+        let malformed = vec![
+            text_map(vec![]),
+            text_map(vec![("intent", Value::Text("pay me".to_string()))]),
+            intent_payload(Value::Int(0), brl(), bread()),
+            intent_payload(Value::Int(-1), brl(), bread()),
+            intent_payload(Value::Int(1_000_000_000_000_001), brl(), bread()),
+            intent_payload(Value::Bool(true), brl(), bread()),
+            intent_payload(Value::Float(15.0), brl(), bread()),
+            intent_payload(Value::Text("1500".to_string()), brl(), bread()),
+            intent_payload(Value::Int(1500), Value::Text("brl".to_string()), bread()),
+            intent_payload(Value::Int(1500), Value::Text("BR".to_string()), bread()),
+            intent_payload(
+                Value::Int(1500),
+                Value::Text("BRLBRLBRL".to_string()),
+                bread(),
+            ),
+            intent_payload(Value::Int(1500), Value::Int(123), bread()),
+            intent_payload(Value::Int(1500), brl(), Some(Value::Text("x".repeat(1001)))),
+            // 501 two-byte characters: over the byte bound, not
+            // the character count.
+            intent_payload(Value::Int(1500), brl(), Some(Value::Text("é".repeat(501)))),
+            intent_payload(Value::Int(1500), brl(), Some(Value::Int(123))),
+        ];
+        for payload in malformed {
+            let (mut receiver, frames, _) = capturing_node("receiver", 2);
+            let packet = signed_schema_packet(
+                &sender,
+                "PAYMENT_INTENT",
+                &receiver.node_id.clone(),
+                payload,
+                1,
+            );
+            assert_schema_invalid(&mut receiver, &frames, &packet);
+        }
+
+        // At the creation bounds exactly — amount 10^15, an
+        // 8-character currency, a memo of exactly 1000 UTF-8
+        // bytes — a genuinely signed intent is delivered.
+        let (mut payer, payer_frames, _) = capturing_node("payer", 1);
+        let (mut receiver, _, _) = capturing_node("receiver", 2);
+        payer
+            .send_payment_intent(
+                &receiver.node_id.clone(),
+                1_000_000_000_000_000,
+                "ABC12345",
+                &"é".repeat(500),
+                7.0,
+            )
+            .unwrap();
+        let frame = payer_frames.borrow()[0].clone();
+        assert_eq!(receiver.receive(&frame), ReceiveStatus::Delivered);
+        assert_eq!(receiver.inbox().len(), 1);
+        assert_eq!(receiver.payment_dropped(), 0);
+
+        // The other edges: amount 1, a 3-character currency, a
+        // missing memo (counts as ""), and extra fields in both
+        // the payload and the intent (tolerated). The intent is
+        // signed over the eight canonical fields, as
+        // `send_payment_intent` signs it, so the delivery gate
+        // accepts it too.
+        let (mut receiver, _, _) = capturing_node("receiver", 2);
+        let created_at = T0 as f64 / 1000.0;
+        let signing_map = payment_intent_signing_map(
+            &"ab".repeat(16),
+            &sender.node_id,
+            &receiver.node_id,
+            Value::Int(1),
+            "A1B",
+            "",
+            Value::Float(created_at),
+            Value::Float(created_at + 7.0 * 86400.0),
+        );
+        let signature = encode_base64(
+            &sender
+                .identity
+                .sign(canonical_json(&signing_map, false).unwrap().as_bytes()),
+        );
+        let Value::Map(mut intent) = signing_map else {
+            panic!("the signing map is a map")
+        };
+        intent.retain(|(key, _)| key != &Value::text("memo"));
+        intent.push((Value::text("signature"), Value::Text(signature)));
+        intent.push((Value::text("future_field"), Value::Int(1)));
+        let payload = text_map(vec![
+            ("intent", Value::Map(intent)),
+            ("future_field", Value::Int(2)),
+        ]);
+        let packet = signed_schema_packet(
+            &sender,
+            "PAYMENT_INTENT",
+            &receiver.node_id.clone(),
+            payload,
+            1,
+        );
+        assert_eq!(
+            receiver.receive(packet.to_json().unwrap().as_bytes()),
+            ReceiveStatus::Delivered
+        );
+        assert_eq!(receiver.inbox().len(), 1);
+        assert_eq!(receiver.payment_dropped(), 0);
+    }
+
+    #[test]
+    fn non_canonical_packet_fields_are_invalid() {
+        let sender = plain_node("sender", 1);
+        let text = || text_map(vec![("text", Value::Text("hi".to_string()))]);
+        // Each mutation is re-signed, so the schema gate — not
+        // the signature — is what rejects the packet.
+        let mutations: Vec<fn(&mut Packet, &MeshNode)> = vec![
+            |packet, _| packet.packet_id = "AB".repeat(16), // uppercase
+            |packet, _| packet.packet_id = "ab".repeat(15), // too short
+            |packet, _| packet.packet_id = "ab".repeat(17), // too long
+            |packet, _| packet.packet_id = "zz".repeat(16), // not hex
+            |packet, _| packet.packet_id = String::new(),
+            |packet, sender| packet.origin = sender.node_id.to_uppercase(),
+            |packet, _| packet.origin = "ab".repeat(31),
+            |packet, _| packet.timestamp = "not a timestamp".to_string(),
+            |packet, _| packet.timestamp = "2026-12-07".to_string(), // date only
+            // Naive, not UTC.
+            |packet, _| packet.timestamp = "2026-12-07T12:00:00".to_string(),
+            // A non-zero offset is not UTC.
+            |packet, _| packet.timestamp = "2026-12-07T12:00:00-03:00".to_string(),
+            |packet, _| packet.timestamp = "2026-12-07T12:00:00+01:00".to_string(),
+            // No such day, month, or year; impossible clock fields.
+            |packet, _| packet.timestamp = "2026-02-30T12:00:00+00:00".to_string(),
+            |packet, _| packet.timestamp = "2026-13-07T12:00:00Z".to_string(),
+            |packet, _| packet.timestamp = "2026-12-00T12:00:00Z".to_string(),
+            |packet, _| packet.timestamp = "0000-12-07T12:00:00Z".to_string(),
+            |packet, _| packet.timestamp = "2026-12-07T24:00:00Z".to_string(),
+            |packet, _| packet.timestamp = "2026-12-07T12:60:00Z".to_string(),
+            |packet, _| packet.timestamp = "2026-12-07T12:00:60Z".to_string(),
+            // Space separator, and a bare fraction dot.
+            |packet, _| packet.timestamp = "2026-12-07 12:00:00+00:00".to_string(),
+            |packet, _| packet.timestamp = "2026-12-07T12:00:00.Z".to_string(),
+        ];
+        for mutate in mutations {
+            let (mut receiver, frames, _) = capturing_node("receiver", 2);
+            let mut packet =
+                signed_schema_packet(&sender, "TEXT", &receiver.node_id.clone(), text(), 1);
+            mutate(&mut packet, &sender);
+            resign_schema_packet(&sender, &mut packet);
+            assert_schema_invalid(&mut receiver, &frames, &packet);
+        }
+        // Non-canonical destinations, each properly signed.
+        for destination in [
+            "AB".repeat(32),
+            "ab".repeat(31),
+            "not-a-node-id".to_string(),
+            String::new(),
+        ] {
+            let (mut receiver, frames, _) = capturing_node("receiver", 2);
+            let packet = signed_schema_packet(&sender, "TEXT", &destination, text(), 1);
+            assert_schema_invalid(&mut receiver, &frames, &packet);
+        }
+        // The canonical UTC spellings are delivered, leap day
+        // and a nine-digit fraction included.
+        for timestamp in [
+            "2026-12-07T12:00:00+00:00",
+            "2026-12-07T12:00:00.123456+00:00",
+            "2026-12-07T12:00:00Z",
+            "2026-12-07T12:00:00.123Z", // JavaScript's spelling
+            "2026-12-07T12:00:00+0000",
+            "2026-12-07T12:00:00+00",
+            "2026-12-07T12:00:00.123456789Z",
+            "2024-02-29T12:00:00Z",
+        ] {
+            let (mut receiver, _, _) = capturing_node("receiver", 2);
+            let mut packet =
+                signed_schema_packet(&sender, "TEXT", &receiver.node_id.clone(), text(), 1);
+            packet.timestamp = timestamp.to_string();
+            resign_schema_packet(&sender, &mut packet);
+            assert_eq!(
+                receiver.receive(packet.to_json().unwrap().as_bytes()),
+                ReceiveStatus::Delivered,
+                "{timestamp}"
+            );
+            assert_eq!(receiver.inbox().len(), 1, "{timestamp}");
+        }
+    }
+
+    #[test]
+    fn type_destination_mismatch_is_invalid() {
+        let sender = plain_node("sender", 1);
+        // Broadcast types must not be unicast.
+        for (packet_type, payload) in [
+            (
+                "SOS",
+                text_map(vec![("text", Value::Text("help".to_string()))]),
+            ),
+            (
+                "BROADCAST",
+                text_map(vec![("text", Value::Text("alert".to_string()))]),
+            ),
+        ] {
+            let (mut receiver, frames, _) = capturing_node("receiver", 2);
+            let packet =
+                signed_schema_packet(&sender, packet_type, &receiver.node_id.clone(), payload, 1);
+            assert_schema_invalid(&mut receiver, &frames, &packet);
+        }
+        // Unicast types (and the reserved ACK) must not be
+        // broadcast: a broadcast copy would be delivered to
+        // every node as if addressed to it.
+        for (packet_type, payload) in [
+            (
+                "TEXT",
+                text_map(vec![("text", Value::Text("hi".to_string()))]),
+            ),
+            (
+                "LOCATION",
+                text_map(vec![
+                    ("latitude", Value::Float(0.0)),
+                    ("longitude", Value::Float(0.0)),
+                ]),
+            ),
+            (
+                "PAYMENT_INTENT",
+                text_map(vec![(
+                    "intent",
+                    text_map(vec![
+                        ("amount", Value::Int(1500)),
+                        ("currency", Value::Text("BRL".to_string())),
+                    ]),
+                )]),
+            ),
+            ("ACK", text_map(vec![])),
+        ] {
+            let (mut receiver, frames, _) = capturing_node("receiver", 2);
+            let packet =
+                signed_schema_packet(&sender, packet_type, BROADCAST_DESTINATION, payload, 1);
+            assert_schema_invalid(&mut receiver, &frames, &packet);
+        }
+        // ACK itself: only its unicast destination is checked,
+        // so any object payload is delivered.
+        let (mut receiver, _, _) = capturing_node("receiver", 2);
+        let packet = signed_schema_packet(
+            &sender,
+            "ACK",
+            &receiver.node_id.clone(),
+            text_map(vec![("future_field", Value::Int(1))]),
+            1,
+        );
+        assert_eq!(
+            receiver.receive(packet.to_json().unwrap().as_bytes()),
+            ReceiveStatus::Delivered
+        );
+        assert_eq!(receiver.inbox().len(), 1);
+    }
+
+    #[test]
+    fn malformed_packet_not_relayed_stored_or_dedup_poisoning() {
+        let sender = plain_node("sender", 1);
+        let destination = plain_node("destination", 3);
+        let malformed_text = || text_map(vec![("text", Value::Int(123))]);
+
+        // A relay neither forwards nor stores it, even with
+        // nobody in range (when a genuine unicast packet would
+        // be queued for store-and-forward).
+        let (mut relay, relay_frames, _) = capturing_node("relay", 2);
+        let packet =
+            signed_schema_packet(&sender, "TEXT", &destination.node_id, malformed_text(), 1);
+        assert_schema_invalid(&mut relay, &relay_frames, &packet);
+        relay.transmit = None;
+        assert_eq!(
+            relay.receive(packet.to_json().unwrap().as_bytes()),
+            ReceiveStatus::Invalid
+        );
+        assert!(relay.pending().is_empty());
+        assert!(relay.seen.is_empty());
+
+        // It does not poison deduplication: a genuine packet
+        // reusing the malformed one's id is still delivered.
+        // The same holds for a non-canonical-field rejection.
+        // Nor is the sender recorded as a neighbor, or the
+        // origin charged rate-limit budget: 31 malformed packets
+        // (past the 30-per-minute budget) leave the genuine one
+        // deliverable, not rate-limited.
+        let (mut receiver, _, _) = capturing_node("receiver", 2);
+        for id in 1..=31u64 {
+            let packet = signed_schema_packet(
+                &sender,
+                "TEXT",
+                &receiver.node_id.clone(),
+                malformed_text(),
+                id,
+            );
+            assert_eq!(
+                receiver.receive_from(packet.to_json().unwrap().as_bytes(), Some(&sender.node_id),),
+                ReceiveStatus::Invalid
+            );
+        }
+        assert!(receiver.heard_neighbors().is_empty());
+        assert!(receiver.seen.is_empty());
+        let mut non_canonical = signed_schema_packet(
+            &sender,
+            "TEXT",
+            &receiver.node_id.clone(),
+            text_map(vec![("text", Value::Text("hi".to_string()))]),
+            32,
+        );
+        non_canonical.timestamp = "2026-12-07T12:00:00-03:00".to_string();
+        resign_schema_packet(&sender, &mut non_canonical);
+        assert_eq!(
+            receiver.receive(non_canonical.to_json().unwrap().as_bytes()),
+            ReceiveStatus::Invalid
+        );
+        for id in [1u64, 32] {
+            let genuine = signed_schema_packet(
+                &sender,
+                "TEXT",
+                &receiver.node_id.clone(),
+                text_map(vec![("text", Value::Text("hi".to_string()))]),
+                id,
+            );
+            assert_eq!(
+                receiver.receive(genuine.to_json().unwrap().as_bytes()),
+                ReceiveStatus::Delivered,
+                "genuine packet reusing id {id}"
+            );
+        }
+        assert_eq!(receiver.inbox().len(), 2);
+        assert_eq!(receiver.inbox()[0].text.as_deref(), Some("hi"));
     }
 
     #[test]

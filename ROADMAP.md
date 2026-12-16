@@ -2486,6 +2486,17 @@ limiting against DoS; no PKI/automatic key exchange.
   Simulation only — no radio claim (427 Python tests, 66 JS wire
   checks + 74 node checks + 8 transport checks, 333 Kotlin `:core`
   tests, 144 Rust tests).
+* **Payload-schema parity (Dec/2026):** the adversarial gate's
+  schema finding closed in all four implementations: canonical
+  packet fields, type/destination consistency, UTC timestamp
+  spelling/calendar validity and per-type payload schema are
+  validated before dedup/delivery/relay/store, so a signed but
+  malformed packet is invalid and unremembered (it cannot poison
+  dedup against a later genuine packet reusing its id). Pinned by
+  the 24th behavioral-matrix case (96/96 cells). Simulation only
+  — no radio claim (499 Python tests without interop suites,
+  66 JS wire checks + 81 node checks + 8 transport checks,
+  355 Kotlin `:core` tests, 150 Rust tests, demo ALL PASSED).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

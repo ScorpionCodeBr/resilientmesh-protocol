@@ -235,6 +235,233 @@ function validateUnicastDestination(destination, what = "destination") {
     );
 }
 
+// The payment bounds sendPaymentIntent enforces at creation,
+// shared with the receive-side schema gate below so a packet
+// carrying an intent outside them is malformed on arrival too
+// (rmp/payment.py validate_payment_fields). A float-spelled
+// amount arrives as a CborFloat and is not an integer amount,
+// however integral its value; a big integer (JSON/CBOR integers
+// past the safe range decode as BigInt) is compared exactly,
+// never rounded through a JS number. The memo bound is in UTF-8
+// bytes, and a memo with a lone surrogate has no UTF-8 spelling
+// at all — TextEncoder would silently substitute U+FFFD, so it
+// is refused outright, as Python's strict encode refuses it.
+function paymentAmountValid(amount) {
+  if (typeof amount === "bigint")
+    return amount >= 1n && amount <= BigInt(MAX_PAYMENT_AMOUNT_CENTS);
+  return (
+    Number.isInteger(amount) &&
+    amount >= 1 &&
+    amount <= MAX_PAYMENT_AMOUNT_CENTS
+  );
+}
+
+function paymentCurrencyValid(currency) {
+  return typeof currency === "string" && PAYMENT_CURRENCY_RE.test(currency);
+}
+
+function paymentMemoValid(memo) {
+  if (typeof memo !== "string") return false;
+  for (let i = 0; i < memo.length; i++) {
+    const code = memo.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = memo.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      i++; // a well-formed surrogate pair
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return new TextEncoder().encode(memo).length <= MAX_PAYMENT_MEMO_BYTES;
+}
+
+// Canonical packet fields and payload schema (adversarial
+// findings F1/F2, mirroring rmp/node.py _packet_schema_valid /
+// _payload_schema_valid): a valid signature proves WHO signed a
+// packet, not that its fields mean anything. Without this gate
+// a signed packet with a non-canonical id/timestamp/destination,
+// a type/destination mismatch (a unicast SOS, a broadcast
+// TEXT), or a payload whose fields have the wrong types or
+// out-of-range values was delivered to the application, relayed
+// and stored like a genuine message — and remembered by
+// deduplication, so it could also block a later genuine packet
+// reusing its id. The check runs first in _handlePacket, before
+// revocation, neighbor noting, deduplication, the rate limit,
+// delivery, relay and store, so a malformed packet is simply
+// "invalid": not delivered, not stored, not relayed, not
+// remembered, not charged to the origin's budget. It mirrors
+// what the send APIs create — including the bare {"text": ...}
+// TEXT payload older senders use alongside
+// {"encrypted": false, "text": ...} — and extra payload fields
+// are tolerated, as a newer sender may add some.
+const PACKET_ID_RE = /^[0-9a-f]{32}$/;
+// ISO 8601 UTC with a "T" separator: the spellings the four
+// implementations produce (+00:00 from Python/Rust/Kotlin, Z
+// from JavaScript), with or without fractional seconds. A naive
+// timestamp or a non-zero offset is not UTC, however parseable;
+// the calendar validity (February 30th) is checked below.
+const TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|\+00:00|\+0000|\+00)$/;
+const ENVELOPE_FIELDS = ["ephemeral_pubkey", "nonce", "ciphertext"];
+
+function isPlainObject(value) {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !(value instanceof Uint8Array) &&
+    !(value instanceof Map) &&
+    !(value instanceof CborFloat)
+  );
+}
+
+// A real calendar instant, not just the right shape: month and
+// day must exist in the given year (leap years included) and
+// the time must be a time of day. Date.parse/Date.UTC normalize
+// February 30th into March instead of rejecting it, so the
+// fields are checked directly, as Python's fromisoformat does.
+function timestampValid(timestamp) {
+  if (typeof timestamp !== "string") return false;
+  const match = TIMESTAMP_RE.exec(timestamp);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (year < 1 || month < 1 || month > 12) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [
+    31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,
+  ];
+  return day >= 1 && day <= daysInMonth[month - 1];
+}
+
+// A finite WGS84 coordinate inside [low, high]. Coordinates
+// arrive as a JS number (integer spelling), a CborFloat (float
+// spelling, NaN and Infinity included) or a BigInt (an integer
+// past the safe range, refused by exact comparison rather than
+// by rounding it through a number). A boolean is none of those
+// in JavaScript, so it needs no special case here.
+function coordinateInRange(value, low, high) {
+  if (value instanceof CborFloat) value = value.value;
+  if (typeof value === "bigint")
+    return value >= BigInt(low) && value <= BigInt(high);
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= low &&
+    value <= high
+  );
+}
+
+// The payload shape for packet.type (see the block comment
+// above). The fields this version reads must have the types and
+// ranges the send APIs produce; a field with a default
+// (encrypted, note, official, memo) counts as that default only
+// when absent — present and null is malformed, not a second
+// spelling of absent. ACK is the reserved packet type (SPEC
+// section 2): no API creates one, so only its unicast
+// destination is checked (in packetSchemaValid).
+function payloadSchemaValid(packet) {
+  const payload = packet.payload;
+  if (!isPlainObject(payload)) return false;
+  switch (packet.type) {
+    case "TEXT": {
+      const encrypted = "encrypted" in payload ? payload.encrypted : false;
+      if (typeof encrypted !== "boolean") return false;
+      if (encrypted) {
+        // The envelope XOR plaintext: an encrypted packet
+        // carrying readable text as well is ambiguous about
+        // which one the recipient should trust.
+        return (
+          !("text" in payload) &&
+          ENVELOPE_FIELDS.every(
+            (field) => typeof payload[field] === "string",
+          )
+        );
+      }
+      return (
+        typeof payload.text === "string" &&
+        !ENVELOPE_FIELDS.some((field) => field in payload)
+      );
+    }
+    case "SOS": {
+      if (typeof payload.text !== "string") return false;
+      const hasLatitude = "latitude" in payload;
+      const hasLongitude = "longitude" in payload;
+      if (hasLatitude !== hasLongitude) return false;
+      return (
+        !hasLatitude ||
+        (coordinateInRange(payload.latitude, -90, 90) &&
+          coordinateInRange(payload.longitude, -180, 180))
+      );
+    }
+    case "LOCATION":
+      return (
+        coordinateInRange(payload.latitude, -90, 90) &&
+        coordinateInRange(payload.longitude, -180, 180) &&
+        typeof ("note" in payload ? payload.note : "") === "string"
+      );
+    case "BROADCAST":
+      return (
+        typeof payload.text === "string" &&
+        typeof ("official" in payload ? payload.official : false) ===
+          "boolean"
+      );
+    case "PAYMENT_INTENT": {
+      const intent = payload.intent;
+      if (!isPlainObject(intent)) return false;
+      // The creation bounds exactly; the intent's own signature,
+      // payer/payee and expiry stay the delivery gate's business
+      // (_paymentIntentValid).
+      return (
+        paymentAmountValid(intent.amount) &&
+        paymentCurrencyValid(intent.currency) &&
+        paymentMemoValid("memo" in intent ? intent.memo : "")
+      );
+    }
+    default:
+      return packet.type === "ACK";
+  }
+}
+
+// Canonical packet fields, type/destination consistency and
+// payload schema for a received packet (see the block comment
+// above). The origin and a unicast destination are node ids:
+// exactly 64 lowercase hex characters, the same shape
+// validateUnicastDestination enforces on local sends.
+function packetSchemaValid(packet) {
+  if (
+    typeof packet.packet_id !== "string" ||
+    !PACKET_ID_RE.test(packet.packet_id)
+  )
+    return false;
+  if (
+    typeof packet.origin !== "string" ||
+    !UNICAST_DESTINATION_RE.test(packet.origin)
+  )
+    return false;
+  if (
+    packet.destination !== BROADCAST_DESTINATION &&
+    (typeof packet.destination !== "string" ||
+      !UNICAST_DESTINATION_RE.test(packet.destination))
+  )
+    return false;
+  if (packet.type === "SOS" || packet.type === "BROADCAST") {
+    if (packet.destination !== BROADCAST_DESTINATION) return false;
+  } else if (packet.destination === BROADCAST_DESTINATION) {
+    // TEXT, LOCATION, PAYMENT_INTENT (and the reserved ACK) are
+    // unicast; a broadcast copy would be delivered to every node
+    // as if addressed to it.
+    return false;
+  }
+  if (!timestampValid(packet.timestamp)) return false;
+  return payloadSchemaValid(packet);
+}
+
 const X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
 const E2EE_INFO = Buffer.from("rmp-v1-e2ee", "utf8");
 
@@ -294,15 +521,26 @@ function asKeyBytes(value, what) {
 // it only represents the canonical hex forms. Anything else (a JSON
 // packet with a free-form id or destination) relays in JSON, where
 // the signature still verifies: the signature covers the semantic
-// fields, not the encoding.
+// fields, not the encoding. A schema-valid payload can still have
+// no CBOR spelling — a BROADCAST without the category/official
+// fields the CBOR form requires, an encrypted envelope whose
+// fields are strings but not base64 — and then the JSON form is
+// the relay form too, as in the Python node's transcode fallback
+// (rmp/node.py _encode_for_profile): the relay must not raise out
+// of receive() over a packet the schema gate accepted.
 function encodePacket(packet) {
   const cborFits =
-    /^[0-9a-f]{32}$/.test(packet.packet_id) &&
+    PACKET_ID_RE.test(packet.packet_id) &&
     (packet.destination === BROADCAST_DESTINATION ||
-      /^[0-9a-f]{64}$/.test(packet.destination));
-  return cborFits
-    ? packet.toCbor()
-    : Buffer.from(packet.toJson(), "utf8");
+      UNICAST_DESTINATION_RE.test(packet.destination));
+  if (cborFits) {
+    try {
+      return packet.toCbor();
+    } catch {
+      // No CBOR spelling: fall through to the JSON form.
+    }
+  }
+  return Buffer.from(packet.toJson(), "utf8");
 }
 
 export class MeshNode {
@@ -1172,7 +1410,17 @@ export class MeshNode {
       }
       return this._transmitFrame(raw, meta);
     }
-    const fragments = fragmentBytes(packet.toCbor(), packet.packet_id, {
+    let cbor;
+    try {
+      cbor = packet.toCbor();
+    } catch {
+      // No CBOR spelling to fragment (see encodePacket) and the
+      // JSON form does not fit one frame: nobody is reached on
+      // this profile, so the caller stores the packet honestly
+      // instead of receive() raising, as in the Python node.
+      return 0;
+    }
+    const fragments = fragmentBytes(cbor, packet.packet_id, {
       maxBytes: this.maxFrameBytes,
       destination: packet.destination,
       ttl: packet.ttl,
@@ -1813,20 +2061,15 @@ export class MeshNode {
     validDays = 7,
   ) {
     validateUnicastDestination(payee, "payee");
-    if (
-      !Number.isInteger(amountCents) ||
-      amountCents < 1 ||
-      amountCents > MAX_PAYMENT_AMOUNT_CENTS
-    )
+    // The local API takes a JS number; a BigInt amount is only
+    // a wire spelling the receive gate compares exactly.
+    if (typeof amountCents !== "number" || !paymentAmountValid(amountCents))
       throw new TypeError(
         `amountCents must be an integer from 1 to ${MAX_PAYMENT_AMOUNT_CENTS}`,
       );
-    if (typeof currency !== "string" || !PAYMENT_CURRENCY_RE.test(currency))
+    if (!paymentCurrencyValid(currency))
       throw new TypeError("currency must match ^[A-Z0-9]{3,8}$");
-    if (
-      typeof memo !== "string" ||
-      new TextEncoder().encode(memo).length > MAX_PAYMENT_MEMO_BYTES
-    )
+    if (!paymentMemoValid(memo))
       throw new TypeError(
         `memo must be a string of at most ${MAX_PAYMENT_MEMO_BYTES} UTF-8 bytes`,
       );
@@ -2430,6 +2673,14 @@ export class MeshNode {
   // then validity, then the per-origin rate limit, and only then is
   // the packet remembered.
   _handlePacket(packet, fromNode = null) {
+    // A packet whose canonical fields or payload schema are
+    // malformed is "invalid" before any of that (see
+    // packetSchemaValid): before revocation and the router, so
+    // it is never remembered by deduplication and cannot poison
+    // a later genuine packet reusing its id, never charged to
+    // the origin's rate-limit budget, and the sender is not
+    // recorded as a neighbor on its say-so.
+    if (!packetSchemaValid(packet)) return "invalid";
     // Packets from a revoked origin are dropped before anything
     // else: not delivered, not relayed, not stored (SPEC 4.6) —
     // and the sender is not recorded as a neighbor, so nothing
@@ -2497,15 +2748,7 @@ export class MeshNode {
   // bytes and only unwrapped for the finite/expiry checks).
   _paymentIntentValid(packet) {
     const intent = packet.payload?.intent;
-    if (
-      typeof intent !== "object" ||
-      intent === null ||
-      Array.isArray(intent) ||
-      intent instanceof Map ||
-      intent instanceof Uint8Array ||
-      intent instanceof CborFloat
-    )
-      return false;
+    if (!isPlainObject(intent)) return false;
     const memo = intent.memo === undefined ? "" : intent.memo;
     const createdAt =
       intent.created_at instanceof CborFloat
