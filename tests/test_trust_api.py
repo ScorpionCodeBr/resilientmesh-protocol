@@ -67,3 +67,36 @@ def test_route_to_public_query():
     assert route.destination == c.node_id
     assert route.next_hop == b.node_id
     assert a.route_to("0" * 64) is None  # unknown destination
+
+
+def test_identity_state_queries_mirror_rust_node():
+    _m, a, b, _c = make_chain()
+    assert b.is_revoked_self is False
+    assert b.old_node_ids == ()
+    assert b.rotation_history == ()
+    assert b.rotation_for(b.node_id) is None
+    assert b.revocation_for(b.node_id) is None
+
+    first_id = b.node_id
+    announcement = b.rotate_identity()
+    assert b.old_node_ids == (first_id,)
+    assert b.rotation_history == (announcement,)
+    assert b.rotation_for(first_id) == b.node_id
+    # A peer that heard the announcement answers the same query.
+    assert a.rotation_for(first_id) == b.node_id
+    assert a.old_node_ids == ()  # only own retirements are listed
+
+    second_id = b.node_id
+    b.rotate_identity()
+    assert b.old_node_ids == (first_id, second_id)  # retirement order
+    assert len(b.rotation_history) == 2
+    assert b.rotation_for(second_id) == b.node_id
+
+    # A local block is not a signed revocation.
+    assert a.revoke_local(_c.node_id) is True
+    assert a.revocation_for(_c.node_id) is None
+
+    revocation = b.revoke_self("compromised")
+    assert b.is_revoked_self is True
+    assert b.revocation_for(b.node_id) is revocation
+    assert a.revocation_for(b.node_id).reason == "compromised"

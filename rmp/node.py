@@ -372,7 +372,9 @@ class Node:
         self._revoked_self = False
         # Addresses this node retired by rotation (kept as router
         # aliases, so packets addressed to them are still delivered).
-        self._old_node_ids: set[str] = set()
+        # Dict-as-set: membership checks plus retirement order for
+        # the public `old_node_ids` snapshot.
+        self._old_node_ids: dict[str, None] = {}
         # Rotations this node already announced (its own history, so
         # it can prove the chain if asked).
         self._rotation_history: list[RotationAnnouncement] = []
@@ -466,6 +468,34 @@ class Node:
         broadcast destination ``"*"``."""
         return self.key_registry.resolve(node_id)
 
+    def rotation_for(self, old_node_id: str) -> str | None:
+        """The node_id `old_node_id` rotated to, or None when
+        unknown (mirrors the Rust node's `rotation_for`). One hop
+        only — `resolve` follows the whole chain."""
+        return self.key_registry.rotation_for(old_node_id)
+
+    @property
+    def is_revoked_self(self) -> bool:
+        """True once this node's own identity was revoked: it stops
+        sending, and there is no un-revoke (mirrors the Rust node's
+        `is_revoked_self`)."""
+        return self._revoked_self
+
+    @property
+    def old_node_ids(self) -> tuple[str, ...]:
+        """Addresses this node retired by rotation, oldest first,
+        kept as delivery aliases (mirrors the Rust node's
+        `old_node_ids`). A snapshot: mutating it changes nothing."""
+        with self._lock:
+            return tuple(self._old_node_ids)
+
+    @property
+    def rotation_history(self) -> tuple[RotationAnnouncement, ...]:
+        """Rotations this node already announced, oldest first
+        (mirrors the Rust node's `rotation_history`). A snapshot."""
+        with self._lock:
+            return tuple(self._rotation_history)
+
     def rotate_identity(self) -> RotationAnnouncement:
         """Retire this node's key and move to a fresh one (v0.7, SPEC
         section 4.6).
@@ -489,7 +519,7 @@ class Node:
             )
             if self.key_registry.apply_rotation(announcement) != "applied":
                 raise RuntimeError("own rotation was rejected by the registry")
-            self._old_node_ids.add(old_identity.node_id)
+            self._old_node_ids[old_identity.node_id] = None
             # The retired address is still this node, never a neighbor.
             self.neighbors.discard(old_identity.node_id)
             self._heard_neighbors.pop(old_identity.node_id, None)
@@ -637,6 +667,12 @@ class Node:
         local block, or it rotated into a revoked id. A revoked id
         never comes back."""
         return self.key_registry.is_revoked(node_id)
+
+    def revocation_for(self, node_id: str) -> Revocation | None:
+        """The signed revocation that killed `node_id`, or None
+        when it is not revoked that way (a local block has none;
+        mirrors the Rust node's `revocation_for`)."""
+        return self.key_registry.revocation_for(node_id)
 
     def link_quality(self, node_id: str) -> float | None:
         """Fraction of `node_id`'s beacons received over the last

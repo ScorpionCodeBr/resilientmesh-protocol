@@ -2903,4 +2903,43 @@ class MeshNodeTest {
         a.stop()
         b.stop()
     }
+
+    @Test
+    fun `identity state queries mirror the Rust node`() {
+        val medium = FakeMedium()
+        val a = wifiNode("a", medium, "b")
+        val b = wifiNode("b", medium, "a")
+        assertFalse(b.isRevokedSelf)
+        assertEquals(emptyList<String>(), b.oldNodeIds)
+        assertEquals(emptyList<RotationAnnouncement>(), b.rotationHistory)
+        assertNull(b.rotationFor(b.nodeId))
+        assertNull(b.revocationFor(b.nodeId))
+
+        val firstId = b.nodeId
+        val announcement = b.rotateIdentity()
+        assertEquals(listOf(firstId), b.oldNodeIds)
+        assertEquals(listOf(announcement), b.rotationHistory)
+        assertEquals(b.nodeId, b.rotationFor(firstId))
+        // A peer that heard the announcement answers the same query.
+        assertEquals(b.nodeId, a.rotationFor(firstId))
+        assertEquals(emptyList<String>(), a.oldNodeIds) // own only
+
+        val secondId = b.nodeId
+        b.rotateIdentity()
+        assertEquals(listOf(firstId, secondId), b.oldNodeIds) // order
+        assertEquals(2, b.rotationHistory.size)
+
+        // A local block is not a signed revocation.
+        val c = wifiNode("c", medium, "a")
+        assertTrue(a.revokeLocal(c.nodeId))
+        assertNull(a.revocationFor(c.nodeId))
+
+        val revocation = b.revokeSelf("compromised")
+        assertTrue(b.isRevokedSelf)
+        assertEquals(revocation, b.revocationFor(b.nodeId))
+        assertEquals("compromised", a.revocationFor(b.nodeId)?.reason)
+        a.stop()
+        b.stop()
+        c.stop()
+    }
 }

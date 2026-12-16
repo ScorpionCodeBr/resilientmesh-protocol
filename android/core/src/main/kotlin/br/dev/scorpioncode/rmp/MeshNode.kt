@@ -411,11 +411,12 @@ class MeshNode(
 
     // Addresses this node retired by rotation (kept as router
     // aliases, so packets addressed to them are still delivered).
-    private val oldNodeIds = HashSet<String>()
+    // Linked: retirement order for the public `oldNodeIds` snapshot.
+    private val oldNodeIdsBacking = LinkedHashSet<String>()
 
     // Rotations this node already announced (its own history, so it
     // can prove the chain if asked).
-    private val rotationHistory = ArrayList<RotationAnnouncement>()
+    private val rotationHistoryBacking = ArrayList<RotationAnnouncement>()
 
     // Rotation/revocation frames already seen, as
     // (old_node_id, new_node_id) / node_id — a node forwards each
@@ -527,6 +528,20 @@ class MeshNode(
     /** Follow the rotation chain from `nodeId` to the current address (v0.7, see `Rotation.kt`). Returns `nodeId` unchanged when no rotation is known — including for the broadcast destination `"*"`. */
     fun resolve(nodeId: String): String = keyRegistry.resolve(nodeId)
 
+    /** The nodeId [oldNodeId] rotated to, or null when unknown (mirrors the Rust node's `rotation_for`). One hop only — [resolve] follows the whole chain. */
+    fun rotationFor(oldNodeId: String): String? = keyRegistry.rotationFor(oldNodeId)
+
+    /** True once this node's own identity was revoked: it stops sending, and there is no un-revoke (mirrors the Rust node's `is_revoked_self`). */
+    val isRevokedSelf: Boolean get() = revokedSelf
+
+    /** Addresses this node retired by rotation, oldest first, kept as delivery aliases (mirrors the Rust node's `old_node_ids`). A snapshot: mutating it changes nothing. */
+    val oldNodeIds: List<String>
+        get() = synchronized(lock) { oldNodeIdsBacking.toList() }
+
+    /** Rotations this node already announced, oldest first (mirrors the Rust node's `rotation_history`). A snapshot. */
+    val rotationHistory: List<RotationAnnouncement>
+        get() = synchronized(lock) { rotationHistoryBacking.toList() }
+
     /**
      * Retire this node's key and move to a fresh one (v0.7, SPEC
      * section 4.6). Generates a new identity, announces the move —
@@ -547,7 +562,7 @@ class MeshNode(
             check(keyRegistry.applyRotation(announcement) == "applied") {
                 "own rotation was rejected by the registry"
             }
-            oldNodeIds.add(oldIdentity.nodeId)
+            oldNodeIdsBacking.add(oldIdentity.nodeId)
             // The retired address is still this node, never a neighbor.
             neighbors.remove(oldIdentity.nodeId)
             heardNeighbors.remove(oldIdentity.nodeId)
@@ -574,7 +589,7 @@ class MeshNode(
             // STOP/START silently undid it.
             identityPath?.let { newIdentity.save(it) }
             beaconCounter = 0
-            rotationHistory.add(announcement)
+            rotationHistoryBacking.add(announcement)
             rememberRotation(announcement.oldNodeId to announcement.newNodeId)
             broadcastRaw(announcement.toBytes())
             return announcement
@@ -674,6 +689,9 @@ class MeshNode(
 
     /** True when [nodeId] is dead here: signed revocation, local block, or it rotated into a revoked id. A revoked id never comes back. */
     fun isRevoked(nodeId: String): Boolean = keyRegistry.isRevoked(nodeId)
+
+    /** The signed revocation that killed [nodeId], or null when it is not revoked that way (a local block has none; mirrors the Rust node's `revocation_for`). */
+    fun revocationFor(nodeId: String): Revocation? = keyRegistry.revocationFor(nodeId)
 
     /**
      * Fraction of [nodeId]'s beacons received over the last
@@ -1213,7 +1231,7 @@ class MeshNode(
         // expiry is the presence table's job, so it is not tracked
         // here.
         if (fromNode.isNullOrEmpty() || fromNode == nodeId) return
-        if (synchronized(lock) { fromNode in oldNodeIds }) return
+        if (synchronized(lock) { fromNode in oldNodeIdsBacking }) return
         val isNew = synchronized(lock) {
             val fresh = fromNode !in neighbors
             neighbors.add(fromNode)
@@ -1430,7 +1448,7 @@ class MeshNode(
         // its own beacon (current id or a retired alias) must not
         // list it in its own neighbor table or destination choices.
         if (beacon.nodeId == nodeId ||
-            synchronized(lock) { beacon.nodeId in oldNodeIds }
+            synchronized(lock) { beacon.nodeId in oldNodeIdsBacking }
         ) return
         pruneNeighbors()
         val result = presence.update(beacon)
@@ -2139,12 +2157,12 @@ class MeshNode(
         // this node originated needs none either — its ACKs end in
         // the tracker.
         if (fromNode != null && fromNode != nodeId &&
-            synchronized(lock) { fromNode !in oldNodeIds } &&
+            synchronized(lock) { fromNode !in oldNodeIdsBacking } &&
             packet.destination != nodeId &&
             packet.destination != BROADCAST_DESTINATION &&
-            synchronized(lock) { packet.destination !in oldNodeIds } &&
+            synchronized(lock) { packet.destination !in oldNodeIdsBacking } &&
             packet.origin != nodeId &&
-            synchronized(lock) { packet.origin !in oldNodeIds } &&
+            synchronized(lock) { packet.origin !in oldNodeIdsBacking } &&
             !keyRegistry.isRevoked(packet.origin) &&
             packet.ttl in 1..DEFAULT_TTL &&
             Crypto.nodeIdFromPublicKey(packet.originPubkey) == packet.origin &&

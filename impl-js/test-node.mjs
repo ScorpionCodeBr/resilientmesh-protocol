@@ -1911,4 +1911,45 @@ check("routeTo: public query mirrors the Rust node", () => {
   assert.equal(a.routeTo("0".repeat(64)), null);
 });
 
+
+check("identity state queries mirror the Rust node", () => {
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  linkNodes(a, b);
+  assert.equal(b.isRevokedSelf, false);
+  assert.deepEqual(b.oldNodeIds, []);
+  assert.deepEqual(b.rotationHistory, []);
+  assert.equal(b.rotationFor(b.nodeId), null);
+  assert.equal(b.revocationFor(b.nodeId), null);
+
+  const firstId = b.nodeId;
+  b.rotateIdentity();
+  assert.deepEqual(b.oldNodeIds, [firstId]);
+  assert.equal(b.rotationHistory.length, 1);
+  assert.equal(b.rotationHistory[0].old_node_id, firstId);
+  assert.equal(b.rotationHistory[0].new_node_id, b.nodeId);
+  assert.equal(b.rotationFor(firstId), b.nodeId);
+  // A peer that heard the announcement answers the same query.
+  assert.equal(a.rotationFor(firstId), b.nodeId);
+  assert.deepEqual(a.oldNodeIds, []); // only own retirements
+
+  const secondId = b.nodeId;
+  b.rotateIdentity();
+  assert.deepEqual(b.oldNodeIds, [firstId, secondId]); // order kept
+  assert.equal(b.rotationHistory.length, 2);
+  // Snapshots: mutating the returned array changes nothing.
+  b.oldNodeIds.push("0".repeat(64));
+  assert.deepEqual(b.oldNodeIds, [firstId, secondId]);
+
+  // A local block is not a signed revocation.
+  const c = new MeshNode({ name: "C" });
+  assert.equal(a.revokeLocal(c.nodeId), true);
+  assert.equal(a.revocationFor(c.nodeId), null);
+
+  b.revokeSelf("compromised");
+  assert.equal(b.isRevokedSelf, true);
+  assert.equal(b.revocationFor(b.nodeId).reason, "compromised");
+  assert.equal(a.revocationFor(b.nodeId).reason, "compromised");
+});
+
 console.log(`\n${checks} checks passed`);

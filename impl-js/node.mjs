@@ -422,10 +422,11 @@ export class MeshNode {
     // keys, retired own addresses kept as delivery aliases, and the
     // trusted official signing keys (hex) whose revocations count.
     this._rotations = new Map();
-    this._revocations = new Set();
+    this._revocations = new Map(); // nodeId -> revocation object
     this._localBlocks = new Set();
     this._contactKeys = new Map(); // nodeId -> X25519 public key
     this._aliases = new Set();
+    this._rotationHistory = []; // own announced rotations, oldest first
     this._seenRotations = new Set();
     this._seenRevocations = new Set();
     this._revokedSelf = false;
@@ -493,6 +494,26 @@ export class MeshNode {
     return this.nodeId.slice(0, 8);
   }
 
+  // True once this node's own identity was revoked: it stops
+  // sending, and there is no un-revoke (mirrors the Rust node's
+  // is_revoked_self).
+  get isRevokedSelf() {
+    return this._revokedSelf;
+  }
+
+  // Addresses this node retired by rotation, oldest first, kept
+  // as delivery aliases (mirrors the Rust node's old_node_ids).
+  // A snapshot: mutating it changes nothing.
+  get oldNodeIds() {
+    return [...this._aliases];
+  }
+
+  // Rotations this node already announced, oldest first (mirrors
+  // the Rust node's rotation_history). A snapshot.
+  get rotationHistory() {
+    return [...this._rotationHistory];
+  }
+
   // Follow the rotation chain from nodeId to the current address
   // (SPEC section 4.6). Unchanged when no rotation is known —
   // including the broadcast destination. A cycle or a chain longer
@@ -516,6 +537,20 @@ export class MeshNode {
       return true;
     const resolved = this.resolve(nodeId);
     return this._revocations.has(resolved) || this._localBlocks.has(resolved);
+  }
+
+  // The nodeId oldNodeId rotated to, or null when unknown
+  // (mirrors the Rust node's rotation_for). One hop only —
+  // resolve() follows the whole chain.
+  rotationFor(oldNodeId) {
+    return this._rotations.get(oldNodeId) ?? null;
+  }
+
+  // The signed revocation that killed nodeId, or null when it is
+  // not revoked that way (a local block has none; mirrors the
+  // Rust node's revocation_for).
+  revocationFor(nodeId) {
+    return this._revocations.get(nodeId) ?? null;
   }
 
   // Validate an official key argument: the raw 32-byte Ed25519
@@ -617,7 +652,8 @@ export class MeshNode {
       signature: cryptoSign(null, signingBytes, this._signingPrivateKey),
     });
     const oldNodeId = this.nodeId;
-    if (this._applyRotation(decodeRotation(frame)) !== "applied")
+    const announcement = decodeRotation(frame);
+    if (this._applyRotation(announcement) !== "applied")
       throw new Error("own rotation was rejected by the registry");
     this._aliases.add(oldNodeId);
     this.neighbors.delete(oldNodeId);
@@ -636,6 +672,7 @@ export class MeshNode {
     // yet announced; the caller decides whether to retry the
     // announcement by re-beaconing from the new identity.
     if (this.identityPath !== null) newIdentity.save(this.identityPath);
+    this._rotationHistory.push(announcement);
     this._beaconCounter = 0;
     this._rememberSeen(this._seenRotations, `${oldNodeId}:${this.nodeId}`, MAX_SEEN_ROTATIONS);
     this._transmitFrame(frame);
@@ -738,8 +775,8 @@ export class MeshNode {
     if (revocation.timestamp_us > (this._now() + MAX_FUTURE_SKEW_MS) * 1000)
       return "future-timestamp";
     while (this._revocations.size >= MAX_REVOCATIONS)
-      this._revocations.delete(this._revocations.values().next().value);
-    this._revocations.add(revocation.node_id);
+      this._revocations.delete(this._revocations.keys().next().value);
+    this._revocations.set(revocation.node_id, revocation);
     return "applied";
   }
 

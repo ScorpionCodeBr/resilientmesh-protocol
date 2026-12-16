@@ -1906,6 +1906,19 @@ limiting against DoS; no PKI/automatic key exchange.
   destinations, next hop and metric; empty means unicast floods).
   Simulation only — no radio claim (374 Python tests, 56 JS node
   checks, 309 Kotlin `:core` tests).
+* **Identity-state query parity (Dec/2026):** the Rust node exposed
+  its identity state — `rotation_for`, `revocation_for`,
+  `is_revoked_self`, `old_node_ids`, `rotation_history` — but the
+  Python, JavaScript and Kotlin nodes kept theirs private, so an
+  operator could not ask "which addresses did I retire?", "am I
+  revoked?" or "what killed that key?" without poking internals
+  (the JavaScript node did not even keep the revocation objects or
+  its own rotation history). All three now mirror the Rust
+  semantics: one-hop rotation lookup, the signed revocation behind
+  a dead id (a local block has none), own-revocation flag, and
+  retirement-ordered snapshots of retired addresses and announced
+  rotations. Simulation only — no radio claim (375 Python tests,
+  57 JS node checks, 310 Kotlin `:core` tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a
