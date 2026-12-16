@@ -148,12 +148,16 @@ pub const MIN_BEACON_GAP_MS: i64 = 500;
 pub const MAX_INBOX_MESSAGES: usize = 1_000;
 pub const MAX_PENDING_PACKETS: usize = crate::store::DEFAULT_MAX_PACKETS;
 pub const MAX_SEEN_PACKETS: usize = 10_000;
-// Per-origin packet budget (SPEC section 4.5): 30 valid packets per
-// minute, then a 5-minute block, as in rmp/limits.py.
+// Per-origin packet budget defaults (SPEC section 4.5): 30 valid
+// packets per minute, then a 5-minute block, tracking at most
+// 1,024 origins, as in rmp/limits.py. All four are NodeOptions
+// fields (rate_limit_packets/rate_limit_window_ms/
+// rate_limit_block_ms/rate_limit_max_tracked_origins), as the
+// Python/Kotlin nodes take a configured RateLimiter.
 pub const RATE_LIMIT_PACKETS: usize = 30;
 pub const RATE_LIMIT_WINDOW_MS: i64 = 60_000;
 pub const RATE_LIMIT_BLOCK_MS: i64 = 300_000;
-const MAX_TRACKED_ORIGINS: usize = 1_024;
+pub const MAX_TRACKED_ORIGINS: usize = 1_024;
 const MAX_TRACKED_BEACON_SENDERS: usize = 1_024;
 const MAX_BEACON_NAME_LEN: usize = 32;
 // Distance-vector routing (SPEC section 4.7, rmp/routing.py).
@@ -502,6 +506,21 @@ pub struct NodeOptions {
     pub max_revocations: usize,
     /// Learned X25519 contact keys kept (see `MAX_CONTACT_KEYS`).
     pub max_contact_keys: usize,
+    /// Per-origin rate limiter (SPEC section 4.5; mirrors the
+    /// Python/Kotlin `RateLimiter` parameters and the JavaScript
+    /// node's `rateLimitPackets`/`rateLimitWindowMs`/
+    /// `rateLimitBlockMs`/`rateLimitMaxTrackedOrigins` options):
+    /// valid packets one origin may send per window before it is
+    /// blocked. Must be >= 1, as in `rmp/limits.py`.
+    pub rate_limit_packets: usize,
+    /// Rate-limit window in milliseconds. Must be > 0.
+    pub rate_limit_window_ms: i64,
+    /// Block after crossing the budget, in milliseconds. Must
+    /// be >= 0 — a zero block is allowed, as in `rmp/limits.py`.
+    pub rate_limit_block_ms: i64,
+    /// Origins the limiter tracks at most (least recently active
+    /// unblocked origin forgotten first). Must be >= 1.
+    pub rate_limit_max_tracked_origins: usize,
     /// A caller-owned identity object, as the Python Node takes
     /// (the caller owns saving it; rotation then replaces the
     /// node's identity and nothing is written). Mutually exclusive
@@ -553,6 +572,10 @@ impl Default for NodeOptions {
             max_rotations: DEFAULT_MAX_ROTATIONS,
             max_revocations: DEFAULT_MAX_REVOCATIONS,
             max_contact_keys: MAX_CONTACT_KEYS,
+            rate_limit_packets: RATE_LIMIT_PACKETS,
+            rate_limit_window_ms: RATE_LIMIT_WINDOW_MS,
+            rate_limit_block_ms: RATE_LIMIT_BLOCK_MS,
+            rate_limit_max_tracked_origins: MAX_TRACKED_ORIGINS,
             identity: None,
             identity_path: None,
             store: None,
@@ -1555,6 +1578,10 @@ pub struct MeshNode {
     max_frame_bytes: usize,
     max_last_ack_sent: usize,
     max_contact_keys: usize,
+    rate_limit_packets: usize,
+    rate_limit_window_ms: i64,
+    rate_limit_block_ms: i64,
+    rate_limit_max_tracked_origins: usize,
     now_ms: Box<dyn FnMut() -> i64>,
 
     inbox: VecDeque<InboxEntry>,
@@ -1729,10 +1756,24 @@ impl MeshNode {
             ("max_rotations", options.max_rotations),
             ("max_revocations", options.max_revocations),
             ("max_contact_keys", options.max_contact_keys),
+            ("rate_limit_packets", options.rate_limit_packets),
+            (
+                "rate_limit_max_tracked_origins",
+                options.rate_limit_max_tracked_origins,
+            ),
         ] {
             if cap < 1 {
                 return fail(format!("{what} must be a positive integer"));
             }
+        }
+        // Rate-limiter validation mirrors rmp/limits.py
+        // RateLimiter (packets >= 1 and tracked senders >= 1
+        // above, window > 0, block >= 0).
+        if options.rate_limit_window_ms <= 0 {
+            return fail("rate_limit_window_ms must be > 0");
+        }
+        if options.rate_limit_block_ms < 0 {
+            return fail("rate_limit_block_ms must be >= 0");
         }
         if options.identity.is_some() && options.identity_path.is_some() {
             return fail("pass identity or identity_path, not both");
@@ -1812,6 +1853,10 @@ impl MeshNode {
             max_frame_bytes: options.max_frame_bytes,
             max_last_ack_sent: options.max_last_ack_sent,
             max_contact_keys: options.max_contact_keys,
+            rate_limit_packets: options.rate_limit_packets,
+            rate_limit_window_ms: options.rate_limit_window_ms,
+            rate_limit_block_ms: options.rate_limit_block_ms,
+            rate_limit_max_tracked_origins: options.rate_limit_max_tracked_origins,
             now_ms: Box::new(|| {
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1913,6 +1958,27 @@ impl MeshNode {
     /// successful save.
     pub fn store_error(&self) -> Option<&str> {
         self.store.last_save_error()
+    }
+
+    /// The effective per-origin rate limiter (SPEC section 4.5),
+    /// readable as in the JavaScript node: valid packets one
+    /// origin may send per `rate_limit_window_ms` before it is
+    /// blocked for `rate_limit_block_ms`, tracking at most
+    /// `rate_limit_max_tracked_origins` origins.
+    pub fn rate_limit_packets(&self) -> usize {
+        self.rate_limit_packets
+    }
+
+    pub fn rate_limit_window_ms(&self) -> i64 {
+        self.rate_limit_window_ms
+    }
+
+    pub fn rate_limit_block_ms(&self) -> i64 {
+        self.rate_limit_block_ms
+    }
+
+    pub fn rate_limit_max_tracked_origins(&self) -> usize {
+        self.rate_limit_max_tracked_origins
     }
 
     pub fn short_id(&self) -> &str {
@@ -4411,9 +4477,9 @@ impl MeshNode {
             }
             entry
                 .arrivals
-                .retain(|t| *t > now_ms - RATE_LIMIT_WINDOW_MS);
-            if entry.arrivals.len() >= RATE_LIMIT_PACKETS {
-                entry.blocked_until_ms = now_ms + RATE_LIMIT_BLOCK_MS;
+                .retain(|t| *t > now_ms - self.rate_limit_window_ms);
+            if entry.arrivals.len() >= self.rate_limit_packets {
+                entry.blocked_until_ms = now_ms + self.rate_limit_block_ms;
                 self.rate.push((origin, entry));
                 return false;
             }
@@ -4421,7 +4487,7 @@ impl MeshNode {
             self.rate.push((origin, entry));
             return true;
         }
-        while self.rate.len() >= MAX_TRACKED_ORIGINS {
+        while self.rate.len() >= self.rate_limit_max_tracked_origins {
             // Forget the least recently active origin that is not
             // blocked; a block is the limiter's whole answer to a
             // flooder and must not be evictable by fresh identities.
@@ -5488,6 +5554,135 @@ mod tests {
         // a fresh window.
         b_clock.set(T0 + RATE_LIMIT_BLOCK_MS + 1_000);
         assert_eq!(b.receive(&frames[31]), ReceiveStatus::Delivered);
+    }
+
+    #[test]
+    fn rate_limiter_parameters_are_constructor_options() {
+        // The Python/Kotlin nodes take a configured RateLimiter
+        // (max_packets/window/block/max_tracked_senders); the Rust
+        // node hardcoded 30 per minute, a 5-minute block and 1,024
+        // tracked origins, so a deployment could not tune the DoS
+        // budget.
+        let defaults = plain_node("defaults", 9);
+        assert_eq!(defaults.rate_limit_packets(), RATE_LIMIT_PACKETS);
+        assert_eq!(defaults.rate_limit_packets(), 30);
+        assert_eq!(defaults.rate_limit_window_ms(), RATE_LIMIT_WINDOW_MS);
+        assert_eq!(defaults.rate_limit_window_ms(), 60_000);
+        assert_eq!(defaults.rate_limit_block_ms(), RATE_LIMIT_BLOCK_MS);
+        assert_eq!(defaults.rate_limit_block_ms(), 300_000);
+        assert_eq!(
+            defaults.rate_limit_max_tracked_origins(),
+            MAX_TRACKED_ORIGINS
+        );
+        assert_eq!(defaults.rate_limit_max_tracked_origins(), 1_024);
+
+        // Validation mirrors rmp/limits.py: packets >= 1, window
+        // > 0, block >= 0 (zero allowed), tracked origins >= 1.
+        for (options, message) in [
+            (
+                NodeOptions {
+                    rate_limit_packets: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "rate_limit_packets must be a positive integer",
+            ),
+            (
+                NodeOptions {
+                    rate_limit_window_ms: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "rate_limit_window_ms must be > 0",
+            ),
+            (
+                NodeOptions {
+                    rate_limit_block_ms: -1,
+                    ..NodeOptions::named("bad")
+                },
+                "rate_limit_block_ms must be >= 0",
+            ),
+            (
+                NodeOptions {
+                    rate_limit_max_tracked_origins: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "rate_limit_max_tracked_origins must be a positive integer",
+            ),
+        ] {
+            let error = MeshNode::from_seeds(options, seed(9), seed(109))
+                .err()
+                .expect("invalid rate-limiter option must be rejected");
+            assert_eq!(error.to_string(), message);
+        }
+        let zero_block = MeshNode::from_seeds(
+            NodeOptions {
+                rate_limit_block_ms: 0,
+                ..NodeOptions::named("zero-block")
+            },
+            seed(9),
+            seed(109),
+        )
+        .unwrap();
+        assert_eq!(zero_block.rate_limit_block_ms(), 0);
+
+        // A custom budget is enforced, with its own window and
+        // block: 2 packets per 1 s window, then a 5 s block. The
+        // packet at +2 s is still blocked (window empty, block
+        // running); the one at +5,001 ms delivers (block over,
+        // and the 1 s window no longer holds the first two
+        // arrivals).
+        let options = NodeOptions {
+            rate_limit_packets: 2,
+            rate_limit_window_ms: 1_000,
+            rate_limit_block_ms: 5_000,
+            rate_limit_max_tracked_origins: 2,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, _, b_clock) = capturing_node_with(options, 2);
+        assert_eq!(b.rate_limit_packets(), 2);
+        assert_eq!(b.rate_limit_window_ms(), 1_000);
+        assert_eq!(b.rate_limit_block_ms(), 5_000);
+        assert_eq!(b.rate_limit_max_tracked_origins(), 2);
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        for i in 0..5 {
+            a.send_text(&b.node_id.clone(), &format!("custom {i}"), Encryption::Auto)
+                .unwrap();
+        }
+        let frames: Vec<Vec<u8>> = a_frames.borrow().clone();
+        assert_eq!(b.receive(&frames[0]), ReceiveStatus::Delivered);
+        assert_eq!(b.receive(&frames[1]), ReceiveStatus::Delivered);
+        assert_eq!(b.receive(&frames[2]), ReceiveStatus::RateLimited);
+        b_clock.set(T0 + 2_000);
+        assert_eq!(b.receive(&frames[3]), ReceiveStatus::RateLimited);
+        b_clock.set(T0 + 5_001);
+        assert_eq!(b.receive(&frames[4]), ReceiveStatus::Delivered);
+
+        // The tracked-origins cap is enforced too: with room for
+        // one origin, a second origin evicts the first (here the
+        // only tracked origin is blocked, so it is the one
+        // forgotten), and the first origin then returns with a
+        // fresh budget.
+        let options = NodeOptions {
+            rate_limit_packets: 1,
+            rate_limit_max_tracked_origins: 1,
+            ..NodeOptions::named("capped")
+        };
+        let (mut capped, _, _) = capturing_node_with(options, 4);
+        let (mut first, first_frames, _) = capturing_node("first", 5);
+        let (mut second, second_frames, _) = capturing_node("second", 6);
+        for text in ["one", "two", "three"] {
+            first
+                .send_text(&capped.node_id.clone(), text, Encryption::Auto)
+                .unwrap();
+        }
+        second
+            .send_text(&capped.node_id.clone(), "other origin", Encryption::Auto)
+            .unwrap();
+        let first_frames: Vec<Vec<u8>> = first_frames.borrow().clone();
+        let second_frame = second_frames.borrow()[0].clone();
+        assert_eq!(capped.receive(&first_frames[0]), ReceiveStatus::Delivered);
+        assert_eq!(capped.receive(&first_frames[1]), ReceiveStatus::RateLimited);
+        assert_eq!(capped.receive(&second_frame), ReceiveStatus::Delivered);
+        assert_eq!(capped.receive(&first_frames[2]), ReceiveStatus::Delivered);
     }
 
     // -- distance-vector routing (SPEC section 4.7) --------------------

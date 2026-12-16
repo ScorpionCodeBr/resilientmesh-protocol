@@ -30,7 +30,11 @@ import { join } from "node:path";
 import { Identity } from "./identity.mjs";
 import {
   MAX_ACK_BREADCRUMBS,
+  MAX_TRACKED_ORIGINS,
   MeshNode,
+  RATE_LIMIT_BLOCK_MS,
+  RATE_LIMIT_PACKETS,
+  RATE_LIMIT_WINDOW_MS,
   linkNodes,
   unlinkNodes,
 } from "./node.mjs";
@@ -2225,6 +2229,95 @@ check("table caps are constructor options, as in the other nodes", () => {
   assert.equal(keys.receive(e.rotateIdentity()), "rotation");
   assert.equal(keys.knownEncryptionKey(d.nodeId), null); // evicted
   assert.ok(keys.knownEncryptionKey(e.nodeId).equals(e.encryptionPubkey));
+});
+
+check("rate-limiter parameters are constructor options, as in Python/Kotlin", () => {
+  // The Python/Kotlin nodes take a configured RateLimiter
+  // (max_packets/window/block/max_tracked_senders); the JS node
+  // hardcoded 30 per minute, a 5-minute block and 1,024 tracked
+  // origins, so a deployment could not tune the DoS budget.
+  const dflt = new MeshNode({ name: "defaults" });
+  assert.equal(dflt.rateLimitPackets, RATE_LIMIT_PACKETS);
+  assert.equal(dflt.rateLimitPackets, 30);
+  assert.equal(dflt.rateLimitWindowMs, RATE_LIMIT_WINDOW_MS);
+  assert.equal(dflt.rateLimitWindowMs, 60_000);
+  assert.equal(dflt.rateLimitBlockMs, RATE_LIMIT_BLOCK_MS);
+  assert.equal(dflt.rateLimitBlockMs, 300_000);
+  assert.equal(dflt.rateLimitMaxTrackedOrigins, MAX_TRACKED_ORIGINS);
+  assert.equal(dflt.rateLimitMaxTrackedOrigins, 1_024);
+  // Validation mirrors rmp/limits.py: packets >= 1, window > 0,
+  // block >= 0 (zero allowed), tracked origins >= 1.
+  assert.throws(
+    () => new MeshNode({ rateLimitPackets: 0 }),
+    /rateLimitPackets must be a positive integer/,
+  );
+  assert.throws(
+    () => new MeshNode({ rateLimitPackets: 1.5 }),
+    /rateLimitPackets must be a positive integer/,
+  );
+  assert.throws(
+    () => new MeshNode({ rateLimitWindowMs: 0 }),
+    /rateLimitWindowMs must be a positive integer/,
+  );
+  assert.throws(
+    () => new MeshNode({ rateLimitBlockMs: -1 }),
+    /rateLimitBlockMs must be a non-negative integer/,
+  );
+  assert.throws(
+    () => new MeshNode({ rateLimitMaxTrackedOrigins: 0 }),
+    /rateLimitMaxTrackedOrigins must be a positive integer/,
+  );
+  assert.equal(new MeshNode({ rateLimitBlockMs: 0 }).rateLimitBlockMs, 0);
+
+  // A custom budget is enforced, with its own window and block:
+  // 2 packets per 1 s window, then a 5 s block. The packet at
+  // +2 s is still blocked (window empty, block running); the one
+  // at +5,001 ms delivers (block over, and the 1 s window no
+  // longer holds the first two arrivals).
+  let nowMs = Date.now();
+  const b = new MeshNode({
+    name: "B",
+    now: () => nowMs,
+    rateLimitPackets: 2,
+    rateLimitWindowMs: 1_000,
+    rateLimitBlockMs: 5_000,
+    rateLimitMaxTrackedOrigins: 2,
+  });
+  assert.equal(b.rateLimitPackets, 2);
+  assert.equal(b.rateLimitWindowMs, 1_000);
+  assert.equal(b.rateLimitBlockMs, 5_000);
+  assert.equal(b.rateLimitMaxTrackedOrigins, 2);
+  const { node: a, frames } = capturingNode({ name: "A" });
+  for (let i = 0; i < 5; i++) a.sendText(b.nodeId, `custom ${i}`);
+  assert.equal(b.receive(frames[0]), "delivered");
+  assert.equal(b.receive(frames[1]), "delivered");
+  assert.equal(b.receive(frames[2]), "rate_limited");
+  nowMs += 2_000;
+  assert.equal(b.receive(frames[3]), "rate_limited"); // block, not window
+  nowMs += 3_001;
+  assert.equal(b.receive(frames[4]), "delivered");
+
+  // The tracked-origins cap is enforced too: with room for one
+  // origin, a second origin evicts the first (here the only
+  // tracked origin is blocked, so it is the one forgotten), and
+  // the first origin then returns with a fresh budget.
+  const capped = new MeshNode({
+    name: "capped",
+    rateLimitPackets: 1,
+    rateLimitMaxTrackedOrigins: 1,
+  });
+  const { node: first, frames: firstFrames } = capturingNode({ name: "first" });
+  const { node: second, frames: secondFrames } = capturingNode({
+    name: "second",
+  });
+  first.sendText(capped.nodeId, "one");
+  first.sendText(capped.nodeId, "two");
+  first.sendText(capped.nodeId, "three");
+  second.sendText(capped.nodeId, "other origin");
+  assert.equal(capped.receive(firstFrames[0]), "delivered");
+  assert.equal(capped.receive(firstFrames[1]), "rate_limited");
+  assert.equal(capped.receive(secondFrames[0]), "delivered");
+  assert.equal(capped.receive(firstFrames[2]), "delivered"); // evicted, fresh
 });
 
 console.log(`\n${checks} checks passed`);

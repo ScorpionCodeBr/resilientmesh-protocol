@@ -23,8 +23,8 @@ spelling, canonical base64, timestamp conversion, strict JSON),
 unit tests in `src/node.rs` pin the node behavior below, unit
 tests in `src/identity.rs`/`src/store.rs` pin the persistence
 formats and semantics, and unit tests in `src/transport.rs` pin
-the transports — 132 Rust tests in total (44 vector and
-negative-case checks, 11 codec unit tests, 66 node unit tests,
+the transports — 133 Rust tests in total (44 vector and
+negative-case checks, 11 codec unit tests, 67 node unit tests,
 3 identity tests, 2 store tests, 6 transport tests).
 
 ## Wire layer (`src/lib.rs`)
@@ -110,7 +110,11 @@ reliably, rotates and revokes keys, and persists:
   coordinates); `send_location` sends coordinates to one node. Received packets are
   signature-checked, deduplicated by (origin, packet_id) with the
   better-TTL re-relay rule, rate-limited per origin (30/minute,
-  then a 5-minute block), delivered to a capped inbox (readable
+  then a 5-minute block, by default;
+  `NodeOptions.rate_limit_packets`/`rate_limit_window_ms`/
+  `rate_limit_block_ms`/`rate_limit_max_tracked_origins` tune
+  the budget, window, block and tracked-origins cap, validated
+  as in `rmp/limits.py`), delivered to a capped inbox (readable
   text exposed, decrypted when addressed to this node), relayed
   flooded with TTL-1, and a TTL-0 copy is dropped unremembered so a
   later live copy still arrives — the Python router's semantics.

@@ -169,12 +169,16 @@ export const MAX_FUTURE_SKEW_MS = 300_000;
 export const MAX_INBOX_MESSAGES = 1_000;
 export const MAX_PENDING_PACKETS = 500;
 export const MAX_SEEN_PACKETS = 10_000;
-// Per-origin packet budget (SPEC section 4.5): 30 valid packets per
-// minute, then a 5-minute block, as in rmp/limits.py.
+// Per-origin packet budget defaults (SPEC section 4.5): 30 valid
+// packets per minute, then a 5-minute block, tracking at most
+// 1,024 origins, as in rmp/limits.py. All four are constructor
+// options (rateLimitPackets/rateLimitWindowMs/rateLimitBlockMs/
+// rateLimitMaxTrackedOrigins), as the Python/Kotlin nodes take a
+// configured RateLimiter.
 export const RATE_LIMIT_PACKETS = 30;
 export const RATE_LIMIT_WINDOW_MS = 60_000;
 export const RATE_LIMIT_BLOCK_MS = 300_000;
-const MAX_TRACKED_ORIGINS = 1_024;
+export const MAX_TRACKED_ORIGINS = 1_024;
 const MAX_BEACON_NAME_LEN = 32;
 // Key registry bounds (SPEC section 4.6, rmp/rotation.py + rmp/node.py).
 export const MAX_ROTATIONS = 1_024;
@@ -305,6 +309,10 @@ export class MeshNode {
       maxRevocations = MAX_REVOCATIONS,
       maxRoutes = DEFAULT_MAX_ROUTES,
       maxSeenDestinations = DEFAULT_MAX_SEEN_DESTINATIONS,
+      rateLimitPackets = RATE_LIMIT_PACKETS,
+      rateLimitWindowMs = RATE_LIMIT_WINDOW_MS,
+      rateLimitBlockMs = RATE_LIMIT_BLOCK_MS,
+      rateLimitMaxTrackedOrigins = MAX_TRACKED_ORIGINS,
       maxPending = null,
       maxFrameBytes = null,
       trustedOfficialKeys = [],
@@ -324,10 +332,20 @@ export class MeshNode {
       ["maxRevocations", maxRevocations],
       ["maxRoutes", maxRoutes],
       ["maxSeenDestinations", maxSeenDestinations],
+      ["rateLimitPackets", rateLimitPackets],
+      ["rateLimitMaxTrackedOrigins", rateLimitMaxTrackedOrigins],
     ]) {
       if (!Number.isInteger(cap) || cap < 1)
         throw new TypeError(`${what} must be a positive integer`);
     }
+    // Rate-limiter validation mirrors rmp/limits.py RateLimiter
+    // (packets >= 1 and tracked senders >= 1 above, window > 0,
+    // block >= 0 — a zero block is allowed there and here), in
+    // whole milliseconds as in the Kotlin limiter.
+    if (!Number.isInteger(rateLimitWindowMs) || rateLimitWindowMs <= 0)
+      throw new TypeError("rateLimitWindowMs must be a positive integer");
+    if (!Number.isInteger(rateLimitBlockMs) || rateLimitBlockMs < 0)
+      throw new TypeError("rateLimitBlockMs must be a non-negative integer");
     if (maxPending !== null && (!Number.isInteger(maxPending) || maxPending < 1))
       throw new TypeError("maxPending must be a positive integer");
     if (identity !== null && identityPath !== null)
@@ -379,6 +397,12 @@ export class MeshNode {
     this.maxRevocations = maxRevocations;
     this.maxRoutes = maxRoutes;
     this.maxSeenDestinations = maxSeenDestinations;
+    // Per-origin rate limiter (SPEC section 4.5), readable like
+    // the table caps above.
+    this.rateLimitPackets = rateLimitPackets;
+    this.rateLimitWindowMs = rateLimitWindowMs;
+    this.rateLimitBlockMs = rateLimitBlockMs;
+    this.rateLimitMaxTrackedOrigins = rateLimitMaxTrackedOrigins;
     // Largest frame the caller's transport carries (200 for LoRa);
     // null means frames are unbounded and packets go out whole.
     // Oversized packets fragment when this is set (SPEC 6.5).
@@ -2459,7 +2483,7 @@ export class MeshNode {
       return false;
     }
     if (!entry) {
-      while (this._rate.size >= MAX_TRACKED_ORIGINS) {
+      while (this._rate.size >= this.rateLimitMaxTrackedOrigins) {
         // Forget the least recently active origin that is not
         // blocked; a block is the limiter's whole answer to a
         // flooder and must not be evictable by fresh identities.
@@ -2478,10 +2502,10 @@ export class MeshNode {
     }
     this._rate.set(origin, entry);
     entry.arrivals = entry.arrivals.filter(
-      (t) => t > nowMs - RATE_LIMIT_WINDOW_MS,
+      (t) => t > nowMs - this.rateLimitWindowMs,
     );
-    if (entry.arrivals.length >= RATE_LIMIT_PACKETS) {
-      entry.blockedUntil = nowMs + RATE_LIMIT_BLOCK_MS;
+    if (entry.arrivals.length >= this.rateLimitPackets) {
+      entry.blockedUntil = nowMs + this.rateLimitBlockMs;
       return false;
     }
     entry.arrivals.push(nowMs);

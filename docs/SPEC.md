@@ -576,7 +576,13 @@ Implementation: `rmp/limits.py` (`RateLimiter`), `rmp/router.py`
 `Limits.kt` (`RateLimiter`) and the `Router` in `MeshNode.kt` in the
 Kotlin core (the Android port had no limiter until Dec/2026 — the
 field-test phones accepted every valid packet; the two
-implementations now agree, eviction rule included).
+implementations now agree, eviction rule included). The
+JavaScript and Rust nodes take the same four parameters as
+constructor options (`rateLimitPackets`/`rateLimitWindowMs`/
+`rateLimitBlockMs`/`rateLimitMaxTrackedOrigins` and the
+`NodeOptions.rate_limit_*` fields), with the same defaults and
+validation (packets >= 1, window > 0, block >= 0, tracked
+origins >= 1).
 
 Measured (demo scenario 7, simulated Wi-Fi): a node flooding 12
 messages through a relay with a budget of 5 per minute delivers
@@ -2112,8 +2118,8 @@ rate limiting (section 4.5), key rotation and revocation (section
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
 | Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 319 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 45 vector/negative checks, 51 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 125 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 45 vector/negative checks, 63 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 133 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

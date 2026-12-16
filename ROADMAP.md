@@ -2182,6 +2182,23 @@ limiting against DoS; no PKI/automatic key exchange.
   validation), duplicates collapsing as repeated trust calls
   do. Simulation only — no radio claim (387 Python tests, 319
   Kotlin `:core` tests, 132 Rust tests).
+* **Rate-limiter parameter node options in JavaScript and Rust
+  (Dec/2026):** the Python `Node` and the Kotlin `MeshNode`
+  take a configured `RateLimiter` (packet budget, window,
+  block, tracked-senders cap), but the JavaScript and Rust
+  nodes hardcoded the defaults (30 packets per minute, a
+  5-minute block, 1,024 tracked origins), unlike the other
+  node options — so a deployment could not tune the DoS
+  budget there. `rateLimitPackets`/`rateLimitWindowMs`/
+  `rateLimitBlockMs`/`rateLimitMaxTrackedOrigins` and
+  `NodeOptions.rate_limit_packets`/`rate_limit_window_ms`/
+  `rate_limit_block_ms`/`rate_limit_max_tracked_origins` are
+  now validated constructor options with the same defaults,
+  mirroring `rmp/limits.py` validation (packets >= 1, window
+  > 0, block >= 0, tracked origins >= 1), and the effective
+  values are readable on the node either way (eviction and
+  block behavior unchanged). Simulation only — no radio claim
+  (63 JS node checks, 133 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

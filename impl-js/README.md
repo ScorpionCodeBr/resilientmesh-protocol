@@ -74,7 +74,11 @@ in simulation, mirroring the reference node's core behavior
   latitude/longitude ride along); `sendLocation` sends coordinates
   to one node. Received packets are
   signature-checked, deduplicated by (origin, packet_id) with the
-  better-TTL re-relay rule, rate-limited per origin (30/minute),
+  better-TTL re-relay rule, rate-limited per origin (30/minute
+  by default; `rateLimitPackets`/`rateLimitWindowMs`/
+  `rateLimitBlockMs`/`rateLimitMaxTrackedOrigins` constructor
+  options tune the budget, window, block and tracked-origins
+  cap, validated as in `rmp/limits.py`),
   delivered to a capped inbox (readable text exposed, decrypted
   when addressed to this node), relayed flooded with TTL-1, and a
   TTL-0 copy is dropped unremembered so a later live copy still
