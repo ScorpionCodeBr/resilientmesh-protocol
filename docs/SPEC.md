@@ -376,7 +376,16 @@ neighbor sent something (discovery) or via an explicit attempt
   one JSON object keyed by `origin:packet_id`, each entry
   `{destination, packet, stored_at, attempts}` with `stored_at` in
   epoch seconds, rewritten atomically (temp file + rename) on every
-  change; a corrupt or unreadable file starts empty. The Python
+  change, owner-only (mode 0600) where the platform has file modes;
+  a corrupt or unreadable file starts empty (quarantined aside,
+  evidence preserved). Inside a valid object, malformed entries
+  (unparseable packet, non-numeric `stored_at`, negative
+  `attempts`) are dropped at load in all four implementations —
+  never left to crash a retry; the destination is derived from
+  the packet, not trusted from the entry. Expiry and the
+  capacity cap apply on load too (newest kept, cap evictions
+  counted), and a future `stored_at` is clamped to now so it
+  cannot evade expiry. The Python
   reference (`rmp/store.py`), the JavaScript node
   (`impl-js/store.mjs`) and the Rust node (`impl-rs/src/store.rs`)
   read and write this same format — a file from one loads,

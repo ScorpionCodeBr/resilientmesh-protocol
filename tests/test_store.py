@@ -538,3 +538,59 @@ def test_store_quarantine_rename_failure_still_starts_empty(tmp_path, monkeypatc
     assert len(store) == 0
     assert store.quarantined_path is None
     assert "rename refused" in store.last_load_error
+
+
+def test_malformed_store_entries_dropped_load_capped_and_clamped(tmp_path):
+    """Behavioral-matrix case: a valid-JSON store file with malformed
+    entries must not crash load or later retries; the entry cap and
+    expiry apply on load, a future stored_at is clamped to now, and
+    the saved file is owner-only where modes exist."""
+    import os
+    import stat
+
+    path = tmp_path / "store.json"
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    now = time.time()
+    packets = [_packet(a, b.node_id) for _ in range(6)]
+
+    def entry(pkt, stored_at, attempts=0):
+        return {
+            "destination": "f" * 64,  # lying destination: derived, not trusted
+            "packet": pkt.to_dict(),
+            "stored_at": stored_at,
+            "attempts": attempts,
+        }
+
+    data = {
+        "old": entry(packets[0], now - 300),
+        "mid": entry(packets[1], now - 200),
+        "new": entry(packets[2], now - 100),
+        "future": entry(packets[3], now + 100_000),
+        "expired": entry(packets[4], now - 10_000),
+        "bad-packet": {"destination": b.node_id, "packet": {"nope": 1},
+                       "stored_at": now, "attempts": 0},
+        "string-stored-at": entry(packets[5], "yesterday"),
+        "negative-attempts": entry(packets[5], now, attempts=-1),
+        "not-an-object": 42,
+    }
+    path.write_text(json.dumps(data), encoding="utf-8")
+    os.chmod(path, 0o644)
+
+    store = PacketStore(path, max_age_seconds=3600, max_packets=3)
+    kept = {p.packet_id for p in store.all_pending()}
+    # Cap 3 keeps newest (mid/new/future); old evicted by cap,
+    # expired dropped by expiry, malformed dropped — no crash.
+    assert kept == {packets[i].packet_id for i in (1, 2, 3)}
+    assert store.evicted == 1  # cap only; expiry/malformed don't count
+    assert store.quarantined_path is None
+    # Destination derived from the packet, not the lying entry.
+    assert [p.packet_id for p in store.pending_for(b.node_id)] != []
+    assert store.pending_for("f" * 64) == []
+    # Future stored_at clamped: after a save it is not in the future.
+    store.mark_attempt(packets[3].packet_id, a.node_id)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert len(saved) == 3
+    assert all(e["stored_at"] <= time.time() for e in saved.values())
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600

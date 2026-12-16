@@ -15,11 +15,16 @@
 // maxAgeSeconds (24 h default) and the queue holds at most
 // maxPackets (500 default), oldest evicted first; expiry is lazy
 // (pruned on add/pendingFor/allPending/destinations/size, not on
-// load or contains). A copy of a stored packet with more TTL left
-// replaces the stored one, keeping the original stored_at and
-// attempt count; a copy with as much or less changes nothing. A
-// corrupt file (unparseable, empty, or not a JSON object) is
-// quarantined aside — renamed to "<path>.corrupt" (or
+// contains) and also applied on load, where already-expired
+// entries are dropped (not counted as evictions), a future
+// stored_at is clamped to now so it cannot evade expiry, and the
+// cap is enforced keeping the newest entries (cap evictions on
+// load do count in `evicted`). A copy of a stored packet with
+// more TTL left replaces the stored one, keeping the original
+// stored_at and attempt count; a copy with as much or less
+// changes nothing. A corrupt file (unparseable, empty, or not
+// a JSON object) is quarantined aside — renamed to
+// "<path>.corrupt" (or
 // ".corrupt.1", ".corrupt.2", ... when that name is taken) — and
 // the store starts empty instead of crashing the node, so the
 // next save writes a fresh file without overwriting the corrupt
@@ -31,8 +36,10 @@
 // is stricter than the reference, which keeps such an entry
 // until it is touched.
 // Saves are atomic (temp file + rename, the reference's ".tmp"
-// sibling name), rewritten on every change: simple and robust at
-// this scale, no locking — one writer at a time, as in Python.
+// sibling name) and owner-only (mode 0600 where the platform
+// supports it, even when a wider-mode file was already there),
+// rewritten on every change: simple and robust at this scale,
+// no locking — one writer at a time, as in Python.
 //
 // This is NOT a guaranteed mailbox: stored packets expire and the
 // oldest are discarded when full. "Try again later" beats "lose
@@ -41,6 +48,7 @@
 // Node.js standard library only, like the rest of impl-js/.
 
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -154,6 +162,11 @@ export class PacketStore {
       this._quarantineCorrupt("top level is not a JSON object");
       return;
     }
+    // Collect the well-formed entries first, in file order, so
+    // the load-time expiry/clamp/cap pass below can rank them;
+    // a repeated origin:packet_id keeps its later entry.
+    const collected = new Map(); // key -> {entry, seq}
+    let seq = 0;
     for (const entry of Object.values(data)) {
       // Rekey from the stored packet itself: files written before
       // the key carried the origin used the bare packet_id, and
@@ -171,13 +184,49 @@ export class PacketStore {
       } catch {
         continue;
       }
-      this._entries.set(`${packet.origin}:${packet.packet_id}`, {
-        destination: packet.destination,
-        packet: packet.toDict(),
-        stored_at: storedAt,
-        attempts: entry.attempts,
+      collected.set(`${packet.origin}:${packet.packet_id}`, {
+        entry: {
+          destination: packet.destination,
+          packet: packet.toDict(),
+          stored_at: storedAt,
+          attempts: entry.attempts,
+        },
+        seq: seq++,
       });
     }
+    // A hand-edited or long-unopened store file must not resurrect
+    // an unbounded, immortal queue: drop entries already expired
+    // at load (expiry, not eviction — `evicted` does not count
+    // them), clamp a future stored_at to now so it cannot evade
+    // expiry forever, then enforce the cap keeping the newest by
+    // stored_at (ties keep the later-inserted entry), counting
+    // cap evictions in `evicted` as add-time evictions are counted.
+    const nowSeconds = this._now() / 1000;
+    let survivors = [...collected.entries()]
+      .sort((a, b) => a[1].seq - b[1].seq)
+      .filter(([, { entry }]) => {
+        if (nowSeconds - entry.stored_at > this.maxAgeSeconds)
+          return false;
+        if (entry.stored_at > nowSeconds) entry.stored_at = nowSeconds;
+        return true;
+      });
+    if (survivors.length > this.maxPackets) {
+      const excess = survivors.length - this.maxPackets;
+      const evictKeys = new Set(
+        [...survivors]
+          .sort(
+            (a, b) =>
+              a[1].entry.stored_at - b[1].entry.stored_at ||
+              a[1].seq - b[1].seq,
+          )
+          .slice(0, excess)
+          .map(([key]) => key),
+      );
+      survivors = survivors.filter(([key]) => !evictKeys.has(key));
+      this.evicted += excess;
+    }
+    for (const [key, { entry }] of survivors)
+      this._entries.set(key, entry);
   }
 
   // A corrupt store file is renamed aside to the first free
@@ -228,12 +277,28 @@ export class PacketStore {
     const dot = name.lastIndexOf(".");
     const tmpName = dot > 0 ? `${name.slice(0, dot)}.tmp` : `${name}.tmp`;
     const tmp = join(dirname(this.path), tmpName);
+    // Owner-only: stored packets are private queue contents. The
+    // write mode only applies when the temp file is created, so
+    // chmod as well — a pre-existing temp (or, after the rename,
+    // target) file with a wider mode must not carry over. Best
+    // effort: platforms without POSIX modes ignore this instead
+    // of failing the save.
     writeFileSync(
       tmp,
       canonicalJson(Object.fromEntries(this._entries), true),
-      "utf8",
+      { encoding: "utf8", mode: 0o600 },
     );
+    try {
+      chmodSync(tmp, 0o600);
+    } catch {
+      // No POSIX mode support here; the save still stands.
+    }
     renameSync(tmp, this.path);
+    try {
+      chmodSync(this.path, 0o600);
+    } catch {
+      // As above: best effort only.
+    }
   }
 
   // -- operations -----------------------------------------------------

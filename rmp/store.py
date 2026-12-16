@@ -16,6 +16,8 @@ without confirmation (ACK).
 from __future__ import annotations
 
 import json
+import math
+import os
 import time
 from pathlib import Path
 from typing import Iterable
@@ -97,16 +99,63 @@ class PacketStore:
         # Rekey from the stored packet itself: files written
         # before the key carried the origin used the bare
         # packet_id, and the packet dict names its origin.
-        # Malformed entries inside a valid object are dropped, as
-        # before — that alone is not corruption of the file.
+        # Entries inside a valid object are validated with the
+        # same rules in all four implementations: the packet must
+        # parse with the wire layer's exact-type rules,
+        # `stored_at` must be a finite number and `attempts` a
+        # non-negative integer; anything else is dropped here,
+        # not left to crash a retry (a string `stored_at` used to
+        # raise in `_prune`, a missing `destination` in
+        # `pending_for`). The destination is derived from the
+        # packet, never trusted from the entry. That alone is
+        # not corruption of the file: no quarantine.
+        now = time.time()
         self._entries = {}
         for entry in data.values():
+            if not isinstance(entry, dict):
+                continue
+            stored_at = entry.get("stored_at")
+            if (
+                isinstance(stored_at, bool)
+                or not isinstance(stored_at, (int, float))
+                or not math.isfinite(stored_at)
+            ):
+                continue
+            attempts = entry.get("attempts")
+            if type(attempts) is not int or attempts < 0:
+                continue
             try:
-                packet = entry["packet"]
-                key = f"{packet['origin']}:{packet['packet_id']}"
-            except (KeyError, TypeError):
+                packet = Packet.from_dict(entry["packet"])
+            except (KeyError, TypeError, ValueError):
                 continue  # not a stored packet: drop it
-            self._entries[key] = entry
+            # A future `stored_at` would evade expiry forever;
+            # clamp it to now so the storage TTL still runs.
+            # Already-expired entries are dropped at load (expiry
+            # is not an eviction and does not count as one).
+            stored_at = min(float(stored_at), now)
+            if now - stored_at > self.max_age_seconds:
+                continue
+            key = f"{packet.origin}:{packet.packet_id}"
+            self._entries[key] = {
+                "destination": packet.destination,
+                "packet": packet.to_dict(),
+                "stored_at": stored_at,
+                "attempts": attempts,
+            }
+        # The entry cap applies on load too: a hand-grown or
+        # flood-written file must not resurrect an unbounded
+        # queue. Keep the newest by `stored_at` (ties keep the
+        # later-inserted entry); cap evictions count in
+        # `evicted`, like evictions to make room in `add`.
+        excess = len(self._entries) - self.max_packets
+        if excess > 0:
+            by_age = sorted(
+                self._entries,
+                key=lambda k: self._entries[k]["stored_at"],
+            )
+            for key in by_age[:excess]:
+                del self._entries[key]
+            self.evicted += excess
 
     def _quarantine_corrupt(self, reason: str) -> None:
         """Move a corrupt store file aside and start empty.
@@ -141,6 +190,14 @@ class PacketStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self._entries), encoding="utf-8")
+            # Owner-only where the platform has modes: queued
+            # packets carry metadata (who talks to whom, when)
+            # even when payloads are encrypted. Best effort —
+            # a filesystem without modes must not fail the save.
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
             tmp.replace(self.path)  # atomic write: never leaves a half file
         except OSError as exc:
             self.last_save_error = str(exc)

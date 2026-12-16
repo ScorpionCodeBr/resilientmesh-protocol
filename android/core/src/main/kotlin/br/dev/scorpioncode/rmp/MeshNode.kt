@@ -3641,7 +3641,12 @@ class Router(
 // [PacketStore.maxAgeSeconds] (24 h default) and the queue holds at
 // most [PacketStore.maxPackets] (500 default), oldest evicted
 // first; expiry is lazy (pruned on add/pendingFor/allPending/
-// destinations/size, not on load or contains). A copy of a stored
+// destinations/size, not on contains) and also applied on load,
+// where already-expired entries are dropped (not counted as
+// evictions), a future stored_at is clamped to now so it cannot
+// evade expiry, and the cap is enforced keeping the newest
+// entries (cap evictions on load count in `evicted`). Saved
+// files are owner-only where POSIX modes exist. A copy of a stored
 // packet with more TTL left replaces the stored one, keeping the
 // original stored_at and attempt count; a copy with as much or less
 // changes nothing. A file that exists but does not parse as a
@@ -3814,6 +3819,49 @@ class PacketStore(
                 attempts = attempts,
             )
         }
+        // The file is not trusted to respect this store's limits: it
+        // may have been written by a store with a larger cap or a
+        // longer expiry, or edited by hand. Enforce both here, so
+        // load never resurrects more than the queue can hold.
+        val now = clockMs()
+        val expiryCutoffMs = now - maxAgeSeconds * 1000L
+        val iterator = entries.entries.iterator()
+        while (iterator.hasNext()) {
+            val mutableEntry = iterator.next()
+            val entry = mutableEntry.value
+            when {
+                // Already expired at load: dropped, not evicted --
+                // expiry never counts in `evicted`. Compared
+                // against the cutoff rather than by subtraction, so
+                // a stored_at far in the past (even one that
+                // saturated to Long.MIN_VALUE above) cannot wrap
+                // the age negative and survive.
+                entry.storedAtMs < expiryCutoffMs -> iterator.remove()
+                // A future stored_at would evade expiry until that
+                // future time plus the full max age; clamp it to
+                // now, so the entry ages from load like any other.
+                entry.storedAtMs > now ->
+                    mutableEntry.setValue(entry.copy(storedAtMs = now))
+            }
+        }
+        val cap = maxPackets.coerceAtLeast(0)
+        if (entries.size > cap) {
+            // Keep the newest by stored_at; on a tie the
+            // later-inserted entry wins (it is the more recent
+            // arrival when the timestamps cannot tell them apart).
+            // Survivors keep their original insertion order.
+            val survivors = entries.entries.withIndex()
+                .sortedWith(
+                    compareByDescending<IndexedValue<Map.Entry<Pair<String, String>, Entry>>> {
+                        it.value.value.storedAtMs
+                    }.thenByDescending { it.index },
+                )
+                .take(cap)
+                .map { it.value.key }
+                .toSet()
+            evicted += entries.size - cap
+            entries.keys.retainAll(survivors)
+        }
     }
 
     /**
@@ -3876,6 +3924,10 @@ class PacketStore(
             Files.createDirectories(dir)
             val tmp = Files.createTempFile(dir, file.fileName.toString() + ".", ".tmp")
             try {
+                // Owner-only before any content is written: the
+                // queue holds other people's packets, so it is not
+                // world-readable just because the umask allows it.
+                restrictPermissions(tmp)
                 FileChannel.open(tmp, StandardOpenOption.WRITE).use { channel ->
                     val buffer = ByteBuffer.wrap(bytes)
                     while (buffer.hasRemaining()) {
@@ -3898,9 +3950,32 @@ class PacketStore(
                 // failed save.
                 runCatching { Files.deleteIfExists(tmp) }
             }
+            // The move normally carries the temp file's owner-only
+            // mode over; restate it on the final name in case the
+            // filesystem did not preserve it.
+            restrictPermissions(file)
             lastSaveError = null
         } catch (e: Exception) {
             lastSaveError = e.message ?: e.toString()
+        }
+    }
+
+    /**
+     * Best-effort owner-only permissions (rw-------) on a store
+     * file. Fully qualified names, so no import outside this class
+     * changes. A non-POSIX filesystem (or Android storage that does
+     * not expose POSIX modes) throws here; that must never fail
+     * the save itself, so every failure is swallowed.
+     */
+    private fun restrictPermissions(file: Path) {
+        try {
+            Files.setPosixFilePermissions(
+                file,
+                java.nio.file.attribute.PosixFilePermissions
+                    .fromString("rw-------"),
+            )
+        } catch (e: Exception) {
+            // Best effort only; see above.
         }
     }
 

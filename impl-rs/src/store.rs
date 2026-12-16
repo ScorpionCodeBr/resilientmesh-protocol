@@ -17,7 +17,12 @@
 //! `max_age_seconds` (24 h default) and the queue holds at most
 //! `max_packets` (500 default), oldest evicted first; expiry is
 //! lazy (pruned on add/pending_for/all_pending/destinations/len,
-//! not on load or contains). A copy of a stored packet with more
+//! not on contains). Load enforces the same bounds up front, so a
+//! hand-edited or hostile file cannot resurrect expired packets,
+//! evade expiry with a future `stored_at` (clamped to load time),
+//! or exceed the cap (oldest evicted, counted in `evicted`;
+//! expired and malformed entries dropped on load are not
+//! evictions). Saved files are owner-only (0600) on Unix. A copy of a stored packet with more
 //! TTL left replaces the stored one, keeping the original
 //! `stored_at` and attempt count; a copy with as much or less
 //! changes nothing. A corrupt or unreadable file is quarantined
@@ -343,6 +348,26 @@ impl PacketStore {
                 None => self.entries.push((key, loaded)),
             }
         }
+        // Enforce the queue bounds on what was loaded, not just on
+        // later adds: a future `stored_at` is clamped to now so it
+        // cannot evade expiry forever, entries already expired at
+        // load are dropped (not counted as evicted), and the
+        // `max_packets` cap keeps the newest by `stored_at` (ties
+        // keep the later-inserted, as `evict_oldest` removes the
+        // earliest-inserted among the oldest), counting each cap
+        // eviction in `evicted`.
+        let now = self.now_seconds();
+        let max_age = self.max_age_seconds;
+        for (_, entry) in &mut self.entries {
+            if entry.stored_at > now {
+                entry.stored_at = now;
+            }
+        }
+        self.entries
+            .retain(|(_, entry)| now - entry.stored_at <= max_age);
+        while self.entries.len() > self.max_packets {
+            self.evict_oldest();
+        }
     }
 
     fn save(&mut self) -> io::Result<()> {
@@ -397,8 +422,33 @@ impl PacketStore {
         // replaced by ".tmp" (store.json -> store.tmp), renamed
         // over the target so a crash never leaves a half file.
         let tmp = path.with_extension("tmp");
+        // Owner-only on Unix: create the temp file 0600 and tighten
+        // it before writing (a pre-existing temp file may be wider),
+        // then tighten the final file after the rename too, so the
+        // saved store is 0600 even if it existed wider. Best
+        // effort: a chmod failure does not fail the save.
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            file.write_all(text.as_bytes())?;
+        }
+        #[cfg(not(unix))]
         std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 
     // -- operations -----------------------------------------------------
@@ -857,6 +907,135 @@ mod tests {
         assert_eq!(store.last_load_error(), None);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
         assert!(!dir.join("store.json.corrupt.4").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_store_entries_dropped_load_capped_and_clamped() {
+        let dir = temp_dir("load-bounds");
+        let path = dir.join("store.json");
+        // Load reads the real clock (set_clock comes after), so the
+        // fixture times are relative to real now: max_age 3600 s,
+        // cap 3. Four valid unexpired entries (old/mid/new plus a
+        // future stored_at) exceed the cap by one; one entry is
+        // already expired and three are malformed (bad packet,
+        // string stored_at, negative attempts).
+        let now_before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let entry = |packet: &Packet, stored_at: Value, attempts: i128| {
+            Value::Map(vec![
+                (
+                    Value::Text("destination".to_string()),
+                    Value::Text("dest".to_string()),
+                ),
+                (Value::Text("packet".to_string()), packet.to_dict()),
+                (Value::Text("stored_at".to_string()), stored_at),
+                (Value::Text("attempts".to_string()), Value::Int(attempts)),
+            ])
+        };
+        let valid = |packet_id: &str, stored_at: f64| {
+            (
+                Value::Text(format!("origin-a:{packet_id}")),
+                entry(
+                    &packet("origin-a", packet_id, 5),
+                    Value::Float(stored_at),
+                    0,
+                ),
+            )
+        };
+        let file = Value::Map(vec![
+            valid("id-old", now_before - 300.0),
+            valid("id-mid", now_before - 200.0),
+            valid("id-new", now_before - 100.0),
+            valid("id-future", now_before + 100_000.0),
+            valid("id-expired", now_before - 7_200.0),
+            (
+                Value::Text("bad-packet".to_string()),
+                Value::Map(vec![
+                    (
+                        Value::Text("packet".to_string()),
+                        Value::Map(vec![(Value::Text("nope".to_string()), Value::Bool(true))]),
+                    ),
+                    (
+                        Value::Text("stored_at".to_string()),
+                        Value::Float(now_before),
+                    ),
+                    (Value::Text("attempts".to_string()), Value::Int(0)),
+                ]),
+            ),
+            (
+                Value::Text("string-stored-at".to_string()),
+                entry(
+                    &packet("origin-a", "id-string", 5),
+                    Value::Text("now".to_string()),
+                    0,
+                ),
+            ),
+            (
+                Value::Text("negative-attempts".to_string()),
+                entry(
+                    &packet("origin-a", "id-negative", 5),
+                    Value::Float(now_before),
+                    -1,
+                ),
+            ),
+        ]);
+        std::fs::write(&path, canonical_json(&file, true).unwrap()).unwrap();
+        // Start wider than 0600 so the save must tighten it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let mut store = PacketStore::with_limits(Some(path.clone()), 3600.0, 3).unwrap();
+        let now_after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+
+        // No panic; cap respected keeping the newest, the oldest
+        // valid entry evicted, and only that cap eviction counted
+        // (expired and malformed drops are not evictions).
+        assert_eq!(store.len().unwrap(), 3);
+        assert_eq!(store.evicted, 1);
+        assert!(!store.contains("id-old", Some("origin-a")));
+        assert!(store.contains("id-mid", Some("origin-a")));
+        assert!(store.contains("id-new", Some("origin-a")));
+        assert!(store.contains("id-future", Some("origin-a")));
+        assert!(!store.contains("id-expired", Some("origin-a")));
+        assert!(!store.contains("id-string", Some("origin-a")));
+        assert!(!store.contains("id-negative", Some("origin-a")));
+        assert_eq!(store.quarantined_path(), None);
+        assert_eq!(store.last_load_error(), None);
+
+        // Force a save and check what landed on disk: only the
+        // three kept entries, the future stored_at clamped to load
+        // time, and the file tightened to 0600 on Unix.
+        store.mark_attempt("id-future", Some("origin-a")).unwrap();
+        let on_disk: Value = parse_json_strict(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let Value::Map(on_disk_entries) = &on_disk else {
+            panic!("saved store is not a JSON object");
+        };
+        assert_eq!(on_disk_entries.len(), 3);
+        assert!(on_disk.get_text_key("origin-a:id-old").is_none());
+        assert!(on_disk.get_text_key("origin-a:id-expired").is_none());
+        let future = on_disk.get_text_key("origin-a:id-future").unwrap();
+        let Some(Value::Float(clamped)) = future.get_text_key("stored_at") else {
+            panic!("clamped stored_at is not a float");
+        };
+        assert!(
+            *clamped >= now_before && *clamped <= now_after,
+            "future stored_at {clamped} not clamped to load time [{now_before}, {now_after}]"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

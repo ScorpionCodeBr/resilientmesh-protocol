@@ -2497,6 +2497,18 @@ limiting against DoS; no PKI/automatic key exchange.
   — no radio claim (499 Python tests without interop suites,
   66 JS wire checks + 81 node checks + 8 transport checks,
   355 Kotlin `:core` tests, 150 Rust tests, demo ALL PASSED).
+* **Store-entry hardening (Dec/2026):** malformed entries inside a
+  valid-JSON store file are dropped at load in all four
+  implementations (the Python reference previously crashed on a
+  string `stored_at`/missing `destination` and trusted the entry's
+  destination, now derived from the packet); expiry and the entry
+  cap apply on load (newest kept, cap evictions counted), a future
+  `stored_at` is clamped to now, and saved store files are
+  owner-only (0600) where modes exist. Pinned by the 25th
+  behavioral-matrix case (100/100 cells). Simulation only — no
+  radio claim (500 Python tests without interop suites, 66 JS wire
+  checks + 82 node checks + 8 transport checks, 356 Kotlin `:core`
+  tests, 151 Rust tests, demo ALL SCENARIOS PASSED).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

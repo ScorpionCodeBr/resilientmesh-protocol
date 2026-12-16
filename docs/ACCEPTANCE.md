@@ -144,9 +144,7 @@ were at the edges:
 Remaining adversarial findings, recorded not yet fixed (next
 rounds, in order): fragment-ACK generation and rotation flooding
 without a control-frame budget, reassembler slot exhaustion;
-store entries that are valid JSON but malformed (crash on load
-paths, entry cap not applied on load, future `stored_at`, file
-mode); control frames over 200 bytes / extra keys accepted and
+control frames over 200 bytes / extra keys accepted and
 repeated CBOR decode cost on junk frames; payment-intent replay
 by rewrap (`intent_id` dedup only in the external queue); TCP
 loopback drip slowloris (per-`recv` timeout, 10 MB buffer vs the
@@ -155,6 +153,16 @@ official announcements or beacons on a fresh node; inbox bounded
 by count, not bytes; TTL is unsigned and inflatable on a captured
 copy. SPEC wording that overclaims against these (sections 2.2,
 4.4, 4.5, 5.1, 6.1) must be aligned with the decided behavior.
+
+**Store-entry hardening (following round):** malformed entries
+inside a valid-JSON store file are dropped at load in all four
+implementations (the Python reference previously crashed on a
+string `stored_at` or missing `destination` and trusted the
+entry's destination), expiry and the entry cap apply on load
+(newest kept, cap evictions counted), a future `stored_at` is
+clamped to now, and saved store files are owner-only (0600)
+where modes exist. Pinned by the 25th behavioral-matrix case
+(100/100 cells).
 
 Verdict: the gate again **found real flaws; the user-blocking and
 relay-crashing ones are fixed and tested**, the rest are recorded

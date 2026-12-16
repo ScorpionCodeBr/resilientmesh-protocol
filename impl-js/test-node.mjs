@@ -2103,6 +2103,85 @@ check("store: cap eviction, expiry, attempts, higher-TTL replacement", () => {
   });
 });
 
+check("malformed store entries dropped, load capped and clamped", () => {
+  withTempDir((dir) => {
+    const nowMs = 1_700_000_000_000;
+    const nowSeconds = nowMs / 1000;
+    const storePath = join(dir, "store.json");
+    const { node: a, frames } = capturingNode({ name: "A" });
+    const b = new MeshNode({ name: "B" });
+    const packets = [];
+    for (let i = 0; i < 8; i++) {
+      a.sendText(b.nodeId, `load ${i}`);
+      packets.push(Packet.fromBytes(frames[i]));
+    }
+    const [old, tieEarly, tieLate, future, newest, expired, stringAt, negative] =
+      packets;
+    const entry = (packet, storedAt, attempts = 0) => ({
+      destination: b.nodeId,
+      packet: packet.toDict(),
+      stored_at: storedAt,
+      attempts,
+    });
+    // Five live entries against a cap of 3, one already expired,
+    // and three malformed entries (bad packet, string stored_at,
+    // negative attempts) — all valid JSON, none of it trustworthy.
+    // The two tie entries share a stored_at at the cap boundary:
+    // the later-inserted one is kept, the earlier evicted.
+    writeFileSync(
+      storePath,
+      JSON.stringify({
+        [`k-${old.packet_id}`]: entry(old, nowSeconds - 300),
+        [`k-${tieEarly.packet_id}`]: entry(tieEarly, nowSeconds - 100),
+        [`k-${tieLate.packet_id}`]: entry(tieLate, nowSeconds - 100),
+        [`k-${newest.packet_id}`]: entry(newest, nowSeconds - 10),
+        [`k-${future.packet_id}`]: entry(future, nowSeconds + 999_999),
+        [`k-${expired.packet_id}`]: entry(expired, nowSeconds - 3601),
+        broken: { packet: { nope: true }, stored_at: nowSeconds, attempts: 0 },
+        [`k-${stringAt.packet_id}`]: entry(stringAt, String(nowSeconds)),
+        [`k-${negative.packet_id}`]: entry(negative, nowSeconds, -1),
+      }),
+      { encoding: "utf8", mode: 0o644 },
+    );
+    // Loading must not crash, quarantine, or resurrect the lot.
+    const store = new PacketStore({
+      path: storePath,
+      maxAgeSeconds: 3600,
+      maxPackets: 3,
+      now: () => nowMs,
+    });
+    assert.equal(store.quarantinedPath, null);
+    assert.equal(store.size, 3); // cap respected, newest kept
+    assert.equal(store.contains(tieLate.packet_id, a.nodeId), true);
+    assert.equal(store.contains(newest.packet_id, a.nodeId), true);
+    assert.equal(store.contains(future.packet_id, a.nodeId), true);
+    assert.equal(store.contains(old.packet_id, a.nodeId), false);
+    assert.equal(store.contains(tieEarly.packet_id, a.nodeId), false);
+    // Expired and malformed entries are gone, and only the two
+    // cap evictions count as evicted.
+    assert.equal(store.contains(expired.packet_id, a.nodeId), false);
+    assert.equal(store.contains(stringAt.packet_id, a.nodeId), false);
+    assert.equal(store.contains(negative.packet_id, a.nodeId), false);
+    assert.equal(store.evicted, 2);
+    // The next save persists exactly the survivors, with the
+    // future stored_at clamped to now (not evading expiry), and
+    // tightens the pre-existing wider-mode file to owner-only.
+    store.markAttempt(future.packet_id, a.nodeId);
+    const onDisk = JSON.parse(readFileSync(storePath, "utf8"));
+    assert.deepEqual(
+      Object.keys(onDisk).sort(),
+      [tieLate, newest, future]
+        .map((packet) => `${a.nodeId}:${packet.packet_id}`)
+        .sort(),
+    );
+    const futureEntry = onDisk[`${a.nodeId}:${future.packet_id}`];
+    assert.ok(futureEntry.stored_at <= nowSeconds);
+    assert.equal(futureEntry.attempts, 1);
+    if (process.platform !== "win32")
+      assert.equal(statSync(storePath).mode & 0o777, 0o600);
+  });
+});
+
 check("persistence: rotation saves the new identity over the file", () => {
   withTempDir((dir) => {
     const identityPath = join(dir, "identity.pem");

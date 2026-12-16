@@ -293,7 +293,7 @@ class PacketStoreTest {
     }
 
     @Test
-    fun `expired entry is pruned on access and the file is rewritten`() {
+    fun `expired entry is dropped on load, not counted as evicted`() {
         val dir = Files.createTempDirectory("rmp-store-expiry")
         val path = dir.resolve("store.json")
         val packet = packet()
@@ -301,12 +301,99 @@ class PacketStoreTest {
 
         nowMs += 61_000 // past the 60 s storage TTL
         val reloaded = storeAt(path, maxAgeSeconds = 60)
-        // Expiry is lazy, as in the reference: load does not prune,
-        // the first access does — and rewrites the file.
-        assertTrue(reloaded.contains(packet.packetId, packet.origin))
+        // Load enforces expiry itself: the entry is already gone,
+        // before any access, and expiry is not an eviction.
+        assertFalse(reloaded.contains(packet.packetId, packet.origin))
         assertEquals(0, reloaded.size())
-        assertEquals(emptyMap<String, Map<String, JsonValue>>(), fileEntries(path))
+        assertEquals(0, reloaded.evicted)
         assertEquals(0, storeAt(path, maxAgeSeconds = 60).size())
+    }
+
+    @Test
+    fun `malformed store entries dropped, load capped and clamped`() {
+        val dir = Files.createTempDirectory("rmp-store-load-limits")
+        val path = dir.resolve("store.json")
+        val nowSeconds = nowMs / 1000.0
+        // Five valid entries against a cap of three, oldest first;
+        // the newest carries a stored_at far in the future.
+        val oldest = packet("oldest")
+        val secondOldest = packet("second oldest")
+        val keptOld = packet("kept old")
+        val keptNew = packet("kept new")
+        val future = packet("future")
+        val expired = packet("expired")
+        val stringStoredAt = packet("string stored_at")
+        val negativeAttempts = packet("negative attempts")
+        fun entry(
+            packetDict: JsonValue,
+            storedAt: JsonValue,
+            attempts: JsonValue = 0L,
+        ): Map<String, JsonValue> = linkedMapOf(
+            "destination" to bob.nodeId,
+            "packet" to packetDict,
+            "stored_at" to storedAt,
+            "attempts" to attempts,
+        )
+        fun key(packet: RmpPacket) = "${packet.origin}:${packet.packetId}"
+        Files.writeString(
+            path,
+            CanonicalJson.dumps(
+                linkedMapOf<String, JsonValue>(
+                    key(oldest) to entry(oldest.toDict(), nowSeconds - 50),
+                    key(secondOldest) to entry(secondOldest.toDict(), nowSeconds - 40),
+                    key(keptOld) to entry(keptOld.toDict(), nowSeconds - 30),
+                    key(keptNew) to entry(keptNew.toDict(), nowSeconds - 20),
+                    key(future) to entry(future.toDict(), nowSeconds + 100_000),
+                    // Already expired at load (max age 3600 s).
+                    key(expired) to entry(expired.toDict(), nowSeconds - 7_200),
+                    // Malformed entries: a bad packet, a string
+                    // stored_at, and negative attempts.
+                    "bad-packet" to entry(
+                        linkedMapOf("origin" to "x"),
+                        nowSeconds,
+                    ),
+                    key(stringStoredAt) to entry(stringStoredAt.toDict(), "soon"),
+                    key(negativeAttempts) to entry(
+                        negativeAttempts.toDict(),
+                        nowSeconds,
+                        attempts = -1L,
+                    ),
+                ),
+            ),
+        )
+
+        // No crash, and the cap is applied on load: the three
+        // newest valid entries survive (the future one counts as
+        // newest once clamped), the two oldest valid ones are the
+        // cap evictions, and the expired/malformed ones are gone
+        // without counting as evicted.
+        val store = storeAt(path, maxAgeSeconds = 3600, maxPackets = 3)
+        assertEquals(3, store.size())
+        assertEquals(setOf(keptOld, keptNew, future), store.allPending().toSet())
+        assertEquals(2, store.evicted)
+        for (gone in listOf(oldest, secondOldest, expired, stringStoredAt, negativeAttempts)) {
+            assertFalse(store.contains(gone.packetId, gone.origin))
+        }
+        assertNull(store.lastLoadError)
+        assertNull(store.quarantinedPath)
+
+        // The future stored_at was clamped to now, so the entry
+        // ages from load instead of evading expiry: the next save
+        // writes it back at now, alone with the other survivors.
+        store.markAttempt(future.packetId, future.origin)
+        val entries = fileEntries(path)
+        assertEquals(setOf(key(keptOld), key(keptNew), key(future)), entries.keys)
+        assertEquals(nowSeconds, entries.getValue(key(future))["stored_at"])
+
+        // The saved file is owner-only where POSIX modes exist.
+        try {
+            assertEquals(
+                java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"),
+                Files.getPosixFilePermissions(path),
+            )
+        } catch (e: UnsupportedOperationException) {
+            // Non-POSIX filesystem: permissions are best-effort.
+        }
     }
 
     @Test

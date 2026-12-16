@@ -177,6 +177,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "malformed TEXT payloads are invalid; well-formed ones delivered"),
         "Rust": (f"{RS}/node.rs", "malformed_text_payloads_are_invalid_and_unremembered"),
     },
+    "malformed store entries dropped, load capped and clamped": {
+        "Python": (f"{PY}/test_store.py", "test_malformed_store_entries_dropped_load_capped_and_clamped"),
+        "Kotlin": (f"{KT}/PacketStoreTest.kt", "malformed store entries dropped, load capped and clamped"),
+        "JavaScript": (f"{JS}/test-node.mjs", "malformed store entries dropped, load capped and clamped"),
+        "Rust": (f"{RS}/store.rs", "malformed_store_entries_dropped_load_capped_and_clamped"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]
