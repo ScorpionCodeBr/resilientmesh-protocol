@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "br.dev.scorpioncode.rmp"
-version = "0.6.0"
+version = "1.0.0-rc.1"
 
 kotlin {
     jvmToolchain(17)

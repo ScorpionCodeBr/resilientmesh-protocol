@@ -1553,8 +1553,10 @@ section should be repeated as fact on the basis of a field result.
   remain in the transport code and the manifest, and MTU negotiation,
   GATT exchange, Wi-Fi Direct group formation, screen-off operation
   and battery life are all unmeasured on hardware. Package version
-  numbers are per implementation (Python `rmp` 0.5.0, Android app
-  0.6.0, Rust crate 0.1.0); the protocol version this document
+  numbers are aligned on the freeze candidate (Python `rmp`
+  1.0.0rc1, Android app and Kotlin `:core` 1.0.0-rc.1, Rust crate
+  1.0.0-rc.1; JavaScript carries no package version); the protocol
+  version this document
   freezes is the wire behavior in sections 2–6, not any package
   number.
 * **Known approximations in the Kotlin port** (documented in

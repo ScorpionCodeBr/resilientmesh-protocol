@@ -1593,6 +1593,18 @@ limiting against DoS; no PKI/automatic key exchange.
   platforms and banks. No wire format changed; vectors untouched.
   A spec-consistency test pins the freeze claims so they cannot rot
   silently.
+* **Adoption docs closed (Dec/2026):** the last documentation item
+  from the hidden-clients gate (`docs/ACCEPTANCE.md`) is done — Rust
+  gained a runnable example (`cargo run --example quickstart`: two
+  nodes, signed beacons, end-to-end encrypted text over an in-memory
+  wire, simulation labeled), the Kotlin `:core` README gained a
+  quickstart whose exact code is kept compiling and passing as
+  `QuickstartTest`, `docs/CONFORMANCE_AUDIT.md` is labeled a dated
+  snapshot with the re-run command up top, and package versions are
+  aligned on the freeze candidate (Python 1.0.0rc1, Rust, Android
+  and Kotlin `:core` 1.0.0-rc.1). Remaining closing gates: final
+  adversarial pass, re-running the hidden-client personas against
+  the fixed tree, and the formal spec freeze.
 * **Final conformance audit (Dec/2026):** `scripts/
   conformance_audit.py` runs all four implementations against the
   vectors in one command — Python vectors/spec/live JS+Rust interop

@@ -162,7 +162,7 @@ rmp/            Python reference implementation
   broadcast.py   authenticated official channel (e.g. Civil Defense)
   cli.py         command line (keygen, demo, node)
 
-android/        Android app (v0.6.0) — Kotlin, real radios; the APK
+android/        Android app (1.0.0-rc.1) — Kotlin, real radios; the APK
                 builds here (see android/BUILD.md), but it was never
                 installed or run on a phone
   core/          pure-Kotlin port of rmp/ (byte-identical wire format,

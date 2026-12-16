@@ -13,12 +13,22 @@ cargo test
 
 ## Quickstart
 
-The crate is a library (`MeshNode` in `src/node.rs`); the smallest
-working usage is the node unit tests at the bottom of that file —
-`MeshNode::generate(name)`, wire `node.transmit` to a neighbor's
-`receive`, exchange beacons with `send_beacon()`, then
-`send_text(destination, text)`. There is no binary/example target
-yet; that gap is recorded in `docs/ACCEPTANCE.md`.
+The crate is a library (`MeshNode` in `src/node.rs`). The smallest
+working usage is the runnable example — two nodes exchange signed
+beacons, then an end-to-end encrypted text over an in-memory wire
+(simulation; no radio):
+
+```sh
+cd impl-rs
+cargo run --example quickstart
+# bob received (decrypted): hello from alice
+```
+
+The shape: `MeshNode::generate(NodeOptions::named(name))`, set
+`node.transmit` to a callback that broadcasts one frame to the
+neighbors in range, feed received frames to `node.receive(frame)`,
+exchange beacons with `send_beacon()`, then
+`send_text(destination, text, Encryption::Auto)`.
 
 The integration suite (`tests/vectors.rs`) consumes the same
 `android/core/src/test/resources/vectors.json` as the Python,

@@ -1,8 +1,10 @@
 # Conformance audit — v1.0 freeze candidate
 
-SPEC section 14 defines what conformance means; this page records the
-final acceptance audit of the four implementations against that
-definition, and the one command that re-runs it:
+SPEC section 14 defines what conformance means; this page records
+dated audit runs of the four implementations against that
+definition. Each run below is a snapshot of the tree on that date —
+its verdict speaks for that tree, not for today's; re-run the one
+command to audit the current tree:
 
 ```sh
 .venv/bin/python scripts/conformance_audit.py

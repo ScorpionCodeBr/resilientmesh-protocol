@@ -89,11 +89,14 @@ no radio or field claim anywhere in this gate.
   most 1,000 UTF-8 bytes (SPEC section 8) — refused before anything
   reaches the store. Pinned by the 23rd behavioral-matrix case
   (92/92 cells).
-- **Docs:** `docs/CONFORMANCE_AUDIT.md` is a dated 2026-12-15
-  snapshot whose verdict reads as current; Rust has no
-  example/binary target; Kotlin has no README quickstart; package
-  versions (Python 0.5.0, Rust 0.1.0, Android 0.6.0) still differ
-  from the v1.0 freeze-candidate protocol label.
+- ~~**Docs.**~~ Fixed in a following round: `docs/CONFORMANCE_AUDIT.md`
+  is labeled a dated snapshot with the re-run command up top; Rust
+  gained a runnable example (`cargo run --example quickstart`, two
+  nodes, beacons, encrypted text, simulation labeled); the Kotlin
+  `:core` README gained a quickstart whose exact code is kept
+  compiling and passing as `QuickstartTest`; package versions are
+  aligned on the freeze candidate (Python 1.0.0rc1, Rust/Android/
+  Kotlin 1.0.0-rc.1).
 
 ## Verdict
 

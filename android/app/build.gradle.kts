@@ -17,8 +17,8 @@ android {
         // crypto fallback is carried for older phones.
         minSdk = 33
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.6.0"
+        versionCode = 2
+        versionName = "1.0.0-rc.1"
     }
 
     buildTypes {

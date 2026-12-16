@@ -10,7 +10,7 @@ this version. See docs/SPEC.md for what is implemented and what is
 not yet.
 """
 
-__version__ = "0.5.0"
+__version__ = "1.0.0rc1"
 
 from rmp.identity import Identity
 from rmp.limits import RateLimiter

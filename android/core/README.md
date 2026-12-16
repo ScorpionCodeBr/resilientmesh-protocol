@@ -6,6 +6,62 @@ Kotlin node, and vice versa — including signature verification. That is
 the whole point of this module: the Android app must speak the same
 protocol as the Python reference, not a look-alike.
 
+## Quickstart
+
+Two nodes over an in-memory wire (simulation; no radio). This exact
+code is kept compiling and passing as `QuickstartTest` in
+`src/test/`, so the snippet cannot rot:
+
+```kotlin
+/** In-memory wire: broadcast delivers synchronously to the peer. */
+class LoopbackTransport(override val name: String) : RmpTransport {
+    override val maxPayloadBytes: Int = 1_000_000
+    var peer: LoopbackTransport? = null
+    private var onReceive: ((ByteArray) -> Unit)? = null
+
+    override fun start(onReceive: (ByteArray) -> Unit) {
+        this.onReceive = onReceive
+    }
+
+    override fun stop() {
+        onReceive = null
+    }
+
+    override fun broadcast(data: ByteArray): Boolean {
+        val target = peer ?: return false
+        target.onReceive?.invoke(data) ?: return false
+        return true
+    }
+}
+
+val aliceWire = LoopbackTransport("alice-wire")
+val bobWire = LoopbackTransport("bob-wire")
+aliceWire.peer = bobWire
+bobWire.peer = aliceWire
+
+val alice = MeshNode(Identity.generate("alice"), listOf(aliceWire))
+val bob = MeshNode(Identity.generate("bob"), listOf(bobWire))
+
+// Signed presence beacons teach each node the other's X25519
+// key, so the text below is encrypted end to end.
+alice.sendBeacon()
+bob.sendBeacon()
+
+alice.sendText(bob.nodeId, "hello from alice")
+// bob.inbox.size == 1
+// bob.decryptText(bob.inbox[0]) == "hello from alice"
+
+alice.stop()
+bob.stop()
+```
+
+Run the `:core` suite from `android/` with Gradle 8.5
+(`gradle :core:test`; there is no `gradlew` script in the repo yet
+— see `android/BUILD.md` for the toolchain). The Android app module
+(`:app`, minSdk 33) supplies the real BLE/Wi-Fi Direct transports
+behind the same `RmpTransport` interface; they compile here but
+have never run on a phone.
+
 ## Wire formats (read the Python sources first)
 
 | Frame | Marker (CBOR key 1) | Python source |
