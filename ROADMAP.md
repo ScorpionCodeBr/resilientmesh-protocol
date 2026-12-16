@@ -2143,6 +2143,27 @@ limiting against DoS; no PKI/automatic key exchange.
   `max_rotations`/`max_revocations` report the effective caps
   either way (oldest-first eviction behavior unchanged).
   Simulation only — no radio claim (385 Python tests).
+* **Store queue cap/expiry node options in Python and Kotlin
+  (Dec/2026):** the JavaScript node
+  (`maxPending`/`storeMaxAgeSeconds`) and the Rust node
+  (`NodeOptions.max_pending`/`store_max_age_seconds`) take the
+  store-and-forward queue cap and expiry as node constructor
+  options, but the Python `Node` and the Kotlin `MeshNode`
+  did not — there they were only reachable by constructing
+  and injecting a whole `PacketStore`, unlike the other table
+  caps — so a small-memory deployment could not shrink them
+  via the node options. `max_pending`/`maxPending` and
+  `store_max_age_seconds`/`storeMaxAgeSeconds` are now
+  validated constructor options with the same defaults (500
+  packets, 24 h), wired into the store the node creates;
+  with an injected store the cap and expiry belong on that
+  store, so passing both is refused instead of one silently
+  winning (the `max_neighbors`/`maxNeighbors` rule), and the
+  readable `max_pending`/`maxPending` and
+  `store_max_age_seconds`/`storeMaxAgeSeconds` report the
+  effective values either way (oldest-first eviction and
+  expiry behavior unchanged). Simulation only — no radio
+  claim (386 Python tests, 318 Kotlin `:core` tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

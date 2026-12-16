@@ -399,3 +399,79 @@ def test_max_rotations_e_opcao_do_no():
     assert node.receive(second_revocation.to_bytes()) == "revocation"
     assert not node.is_revoked(first_dead.node_id)
     assert node.is_revoked(second_dead.node_id)
+
+
+def test_max_pending_e_opcao_do_no():
+    """The store-and-forward queue cap and expiry were only
+    reachable by injecting a whole PacketStore, unlike the
+    JavaScript/Rust node options (maxPending/storeMaxAgeSeconds /
+    NodeOptions.max_pending/store_max_age_seconds) and the other
+    caps here: a small-memory deployment could not shrink them
+    via the node options. They are now validated constructor
+    options wired into the store the node creates; with an
+    injected store the cap and expiry belong on that store, so
+    passing both is refused instead of one silently winning."""
+    from rmp.store import (
+        DEFAULT_MAX_AGE_SECONDS,
+        DEFAULT_MAX_PACKETS,
+        PacketStore,
+    )
+
+    defaults = Node(Identity.generate("Defaults"))
+    assert DEFAULT_MAX_PACKETS == 500
+    assert DEFAULT_MAX_AGE_SECONDS == 24 * 3600
+    assert defaults.max_pending == 500
+    assert defaults.store_max_age_seconds == 24 * 3600
+    assert defaults.store.max_packets == 500
+    assert defaults.store.max_age_seconds == 24 * 3600
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), max_pending=0)
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), max_pending=-1)
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), store_max_age_seconds=0)
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), store_max_age_seconds=-1)
+    with pytest.raises(ValueError):
+        Node(
+            Identity.generate("C"),
+            store=PacketStore(max_packets=2),
+            max_pending=1,
+        )
+    with pytest.raises(ValueError):
+        Node(
+            Identity.generate("C"),
+            store=PacketStore(max_age_seconds=60),
+            store_max_age_seconds=30,
+        )
+    # An injected store keeps its own cap and expiry, and the
+    # node reports them.
+    injected = Node(
+        Identity.generate("Injected"),
+        store=PacketStore(max_packets=2, max_age_seconds=60),
+    )
+    assert injected.max_pending == 2
+    assert injected.store_max_age_seconds == 60
+    # A one-packet queue keeps the first queued send and evicts
+    # it (counted) when the second is queued: no medium, so both
+    # sends stay in store-and-forward.
+    node = Node(
+        Identity.generate("A"),
+        max_pending=1,
+        store_max_age_seconds=3600,
+    )
+    assert node.max_pending == 1
+    assert node.store_max_age_seconds == 3600
+    assert node.store.max_packets == 1
+    assert node.store.max_age_seconds == 3600
+    destination = Identity.generate("B")
+    first = node.send_text(destination.node_id, "one")
+    assert [e.packet.packet_id for e in node.pending] == [
+        first.packet_id
+    ]
+    assert node.pending_dropped == 0
+    second = node.send_text(destination.node_id, "two")
+    assert [e.packet.packet_id for e in node.pending] == [
+        second.packet_id
+    ]
+    assert node.pending_dropped == 1

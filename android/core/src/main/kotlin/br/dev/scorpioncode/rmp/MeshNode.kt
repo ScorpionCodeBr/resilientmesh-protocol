@@ -208,6 +208,19 @@ class MeshNode(
     // are the `maxRoutes`/`maxSeenDestinations` properties.
     maxRoutes: Int? = null,
     maxSeenDestinations: Int? = null,
+    // The store-and-forward queue cap and expiry as node options
+    // (mirrors `maxPending`/`storeMaxAgeSeconds` in the
+    // JavaScript node and `NodeOptions.max_pending`/
+    // `store_max_age_seconds` in the Rust node): a small-memory
+    // deployment can shrink them without building a whole
+    // PacketStore just to set two numbers. Null keeps the
+    // defaults; with an injected `store` the cap and expiry
+    // belong on that store, so passing both is refused instead
+    // of one silently winning (the `maxNeighbors` rule above).
+    // The readable effective values are the
+    // `maxPending`/`storeMaxAgeSeconds` properties.
+    maxPending: Int? = null,
+    storeMaxAgeSeconds: Int? = null,
     // Per-origin packet rate limiter (SPEC, section 4.5); injected
     // for tests (a limiter sharing the test clock). The Python
     // reference has the same parameter.
@@ -254,6 +267,19 @@ class MeshNode(
             "maxRoutes/maxSeenDestinations belong on the " +
                 "RouteTable passed as routeTable"
         }
+        require(maxPending == null || maxPending >= 1) {
+            "maxPending must be >= 1, got $maxPending"
+        }
+        require(storeMaxAgeSeconds == null || storeMaxAgeSeconds > 0) {
+            "storeMaxAgeSeconds must be > 0, got $storeMaxAgeSeconds"
+        }
+        require(
+            store == null ||
+                (maxPending == null && storeMaxAgeSeconds == null),
+        ) {
+            "maxPending/storeMaxAgeSeconds belong on the " +
+                "PacketStore passed as store"
+        }
     }
 
     /** Neighbors discovered by signed presence beacon: direct
@@ -282,6 +308,19 @@ class MeshNode(
      * `routeTable` was passed in. Read from the table, so it
      * never disagrees with the table in use. */
     val maxSeenDestinations: Int get() = routes.maxSeenDestinations
+
+    /** The effective store-and-forward queue cap: the
+     * `maxPending` constructor option, or the injected store's
+     * own cap when `store` was passed in. Read from the store,
+     * so it never disagrees with the store in use. */
+    val maxPending: Int get() = store.maxPackets
+
+    /** The effective store-and-forward queue expiry, in
+     * seconds: the `storeMaxAgeSeconds` constructor option, or
+     * the injected store's own expiry when `store` was passed
+     * in. Read from the store, so it never disagrees with the
+     * store in use. */
+    val storeMaxAgeSeconds: Int get() = store.maxAgeSeconds
 
     val nodeId: String get() = identity.nodeId
     val shortId: String get() = identity.shortId
@@ -366,7 +405,10 @@ class MeshNode(
     /** Ed25519 public keys (hex) of official channels this node trusts. Configured out of band — the protocol does not decide on its own whom to trust. */
     val trustedOfficialKeys = mutableSetOf<String>()
 
-    val store: PacketStore = store ?: PacketStore()
+    val store: PacketStore = store ?: PacketStore(
+        maxAgeSeconds = storeMaxAgeSeconds ?: DEFAULT_MAX_AGE_SECONDS,
+        maxPackets = maxPending ?: DEFAULT_MAX_PACKETS,
+    )
 
     private val lock = Any()
 

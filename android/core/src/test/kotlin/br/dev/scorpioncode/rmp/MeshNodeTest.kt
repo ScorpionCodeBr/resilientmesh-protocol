@@ -3340,4 +3340,96 @@ class MeshNodeTest {
         node.stop()
         seen.stop()
     }
+
+    @Test
+    fun `store queue cap and expiry are constructor options`() {
+        // The store-and-forward queue cap and expiry were only
+        // reachable by injecting a whole PacketStore, unlike the
+        // JavaScript/Rust node options (maxPending/
+        // storeMaxAgeSeconds / NodeOptions.max_pending/
+        // store_max_age_seconds) and the other caps here: a
+        // small-memory deployment could not shrink them via the
+        // node options.
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(DEFAULT_MAX_PACKETS, defaults.maxPending)
+        assertEquals(500, defaults.maxPending)
+        assertEquals(DEFAULT_MAX_AGE_SECONDS, defaults.storeMaxAgeSeconds)
+        assertEquals(24 * 3600, defaults.storeMaxAgeSeconds)
+        assertEquals(DEFAULT_MAX_PACKETS, defaults.store.maxPackets)
+        assertEquals(
+            DEFAULT_MAX_AGE_SECONDS,
+            defaults.store.maxAgeSeconds,
+        )
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxPending = 0)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxPending = -1)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                storeMaxAgeSeconds = 0,
+            )
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                storeMaxAgeSeconds = -1,
+            )
+        }
+        // With an injected store the cap and expiry belong on
+        // that store: passing both is refused instead of one
+        // silently winning.
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                store = PacketStore(maxPackets = 2),
+                maxPending = 1,
+            )
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                store = PacketStore(maxAgeSeconds = 60),
+                storeMaxAgeSeconds = 30,
+            )
+        }
+        // An injected store keeps its own cap and expiry, and
+        // the node reports them.
+        val injected = MeshNode(
+            identity = Identity.generate("injected"),
+            store = PacketStore(maxPackets = 2, maxAgeSeconds = 60),
+        )
+        assertEquals(2, injected.maxPending)
+        assertEquals(60, injected.storeMaxAgeSeconds)
+        // A one-packet queue keeps the first queued send and
+        // evicts it (counted) when the second is queued: no
+        // transport, so both sends stay in store-and-forward.
+        val node = MeshNode(
+            identity = Identity.generate("a"),
+            maxPending = 1,
+            storeMaxAgeSeconds = 3600,
+        )
+        assertEquals(1, node.maxPending)
+        assertEquals(3600, node.storeMaxAgeSeconds)
+        assertEquals(1, node.store.maxPackets)
+        assertEquals(3600, node.store.maxAgeSeconds)
+        val bob = Identity.generate("bob")
+        val first = node.sendText(bob.nodeId, "one")
+        assertEquals(
+            listOf(first.packetId),
+            node.pending.map { it.packet.packetId },
+        )
+        assertEquals(0, node.pendingDropped)
+        val second = node.sendText(bob.nodeId, "two")
+        assertEquals(
+            listOf(second.packetId),
+            node.pending.map { it.packet.packetId },
+        )
+        assertEquals(1, node.pendingDropped)
+        defaults.stop()
+        injected.stop()
+        node.stop()
+    }
 }

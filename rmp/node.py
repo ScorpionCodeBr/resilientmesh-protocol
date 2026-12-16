@@ -80,7 +80,11 @@ from rmp.routing import (
     is_route_update,
     link_cost_for_quality,
 )
-from rmp.store import PacketStore
+from rmp.store import (
+    DEFAULT_MAX_AGE_SECONDS,
+    DEFAULT_MAX_PACKETS,
+    PacketStore,
+)
 from rmp.transports import (
     LOOPBACK,
     LORA,
@@ -265,6 +269,8 @@ class Node:
         max_seen_destinations: int | None = None,
         max_rotations: int | None = None,
         max_revocations: int | None = None,
+        max_pending: int | None = None,
+        store_max_age_seconds: int | None = None,
     ):
         if max_inbox_messages < 1:
             raise ValueError(
@@ -351,6 +357,31 @@ class Node:
                 "max_rotations/max_revocations belong on the "
                 "KeyRegistry passed as key_registry"
             )
+        # The store-and-forward queue cap and expiry as node
+        # options (mirrors `maxPending`/`storeMaxAgeSeconds` in
+        # the JavaScript node and `NodeOptions.max_pending`/
+        # `store_max_age_seconds` in the Rust node): a
+        # small-memory deployment can shrink them without
+        # building a whole PacketStore just to set two numbers.
+        # With an injected store the cap and expiry belong on
+        # that store, so passing both is refused instead of one
+        # silently winning (the `max_neighbors` rule above).
+        if max_pending is not None and max_pending < 1:
+            raise ValueError(
+                f"max_pending must be >= 1, got {max_pending}"
+            )
+        if store_max_age_seconds is not None and store_max_age_seconds <= 0:
+            raise ValueError(
+                "store_max_age_seconds must be > 0, "
+                f"got {store_max_age_seconds}"
+            )
+        if store is not None and (
+            max_pending is not None or store_max_age_seconds is not None
+        ):
+            raise ValueError(
+                "max_pending/store_max_age_seconds belong on the "
+                "PacketStore passed as store"
+            )
         self.identity = identity
         # Where the current identity persists (the PEM file the
         # caller loaded it from), so `rotate_identity` can re-save
@@ -365,7 +396,21 @@ class Node:
         self.medium = medium
         # Simulated transports active on this node (default: Wi-Fi Direct).
         self.profiles = profiles if profiles is not None else []
-        self.store = store if store is not None else PacketStore()
+        self.store = (
+            store if store is not None
+            else PacketStore(
+                max_age_seconds=(
+                    store_max_age_seconds
+                    if store_max_age_seconds is not None
+                    else DEFAULT_MAX_AGE_SECONDS
+                ),
+                max_packets=(
+                    max_pending
+                    if max_pending is not None
+                    else DEFAULT_MAX_PACKETS
+                ),
+            )
+        )
         self.on_message = on_message
         self.inbox: list[Packet] = []  # messages delivered to this node
         self.max_inbox_messages = max_inbox_messages
@@ -632,6 +677,26 @@ class Node:
         nodes). Read from the registry, so it never disagrees
         with the registry in use."""
         return self.key_registry.max_revocations
+
+    @property
+    def max_pending(self) -> int:
+        """The effective store-and-forward queue cap: the
+        `max_pending` constructor option, or the injected
+        store's own cap when `store` was passed in (mirrors
+        `maxPending` in the JavaScript/Kotlin nodes). Read from
+        the store, so it never disagrees with the store in
+        use."""
+        return self.store.max_packets
+
+    @property
+    def store_max_age_seconds(self) -> int:
+        """The effective store-and-forward queue expiry, in
+        seconds: the `store_max_age_seconds` constructor
+        option, or the injected store's own expiry when `store`
+        was passed in (mirrors `storeMaxAgeSeconds` in the
+        JavaScript/Kotlin nodes). Read from the store, so it
+        never disagrees with the store in use."""
+        return self.store.max_age_seconds
 
     @property
     def signing_pubkey(self) -> bytes:
