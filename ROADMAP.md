@@ -1896,6 +1896,16 @@ limiting against DoS; no PKI/automatic key exchange.
   queries JavaScript and Rust already had (unknown neighbor:
   `None`/`null`). Simulation only — no radio claim (373 Python
   tests, 55 JS node checks, 308 Kotlin `:core` tests).
+* **Public route query parity (Dec/2026):** the Rust node exposed
+  `route_to` (live route to a destination, rotation chain followed,
+  `None` for self/broadcast/unknown), but Python, JavaScript and
+  Kotlin only had the raw route table and a private helper, so an
+  operator could not ask "how would a packet to X travel?" without
+  poking internals. All three now expose `route_to`/`routeTo` with
+  the Rust semantics, and the Python CLI gained `/routes` (known
+  destinations, next hop and metric; empty means unicast floods).
+  Simulation only — no radio claim (374 Python tests, 56 JS node
+  checks, 309 Kotlin `:core` tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

@@ -684,6 +684,19 @@ class MeshNode(
      */
     fun linkQuality(nodeId: String): Double? = presence.linkQuality(nodeId)
 
+    /**
+     * The live route to [destination], or null when unknown,
+     * expired, or the destination is this node itself (mirrors
+     * the Rust node's `route_to`). The destination follows the
+     * rotation chain first (SPEC section 4.6): a retired address
+     * uses the route to the current one. Broadcasts never route,
+     * so the broadcast destination returns null.
+     */
+    fun routeTo(destination: String): Route? {
+        if (destination == BROADCAST_DESTINATION) return null
+        return routeToInternal(destination)
+    }
+
     private fun officialKeyHex(pubkey: ByteArray): String {
         // The raw 32-byte Ed25519 public key, as the Rust node's
         // [u8; 32] parameter enforces by type. Returns hex, the
@@ -952,7 +965,7 @@ class MeshNode(
         // the fragments flood as before. The ACKs that answer them
         // route back along the fragments' return path (breadcrumbs,
         // v0.7 — see `handleAck` and SPEC section 6.6).
-        val route = routeTo(destination)
+        val route = routeToInternal(destination)
         for (index in indices) {
             if (route != null && canDirect(transport)) {
                 if (directedSend(transportIndex, transport, fragments[index], route.nextHop)) continue
@@ -2345,7 +2358,7 @@ class MeshNode(
      * to a retired address uses the route to the current one.
      * Returns null for this node itself (no route to self).
      */
-    private fun routeTo(destination: String): Route? {
+    private fun routeToInternal(destination: String): Route? {
         val resolved = keyRegistry.resolve(destination)
         if (resolved == nodeId) return null
         return routes.lookup(resolved)
@@ -2359,7 +2372,7 @@ class MeshNode(
      */
     private fun routeFor(packet: RmpPacket): Route? {
         if (packet.destination == BROADCAST_DESTINATION) return null
-        return routeTo(packet.destination)
+        return routeToInternal(packet.destination)
     }
 
     /**
@@ -2568,7 +2581,7 @@ class MeshNode(
                 router.retryPending(destination)
                 continue
             }
-            val route = routeTo(destination)
+            val route = routeToInternal(destination)
             if (route != null && route.nextHop in known) {
                 router.retryPending(destination)
             }

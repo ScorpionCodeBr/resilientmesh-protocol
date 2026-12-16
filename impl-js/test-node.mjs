@@ -1894,4 +1894,21 @@ check("trust API: trust delivers, untrust drops, invalid key rejected", () => {
   assert.equal(b.isRevoked(official.nodeId), true);
 });
 
+check("routeTo: public query mirrors the Rust node", () => {
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  linkNodes(a, b);
+  assert.equal(a.routeTo(b.nodeId), null); // nothing learned yet
+  assert.equal(a.routeTo(a.nodeId), null); // no route to self
+  assert.equal(a.routeTo("*"), null); // broadcasts never route
+  a.sendBeacon();
+  b.sendBeacon();
+  a.advertiseRoutes();
+  b.advertiseRoutes();
+  const route = a.routeTo(b.nodeId);
+  assert.equal(route.destination, b.nodeId);
+  assert.equal(route.nextHop, b.nodeId);
+  assert.equal(a.routeTo("0".repeat(64)), null);
+});
+
 console.log(`\n${checks} checks passed`);

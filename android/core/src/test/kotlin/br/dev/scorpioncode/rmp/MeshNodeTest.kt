@@ -2883,4 +2883,24 @@ class MeshNodeTest {
         official.stop()
         b.stop()
     }
+
+    @Test
+    fun `routeTo public query mirrors the Rust node`() {
+        val medium = FakeMedium()
+        val a = wifiNode("a", medium, "b")
+        val b = wifiNode("b", medium, "a")
+        assertNull(a.routeTo(b.nodeId)) // nothing learned yet
+        assertNull(a.routeTo(a.nodeId)) // no route to self
+        assertNull(a.routeTo("*")) // broadcasts never route
+        a.sendBeacon()
+        b.sendBeacon()
+        a.advertiseRoutes()
+        b.advertiseRoutes()
+        val route = a.routeTo(b.nodeId)
+        assertEquals(b.nodeId, route?.destination)
+        assertEquals(b.nodeId, route?.nextHop)
+        assertNull(a.routeTo("0".repeat(64)))
+        a.stop()
+        b.stop()
+    }
 }

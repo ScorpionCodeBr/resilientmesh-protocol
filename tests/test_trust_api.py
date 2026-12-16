@@ -50,3 +50,20 @@ def test_is_revoked_and_link_quality_defaults():
     assert b.link_quality("0" * 64) is None  # unknown neighbor
     assert b.revoke_local(a.node_id) is True
     assert b.is_revoked(a.node_id) is True
+
+
+def test_route_to_public_query():
+    _m, a, b, c = make_chain()
+    assert a.route_to(c.node_id) is None  # nothing learned yet
+    assert a.route_to(a.node_id) is None  # no route to self
+    assert a.route_to("*") is None  # broadcasts never route
+    for node in (a, b, c):
+        node.send_beacon()
+    for _ in range(3):
+        for node in (a, b, c):
+            node.advertise_routes()
+    route = a.route_to(c.node_id)
+    assert route is not None
+    assert route.destination == c.node_id
+    assert route.next_hop == b.node_id
+    assert a.route_to("0" * 64) is None  # unknown destination

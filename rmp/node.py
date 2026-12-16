@@ -646,6 +646,17 @@ class Node:
         proven otherwise (see `rmp/presence.py`)."""
         return self.presence.link_quality(node_id)
 
+    def route_to(self, destination: str):
+        """The live route to `destination`, or None when unknown,
+        expired, or the destination is this node itself (mirrors
+        the Rust node's `route_to`). The destination follows the
+        rotation chain first (SPEC section 4.6): a retired address
+        uses the route to the current one. Broadcasts never route,
+        so the broadcast destination returns None."""
+        if destination == BROADCAST_DESTINATION:
+            return None
+        return self._route_to(destination)
+
     @staticmethod
     def _official_key_bytes(pubkey: bytes) -> bytes:
         """Validate an official key argument: the raw 32-byte

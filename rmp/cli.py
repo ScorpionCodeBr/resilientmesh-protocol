@@ -149,7 +149,7 @@ def cmd_node(args) -> int:
           "/revoke-other <pubkey_hex> [reason] | /rotate | "
           "/revoke-self [reason] | /block <node_id> [reason] | "
           "/location <node_id> <lat> <lon> [note] | "
-          "/inbox | /peers | /quit")
+          "/inbox | /peers | /routes | /quit")
     print("rmp> ", end="", flush=True)
 
     try:
@@ -175,6 +175,13 @@ def cmd_node(args) -> int:
                     print("(no known neighbors yet)")
                 for neighbor in sorted(node.neighbors):
                     print(f"  {neighbor[:16]}...")
+            elif line == "/routes":
+                routes = node.routes.all_routes()
+                if not routes:
+                    print("(no routes known yet — unicast floods)")
+                for route in sorted(routes, key=lambda r: r.destination):
+                    print(f"  {route.destination[:16]}... via "
+                          f"{route.next_hop[:16]}... metric {route.metric}")
             elif line.startswith("/sos "):
                 try:
                     packet = node.send_sos(line[5:].strip())
@@ -304,7 +311,7 @@ def cmd_node(args) -> int:
             else:
                 print("unknown command. Try /msg, /sos, /broadcast, /official, "
                       "/pay, /revoke-other, /rotate, /revoke-self, /block, "
-                      "/location, /inbox, /peers or /quit.")
+                      "/location, /inbox, /peers, /routes or /quit.")
             print("rmp> ", end="", flush=True)
     except KeyboardInterrupt:
         print("\nExiting...")

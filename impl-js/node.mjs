@@ -1086,6 +1086,16 @@ export class MeshNode {
   // neighbor's key is forgotten when the neighbor expires; a
   // rotation-learned key is a contact key and stays (bounded,
   // oldest forgotten first), as in the Python reference.
+  // The live route to destination, or null when unknown, expired,
+  // or the destination is this node itself (mirrors the Rust
+  // node's route_to). The destination follows the rotation chain
+  // first (SPEC section 4.6). Broadcasts never route, so the
+  // broadcast destination returns null.
+  routeTo(destination) {
+    if (destination === BROADCAST_DESTINATION) return null;
+    return this._routeTo(destination);
+  }
+
   knownEncryptionKey(nodeId) {
     this.pruneNeighbors();
     const resolved = this.resolve(nodeId);
