@@ -315,6 +315,7 @@ export class MeshNode {
       maxAckBreadcrumbs = MAX_ACK_BREADCRUMBS,
       maxSentPackets = MAX_SENT_PACKETS,
       maxSeenAcks = MAX_SEEN_ACKS,
+      maxTrackedPackets = MAX_TRACKED_PACKETS,
       maxContactKeys = MAX_CONTACT_KEYS,
       maxRotations = MAX_ROTATIONS,
       maxRevocations = MAX_REVOCATIONS,
@@ -348,6 +349,7 @@ export class MeshNode {
       ["maxAckBreadcrumbs", maxAckBreadcrumbs],
       ["maxSentPackets", maxSentPackets],
       ["maxSeenAcks", maxSeenAcks],
+      ["maxTrackedPackets", maxTrackedPackets],
       ["maxContactKeys", maxContactKeys],
       ["maxRotations", maxRotations],
       ["maxRevocations", maxRevocations],
@@ -439,6 +441,12 @@ export class MeshNode {
     this.maxAckBreadcrumbs = maxAckBreadcrumbs;
     this.maxSentPackets = maxSentPackets;
     this.maxSeenAcks = maxSeenAcks;
+    // Reliable sends tracked at once (Python max_tracked_packets;
+    // Kotlin and Rust carry the same cap): past it the oldest
+    // tracked send is evicted, so a deployment sending many long
+    // messages at once can raise it and a small-memory one can
+    // shrink it.
+    this.maxTrackedPackets = maxTrackedPackets;
     this.maxContactKeys = maxContactKeys;
     this.maxRotations = maxRotations;
     this.maxRevocations = maxRevocations;
@@ -1829,7 +1837,7 @@ export class MeshNode {
     // can arrive synchronously while transmitting.
     this._remember(packet.origin, packet.packet_id, null);
     this._noteSent(packet.packet_id, packet.destination);
-    while (this._ackTracker.size >= MAX_TRACKED_PACKETS)
+    while (this._ackTracker.size >= this.maxTrackedPackets)
       this._ackTracker.delete(this._ackTracker.keys().next().value);
     const tracker = {
       total,

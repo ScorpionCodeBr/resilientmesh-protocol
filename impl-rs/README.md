@@ -23,8 +23,8 @@ spelling, canonical base64, timestamp conversion, strict JSON),
 unit tests in `src/node.rs` pin the node behavior below, unit
 tests in `src/identity.rs`/`src/store.rs` pin the persistence
 formats and semantics, and unit tests in `src/transport.rs` pin
-the transports — 137 Rust tests in total (44 vector and
-negative-case checks, 11 codec unit tests, 71 node unit tests,
+the transports — 138 Rust tests in total (44 vector and
+negative-case checks, 11 codec unit tests, 72 node unit tests,
 3 identity tests, 2 store tests, 6 transport tests).
 
 ## Wire layer (`src/lib.rs`)
@@ -151,6 +151,10 @@ reliably, rotates and revokes keys, and persists:
   empty-bitmap reset clears the confirmations; giving up stores
   the packet for store-and-forward and reports what is missing; a
   packet that fits one frame is sent best-effort and says so.
+  Reliable sends tracked at once are capped at 64 by default
+  (past the cap the oldest tracked send is evicted and queued
+  for store-and-forward); `NodeOptions.max_tracked_packets`
+  raises or shrinks it.
   Reliable rounds are caller-driven rather than a blocking wait,
   because the transmit callback cannot re-enter the node, so ACKs
   cannot arrive mid-send as on Python's synchronous medium. On

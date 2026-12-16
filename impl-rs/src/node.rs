@@ -524,6 +524,14 @@ pub struct NodeOptions {
     pub max_ack_breadcrumbs: usize,
     pub max_sent_packets: usize,
     pub max_seen_acks: usize,
+    /// Reliable sends tracked at once (mirrors the Python
+    /// node's `max_tracked_packets` and the JavaScript/Kotlin
+    /// nodes' `maxTrackedPackets`): past this cap the oldest
+    /// tracked send is evicted and its packet queued for
+    /// store-and-forward, so a deployment sending many long
+    /// messages at once can raise it and a small-memory one
+    /// can shrink it. Must be >= 1.
+    pub max_tracked_packets: usize,
     /// Rotations the key registry keeps (oldest forgotten first).
     pub max_rotations: usize,
     /// Revocations the key registry keeps (oldest forgotten first).
@@ -615,6 +623,7 @@ impl Default for NodeOptions {
             max_ack_breadcrumbs: MAX_ACK_BREADCRUMBS,
             max_sent_packets: MAX_SENT_PACKETS,
             max_seen_acks: MAX_SEEN_ACKS,
+            max_tracked_packets: MAX_TRACKED_PACKETS,
             max_rotations: DEFAULT_MAX_ROTATIONS,
             max_revocations: DEFAULT_MAX_REVOCATIONS,
             max_contact_keys: MAX_CONTACT_KEYS,
@@ -1633,6 +1642,7 @@ pub struct MeshNode {
     max_ack_breadcrumbs: usize,
     max_sent_packets: usize,
     max_seen_acks: usize,
+    max_tracked_packets: usize,
     max_contact_keys: usize,
     rate_limit_packets: usize,
     rate_limit_window_ms: i64,
@@ -1819,6 +1829,7 @@ impl MeshNode {
             ("max_ack_breadcrumbs", options.max_ack_breadcrumbs),
             ("max_sent_packets", options.max_sent_packets),
             ("max_seen_acks", options.max_seen_acks),
+            ("max_tracked_packets", options.max_tracked_packets),
             ("max_rotations", options.max_rotations),
             ("max_revocations", options.max_revocations),
             ("max_contact_keys", options.max_contact_keys),
@@ -1942,6 +1953,7 @@ impl MeshNode {
             max_ack_breadcrumbs: options.max_ack_breadcrumbs,
             max_sent_packets: options.max_sent_packets,
             max_seen_acks: options.max_seen_acks,
+            max_tracked_packets: options.max_tracked_packets,
             max_contact_keys: options.max_contact_keys,
             rate_limit_packets: options.rate_limit_packets,
             rate_limit_window_ms: options.rate_limit_window_ms,
@@ -2137,6 +2149,13 @@ impl MeshNode {
 
     pub fn max_seen_acks(&self) -> usize {
         self.max_seen_acks
+    }
+
+    /// Reliable sends tracked at once (the
+    /// `NodeOptions.max_tracked_packets` constructor option),
+    /// readable as in the other nodes.
+    pub fn max_tracked_packets(&self) -> usize {
+        self.max_tracked_packets
     }
 
     pub fn short_id(&self) -> &str {
@@ -3497,7 +3516,7 @@ impl MeshNode {
         // A second reliable send reusing a packet_id replaces the
         // tracked one; the replaced packet is queued for
         // store-and-forward rather than silently dropped. Past
-        // MAX_TRACKED_PACKETS the oldest tracked send is evicted
+        // `max_tracked_packets` the oldest tracked send is evicted
         // the same way, so memory stays bounded.
         if let Some(pos) = self
             .ack_tracker
@@ -3507,7 +3526,7 @@ impl MeshNode {
             let replaced = self.ack_tracker.remove(pos);
             self.queue_pending(replaced.packet);
         }
-        while self.ack_tracker.len() >= MAX_TRACKED_PACKETS {
+        while self.ack_tracker.len() >= self.max_tracked_packets {
             let evicted = self.ack_tracker.remove(0);
             self.queue_pending(evicted.packet);
         }
@@ -7476,6 +7495,60 @@ mod tests {
         let result = a.poll_reliable(&packet.packet_id).unwrap();
         assert_eq!(result.attempts, 2);
         assert_eq!(result.missing.len(), fragments.len());
+    }
+
+    #[test]
+    fn max_tracked_packets_is_a_constructor_option() {
+        // Reliable sends tracked at once were hardcoded at the
+        // ACK tracker's default (64) in every node: a deployment
+        // sending many long messages at once could not raise it,
+        // and a small-memory one could not shrink it.
+        let defaults = plain_node("defaults", 9);
+        assert_eq!(defaults.max_tracked_packets(), MAX_TRACKED_PACKETS);
+        assert_eq!(defaults.max_tracked_packets(), 64);
+        let error = MeshNode::from_seeds(
+            NodeOptions {
+                max_tracked_packets: 0,
+                ..NodeOptions::named("bad")
+            },
+            seed(9),
+            seed(109),
+        )
+        .err()
+        .expect("invalid max_tracked_packets must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "max_tracked_packets must be a positive integer"
+        );
+        // A one-slot tracker is enforced: the second reliable
+        // send evicts the first, whose packet is queued for
+        // store-and-forward instead of silently dropped.
+        let options = NodeOptions {
+            max_tracked_packets: 1,
+            ..NodeOptions::named("A")
+        };
+        let (mut a, a_frames, _) = capturing_node_with(options, 1);
+        let b = plain_node("B", 2);
+        assert_eq!(a.max_tracked_packets(), 1);
+        let (first, _) = a
+            .send_text_reliable(&b.node_id, &long_text(), Encryption::Plain, reliable_now())
+            .unwrap();
+        drain(&a_frames);
+        assert_eq!(a.ack_tracker.len(), 1);
+        assert!(a.pending().is_empty());
+        let (second, _) = a
+            .send_text_reliable(
+                &b.node_id,
+                &format!("{} again", long_text()),
+                Encryption::Plain,
+                reliable_now(),
+            )
+            .unwrap();
+        drain(&a_frames);
+        assert_eq!(a.ack_tracker.len(), 1);
+        assert_eq!(a.ack_tracker[0].packet.packet_id, second.packet_id);
+        assert_eq!(a.pending().len(), 1);
+        assert_eq!(a.pending()[0].packet.packet_id, first.packet_id);
     }
 
     #[test]

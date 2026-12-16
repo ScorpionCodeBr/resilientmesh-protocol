@@ -404,6 +404,35 @@ def test_reassembly_limits_e_opcao_do_no():
     assert node._reassembler.pending_count() == 1
 
 
+def test_max_tracked_packets_e_opcao_do_no():
+    """Reliable sends tracked at once were hardcoded at the ACK
+    tracker's default (64) in every node: a deployment sending
+    many long messages at once could not raise it, and a
+    small-memory one could not shrink it. It is now a validated
+    constructor option in all four nodes, wired into the tracker
+    the node creates (no node takes an injected tracker)."""
+    from rmp.ack import MAX_TRACKED_PACKETS
+
+    defaults = Node(Identity.generate("Defaults"))
+    assert MAX_TRACKED_PACKETS == 64
+    assert defaults.max_tracked_packets == 64
+    assert defaults._ack_tracker.max_tracked == 64
+    for bad in (0, -1):
+        with pytest.raises(ValueError):
+            Node(Identity.generate("C"), max_tracked_packets=bad)
+    # A one-slot tracker is enforced: tracking a second reliable
+    # send evicts the first (its ACKs then authenticate against
+    # nothing and it can never report delivery).
+    node = Node(Identity.generate("A"), max_tracked_packets=1)
+    assert node.max_tracked_packets == 1
+    assert node._ack_tracker.max_tracked == 1
+    node._ack_tracker.expect("aa" * 16, 2, "bb" * 32)
+    assert "aa" * 16 in node._ack_tracker
+    node._ack_tracker.expect("cc" * 16, 2, "bb" * 32)
+    assert "aa" * 16 not in node._ack_tracker
+    assert "cc" * 16 in node._ack_tracker
+
+
 def test_neighbor_expiry_e_opcao_do_no():
     """Neighbor expiry was hardcoded at 90 s in the JavaScript and
     Rust nodes and only reachable by injecting a whole

@@ -186,6 +186,14 @@ class MeshNode(
     val maxAckBreadcrumbs: Int = MAX_ACK_BREADCRUMBS,
     val maxSentPackets: Int = MAX_SENT_PACKETS,
     val maxSeenAcks: Int = MAX_SEEN_ACKS,
+    // Reliable sends tracked at once (mirrors
+    // `maxTrackedPackets` in the JavaScript node,
+    // `max_tracked_packets` in the Python node and
+    // `NodeOptions.max_tracked_packets` in the Rust node):
+    // past this cap the oldest tracked send is evicted, so a
+    // deployment sending many long messages at once can raise
+    // it and a small-memory one can shrink it.
+    val maxTrackedPackets: Int = MAX_TRACKED_PACKETS,
     val maxHeardNeighbors: Int = MAX_HEARD_NEIGHBORS,
     val maxContactKeys: Int = MAX_CONTACT_KEYS,
     val maxPeerBindings: Int = MAX_PEER_BINDINGS,
@@ -319,6 +327,9 @@ class MeshNode(
         }
         require(maxSeenAcks >= 1) {
             "maxSeenAcks must be >= 1, got $maxSeenAcks"
+        }
+        require(maxTrackedPackets >= 1) {
+            "maxTrackedPackets must be >= 1, got $maxTrackedPackets"
         }
         require(maxHeardNeighbors >= 1) {
             "maxHeardNeighbors must be >= 1, got $maxHeardNeighbors"
@@ -709,7 +720,7 @@ class MeshNode(
 
     // ACKs for fragmented packets this node sent reliably: which
     // fragments the receiver confirmed.
-    private val ackTracker = AckTracker()
+    private val ackTracker = AckTracker(maxTracked = maxTrackedPackets)
 
     // ACK frames already seen, as (packet_id, bitmap hex, signer
     // pubkey hex) — a node forwards each distinct ACK once (flood

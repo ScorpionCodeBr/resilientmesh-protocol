@@ -3599,6 +3599,57 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `maxTrackedPackets is a constructor option`() {
+        // Reliable sends tracked at once were hardcoded at the
+        // ACK tracker's default (64) in every node: a deployment
+        // sending many long messages at once could not raise it,
+        // and a small-memory one could not shrink it.
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(MAX_TRACKED_PACKETS, defaults.maxTrackedPackets)
+        assertEquals(64, defaults.maxTrackedPackets)
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxTrackedPackets = 0)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxTrackedPackets = -1)
+        }
+        // A one-slot tracker is enforced: a second reliable send
+        // started while the first still waits for ACKs evicts
+        // the first, which then gives up stored with nothing
+        // confirmed instead of reporting delivery.
+        val medium = FakeMedium()
+        val alice = MeshNode(
+            identity = Identity.generate("alice"),
+            transports = listOf(FakeTransport("lora", 200, medium, "alice")),
+            maxTrackedPackets = 1,
+        )
+        val bob = loraNode("bob", medium)
+        medium.setOnline("bob", false) // off the air: no ACKs
+        assertEquals(1, alice.maxTrackedPackets)
+        val text = "abcdefghij".repeat(50)
+        var firstResult: DeliveryResult? = null
+        val firstThread = Thread {
+            firstResult = alice.sendTextReliable(
+                bob.nodeId, text, maxAttempts = 2, ackWaitS = 2.0,
+            ).second
+        }
+        firstThread.start()
+        Thread.sleep(300) // first send is tracked and waiting
+        val (_, second) = alice.sendTextReliable(
+            bob.nodeId, text + " again", maxAttempts = 1, ackWaitS = 0.0,
+        )
+        assertFalse(second.delivered)
+        assertTrue(second.stored)
+        firstThread.join(10_000)
+        assertFalse(firstThread.isAlive)
+        assertFalse(firstResult!!.delivered)
+        assertTrue(firstResult!!.stored)
+        defaults.stop()
+        alice.stop()
+        bob.stop()
+    }
+
+    @Test
     fun `neighbor expiry is a constructor option`() {
         // Neighbor expiry was hardcoded at 90 s in the JavaScript
         // and Rust nodes and only reachable by injecting a whole

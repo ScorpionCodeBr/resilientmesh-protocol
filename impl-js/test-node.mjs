@@ -30,6 +30,7 @@ import { join } from "node:path";
 import { Identity } from "./identity.mjs";
 import {
   MAX_ACK_BREADCRUMBS,
+  MAX_TRACKED_PACKETS,
   MAX_TRACKED_ORIGINS,
   MeshNode,
   RATE_LIMIT_BLOCK_MS,
@@ -2509,6 +2510,50 @@ check("reassembly DoS limits are constructor options, as in the other nodes", ()
   assert.equal(timed.inbox.length, 0);
   assert.equal(timed.receive(fragC[0]), "delivered");
   assert.equal(timed.inbox[0].text, "half now, rest after expiry");
+});
+
+
+await checkAsync("maxTrackedPackets is a constructor option, as in the other nodes", async () => {
+  // Reliable sends tracked at once were hardcoded at the ACK
+  // tracker's default (64) in every node: a deployment sending
+  // many long messages at once could not raise it, and a
+  // small-memory one could not shrink it.
+  const dflt = new MeshNode({ name: "defaults" });
+  assert.equal(dflt.maxTrackedPackets, MAX_TRACKED_PACKETS);
+  assert.equal(dflt.maxTrackedPackets, 64);
+  for (const bad of [0, -1, 1.5, "64"]) {
+    assert.throws(
+      () => new MeshNode({ maxTrackedPackets: bad }),
+      /maxTrackedPackets must be a positive integer/,
+    );
+  }
+  // A one-slot tracker is enforced: a second reliable send
+  // started while the first still waits for ACKs evicts the
+  // first, so only the second packet stays tracked.
+  const a = new MeshNode({ name: "A", maxTrackedPackets: 1 });
+  const b = new MeshNode({ name: "B" }); // never receives anything
+  assert.equal(a.maxTrackedPackets, 1);
+  const sent = [];
+  a.transmit = (frame) => {
+    sent.push(Buffer.from(frame));
+    return 1;
+  };
+  const first = a.sendTextReliable(b.nodeId, LONG_TEXT, {
+    ackWaitMs: 50,
+    maxAttempts: 2,
+  });
+  const firstId = decodeFragment(sent[0]).packet_id;
+  assert.deepEqual([...a._ackTracker.keys()], [firstId]);
+  const second = a.sendTextReliable(b.nodeId, LONG_TEXT + " again", {
+    ackWaitMs: 50,
+    maxAttempts: 2,
+  });
+  const secondId = decodeFragment(sent.at(-1)).packet_id;
+  assert.notEqual(secondId, firstId);
+  assert.deepEqual([...a._ackTracker.keys()], [secondId]);
+  const [firstResult, secondResult] = await Promise.all([first, second]);
+  assert.equal(firstResult.result.delivered, false);
+  assert.equal(secondResult.result.delivered, false);
 });
 
 console.log(`\n${checks} checks passed`);

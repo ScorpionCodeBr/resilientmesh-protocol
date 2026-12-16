@@ -2307,6 +2307,22 @@ limiting against DoS; no PKI/automatic key exchange.
   the effective limits (reassembly behavior unchanged).
   Simulation only — no radio claim (392 Python tests, 67 JS
   node checks, 324 Kotlin `:core` tests, 137 Rust tests).
+* **Reliable-send tracker cap as a node option (Dec/2026):** how
+  many reliable sends a node tracks at once was hardcoded at the
+  ACK tracker's default (64) in every node, so a deployment
+  sending many long messages at once could not raise it and a
+  small-memory one could not shrink it. `max_tracked_packets`
+  (Python), `maxTrackedPackets` (JavaScript/Kotlin) and the
+  `NodeOptions.max_tracked_packets` field (Rust) are now
+  validated constructor options with the same default (64),
+  wired into the tracker each node creates — no node takes an
+  injected tracker, so there is no both-passed case to refuse —
+  and the readable `max_tracked_packets`/`maxTrackedPackets`
+  values report the effective cap (eviction behavior
+  unchanged: past the cap the oldest tracked send is evicted,
+  queued for store-and-forward where the node queues it).
+  Simulation only — no radio claim (393 Python tests, 68 JS
+  node checks, 325 Kotlin `:core` tests, 138 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

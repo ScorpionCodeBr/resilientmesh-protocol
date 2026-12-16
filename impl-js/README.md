@@ -117,6 +117,9 @@ in simulation, mirroring the reference node's core behavior
   result and stores the packet; completion needs a single complete
   ACK from the destination's key, never a union of partials, and a
   forged ACK cannot fake delivery or poison a relay's flood
+  Reliable sends tracked at once are capped at 64 by default
+  (past the cap the oldest tracked send is evicted); the
+  `maxTrackedPackets` constructor option raises or shrinks it.
   deduplication (per-signer dedup, signature checked first).
   ACKs route back along the fragments' return path (breadcrumbs,
   mirroring `rmp/node.py`): the destination sends each ACK

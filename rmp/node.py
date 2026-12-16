@@ -28,6 +28,7 @@ from rmp.ack import (
     DEFAULT_ACK_WAIT_S,
     DEFAULT_MAX_ATTEMPTS,
     MAX_SEEN_ACKS,
+    MAX_TRACKED_PACKETS,
     Ack,
     AckTracker,
     DeliveryResult,
@@ -278,6 +279,7 @@ class Node:
         max_ack_breadcrumbs: int = MAX_ACK_BREADCRUMBS,
         max_sent_packets: int = MAX_SENT_PACKETS,
         max_seen_acks: int = MAX_SEEN_ACKS,
+        max_tracked_packets: int = MAX_TRACKED_PACKETS,
         max_heard_neighbors: int = MAX_HEARD_NEIGHBORS,
         max_contact_keys: int = MAX_CONTACT_KEYS,
         max_tcp_known_ids: int = MAX_TCP_KNOWN_IDS,
@@ -319,6 +321,7 @@ class Node:
             ("max_ack_breadcrumbs", max_ack_breadcrumbs),
             ("max_sent_packets", max_sent_packets),
             ("max_seen_acks", max_seen_acks),
+            ("max_tracked_packets", max_tracked_packets),
         ):
             if _cap < 1:
                 raise ValueError(f"{_name} must be >= 1, got {_cap}")
@@ -580,6 +583,14 @@ class Node:
         self.max_ack_breadcrumbs = max_ack_breadcrumbs
         self.max_sent_packets = max_sent_packets
         self.max_seen_acks = max_seen_acks
+        # Reliable sends tracked at once (see AckTracker): past
+        # this cap the oldest tracked send is evicted and its
+        # packet queued for store-and-forward, so a deployment
+        # sending many long messages at once can raise it and a
+        # small-memory one can shrink it (mirrors
+        # `maxTrackedPackets` in the JavaScript/Kotlin nodes and
+        # `NodeOptions.max_tracked_packets` in the Rust node).
+        self.max_tracked_packets = max_tracked_packets
         self.max_heard_neighbors = max_heard_neighbors
         self.max_contact_keys = max_contact_keys
         self.max_tcp_known_ids = max_tcp_known_ids
@@ -699,7 +710,7 @@ class Node:
         )
         # ACKs for fragmented packets this node sent reliably
         # (v0.4, see ack.py): which fragments the receiver confirmed.
-        self._ack_tracker = AckTracker()
+        self._ack_tracker = AckTracker(max_tracked=max_tracked_packets)
         # Key rotations and revocations this node knows about (v0.7,
         # see rotation.py): which old addresses moved where, and which
         # keys are dead. A node that never hears a rotation keeps
