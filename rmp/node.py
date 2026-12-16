@@ -538,6 +538,60 @@ class Node:
             )
             return revocation
 
+    def revoke_other(
+        self, revoked_pubkey: bytes, reason: str = "revoked by official"
+    ) -> Revocation:
+        """Revoke another node's key with this node's signature
+        (the official-channel path of v0.7, SPEC section 4.6).
+
+        The frame counts only at nodes that trust this key as an
+        official key; elsewhere it is an untrusted revoker's frame
+        and is ignored. Applied locally too — an official does not
+        keep hearing a key it just revoked. Revoking this node's
+        own key is `revoke_self`. Returns the revocation that was
+        broadcast. Mirrors `revokeOther`/`revoke_other` in the
+        JavaScript and Rust nodes, which had this origination
+        while the reference could only build the frame by hand
+        (`Revocation.create`) and flood it manually.
+        """
+        if revoked_pubkey == self.identity.public_key_bytes:
+            return self.revoke_self(reason)
+        with self._lock:
+            if self._revoked_self:
+                raise RuntimeError(
+                    "cannot send: this identity was revoked"
+                )
+            revocation = Revocation.create(
+                self.identity, revoked_pubkey, reason
+            )
+            # Locally this node's own signature is trusted by
+            # definition.
+            trusted = self.trusted_official_keys | {
+                self.identity.public_key_bytes
+            }
+            result = self.key_registry.apply_revocation(
+                revocation, trusted
+            )
+            if result not in ("applied", "duplicate"):
+                raise RuntimeError(
+                    "own revocation was rejected by the registry"
+                )
+            if result == "applied":
+                self.neighbors.discard(revocation.node_id)
+                self._heard_neighbors.pop(revocation.node_id, None)
+                self._contact_keys.pop(revocation.node_id, None)
+                self.presence.remove(revocation.node_id)
+                # Routes via the revoked node are dropped silently,
+                # as when a revocation arrives from the mesh.
+                self.routes.remove_via(revocation.node_id)
+                self.trusted_official_keys.discard(revoked_pubkey)
+            self._remember_revocation(revocation.node_id)
+            self._broadcast_raw(
+                revocation.to_bytes(),
+                f"revocation:{revocation.node_id}",
+            )
+            return revocation
+
     def revoke_local(self, node_id: str, reason: str = "blocked") -> bool:
         """Block `node_id` on this node only (v0.7, SPEC section 4.6).
 

@@ -20,6 +20,11 @@ Usage:
                                  send a signed payment intent (SPEC
                                  section 8: a provable promise, NOT
                                  money or settlement)
+        /revoke-other <pubkey_hex> [reason]
+                                 revoke another node's key with this
+                                 node's signature (SPEC section 4.6:
+                                 counts only at nodes trusting this
+                                 key as official; permanent)
         /inbox                   show received messages
         /peers                   show known neighbors
         /quit                    exit
@@ -115,6 +120,7 @@ def cmd_node(args) -> int:
         print(f"  TCP peers: {', '.join(args.peer)}")
     print("Commands: /msg <node_id> <text> | /sos <text> | /broadcast <text> | "
           "/official <text> | /pay <node_id> <cents> <currency> [memo] | "
+          "/revoke-other <pubkey_hex> [reason] | "
           "/inbox | /peers | /quit")
     print("rmp> ", end="", flush=True)
 
@@ -174,6 +180,26 @@ def cmd_node(args) -> int:
                               if node.is_queued(packet.packet_id)
                               else "(payment intent sent — signed promise, "
                                    "not money or settlement)")
+            elif line.startswith("/revoke-other "):
+                parts = line[14:].split(" ", 1)
+                try:
+                    pubkey = bytes.fromhex(parts[0])
+                except ValueError:
+                    pubkey = b""
+                if len(pubkey) != 32:
+                    print("usage: /revoke-other <pubkey_hex> [reason] "
+                          "(64 hex chars: the raw Ed25519 public key, "
+                          "not the node_id)")
+                else:
+                    reason = parts[1] if len(parts) > 1 else "revoked by official"
+                    try:
+                        revocation = node.revoke_other(pubkey, reason)
+                    except (RuntimeError, ValueError) as exc:
+                        print(f"(revocation refused: {exc})")
+                    else:
+                        print(f"(revoked {revocation.node_id[:8]}... — "
+                              "permanent; counts only where this key "
+                              "is trusted as official)")
             elif line.startswith("/msg "):
                 parts = line[5:].split(" ", 1)
                 if len(parts) != 2:
@@ -184,7 +210,7 @@ def cmd_node(args) -> int:
                     print(f"(sent to {dest[:8]}...)")
             else:
                 print("unknown command. Try /msg, /sos, /broadcast, /official, "
-                      "/pay, /inbox, /peers or /quit.")
+                      "/pay, /revoke-other, /inbox, /peers or /quit.")
             print("rmp> ", end="", flush=True)
     except KeyboardInterrupt:
         print("\nExiting...")

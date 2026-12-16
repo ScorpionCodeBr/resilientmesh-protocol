@@ -606,6 +606,13 @@ address. Rotation and revocation close that gap:
   revocation cannot be escaped by rotating away from it. A node can
   also block a `node_id` locally, with no signature and no broadcast
   (`revoke_local`): a local trust decision, not a network statement.
+  Every implementation's node can originate both signed forms
+  (`revoke_self`/`revokeSelf` and `revoke_other`/`revokeOther`; the
+  CLI's `/revoke-other <pubkey_hex> [reason]`): the official form is
+  applied locally at once and counts elsewhere only where the
+  revoker's key is trusted as official — a revocation signed by a
+  key nobody trusts is ignored by receivers, and a node that does
+  not trust the revoker does not relay the frame either.
 * **Frame markers.** Both are CBOR maps whose key `1` is a string
   marker — `"RMP-ROTATE"` for a rotation, `"RMP-REVOKE"` for a
   revocation — so neither can be mistaken for a packet (int `2` at
@@ -658,7 +665,7 @@ Rules:
 
 Implementation: `rmp/rotation.py` (`RotationAnnouncement`,
 `Revocation`, `KeyRegistry`), `rmp/node.py` (`rotate_identity`,
-`revoke_self`, `revoke_local`, `resolve`), `rmp/router.py` (address
+`revoke_self`, `revoke_other`, `revoke_local`, `resolve`), `rmp/router.py` (address
 aliases), `rmp/transports.py` (`SimulatedMedium.reidentify`). The
 Kotlin port mirrors the frames, the registry and the node wiring
 (`Rotation.kt`, `MeshNode.kt`), with cross-language vectors.

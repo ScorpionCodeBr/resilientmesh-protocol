@@ -1848,6 +1848,23 @@ limiting against DoS; no PKI/automatic key exchange.
   delivered intent is only a signed promise — not money, settlement,
   balance, or double-spend protection. Simulation only — no radio
   claim.
+* **Official revocation originatable in all four nodes
+  (Dec/2026):** SPEC section 4.6 always let a trusted official key
+  revoke another key, and every node applied such a frame — but
+  only the JavaScript and Rust nodes could *originate* one through
+  their public API; in the Python reference and the Kotlin port an
+  authority had to build the frame by hand (`Revocation.create`)
+  and flood it manually. All four now expose
+  `revoke_other`/`revokeOther` (CLI: `/revoke-other <pubkey_hex>
+  [reason]`): applied locally at once (neighbor, presence, learned
+  key, routes and official trust in the revoked key dropped), and
+  elsewhere it counts only where the revoker's key is trusted as
+  official — an untrusted revoker's frame is ignored by receivers
+  and not relayed by nodes that do not trust it, so it does not
+  flood through them. Revoking one's own key delegates to
+  `revoke_self`; a revoked node cannot revoke anyone. Simulation
+  only — no radio claim (366 Python tests, 307 Kotlin `:core`
+  tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

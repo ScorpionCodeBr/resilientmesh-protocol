@@ -1431,6 +1431,44 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `official revokeOther counts only where the key is trusted`() {
+        // SPEC section 4.6: an official node originates the
+        // revocation of another key through its public API
+        // (revokeOther, as in the Python/JS/Rust nodes); it counts
+        // only where the official key is trusted, and the official
+        // applies it locally at once.
+        val medium = FakeMedium()
+        val official = wifiNode("official", medium, "victim", "bystander")
+        val victim = wifiNode("victim", medium, "official", "bystander")
+        val bystander = wifiNode("bystander", medium, "official", "victim")
+        official.trustedOfficialKeys.add(victim.identity.publicKeyBytes.toHex())
+        bystander.trustedOfficialKeys.add(official.identity.publicKeyBytes.toHex())
+        victim.sendBeacon()
+        assertTrue(victim.nodeId in official.presence)
+        assertTrue(victim.nodeId in bystander.presence)
+        val revocation = official.revokeOther(victim.identity.publicKeyBytes, "abuse")
+        assertEquals(victim.nodeId, revocation.nodeId)
+        assertTrue(revocation.revokerPubkey.contentEquals(official.identity.publicKeyBytes))
+        // Applied locally: presence/trust dropped at once.
+        assertTrue(official.keyRegistry.isRevoked(victim.nodeId))
+        assertFalse(victim.nodeId in official.presence)
+        assertFalse(victim.identity.publicKeyBytes.toHex() in official.trustedOfficialKeys)
+        // The bystander trusts the official key, so the flooded
+        // frame revoked the victim there too.
+        assertTrue(bystander.keyRegistry.isRevoked(victim.nodeId))
+        assertFalse(victim.nodeId in bystander.presence)
+        val packet = victim.sendText(bystander.nodeId, "still here")
+        assertEquals("revoked", bystander.receive(packet.toJsonBytes()))
+        assertEquals(0, bystander.inbox.size)
+        // Revoking one's own key is revokeSelf; a revoked node
+        // cannot revoke anyone else.
+        official.revokeOther(official.identity.publicKeyBytes, "lost")
+        assertThrows<IllegalStateException> {
+            official.revokeOther(bystander.identity.publicKeyBytes, "abuse")
+        }
+    }
+
+    @Test
     fun `official announcement delivered only from a trusted key`() {
         // SPEC section 9: anyone can sign a packet claiming to be
         // official; only a trusted key's announcement is delivered

@@ -605,6 +605,51 @@ class MeshNode(
     }
 
     /**
+     * Revoke another node's key with this node's signature (the
+     * official-channel path of v0.7, SPEC section 4.6). The frame
+     * counts only at nodes that trust this key as an official key;
+     * elsewhere it is an untrusted revoker's frame and is ignored.
+     * Applied locally too — an official does not keep hearing a key
+     * it just revoked. Revoking this node's own key is [revokeSelf].
+     * Returns the revocation that was broadcast. Mirrors
+     * `revoke_other`/`revokeOther` in the Python, JavaScript and
+     * Rust nodes.
+     */
+    fun revokeOther(
+        revokedPubkey: ByteArray,
+        reason: String = "revoked by official",
+    ): Revocation {
+        if (revokedPubkey.contentEquals(identity.publicKeyBytes)) {
+            return revokeSelf(reason)
+        }
+        synchronized(lock) {
+            check(!revokedSelf) { "cannot send: this identity was revoked" }
+            val revocation = Revocation.create(identity, revokedPubkey, reason)
+            // Locally this node's own signature is trusted by
+            // definition.
+            val trusted = trustedOfficialKeyBytes() + identity.publicKeyBytes
+            val result = keyRegistry.applyRevocation(revocation, trusted)
+            check(result == "applied" || result == "duplicate") {
+                "own revocation was rejected by the registry"
+            }
+            if (result == "applied") {
+                neighbors.remove(revocation.nodeId)
+                heardNeighbors.remove(revocation.nodeId)
+                contactKeys.remove(revocation.nodeId)
+                presence.remove(revocation.nodeId)
+                removePeerBindingsFor(revocation.nodeId)
+                // Routes via the revoked node are dropped silently,
+                // as when a revocation arrives from the mesh.
+                routes.removeVia(revocation.nodeId)
+                trustedOfficialKeys.remove(revokedPubkey.toHex())
+            }
+            rememberRevocation(revocation.nodeId)
+            broadcastRaw(revocation.toBytes())
+            return revocation
+        }
+    }
+
+    /**
      * Block `nodeId` on this node only (v0.7, SPEC section 4.6). A
      * local trust decision — no signature, no broadcast: this node
      * drops the node's packets and forgets it as a neighbor, but

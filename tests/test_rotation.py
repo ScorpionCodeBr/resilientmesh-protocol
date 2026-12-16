@@ -396,6 +396,70 @@ def test_node_local_revoke_blocks_packets():
     assert not any(p.packet_id == pkt2.packet_id for p in a.inbox)
 
 
+def test_node_revoke_other_official_path():
+    # SPEC section 4.6: an official node originates the revocation
+    # of another key through its public API (revoke_other, as in
+    # the JS/Rust nodes); it counts only where the official key is
+    # trusted, and the official applies it locally at once.
+    medium, official, victim, bystander = make_chain()
+    # Bystander in range of the official too: the victim itself
+    # does not trust the official, so it never relays the frame.
+    medium.set_position(bystander.node_id, 60, 0)
+    official.trusted_official_keys.add(victim.identity.public_key_bytes)
+    bystander.trusted_official_keys.add(
+        official.identity.public_key_bytes
+    )
+    victim.send_beacon()
+    assert victim.node_id in official.presence
+    assert victim.node_id in bystander.presence
+    revocation = official.revoke_other(
+        victim.identity.public_key_bytes, "abuse"
+    )
+    assert revocation.node_id == victim.node_id
+    assert revocation.revoker_pubkey == official.identity.public_key_bytes
+    # Applied locally: neighbor/presence/trust dropped at once.
+    assert official.key_registry.is_revoked(victim.node_id)
+    assert victim.node_id not in official.presence
+    assert (
+        victim.identity.public_key_bytes
+        not in official.trusted_official_keys
+    )
+    # The bystander trusts the official key, so the flooded frame
+    # revoked the victim there too; its later packets are dropped.
+    assert bystander.key_registry.is_revoked(victim.node_id)
+    assert victim.node_id not in bystander.presence
+    pkt = victim.send_text(bystander.node_id, "still here")
+    assert bystander.receive(pkt.to_bytes()) == "revoked"
+    assert not any(p.packet_id == pkt.packet_id for p in bystander.inbox)
+
+
+def test_node_revoke_other_untrusted_revoker_ignored():
+    # A node nobody trusts as official can still sign and flood a
+    # revocation of someone else — receivers ignore it (the frame
+    # is not self-signed and the revoker is not trusted there).
+    medium, stranger, victim, bystander = make_chain()
+    medium.set_position(bystander.node_id, 60, 0)
+    stranger.revoke_other(victim.identity.public_key_bytes, "abuse")
+    assert stranger.key_registry.is_revoked(victim.node_id)
+    assert not bystander.key_registry.is_revoked(victim.node_id)
+    pkt = victim.send_text(bystander.node_id, "hello")
+    assert any(p.packet_id == pkt.packet_id for p in bystander.inbox)
+
+
+def test_node_revoke_other_own_key_and_revoked_self():
+    medium, a, b, c = make_chain()
+    # Revoking one's own key is revoke_self.
+    revocation = a.revoke_other(a.identity.public_key_bytes, "lost")
+    assert revocation.node_id == a.node_id
+    with pytest.raises(RuntimeError, match="revoked"):
+        a.send_text(b.node_id, "after revocation")
+    # A revoked node cannot revoke anyone else either.
+    with pytest.raises(RuntimeError, match="revoked"):
+        a.revoke_other(b.identity.public_key_bytes, "abuse")
+    with pytest.raises(ValueError, match="32 raw bytes"):
+        b.revoke_other(b"short", "abuse")
+
+
 def test_node_official_key_rotation_moves_trust():
     medium, a, b, c = make_chain()
     official = OfficialChannel.generate("Civil Defense")
