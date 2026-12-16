@@ -225,6 +225,17 @@ class MeshNode(
     // for tests (a limiter sharing the test clock). The Python
     // reference has the same parameter.
     rateLimiter: RateLimiter? = null,
+    // Official keys trusted from construction (mirrors the
+    // JavaScript node's `trustedOfficialKeys` option and the
+    // Python node's `trusted_official_keys`): a deployment that
+    // knows its official channel up front does not need a
+    // separate `trustOfficialKey` call per key before the first
+    // announcement can arrive. Each key is validated exactly as
+    // `trustOfficialKey` validates it (raw 32-byte Ed25519 public
+    // key); duplicates collapse in the set, as repeated trust
+    // calls do. The readable set (hex) is the
+    // `trustedOfficialKeys` property.
+    trustedOfficialKeys: Collection<ByteArray> = emptyList(),
 ) {
     init {
         require(maxInboxMessages >= 1) {
@@ -279,6 +290,11 @@ class MeshNode(
         ) {
             "maxPending/storeMaxAgeSeconds belong on the " +
                 "PacketStore passed as store"
+        }
+        for (key in trustedOfficialKeys) {
+            require(key.size == 32) {
+                "official key must be the raw 32-byte Ed25519 public key"
+            }
         }
     }
 
@@ -402,8 +418,9 @@ class MeshNode(
     // under the presence table's own expiry and drops it here.
     private val heardNeighbors = LinkedHashMap<String, Long>()
 
-    /** Ed25519 public keys (hex) of official channels this node trusts. Configured out of band — the protocol does not decide on its own whom to trust. */
-    val trustedOfficialKeys = mutableSetOf<String>()
+    /** Ed25519 public keys (hex) of official channels this node trusts. Configured out of band — the protocol does not decide on its own whom to trust. Seeded by the `trustedOfficialKeys` constructor option. */
+    val trustedOfficialKeys: MutableSet<String> =
+        trustedOfficialKeys.map { it.toHex() }.toMutableSet()
 
     val store: PacketStore = store ?: PacketStore(
         maxAgeSeconds = storeMaxAgeSeconds ?: DEFAULT_MAX_AGE_SECONDS,

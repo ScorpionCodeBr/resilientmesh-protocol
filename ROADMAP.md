@@ -2164,6 +2164,24 @@ limiting against DoS; no PKI/automatic key exchange.
   effective values either way (oldest-first eviction and
   expiry behavior unchanged). Simulation only — no radio
   claim (386 Python tests, 318 Kotlin `:core` tests).
+* **Trusted-official-keys constructor option in Python, Kotlin
+  and Rust (Dec/2026):** the JavaScript node takes
+  `trustedOfficialKeys` as a constructor option, but the Python
+  `Node`, the Kotlin `MeshNode` and the Rust `MeshNode` did
+  not — there the official keys a deployment trusts were only
+  settable after construction, one
+  `trust_official_key`/`trustOfficialKey` call per key, unlike
+  the other node options — so a node that knows its official
+  channel up front could not declare it in the options, and an
+  announcement arriving before the trust calls would be counted
+  dropped. `trusted_official_keys`/`trustedOfficialKeys`/
+  `NodeOptions.trusted_official_keys` are now constructor
+  options with the same default (trust nobody), validated
+  exactly as the trust call validates each key (raw 32-byte
+  Ed25519 public key; the Rust `[u8; 32]` type is the
+  validation), duplicates collapsing as repeated trust calls
+  do. Simulation only — no radio claim (387 Python tests, 319
+  Kotlin `:core` tests, 132 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

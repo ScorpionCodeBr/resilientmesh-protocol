@@ -165,3 +165,51 @@ def test_own_pubkey_queries_match_identity_and_rotate():
     assert b.signing_pubkey != old_signing
     assert b.encryption_pubkey != old_encryption
     assert crypto.node_id_from_public_key(b.signing_pubkey) == b.node_id
+
+
+def test_trusted_official_keys_is_a_constructor_option():
+    """Trusted official keys were only settable after construction
+    (one trust_official_key call per key), unlike the JavaScript
+    node's trustedOfficialKeys option: a deployment that knows its
+    official channel up front could not declare it in the node
+    options. They are now a validated constructor option; the
+    default trusts nobody, duplicates collapse, and an announcement
+    from a construction-trusted key is delivered with no trust
+    call in between."""
+    from rmp.identity import Identity
+    from rmp.node import Node
+
+    defaults = Node(Identity.generate("Defaults"))
+    assert defaults.trusted_official_keys == set()
+    assert defaults.all_trusted_official_keys() == ()
+
+    canal = OfficialChannel.generate("Civil Defense")
+    node = Node(
+        Identity.generate("A"),
+        trusted_official_keys=[
+            canal.public_key_bytes,
+            canal.public_key_bytes,  # duplicate: listed once
+        ],
+    )
+    assert node.is_trusted_official(canal.public_key_bytes) is True
+    assert node.all_trusted_official_keys() == (canal.public_key_bytes,)
+
+    # Invalid keys are refused at construction, exactly as
+    # trust_official_key refuses them; a bare single key is not a
+    # collection of keys.
+    with pytest.raises((TypeError, ValueError)):
+        Node(Identity.generate("C"), trusted_official_keys=[b"\x01" * 31])
+    with pytest.raises((TypeError, ValueError)):
+        Node(Identity.generate("C"), trusted_official_keys=["ab" * 32])
+    with pytest.raises(TypeError):
+        Node(
+            Identity.generate("C"),
+            trusted_official_keys=canal.public_key_bytes,
+        )
+
+    # Effect: the announcement is delivered, not counted dropped,
+    # with no trust call after construction.
+    announcement = canal.sign_announcement("Shelter open at the gym.")
+    node.receive(announcement.to_bytes())
+    assert any(p.packet_id == announcement.packet_id for p in node.inbox)
+    assert node.official_dropped == 0

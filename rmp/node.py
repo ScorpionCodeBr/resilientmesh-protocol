@@ -21,7 +21,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Callable
+from typing import Callable, Iterable
 
 from rmp import crypto
 from rmp.ack import (
@@ -271,6 +271,7 @@ class Node:
         max_revocations: int | None = None,
         max_pending: int | None = None,
         store_max_age_seconds: int | None = None,
+        trusted_official_keys: Iterable[bytes] | None = None,
     ):
         if max_inbox_messages < 1:
             raise ValueError(
@@ -482,7 +483,31 @@ class Node:
         self._beacon_warning_node: str | None = None
         self._beacon_thread: threading.Thread | None = None
         self._beacon_stop: threading.Event | None = None
-        self.trusted_official_keys: set[bytes] = set()  # accepted official keys
+        # Official keys trusted from construction (mirrors the
+        # JavaScript node's `trustedOfficialKeys` option): a
+        # deployment that knows its official channel up front
+        # does not need a separate `trust_official_key` call per
+        # key before the first announcement can arrive. Each key
+        # is validated exactly as `trust_official_key` validates
+        # it (raw 32-byte Ed25519 public key); duplicates collapse
+        # in the set, as repeated trust calls do. A single key
+        # passed bare (bytes/str) is refused: it is one key, not
+        # a collection of keys, and iterating it would fail
+        # confusingly byte by byte.
+        if trusted_official_keys is None:
+            self.trusted_official_keys: set[bytes] = set()
+        elif isinstance(
+            trusted_official_keys, (bytes, bytearray, memoryview, str)
+        ):
+            raise TypeError(
+                "trusted_official_keys must be an iterable of raw "
+                "32-byte Ed25519 public keys"
+            )
+        else:
+            self.trusted_official_keys = {
+                self._official_key_bytes(key)
+                for key in trusted_official_keys
+            }
         # Fragments of large packets arriving over LoRa are reassembled
         # here, before the router sees anything (see fragment.py).
         self._reassembler = FragmentReassembler()

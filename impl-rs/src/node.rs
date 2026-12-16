@@ -527,6 +527,15 @@ pub struct NodeOptions {
     /// as in `rmp/store.py`). Belongs on the `PacketStore` when
     /// one is passed as `store`.
     pub store_max_age_seconds: Option<f64>,
+    /// Official keys trusted from construction (mirrors the
+    /// JavaScript node's `trustedOfficialKeys` option and the
+    /// Python node's `trusted_official_keys`): a deployment that
+    /// knows its official channel up front does not need a
+    /// separate `trust_official_key` call per key before the
+    /// first announcement can arrive. Duplicates collapse, as
+    /// repeated trust calls do; the `[u8; 32]` type is the
+    /// validation, as in `trust_official_key`.
+    pub trusted_official_keys: Vec<[u8; 32]>,
 }
 
 impl Default for NodeOptions {
@@ -549,6 +558,7 @@ impl Default for NodeOptions {
             store: None,
             store_path: None,
             store_max_age_seconds: None,
+            trusted_official_keys: Vec::new(),
         }
     }
 }
@@ -1830,7 +1840,15 @@ impl MeshNode {
             completed_fragments: Vec::new(),
             last_ack_sent: Vec::new(),
             contact_keys: Vec::new(),
-            trusted_official_keys: Vec::new(),
+            trusted_official_keys: {
+                let mut trusted: Vec<[u8; 32]> = Vec::new();
+                for key in &options.trusted_official_keys {
+                    if !trusted.contains(key) {
+                        trusted.push(*key);
+                    }
+                }
+                trusted
+            },
             key_registry: KeyRegistry::new(options.max_rotations, options.max_revocations),
             revoked_self: false,
             old_node_ids: Vec::new(),
@@ -5059,6 +5077,43 @@ mod tests {
             Some("neighborhood meeting at 18h")
         );
         assert_eq!(c.official_dropped(), 1); // only the forged claim
+    }
+
+    #[test]
+    fn trusted_official_keys_is_a_constructor_option() {
+        // Trusted official keys were only settable after
+        // construction (one trust_official_key call per key),
+        // unlike the JavaScript node's trustedOfficialKeys
+        // option: a deployment that knows its official channel
+        // up front could not declare it in the node options.
+        // The [u8; 32] type is the validation, as in
+        // trust_official_key; duplicates collapse.
+        let defaults = plain_node("defaults", 9);
+        assert!(defaults.trusted_official_keys().is_empty());
+
+        let (mut official, official_frames, _) = capturing_node("official", 11);
+        let key = official.signing_pubkey();
+        let options = NodeOptions {
+            trusted_official_keys: vec![key, key], // duplicate: listed once
+            ..NodeOptions::named("C")
+        };
+        let (mut c, _, _) = capturing_node_with(options, 3);
+        assert!(c.is_trusted_official(&key));
+        assert_eq!(c.trusted_official_keys(), &[key]);
+
+        // Effect: the announcement is delivered, not counted
+        // dropped, with no trust call after construction.
+        official
+            .send_official_announcement("Shelter open at the gym.", "alert")
+            .unwrap();
+        let real = official_frames.borrow()[0].clone();
+        assert_eq!(c.receive(&real), ReceiveStatus::Relayed);
+        assert_eq!(c.inbox().len(), 1);
+        assert_eq!(
+            c.inbox()[0].text.as_deref(),
+            Some("Shelter open at the gym.")
+        );
+        assert_eq!(c.official_dropped(), 0);
     }
 
     #[test]

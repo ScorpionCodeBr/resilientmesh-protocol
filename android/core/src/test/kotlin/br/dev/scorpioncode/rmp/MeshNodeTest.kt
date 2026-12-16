@@ -3432,4 +3432,63 @@ class MeshNodeTest {
         injected.stop()
         node.stop()
     }
+
+    @Test
+    fun `trusted official keys are a constructor option`() {
+        // Trusted official keys were only settable after
+        // construction (one trustOfficialKey call per key), unlike
+        // the JavaScript node's trustedOfficialKeys option: a
+        // deployment that knows its official channel up front
+        // could not declare it in the node options.
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(emptySet<String>(), defaults.trustedOfficialKeys)
+        assertEquals(0, defaults.allTrustedOfficialKeys().size)
+
+        val official = Identity.generate("Civil Defense")
+        val node = MeshNode(
+            identity = Identity.generate("a"),
+            trustedOfficialKeys = listOf(
+                official.publicKeyBytes,
+                official.publicKeyBytes, // duplicate: listed once
+            ),
+        )
+        assertTrue(node.isTrustedOfficial(official.publicKeyBytes))
+        assertEquals(1, node.allTrustedOfficialKeys().size)
+        assertTrue(
+            node.allTrustedOfficialKeys()[0]
+                .contentEquals(official.publicKeyBytes),
+        )
+
+        // Invalid keys are refused at construction, exactly as
+        // trustOfficialKey refuses them.
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                trustedOfficialKeys = listOf(ByteArray(31)),
+            )
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                trustedOfficialKeys = listOf(ByteArray(0)),
+            )
+        }
+
+        // Effect: the announcement is delivered, not counted
+        // dropped, with no trust call after construction.
+        val announcement = RmpPacket(
+            PacketType.BROADCAST, official.nodeId,
+            official.publicKeyBytes, BROADCAST_DESTINATION,
+            linkedMapOf(
+                "text" to "Shelter open at the gym.",
+                "category" to "alert", "official" to true,
+            ),
+        ).sign { official.sign(it) }
+        node.receive(announcement.toCbor())
+        assertEquals(1, node.inbox.size)
+        assertEquals("Shelter open at the gym.", node.inbox[0].payload["text"])
+        assertEquals(0, node.officialDropped)
+        defaults.stop()
+        node.stop()
+    }
 }
