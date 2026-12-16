@@ -21,3 +21,30 @@ dependencies {
 tasks.test {
     useJUnitPlatform()
 }
+
+// Interop harness (src/interop): one MeshNode driven over
+// stdin/stdout JSON lines for the Python cross-implementation
+// suite (tests/test_kt_interop.py), mirroring the JavaScript and
+// Rust harnesses. It is a separate source set, not part of main,
+// so the harness never ships in the :core jar or the Android app.
+// Build it with :core:compileInteropKotlin; the classes land in
+// build/classes/kotlin/interop next to build/classes/kotlin/main.
+sourceSets {
+    create("interop") {
+        kotlin.srcDirs("src/interop/kotlin")
+        compileClasspath += sourceSets.main.get().output
+        runtimeClasspath += sourceSets.main.get().output
+    }
+}
+
+dependencies {
+    "interopImplementation"(kotlin("stdlib"))
+}
+
+tasks.register<JavaExec>("runInteropHarness") {
+    group = "interop"
+    description = "Run the stdin/stdout JSON-lines interop harness node."
+    mainClass.set("br.dev.scorpioncode.rmp.InteropHarnessKt")
+    classpath = sourceSets["interop"].runtimeClasspath
+    standardInput = System.`in`
+}

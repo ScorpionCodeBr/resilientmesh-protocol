@@ -2369,6 +2369,29 @@ limiting against DoS; no PKI/automatic key exchange.
   processed again). Simulation only — no radio claim (395
   Python tests, 71 JS node checks, 327 Kotlin `:core` tests,
   140 Rust tests).
+* **Behavioral conformance matrix + last live pairs (Dec/2026):**
+  node parity is now one list instead of four scattered claims:
+  `scripts/behavioral_matrix.py` names 20 behavioral cases and
+  pins each to its proving test in Python, Kotlin, JavaScript
+  and Rust (80/80 cells, guarded by
+  `tests/test_behavioral_matrix.py`). Live exchange gained the
+  two pairs never exchanged before: JavaScript<->Rust
+  (`tests/test_js_rs_interop.py` — beacons/keys, encrypted relay
+  unread by the relay, SOS, duplicates, route convergence,
+  directed unicast) and Python<->Kotlin
+  (`tests/test_kt_interop.py` — a Kotlin harness in a separate
+  `android/core/src/interop/` source set that does not ship in
+  the `:core` jar or the app; beacons, encrypted relay,
+  rotation/revocation, routes, payment, Python-written
+  identity/store files loading in Kotlin). Kotlin<->JavaScript
+  and Kotlin<->Rust remain covered by vectors + matrix + their
+  Python live exchange, not yet live against each other; the
+  rejected-beacon status string diverges (`"beacon"` in
+  Python/Kotlin, `"invalid"`/`"dropped"` in JavaScript/Rust)
+  with identical learning behavior, recorded in
+  `docs/INTEROP.md`. Simulation only — no radio claim (406
+  Python tests, 71 JS node checks, 327 Kotlin `:core` tests,
+  140 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

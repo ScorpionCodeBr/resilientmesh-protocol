@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Behavioral conformance matrix: same node cases, four implementations.
+
+The wire vectors (docs/INTEROP.md) prove every implementation reads
+and writes the same frame bytes. This matrix is the node-behavior
+counterpart: one list of named behavioral cases (SPEC sections 4-6),
+each pinned to the test that proves it in each implementation
+(Python reference, Kotlin :core, JavaScript, Rust). A cell is only
+"proven" while its evidence test exists in the tree, so deleting or
+renaming the proving test turns this check red instead of silently
+shrinking the parity claim.
+
+    .venv/bin/python scripts/behavioral_matrix.py          # table
+    .venv/bin/python scripts/behavioral_matrix.py --check  # exit code
+
+Live cross-implementation exchange is separate evidence (the
+tests/test_*_interop.py suites): this matrix says each node behaves
+the same way on its own; the interop suites say they behave that way
+toward each other. Simulation/emulation only; no radio is involved.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+PY = "tests"
+KT = "android/core/src/test/kotlin/br/dev/scorpioncode/rmp"
+JS = "impl-js"
+RS = "impl-rs/src"
+
+# case -> {implementation: (file, evidence substring in that file)}
+CASES: dict[str, dict[str, tuple[str, str]]] = {
+    "beacon teaches neighbor + encryption key, text auto-encrypts": {
+        "Python": (f"{PY}/test_presence.py", "test_auto_e2ee_after_discovery"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "beacon discovery enables automatic e2ee"),
+        "JavaScript": (f"{JS}/test-node.mjs", "beacon teaches the neighbor"),
+        "Rust": (f"{RS}/node.rs", "beacon_teaches_neighbor_and_key_text_auto_encrypts"),
+    },
+    "multi-hop relay cannot read encrypted text, destination decrypts": {
+        "Python": (f"{PY}/test_node.py", "test_texto_e2ee_so_destinatario_le"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "multi-hop delivery through a relay"),
+        "JavaScript": (f"{JS}/test-node.mjs", "multi-hop: B relays an encrypted text it cannot read"),
+        "Rust": (f"{RS}/node.rs", "multi_hop_relay_cannot_read_encrypted_text_destination_decrypts"),
+    },
+    "duplicate copies dropped, better-TTL copy relays again": {
+        "Python": (f"{PY}/test_router.py", "test_melhor_ttl_retransmite_de_novo"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "duplicate packets are delivered once"),
+        "JavaScript": (f"{JS}/test-node.mjs", "duplicate copies are dropped; a better-TTL copy relays again"),
+        "Rust": (f"{RS}/node.rs", "duplicate_copies_dropped_better_ttl_relays_again"),
+    },
+    "TTL 0 dropped unremembered, absurd TTL invalid": {
+        "Python": (f"{PY}/test_router.py", "test_ttl_zero_nao_envenena_copia_viva"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "ttl-zero copy does not poison a later live copy"),
+        "JavaScript": (f"{JS}/test-node.mjs", "TTL 0 is dropped unremembered"),
+        "Rust": (f"{RS}/node.rs", "ttl_zero_dropped_unremembered_absurd_ttls_invalid"),
+    },
+    "forged/tampered/malformed frames dropped silently": {
+        "Python": (f"{PY}/test_packet.py", "test_adulterar_payload_invalida_assinatura"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "tampered packet is rejected"),
+        "JavaScript": (f"{JS}/test-node.mjs", "forged, tampered and malformed frames are dropped silently"),
+        "Rust": (f"{RS}/node.rs", "forged_tampered_and_malformed_frames_dropped_silently"),
+    },
+    "beacon replay/forgery/future rejected, beacons never relay": {
+        "Python": (f"{PY}/test_presence.py", "test_replay_at_node_level"),
+        "Kotlin": (f"{KT}/PresenceTest.kt", "neighbor table rejects replays"),
+        "JavaScript": (f"{JS}/test-node.mjs", "beacon replay, forgery and future timestamps are rejected"),
+        "Rust": (f"{RS}/node.rs", "beacon_replay_forgery_and_future_rejected_never_relayed"),
+    },
+    "restarted node beacon accepted, equal counter is replay": {
+        "Python": (f"{PY}/test_presence.py", "test_counter_restart_with_newer_timestamp_accepted_immediately"),
+        "Kotlin": (f"{KT}/PresenceTest.kt", "restarted counter with a newer timestamp is accepted at once"),
+        "JavaScript": (f"{JS}/test-node.mjs", "restarted node beacon is accepted; replay is not"),
+        "Rust": (f"{RS}/node.rs", "restarted_node_beacon_accepted_equal_counter_is_not"),
+    },
+    "neighbors expire after silence, key included": {
+        "Python": (f"{PY}/test_presence.py", "test_beacon_expiry_after_silence"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "pruneNeighbors drops expired neighbors and their keys"),
+        "JavaScript": (f"{JS}/test-node.mjs", "neighbors expire after 90 s of silence"),
+        "Rust": (f"{RS}/node.rs", "neighbors_expire_after_90s_key_included_table_capped"),
+    },
+    "SOS broadcast delivered and relayed once per node": {
+        "Python": (f"{PY}/test_router.py", "test_broadcast_sos_chega_a_todos"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "sos broadcast reaches every node"),
+        "JavaScript": (f"{JS}/test-node.mjs", "SOS broadcast is delivered and relayed, once per node"),
+        "Rust": (f"{RS}/node.rs", "sos_broadcast_delivered_and_relayed_once"),
+    },
+    "official announcement only from a trusted key": {
+        "Python": (f"{PY}/test_broadcast.py", "test_anuncio_forjado_nao_e_entregue_mas_e_retransmitido"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "official announcement delivered only from a trusted key"),
+        "JavaScript": (f"{JS}/test-node.mjs", "official announcement delivered only from a trusted key"),
+        "Rust": (f"{RS}/node.rs", "official_announcement_delivered_only_from_a_trusted_key"),
+    },
+    "payment intent signed, delivered, forged dropped and counted": {
+        "Python": (f"{PY}/test_payment.py", "test_no_envia_intencao_pela_api_publica_e_entrega_verificada"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "payment intent delivered with a verifiable signature"),
+        "JavaScript": (f"{JS}/test-node.mjs", "payment intent is signed, delivered to the payee"),
+        "Rust": (f"{RS}/node.rs", "payment_intent_delivered_with_verifiable_signed_intent"),
+    },
+    "store-and-forward queued alone, retried on new neighbor": {
+        "Python": (f"{PY}/test_presence.py", "test_beacon_discovery_triggers_retry_of_stored_packet"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "store and forward retries when the destination reappears"),
+        "JavaScript": (f"{JS}/test-node.mjs", "store-and-forward: queued while alone"),
+        "Rust": (f"{RS}/node.rs", "store_and_forward_queued_alone_retried_on_new_neighbor_beacon"),
+    },
+    "fragmented packet reassembles on receive and delivers": {
+        "Python": (f"{PY}/test_fragment.py", "test_fragmentos_fora_de_ordem_remontam"),
+        "Kotlin": (f"{KT}/FragmentTest.kt", "out-of-order fragments reassemble"),
+        "JavaScript": (f"{JS}/test-node.mjs", "fragmented packet reassembles on receive and then delivers"),
+        "Rust": (f"{RS}/node.rs", "fragmented_packet_reassembles_on_receive_and_delivers"),
+    },
+    "per-origin rate limit blocks after the budget": {
+        "Python": (f"{PY}/test_limits.py", "test_router_rate_limits_a_flooding_origin"),
+        "Kotlin": (f"{KT}/LimitsTest.kt", "node rate limits a flooding origin"),
+        "JavaScript": (f"{JS}/test-node.mjs", "per-origin rate limit: 30 packets a minute, then blocked"),
+        "Rust": (f"{RS}/node.rs", "per_origin_rate_limit_30_a_minute_then_blocked"),
+    },
+    "rotation: peers follow, old address still delivers": {
+        "Python": (f"{PY}/test_rotation.py", "test_node_rotate_changes_id_and_keeps_old_address"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "rotate changes id and keeps the old address"),
+        "JavaScript": (f"{JS}/test-node.mjs", "rotation: peers follow to the new address/key"),
+        "Rust": (f"{RS}/node.rs", "node_rotate_identity_alias_e2ee_and_beacon_restart"),
+    },
+    "revoked origin dropped; revoked node stops sending": {
+        "Python": (f"{PY}/test_rotation.py", "test_node_revoked_origin_packets_dropped"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "revoked origin packets are dropped"),
+        "JavaScript": (f"{JS}/test-node.mjs", "revoked origin is dropped"),
+        "Rust": (f"{RS}/node.rs", "revocation_drops_packets_beacons_routes_and_sender_stops"),
+    },
+    "route feasibility: worse/stale updates rejected": {
+        "Python": (f"{PY}/test_routing.py", "test_feasibility_same_seqno_worse_metric_rejected"),
+        "Kotlin": (f"{KT}/RoutingTest.kt", "feasibility same seqno worse metric rejected"),
+        "JavaScript": (f"{JS}/test-node.mjs", "route table: feasibility"),
+        "Rust": (f"{RS}/node.rs", "feasibility_condition_rejects_worse_and_stale"),
+    },
+    "retraction removes route, stale finite update blocked": {
+        "Python": (f"{PY}/test_routing.py", "test_retraction_removes_and_blocks_stale_then_expires"),
+        "Kotlin": (f"{KT}/RoutingTest.kt", "retraction removes and blocks stale then expires"),
+        "JavaScript": (f"{JS}/test-node.mjs", "retraction"),
+        "Rust": (f"{RS}/node.rs", "retraction_only_via_sender_stale_finite_rejected"),
+    },
+    "ACK breadcrumb directed, flood fallback without one": {
+        "Python": (f"{PY}/test_ack.py", "test_ack_without_breadcrumb_falls_back_to_flood"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "ack without breadcrumb falls back to flooding"),
+        "JavaScript": (f"{JS}/test-node.mjs", "ACK without a breadcrumb floods"),
+        "Rust": (f"{RS}/node.rs", "ack_relay_breadcrumb_directed_and_flood_fallback"),
+    },
+    "reliable send: selective retransmission of missing fragments": {
+        "Python": (f"{PY}/test_ack.py", "test_pacote_curto_e_broadcast_sem_retransmissao"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "reliable long text over lora delivers in one attempt"),
+        "JavaScript": (f"{JS}/test-node.mjs", "poisoned reassembly draws a reset ACK"),
+        "Rust": (f"{RS}/node.rs", "selective_retransmission_resends_only_missing"),
+    },
+}
+
+IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]
+
+
+def check(root: Path = ROOT) -> list[str]:
+    """Return the list of missing-evidence cells (empty = full matrix)."""
+    missing: list[str] = []
+    cache: dict[str, str] = {}
+    for case, cells in CASES.items():
+        for impl in IMPLS:
+            if impl not in cells:
+                missing.append(f"{case} [{impl}]: no evidence pinned")
+                continue
+            rel, needle = cells[impl]
+            if rel not in cache:
+                path = root / rel
+                cache[rel] = path.read_text(encoding="utf-8", errors="ignore") \
+                    if path.exists() else ""
+            if needle not in cache[rel]:
+                missing.append(f"{case} [{impl}]: {needle!r} not in {rel}")
+    return missing
+
+
+def main(argv: list[str]) -> int:
+    missing = check()
+    width = max(len(c) for c in CASES)
+    print(f"{'behavioral case':<{width}}  " + "  ".join(f"{i:<10}" for i in IMPLS))
+    bad = {(m.split(' [')[0], m.split(' [')[1].split(']')[0]) for m in missing}
+    for case in CASES:
+        row = "  ".join(
+            f"{'MISSING' if (case, i) in bad else 'proven':<10}" for i in IMPLS)
+        print(f"{case:<{width}}  {row}")
+    total = len(CASES) * len(IMPLS)
+    print(f"\n{total - len(missing)}/{total} cells proven "
+          f"({len(CASES)} cases x {len(IMPLS)} implementations)")
+    for m in missing:
+        print(f"MISSING: {m}")
+    if "--check" in argv:
+        return 1 if missing else 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

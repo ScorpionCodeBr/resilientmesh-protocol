@@ -89,8 +89,8 @@ plus a node that started with the same honest scope as
 `impl-js/node.mjs` (below) and now also routes, fragments and
 ACKs reliably, and rotates and revokes keys, depending on
 `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `hkdf`,
-`sha2` and `getrandom` — 123 tests (44 vector and negative-case
-checks mirroring the JavaScript suite, 11 codec unit tests, 57
+`sha2` and `getrandom` — 140 tests (44 vector and negative-case
+checks mirroring the JavaScript suite, 11 codec unit tests, 74
 node unit tests, 3 identity tests, 2 store tests, 6 transport
 tests), all passing against the
 same vectors. It is the portable reference implementation
@@ -139,7 +139,7 @@ cross both ways (a Python-written identity PEM and store JSON
 load in the JS node and its retry delivers the queued packet; a
 JS-written identity and store, attempt count included, load in
 Python and deliver). The JS node's own
-suites are `impl-js/test-node.mjs` (49 checks) and
+suites are `impl-js/test-node.mjs` (71 checks) and
 `impl-js/test-transport.mjs` (8 checks: emulated medium plus
 loopback TCP between JS nodes). Its limits are stated in
 `impl-js/README.md`: no radio (a broadcast-only transport
@@ -223,6 +223,42 @@ change shows up as a deliberate, reviewable diff in
 `vectors.json` that both suites judge — which is the minimum a
 frozen specification (v1.0) needs.
 
+## Behavioral matrix and live pairs
+
+Vectors prove byte agreement; node behavior is held to one list:
+`scripts/behavioral_matrix.py` names 20 behavioral cases (beacon
+learning and auto-encryption, multi-hop relay the relay cannot
+read, deduplication, TTL, forged-frame drops, beacon
+replay/restart, neighbor expiry, SOS, official trust, payment
+intents, store-and-forward, reassembly, rate limiting, rotation,
+revocation, route feasibility and retraction, ACK breadcrumbs,
+reliable retransmission) and pins each case to the test proving it
+in each of the four implementations — 80/80 cells proven, checked
+by `tests/test_behavioral_matrix.py`, so deleting or renaming a
+proving test turns the suite red instead of silently shrinking the
+parity claim.
+
+Live exchange covers the pairs, each node driven through a
+JSON-lines/hex-frames harness in simulation (frames handed between
+processes by the test; no radio): Python<->JavaScript
+(`tests/test_js_interop.py`), Python<->Rust
+(`tests/test_rs_interop.py`), JavaScript<->Rust
+(`tests/test_js_rs_interop.py`: beacons and keys both ways,
+encrypted relay unread by the relay, SOS, duplicates, route
+convergence and directed unicast), and Python<->Kotlin
+(`tests/test_kt_interop.py`, harness in
+`android/core/src/interop/`, a separate source set that does not
+ship in the `:core` jar or the Android app: beacons, encrypted
+relay, rotation/revocation, route convergence, payment intents,
+and Python-written identity/store files loading in Kotlin). The
+remaining pairs (Kotlin<->JavaScript, Kotlin<->Rust) are not yet
+exchanged live; they are covered by the shared vectors, the
+behavioral matrix, and their live exchange with the Python
+reference. One known vocabulary divergence, behavior identical:
+a rejected beacon's receive status is `"beacon"` in Python/Kotlin
+and `"invalid"`/`"dropped"` in JavaScript/Rust — what is learned
+(or not) is the same.
+
 ## Regenerating
 
 ```sh
@@ -246,7 +282,7 @@ rather than passed. The recorded final run is
 ## Limits
 
 The vectors prove byte-level agreement between implementations,
-and the live JS/Python and Rust/Python exchanges prove those nodes
+and the live pair exchanges above prove those nodes
 interoperate in simulation. Neither proves radio behavior: no
 vector or test frame has ever crossed a real BLE, Wi-Fi Direct or
 LoRa link, and
