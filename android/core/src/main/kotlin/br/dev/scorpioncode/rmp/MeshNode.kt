@@ -50,6 +50,26 @@ const val MAX_SEEN_ROTATIONS = 256
 /** How many distinct revocations a node remembers (same purpose). */
 const val MAX_SEEN_REVOCATIONS = 256
 
+/** Default global control-frame emission budget: how many
+ * attacker-triggerable control frames (generated ACKs, forwarded
+ * ACKs, forwarded rotation announcements and forwarded
+ * revocations) a node emits per [DEFAULT_CONTROL_FRAME_WINDOW_MS]
+ * window before suppressing further ones (see
+ * `tryConsumeControlFrameBudget`). One maximum-size fragmented
+ * packet (128 fragments) legitimately draws up to 128 partial
+ * ACKs, so 256 is two maximum-size packets per minute — far
+ * above honest traffic, while an attacker who can trigger
+ * control emissions at will is capped at about 4.3 frames per
+ * second instead of flooding every radio in range. Own
+ * originated rotation/revocation frames, beacons, route updates
+ * and packets/fragments are not covered: they are this node's
+ * own scheduled or originated traffic, not emissions a stranger
+ * can trigger. */
+const val DEFAULT_CONTROL_FRAME_BUDGET = 256
+
+/** Default window for the control-frame emission budget (millis). */
+const val DEFAULT_CONTROL_FRAME_WINDOW_MS = 60_000L
+
 /** How many fragment return paths a node remembers for routed ACKs
  * (see `rememberBreadcrumb`): (packet_id, destination) -> the
  * neighbor that delivered the completing fragment of the first
@@ -539,6 +559,21 @@ class MeshNode(
     reassemblyMaxConcurrent: Int? = null,
     reassemblyMaxTotalBytes: Int? = null,
     reassemblyTimeoutMs: Long? = null,
+    // The global control-frame emission budget (see
+    // DEFAULT_CONTROL_FRAME_BUDGET): how many
+    // attacker-triggerable control frames — generated ACKs
+    // (partial, complete and reset), forwarded ACKs, forwarded
+    // rotation announcements and forwarded revocations — this
+    // node emits inside one sliding window before suppressing
+    // further ones, so fragment-ACK generation and
+    // rotation/revocation flooding cannot be turned into an
+    // unbounded transmission amplifier. One logical frame
+    // counts once, however many transports carry it, and a
+    // unicast attempt with a flood fallback is still one.
+    // Suppression leaves no state that blocks a later retry
+    // (see `tryConsumeControlFrameBudget` and its callers).
+    val controlFrameBudget: Int = DEFAULT_CONTROL_FRAME_BUDGET,
+    val controlFrameWindowMs: Long = DEFAULT_CONTROL_FRAME_WINDOW_MS,
 ) {
     init {
         require(maxInboxMessages >= 1) {
@@ -690,6 +725,12 @@ class MeshNode(
         }
         require(reassemblyTimeoutMs == null || reassemblyTimeoutMs > 0) {
             "reassemblyTimeoutMs must be > 0, got $reassemblyTimeoutMs"
+        }
+        require(controlFrameBudget >= 1) {
+            "controlFrameBudget must be >= 1, got $controlFrameBudget"
+        }
+        require(controlFrameWindowMs > 0) {
+            "controlFrameWindowMs must be > 0, got $controlFrameWindowMs"
         }
     }
 
@@ -1069,6 +1110,47 @@ class MeshNode(
     // distinct frame once (flood deduplication, like ACKs).
     private val seenRotations = LinkedHashMap<Pair<String, String>, Unit>()
     private val seenRevocations = LinkedHashMap<String, Unit>()
+
+    // Emission times (presence monotonic clock, millis) of the
+    // control frames counted against `controlFrameBudget`,
+    // oldest first. Only actual emissions are recorded — a
+    // suppressed frame, a duplicate, or a frame whose TTL is
+    // spent records nothing, so suppression never extends its
+    // own window. Bounded by the budget itself: entries older
+    // than the window are pruned on every attempt.
+    private val controlFrameEmissions = ArrayDeque<Long>()
+
+    /**
+     * Charge one attacker-triggerable control-frame emission
+     * against the global budget (see
+     * [DEFAULT_CONTROL_FRAME_BUDGET]). Returns true when the
+     * caller may emit — the emission is then counted, once for
+     * the one logical frame however many transports carry it
+     * (a unicast attempt with a flood fallback is still one).
+     * Returns false when the sliding window already holds
+     * `controlFrameBudget` emissions: the caller must emit
+     * nothing and leave no state that blocks a later retry —
+     * no last-ACK bitmap update, no seen-set entry — so the
+     * same trigger can succeed once the window slides past the
+     * oldest emission. Local application of a rotation or
+     * revocation is never gated by this; only its forwarding
+     * is.
+     */
+    private fun tryConsumeControlFrameBudget(): Boolean =
+        synchronized(lock) {
+            val now = presence.now()
+            while (controlFrameEmissions.isNotEmpty() &&
+                now - controlFrameEmissions.first() >= controlFrameWindowMs
+            ) {
+                controlFrameEmissions.removeFirst()
+            }
+            if (controlFrameEmissions.size >= controlFrameBudget) {
+                false
+            } else {
+                controlFrameEmissions.addLast(now)
+                true
+            }
+        }
 
     // The per-origin rate limiter (SPEC section 4.5): the
     // injected one, or the node's own built from the
@@ -2424,25 +2506,62 @@ class MeshNode(
         // flooded here. A rejected frame is forgotten at once.
         val result = keyRegistry.applyRotation(announcement)
         if (result != "applied" && result != "duplicate") return
+        if (result == "duplicate" &&
+            keyRegistry.rotationFor(announcement.oldNodeId) !=
+            announcement.newNodeId
+        ) {
+            // A conflicting second rotation for the same old key:
+            // the registry keeps the first, and this node does
+            // not forward a rotation it did not apply — a
+            // downstream node that never saw the first would
+            // apply the second and the mesh would diverge.
+            rememberRotation(key)
+            return
+        }
+        if (result == "duplicate" && !announcement.verify()) {
+            // The registry answers "duplicate" before verifying,
+            // so a forged copy naming the recorded old/new pair
+            // reaches here too. It is neither forwarded nor
+            // remembered: remembering it would block the genuine
+            // copy's forwarding retry (see the budget below).
+            return
+        }
+        if (result == "applied") {
+            // The announcement carries the new X25519 key: peers
+            // encrypt to it immediately, even if they never saw
+            // the node's new beacon. The old address's key is
+            // dropped with the move. Local application happens
+            // even when the forwarding below is suppressed by
+            // the control-frame budget.
+            contactKeys.remove(announcement.oldNodeId)
+            // The old address's handle binding is stale; the new
+            // address binds from its own next beacon. The
+            // announcement itself binds nothing: it floods, so
+            // the handle it arrived on may be a relay's, not the
+            // rotated node's.
+            removePeerBindingsFor(announcement.oldNodeId)
+            rememberContactKey(announcement.newNodeId, announcement.newEncPubkey)
+            if (announcement.oldPubkey.toHex() in trustedOfficialKeys) {
+                trustedOfficialKeys.remove(announcement.oldPubkey.toHex())
+                trustedOfficialKeys.add(announcement.newPubkey.toHex())
+            }
+        }
+        // A registry duplicate that is not in the seen set is a
+        // copy whose earlier forwarding was suppressed by the
+        // control-frame budget (or whose seen entry was evicted):
+        // it attempts forwarding again, exactly like the first
+        // copy did.
+        if (announcement.ttl <= 1) {
+            rememberRotation(key)
+            return
+        }
+        if (!tryConsumeControlFrameBudget()) {
+            // Suppressed: not marked seen, so a later duplicate
+            // copy retries the forwarding once the budget allows.
+            return
+        }
         rememberRotation(key)
-        if (result != "applied") return
-        // The announcement carries the new X25519 key: peers encrypt
-        // to it immediately, even if they never saw the node's new
-        // beacon. The old address's key is dropped with the move.
-        contactKeys.remove(announcement.oldNodeId)
-        // The old address's handle binding is stale; the new
-        // address binds from its own next beacon. The announcement
-        // itself binds nothing: it floods, so the handle it arrived
-        // on may be a relay's, not the rotated node's.
-        removePeerBindingsFor(announcement.oldNodeId)
-        rememberContactKey(announcement.newNodeId, announcement.newEncPubkey)
-        if (announcement.oldPubkey.toHex() in trustedOfficialKeys) {
-            trustedOfficialKeys.remove(announcement.oldPubkey.toHex())
-            trustedOfficialKeys.add(announcement.newPubkey.toHex())
-        }
-        if (announcement.ttl > 1) {
-            broadcastRaw(announcement.forwarded().toBytes())
-        }
+        broadcastRaw(announcement.forwarded().toBytes())
     }
 
     /**
@@ -2468,24 +2587,64 @@ class MeshNode(
         // and was never applied or flooded here.
         val result = keyRegistry.applyRevocation(revocation, trustedOfficialKeyBytes())
         if (result != "applied" && result != "duplicate") return
+        if (result == "duplicate") {
+            // The registry answers "duplicate" before verifying.
+            // Only a duplicate copy of the recorded revocation
+            // itself (same signed fields; TTL may differ hop to
+            // hop) falls through, as the retry of a
+            // budget-suppressed forwarding. A forged copy is
+            // neither forwarded nor remembered (remembering it
+            // would block the genuine retry); a different genuine
+            // revocation of the same key is remembered and never
+            // flooded — first valid wins, as before the budget.
+            val known = keyRegistry.revocationFor(revocation.nodeId)
+            val same = known != null &&
+                known.pubkey.contentEquals(revocation.pubkey) &&
+                known.revokerPubkey.contentEquals(revocation.revokerPubkey) &&
+                known.reason == revocation.reason &&
+                known.timestampUs == revocation.timestampUs &&
+                known.signature.contentEquals(revocation.signature)
+            if (!same) {
+                if (revocation.verify(trustedOfficialKeyBytes())) {
+                    rememberRevocation(revocation.nodeId)
+                }
+                return
+            }
+        }
+        if (result == "applied") {
+            // Local application happens even when the forwarding
+            // below is suppressed by the control-frame budget.
+            neighbors.remove(revocation.nodeId)
+            heardNeighbors.remove(revocation.nodeId)
+            contactKeys.remove(revocation.nodeId)
+            presence.remove(revocation.nodeId)
+            removePeerBindingsFor(revocation.nodeId)
+            // Routes via the revoked node are dropped (silently:
+            // the revocation itself already floods, and it says
+            // nothing about routes — the next periodic
+            // advertisement simply omits them).
+            routes.removeVia(revocation.nodeId)
+            trustedOfficialKeys.remove(revocation.pubkey.toHex())
+            if (revocation.nodeId == nodeId) {
+                revokedSelf = true
+            }
+        }
+        // A registry duplicate that is not in the seen set is a
+        // copy whose earlier forwarding was suppressed by the
+        // control-frame budget (or whose seen entry was evicted):
+        // it attempts forwarding again, exactly like the first
+        // copy did.
+        if (revocation.ttl <= 1) {
+            rememberRevocation(revocation.nodeId)
+            return
+        }
+        if (!tryConsumeControlFrameBudget()) {
+            // Suppressed: not marked seen, so a later duplicate
+            // copy retries the forwarding once the budget allows.
+            return
+        }
         rememberRevocation(revocation.nodeId)
-        if (result != "applied") return
-        neighbors.remove(revocation.nodeId)
-        heardNeighbors.remove(revocation.nodeId)
-        contactKeys.remove(revocation.nodeId)
-        presence.remove(revocation.nodeId)
-        removePeerBindingsFor(revocation.nodeId)
-        // Routes via the revoked node are dropped (silently: the
-        // revocation itself already floods, and it says nothing about
-        // routes — the next periodic advertisement simply omits them).
-        routes.removeVia(revocation.nodeId)
-        trustedOfficialKeys.remove(revocation.pubkey.toHex())
-        if (revocation.nodeId == nodeId) {
-            revokedSelf = true
-        }
-        if (revocation.ttl > 1) {
-            broadcastRaw(revocation.forwarded().toBytes())
-        }
+        broadcastRaw(revocation.forwarded().toBytes())
     }
 
     // -- ACKs (v0.4, SPEC section 6.6) ---------------------------------------
@@ -2678,7 +2837,19 @@ class MeshNode(
         }
     }
 
-    private fun sendAck(ack: Ack, nextHop: String? = null) {
+    /**
+     * Emit one generated ACK (partial, complete or reset),
+     * charged against the control-frame budget: fragments are
+     * unauthenticated, so anyone can make this node sign ACKs
+     * by sending fragments addressed to it, and that emission
+     * must be bounded like forwarded control frames. Returns
+     * false when the budget suppressed the ACK — nothing was
+     * emitted or remembered, so the caller must not record
+     * last-ACK state either, and a later fragment can draw the
+     * same ACK once the window slides.
+     */
+    private fun sendAck(ack: Ack, nextHop: String? = null): Boolean {
+        if (!tryConsumeControlFrameBudget()) return false
         // The ACK is signed with this node's identity key (v0.7):
         // only the destination can produce an ACK the sender trusts.
         val signed = ack.sign(identity.signingKeyPair.private, identity.publicKeyBytes)
@@ -2692,10 +2863,11 @@ class MeshNode(
         // Without `nextHop` the ACK floods as before.
         val raw = encodeAck(signed)
         if (nextHop != null) {
-            if (unicastRaw(raw, nextHop)) return
+            if (unicastRaw(raw, nextHop)) return true
             // Next hop unreachable: fall back to flooding below.
         }
         broadcastRaw(raw)
+        return true
     }
 
     private fun handleAck(raw: ByteArray) {
@@ -2750,8 +2922,17 @@ class MeshNode(
         if (!ack.verifySigner()) return // forged signature: neither remembered nor forwarded
         val key = Triple(ack.packetId, ack.bitmap().toHex(), ack.signerPubkey.toHex())
         if (key in seenAcks) return // already forwarded this exact ACK
+        if (ack.ttl <= 1) {
+            rememberAck(key)
+            return // last hop: no further forwarding, nothing emitted
+        }
+        if (!tryConsumeControlFrameBudget()) {
+            // Suppressed by the control-frame budget: not
+            // remembered, so a later copy of this ACK retries
+            // the forwarding once the budget allows.
+            return
+        }
         rememberAck(key)
-        if (ack.ttl <= 1) return // last hop: no further forwarding
         // Routed ACKs (v0.7): when this node relayed fragments of
         // the packet, its breadcrumb says which neighbor sent them,
         // and the ACK is unicast to that neighbor — back along the
@@ -2890,8 +3071,14 @@ class MeshNode(
                     val (total, received) = snapshot
                     val alreadySent = synchronized(lock) { lastAckSent[fragment.packetId to total] }
                     if (alreadySent != received) {
-                        sendAck(Ack(fragment.packetId, total, received), nextHop = fromNode)
-                        rememberLastAck(fragment.packetId, total, received)
+                        // The bitmap is remembered only when the
+                        // ACK actually went out: a budget-
+                        // suppressed ACK must leave no last-ACK
+                        // state, or the next fragment would read
+                        // as a duplicate and never re-draw it.
+                        if (sendAck(Ack(fragment.packetId, total, received), nextHop = fromNode)) {
+                            rememberLastAck(fragment.packetId, total, received)
+                        }
                     }
                 }
             }
@@ -2981,6 +3168,10 @@ class MeshNode(
             // happened.
             val result = handlePacket(packet, fromNode)
             if (result == "delivered" || result == "duplicate") {
+                // The completed-fragment memory stays even when
+                // the budget suppresses this complete ACK: the
+                // sender's retransmitted fragment re-draws the
+                // ACK from that memory once the window slides.
                 rememberCompleted(packet.packetId, fragment.total, completedWithChunks!!.second)
                 sendAck(Ack(packet.packetId, fragment.total, (0 until fragment.total).toSet()), nextHop = fromNode)
             } else {

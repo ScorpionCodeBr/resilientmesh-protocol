@@ -273,3 +273,204 @@ def test_flood_through_the_mesh_only_first_packets_arrive():
         p.origin == b.node_id and p.payload.get("text") == "real message from B"
         for p in c.inbox
     )
+
+
+def test_control_frame_budget_caps_ack_generation_and_rotation_forwarding():
+    """The global control-frame budget caps what an attacker can
+    make this node emit: with a budget of 2, two distinct
+    fragments addressed here draw two partial ACKs and a third
+    draws none; a valid rotation arriving while the budget is
+    spent still applies locally but is not forwarded, and a
+    duplicate copy forwards once the window slides (the
+    suppressed partial ACK likewise re-draws on a duplicate
+    fragment, so suppression left no blocking state). Emissions
+    are counted on the medium, frame by frame."""
+    from rmp.ack import is_ack
+    from rmp.fragment import Fragment, encode_fragment
+    from rmp.presence import NeighborTable
+    from rmp.rotation import RotationAnnouncement, is_rotation
+    from rmp.transports import SimulatedMedium
+
+    class CountingMedium(SimulatedMedium):
+        """Records every frame each node puts on the medium."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.emissions = []  # (sender_id, raw frame)
+
+        def transmit(self, sender_id, profile, data, packet_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit(sender_id, profile, data, packet_id)
+
+        def transmit_to(self, sender_id, profile, data, packet_id, target_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit_to(
+                sender_id, profile, data, packet_id, target_id
+            )
+
+    clock = FakeClock()
+    medium = CountingMedium(seed=5)
+    a = make_node("A", medium=medium)
+    b = make_node(
+        "B",
+        medium=medium,
+        presence=NeighborTable(clock=clock),
+        control_frame_budget=2,
+        control_frame_window_s=60.0,
+    )
+    c = make_node("C", medium=medium)
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 120, 0)
+
+    def emitted_by_b(predicate):
+        return sum(
+            1
+            for sender, raw in medium.emissions
+            if sender == b.node_id and predicate(raw)
+        )
+
+    # Three distinct incomplete packets addressed to B: each
+    # fragment would legitimately draw a partial ACK, but the
+    # budget allows only two emissions in the window.
+    fragments = [
+        encode_fragment(
+            Fragment(
+                packet_id=f"{i:032x}",
+                index=0,
+                total=2,
+                data=b"chunk",
+                destination=b.node_id,
+                ttl=5,
+            )
+        )
+        for i in (1, 2, 3)
+    ]
+    for raw in fragments:
+        assert b.receive(raw, from_node=a.node_id) == "fragment"
+    assert emitted_by_b(is_ack) == 2
+
+    # A valid rotation arrives while the budget is spent: it
+    # applies locally (B resolves the old address) but B does
+    # not forward it, so C — out of A's range, reachable only
+    # through B — does not learn it.
+    old = Identity.generate("D")
+    new = Identity.generate("D")
+    announcement = RotationAnnouncement.create(old, new)
+    assert b.receive(announcement.to_bytes(), from_node=a.node_id) == "rotation"
+    assert b.resolve(old.node_id) == new.node_id
+    assert emitted_by_b(is_rotation) == 0
+    assert c.resolve(old.node_id) == old.node_id
+
+    # Once the window slides, the suppressed work retries: the
+    # third fragment re-draws its partial ACK (suppression did
+    # not mark the bitmap as ACKed), and a duplicate copy of the
+    # rotation — a registry duplicate B never marked seen — is
+    # forwarded, so C learns it.
+    clock.advance(61)
+    assert b.receive(fragments[2], from_node=a.node_id) == "fragment"
+    assert emitted_by_b(is_ack) == 3
+    assert b.receive(announcement.to_bytes(), from_node=a.node_id) == "rotation"
+    assert emitted_by_b(is_rotation) == 1
+    assert c.resolve(old.node_id) == new.node_id
+
+    # Option validation, and the defaults a node gets when the
+    # options are not passed.
+    with pytest.raises(ValueError):
+        make_node("X", control_frame_budget=0)
+    with pytest.raises(ValueError):
+        make_node("X", control_frame_window_s=0)
+    default = make_node("X")
+    assert default.control_frame_budget == 256
+    assert default.control_frame_window_s == 60.0
+
+
+def test_suppressed_rotation_retry_rejects_forged_and_conflicting_copies():
+    """The budget-suppressed rotation forwarding retry must not
+    become a hole: after the window slides, a forged copy naming
+    the recorded old/new pair and a conflicting genuine rotation
+    for the same old key are both refused forwarding (the
+    registry answers "duplicate" before verifying, and first
+    valid wins), and neither blocks the genuine copy, which
+    then forwards exactly once."""
+    from rmp.fragment import Fragment, encode_fragment
+    from rmp.presence import NeighborTable
+    from rmp.rotation import RotationAnnouncement, is_rotation
+    from rmp.transports import SimulatedMedium
+
+    class CountingMedium(SimulatedMedium):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.emissions = []
+
+        def transmit(self, sender_id, profile, data, packet_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit(sender_id, profile, data, packet_id)
+
+        def transmit_to(self, sender_id, profile, data, packet_id, target_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit_to(
+                sender_id, profile, data, packet_id, target_id
+            )
+
+    clock = FakeClock()
+    medium = CountingMedium(seed=5)
+    a = make_node("A", medium=medium)
+    b = make_node(
+        "B",
+        medium=medium,
+        presence=NeighborTable(clock=clock),
+        control_frame_budget=1,
+        control_frame_window_s=60.0,
+    )
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+
+    def rotations_by_b():
+        return sum(
+            1
+            for sender, raw in medium.emissions
+            if sender == b.node_id and is_rotation(raw)
+        )
+
+    # Spend the single budget unit on a partial ACK, then the
+    # genuine rotation applies locally but cannot forward.
+    fragment = encode_fragment(
+        Fragment(
+            packet_id=f"{1:032x}",
+            index=0,
+            total=2,
+            data=b"chunk",
+            destination=b.node_id,
+            ttl=5,
+        )
+    )
+    assert b.receive(fragment, from_node=a.node_id) == "fragment"
+    old = Identity.generate("D")
+    new = Identity.generate("D")
+    announcement = RotationAnnouncement.create(old, new)
+    assert b.receive(announcement.to_bytes(), from_node=a.node_id) == "rotation"
+    assert b.resolve(old.node_id) == new.node_id
+    assert rotations_by_b() == 0
+
+    clock.advance(61)
+    forged = RotationAnnouncement(
+        old_pubkey=announcement.old_pubkey,
+        new_pubkey=announcement.new_pubkey,
+        new_enc_pubkey=announcement.new_enc_pubkey,
+        timestamp_us=announcement.timestamp_us,
+        ttl=announcement.ttl,
+        signature=b"\x00" * 64,
+    )
+    assert b.receive(forged.to_bytes(), from_node=a.node_id) == "rotation"
+    assert rotations_by_b() == 0
+    conflicting = RotationAnnouncement.create(old, Identity.generate("D"))
+    assert b.receive(conflicting.to_bytes(), from_node=a.node_id) == "rotation"
+    assert rotations_by_b() == 0
+    assert b.resolve(old.node_id) == new.node_id
+
+    # The genuine copy still retries and forwards exactly once.
+    assert b.receive(announcement.to_bytes(), from_node=a.node_id) == "rotation"
+    assert rotations_by_b() == 1
+    assert b.receive(announcement.to_bytes(), from_node=a.node_id) == "rotation"
+    assert rotations_by_b() == 1

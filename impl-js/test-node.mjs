@@ -924,6 +924,74 @@ check("ACK relay: garbage signature unremembered, genuine floods once", () => {
   assert.equal(relayOut.length, 1);
 });
 
+check("control-frame budget caps ack generation and rotation forwarding", () => {
+  // Option validation, like the other budget/window options.
+  assert.throws(
+    () => new MeshNode({ controlFrameBudget: 0 }),
+    /controlFrameBudget must be a positive integer/,
+  );
+  assert.throws(
+    () => new MeshNode({ controlFrameWindowMs: 0 }),
+    /controlFrameWindowMs must be a positive integer/,
+  );
+  // A budget of 2 in a 10 s window on a fake clock: count the
+  // frames actually emitted, nothing else.
+  let nowMs = 1_700_000_000_000;
+  const { node: a, frames } = capturingNode({
+    name: "A",
+    maxFrameBytes: 200,
+    now: () => nowMs,
+  });
+  const { node: b, frames: bOut } = capturingNode({
+    name: "B",
+    now: () => nowMs,
+    controlFrameBudget: 2,
+    controlFrameWindowMs: 10_000,
+  });
+  a.sendText(b.nodeId, LONG_TEXT);
+  assert.ok(frames.length > 3);
+  // Distinct fragments addressed to B each draw a partial ACK —
+  // up to the budget; the next fragment draws none.
+  assert.equal(b.receive(frames[0]), "fragment");
+  assert.equal(bOut.length, 1);
+  assert.deepEqual(decodeAck(bOut[0]).received, [0]);
+  assert.equal(b.receive(frames[1]), "fragment");
+  assert.equal(bOut.length, 2);
+  assert.deepEqual(decodeAck(bOut[1]).received, [0, 1]);
+  assert.equal(b.receive(frames[2]), "fragment");
+  assert.equal(bOut.length, 2); // budget exhausted: no ACK emitted
+  // A valid rotation arriving now is applied locally but not
+  // forwarded, and a duplicate copy inside the window is not
+  // forwarded either.
+  const { node: rotator } = capturingNode({
+    name: "R",
+    now: () => nowMs,
+  });
+  const oldId = rotator.nodeId;
+  const rotation = rotator.rotateIdentity();
+  assert.equal(b.receive(rotation), "rotation");
+  assert.equal(b.resolve(oldId), rotator.nodeId); // applied locally
+  assert.equal(bOut.length, 2); // forwarding suppressed
+  assert.equal(b.receive(rotation), "rotation");
+  assert.equal(bOut.length, 2);
+  // Once the window advances, a duplicate copy of that same
+  // rotation IS forwarded (the suppressed copy was not marked
+  // seen), with the TTL decremented.
+  nowMs += 10_001;
+  assert.equal(b.receive(rotation), "rotation");
+  assert.equal(bOut.length, 3);
+  const forwarded = decodeRotation(bOut[2]);
+  assert.equal(forwarded.old_node_id, oldId);
+  assert.equal(forwarded.new_node_id, rotator.nodeId);
+  assert.equal(forwarded.ttl, decodeRotation(rotation).ttl - 1);
+  // The suppressed partial ACK left no last-ACK-sent state
+  // behind: a duplicate of the third fragment now draws the
+  // ACK for the bitmap it already held.
+  assert.equal(b.receive(frames[2]), "fragment");
+  assert.equal(bOut.length, 4);
+  assert.deepEqual(decodeAck(bOut[3]).received, [0, 1, 2]);
+});
+
 
 // -- routed ACKs (SPEC section 6.6): breadcrumbs carry ACKs back
 // along the fragments' return path instead of flooding them,

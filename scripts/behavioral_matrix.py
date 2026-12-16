@@ -183,6 +183,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "malformed store entries dropped, load capped and clamped"),
         "Rust": (f"{RS}/store.rs", "malformed_store_entries_dropped_load_capped_and_clamped"),
     },
+    "control-frame budget caps ACK generation and rotation forwarding": {
+        "Python": (f"{PY}/test_limits.py", "test_control_frame_budget_caps_ack_generation_and_rotation_forwarding"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "control-frame budget caps ack generation and rotation forwarding"),
+        "JavaScript": (f"{JS}/test-node.mjs", "control-frame budget caps ack generation and rotation forwarding"),
+        "Rust": (f"{RS}/node.rs", "control_frame_budget_caps_ack_generation_and_rotation_forwarding"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

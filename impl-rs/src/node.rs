@@ -81,6 +81,19 @@
 //! remaining rounds (and the give-up) with `poll_reliable` after
 //! feeding received ACK frames to `receive`/`receive_from`.
 //!
+//! Attacker-triggerable control emissions — generated ACKs,
+//! forwarded ACKs, and forwarded rotation/revocation frames —
+//! share one sliding-window budget
+//! (`NodeOptions::control_frame_budget` per
+//! `control_frame_window_ms`), so a fragment-ACK or
+//! rotation-flood amplification cannot make this node emit
+//! control frames without bound. A suppressed emission leaves
+//! no dedup or last-ACK state behind, so a later retry can
+//! still go out once the window allows; local application of a
+//! rotation/revocation is never suppressed. Own originated
+//! rotation/revocation frames, beacons, route updates and
+//! packets/fragments are not charged to the budget.
+//!
 //! Persistence mirrors the Python reference's file formats
 //! ([`crate::identity`], [`crate::store`]): pass
 //! `NodeOptions::identity_path` and/or `store_path` (or an
@@ -164,6 +177,19 @@ pub const RATE_LIMIT_PACKETS: usize = 30;
 pub const RATE_LIMIT_WINDOW_MS: i64 = 60_000;
 pub const RATE_LIMIT_BLOCK_MS: i64 = 300_000;
 pub const MAX_TRACKED_ORIGINS: usize = 1_024;
+// Global control-frame emission budget defaults: attacker-
+// triggerable control emissions (generated partial/complete/
+// reset ACKs, forwarded ACKs, forwarded rotation announcements
+// and forwarded revocations) are capped per sliding window, so
+// fragment-ACK generation and rotation/revocation flooding
+// cannot amplify without bound. One maximum-size fragmented
+// packet (128 fragments) legitimately draws up to 128 partial
+// ACKs, so 256 per minute allows two maximum packets' worth of
+// ACKs per minute while capping attacker-triggered control
+// emissions at about 4.3 per second. Both are NodeOptions
+// fields (control_frame_budget/control_frame_window_ms).
+pub const CONTROL_FRAME_BUDGET: usize = 256;
+pub const CONTROL_FRAME_WINDOW_MS: i64 = 60_000;
 const MAX_TRACKED_BEACON_SENDERS: usize = 1_024;
 const MAX_BEACON_NAME_LEN: usize = 32;
 // Distance-vector routing (SPEC section 4.7, rmp/routing.py).
@@ -821,6 +847,22 @@ pub struct NodeOptions {
     /// Incomplete-reassembly lifetime in milliseconds.
     /// Must be > 0.
     pub reassembly_timeout_ms: i64,
+    /// Global control-frame emission budget: attacker-
+    /// triggerable control emissions (generated partial/
+    /// complete/reset ACKs, forwarded ACKs, forwarded rotation
+    /// announcements and forwarded revocations) this node emits
+    /// per `control_frame_window_ms` sliding window at most.
+    /// One maximum-size fragmented packet (128 fragments)
+    /// legitimately draws up to 128 partial ACKs, so the
+    /// default 256 allows two maximum packets' worth of ACKs
+    /// per minute while capping attacker-triggered control
+    /// emissions at about 4.3 per second. Own originated
+    /// rotation/revocation frames, beacons, route updates and
+    /// packets/fragments are not charged. Must be >= 1.
+    pub control_frame_budget: usize,
+    /// Control-frame budget window in milliseconds.
+    /// Must be > 0.
+    pub control_frame_window_ms: i64,
     /// A caller-owned identity object, as the Python Node takes
     /// (the caller owns saving it; rotation then replaces the
     /// node's identity and nothing is written). Mutually exclusive
@@ -890,6 +932,8 @@ impl Default for NodeOptions {
             reassembly_max_concurrent: MAX_CONCURRENT_REASSEMBLIES,
             reassembly_max_total_bytes: MAX_REASSEMBLED_BYTES,
             reassembly_timeout_ms: REASSEMBLY_TIMEOUT_MS,
+            control_frame_budget: CONTROL_FRAME_BUDGET,
+            control_frame_window_ms: CONTROL_FRAME_WINDOW_MS,
             identity: None,
             identity_path: None,
             store: None,
@@ -1904,6 +1948,8 @@ pub struct MeshNode {
     reassembly_max_concurrent: usize,
     reassembly_max_total_bytes: usize,
     reassembly_timeout_ms: i64,
+    control_frame_budget: usize,
+    control_frame_window_ms: i64,
     route_expiry_ms: i64,
     now_ms: Box<dyn FnMut() -> i64>,
 
@@ -2020,6 +2066,15 @@ pub struct MeshNode {
     // the set and eat it.
     seen_rotations: VecDeque<(String, String)>,
     seen_revocations: VecDeque<String>,
+    // Timestamps (node clock, ms) of the attacker-triggerable
+    // control frames actually emitted inside the current
+    // sliding window, oldest first: generated ACKs, forwarded
+    // ACKs and forwarded rotation/revocation frames. One
+    // logical frame counts once however it is transported
+    // (unicast with a flood fallback is still one). Bounded by
+    // control_frame_budget, since an emission past the budget
+    // is suppressed and records nothing.
+    control_frame_emissions: VecDeque<i64>,
 }
 
 impl MeshNode {
@@ -2100,6 +2155,7 @@ impl MeshNode {
                 "reassembly_max_total_bytes",
                 options.reassembly_max_total_bytes,
             ),
+            ("control_frame_budget", options.control_frame_budget),
         ] {
             if cap < 1 {
                 return fail(format!("{what} must be a positive integer"));
@@ -2125,6 +2181,9 @@ impl MeshNode {
         }
         if options.reassembly_timeout_ms <= 0 {
             return fail("reassembly_timeout_ms must be > 0");
+        }
+        if options.control_frame_window_ms <= 0 {
+            return fail("control_frame_window_ms must be > 0");
         }
         if options.identity.is_some() && options.identity_path.is_some() {
             return fail("pass identity or identity_path, not both");
@@ -2221,6 +2280,8 @@ impl MeshNode {
             reassembly_max_concurrent: options.reassembly_max_concurrent,
             reassembly_max_total_bytes: options.reassembly_max_total_bytes,
             reassembly_timeout_ms: options.reassembly_timeout_ms,
+            control_frame_budget: options.control_frame_budget,
+            control_frame_window_ms: options.control_frame_window_ms,
             route_expiry_ms: options.route_expiry_ms,
             now_ms: Box::new(|| {
                 SystemTime::now()
@@ -2269,6 +2330,7 @@ impl MeshNode {
             rotation_history: Vec::new(),
             seen_rotations: VecDeque::new(),
             seen_revocations: VecDeque::new(),
+            control_frame_emissions: VecDeque::new(),
         })
     }
 
@@ -2366,6 +2428,20 @@ impl MeshNode {
 
     pub fn reassembly_timeout_ms(&self) -> i64 {
         self.reassembly_timeout_ms
+    }
+
+    /// The effective global control-frame emission budget (the
+    /// `NodeOptions.control_frame_budget` constructor option),
+    /// readable as in the other nodes.
+    pub fn control_frame_budget(&self) -> usize {
+        self.control_frame_budget
+    }
+
+    /// The effective control-frame budget window, in
+    /// milliseconds (the `NodeOptions.control_frame_window_ms`
+    /// constructor option), readable as in the other nodes.
+    pub fn control_frame_window_ms(&self) -> i64 {
+        self.control_frame_window_ms
     }
 
     /// The effective route expiry, in milliseconds: how long a
@@ -2509,10 +2585,45 @@ impl MeshNode {
         self.trusted_official_keys.contains(pubkey)
     }
 
+    // Charge one attacker-triggerable control-frame emission
+    // (a generated ACK, a forwarded ACK, or a forwarded
+    // rotation/revocation frame) to the global budget: true
+    // when the sliding window still has room, and the emission
+    // is recorded; false when the budget is exhausted, and
+    // nothing is recorded, so the caller suppresses the frame
+    // and leaves no dedup/last-ACK state that would block a
+    // later retry. Only actual emissions are charged — callers
+    // check this only once the frame is known to be emittable
+    // (encoded, inside the frame cap, TTL not spent), and one
+    // logical frame is charged once however it is transported
+    // (unicast with a flood fallback is still one). Own
+    // originated rotation/revocation frames, beacons, route
+    // updates and packets/fragments never come through here.
+    fn consume_control_frame_budget(&mut self) -> bool {
+        let now_ms = self.now_ms();
+        let cutoff_ms = now_ms.saturating_sub(self.control_frame_window_ms);
+        while self
+            .control_frame_emissions
+            .front()
+            .is_some_and(|emitted_ms| *emitted_ms <= cutoff_ms)
+        {
+            self.control_frame_emissions.pop_front();
+        }
+        if self.control_frame_emissions.len() >= self.control_frame_budget {
+            return false;
+        }
+        self.control_frame_emissions.push_back(now_ms);
+        true
+    }
+
     // Broadcast one rotation/revocation frame through the
     // transmit callback, unless it exceeds the frame cap (a
     // transport that cannot carry it would refuse it; both
-    // frames fit a 200-byte LoRa frame by construction).
+    // frames fit a 200-byte LoRa frame by construction). This
+    // is the own-originated path (rotate_identity/revoke_*),
+    // which the control-frame budget does not charge; the
+    // forwarded path in handle_rotation/handle_revocation
+    // charges the budget before transmitting.
     fn transmit_key_frame(&mut self, frame: &[u8]) {
         if frame.len() <= self.max_frame_bytes {
             self.transmit_frame(frame);
@@ -4241,32 +4352,72 @@ impl MeshNode {
         ) {
             return ReceiveStatus::Rotation;
         }
-        self.remember_seen_rotation(key);
-        if result != RotationOutcome::Applied {
+        if result == RotationOutcome::Duplicate
+            && self.key_registry.rotation_for(&announcement.old_node_id)
+                != Some(announcement.new_node_id.as_str())
+        {
+            // A different rotation for an old key that already
+            // rotated elsewhere: first valid wins, this one is
+            // ignored and never flooded. Only a duplicate copy
+            // of the recorded rotation itself falls through, as
+            // the retry of a budget-suppressed forwarding.
+            self.remember_seen_rotation(key);
             return ReceiveStatus::Rotation;
         }
-        // The announcement carries the new X25519 key: peers
-        // encrypt to it immediately, even if they never saw the
-        // node's new beacon. The old address's key is dropped
-        // with the move.
-        self.contact_keys
-            .retain(|(id, _)| id != &announcement.old_node_id);
-        if let Ok(new_enc_pubkey) = <[u8; 32]>::try_from(announcement.new_enc_pubkey.as_slice()) {
-            self.remember_contact_key(&announcement.new_node_id, new_enc_pubkey);
+        if result == RotationOutcome::Duplicate && !announcement.verify() {
+            // The registry answers Duplicate before verifying, so
+            // a forged copy naming the recorded old/new pair
+            // reaches here too. It is neither forwarded nor
+            // remembered: remembering it would block the genuine
+            // copy's forwarding retry (see the budget below).
+            return ReceiveStatus::Rotation;
         }
-        if let Ok(old_pubkey) = <[u8; 32]>::try_from(announcement.old_pubkey.as_slice()) {
-            if self.trusted_official_keys.contains(&old_pubkey) {
-                self.trusted_official_keys.retain(|key| key != &old_pubkey);
-                if let Ok(new_pubkey) = <[u8; 32]>::try_from(announcement.new_pubkey.as_slice()) {
-                    self.trust_official_key(new_pubkey);
+        if result == RotationOutcome::Applied {
+            // Local application is never suppressed by the
+            // control-frame budget below: only the forwarded
+            // emission is charged. The announcement carries the
+            // new X25519 key: peers encrypt to it immediately,
+            // even if they never saw the node's new beacon. The
+            // old address's key is dropped with the move.
+            self.contact_keys
+                .retain(|(id, _)| id != &announcement.old_node_id);
+            if let Ok(new_enc_pubkey) =
+                <[u8; 32]>::try_from(announcement.new_enc_pubkey.as_slice())
+            {
+                self.remember_contact_key(&announcement.new_node_id, new_enc_pubkey);
+            }
+            if let Ok(old_pubkey) = <[u8; 32]>::try_from(announcement.old_pubkey.as_slice()) {
+                if self.trusted_official_keys.contains(&old_pubkey) {
+                    self.trusted_official_keys.retain(|key| key != &old_pubkey);
+                    if let Ok(new_pubkey) =
+                        <[u8; 32]>::try_from(announcement.new_pubkey.as_slice())
+                    {
+                        self.trust_official_key(new_pubkey);
+                    }
                 }
             }
         }
+        // Forward once, charged to the control-frame budget. A
+        // registry duplicate reaches here too when an earlier
+        // copy's forwarding was suppressed (applied locally,
+        // never marked seen): that duplicate is the retry, and
+        // it forwards once the budget allows. When the budget
+        // is exhausted the frame is NOT marked seen, so the
+        // next copy retries again instead of reading as a
+        // duplicate of a frame this node never emitted.
         if announcement.ttl > 1 {
             if let Ok(raw) = encode_rotation(&announcement.forwarded()) {
-                self.transmit_key_frame(&raw);
+                if raw.len() <= self.max_frame_bytes {
+                    if !self.consume_control_frame_budget() {
+                        return ReceiveStatus::Rotation;
+                    }
+                    self.remember_seen_rotation(key);
+                    self.transmit_frame(&raw);
+                    return ReceiveStatus::Rotation;
+                }
             }
         }
+        self.remember_seen_rotation(key);
         ReceiveStatus::Rotation
     }
 
@@ -4315,21 +4466,63 @@ impl MeshNode {
         ) {
             return ReceiveStatus::Revocation;
         }
-        self.remember_seen_revocation(revocation.node_id.clone());
-        if result != RevocationOutcome::Applied {
+        if result == RevocationOutcome::Duplicate
+            && !self
+                .key_registry
+                .revocation_for(&revocation.node_id)
+                .is_some_and(|known| {
+                    known.pubkey == revocation.pubkey
+                        && known.revoker_pubkey == revocation.revoker_pubkey
+                        && known.reason == revocation.reason
+                        && known.timestamp_us == revocation.timestamp_us
+                        && known.signature == revocation.signature
+                })
+        {
+            // A different revocation of a node already revoked:
+            // first valid wins, this one is ignored and never
+            // flooded. Only a duplicate copy of the recorded
+            // revocation itself (same signed fields; the TTL
+            // may differ hop to hop) falls through, as the
+            // retry of a budget-suppressed forwarding. A forged
+            // copy is not remembered either: remembering it
+            // would block the genuine copy's retry.
+            let trusted_slices: Vec<&[u8]> =
+                trusted.iter().map(|key| key.as_slice()).collect();
+            if revocation.verify(&trusted_slices) {
+                self.remember_seen_revocation(revocation.node_id.clone());
+            }
             return ReceiveStatus::Revocation;
         }
-        if let Ok(pubkey) = <[u8; 32]>::try_from(revocation.pubkey.as_slice()) {
-            self.drop_revoked_node(&revocation.node_id, &pubkey);
-        }
-        if revocation.node_id == self.node_id {
-            self.revoked_self = true;
-        }
-        if revocation.ttl > 1 {
-            if let Ok(raw) = encode_revocation(&revocation.forwarded()) {
-                self.transmit_key_frame(&raw);
+        if result == RevocationOutcome::Applied {
+            // Local application is never suppressed by the
+            // control-frame budget below: only the forwarded
+            // emission is charged.
+            if let Ok(pubkey) = <[u8; 32]>::try_from(revocation.pubkey.as_slice()) {
+                self.drop_revoked_node(&revocation.node_id, &pubkey);
+            }
+            if revocation.node_id == self.node_id {
+                self.revoked_self = true;
             }
         }
+        // Forward once, charged to the control-frame budget,
+        // like rotations above: a registry duplicate whose
+        // earlier forwarding was suppressed (applied locally,
+        // never marked seen) is the retry, and a suppressed
+        // forwarding is not marked seen, so the next copy
+        // retries once the budget allows.
+        if revocation.ttl > 1 {
+            if let Ok(raw) = encode_revocation(&revocation.forwarded()) {
+                if raw.len() <= self.max_frame_bytes {
+                    if !self.consume_control_frame_budget() {
+                        return ReceiveStatus::Revocation;
+                    }
+                    self.remember_seen_revocation(revocation.node_id.clone());
+                    self.transmit_frame(&raw);
+                    return ReceiveStatus::Revocation;
+                }
+            }
+        }
+        self.remember_seen_revocation(revocation.node_id.clone());
         ReceiveStatus::Revocation
     }
 
@@ -4405,34 +4598,50 @@ impl MeshNode {
 
     // Send an ACK for a fragmented packet (partial, complete or
     // reset), signed with this node's identity key: only the
-    // destination can produce an ACK the sender trusts. Marked as
-    // seen first, so the copy that comes back through the flood
-    // is not forwarded again by this node.
+    // destination can produce an ACK the sender trusts. Charged
+    // to the control-frame budget as one logical frame however
+    // it is transported (unicast with a flood fallback counts
+    // once). True when the ACK was actually emitted; false when
+    // it was suppressed (budget exhausted, unencodable, or over
+    // the frame cap), in which case nothing is marked seen and
+    // the caller must not update last-ACK tracking, so a later
+    // duplicate fragment can draw the ACK again once the
+    // budget allows. When emitted, it is marked as seen first,
+    // so the copy that comes back through the flood is not
+    // forwarded again by this node.
     fn send_ack(
         &mut self,
         packet_id: &str,
         total: usize,
         received: &[usize],
         next_hop: Option<&str>,
-    ) {
+    ) -> bool {
         let received: Vec<i128> = received.iter().map(|&index| index as i128).collect();
         let Ok(mut ack) = Ack::new(packet_id.to_string(), total as i128, received, MAX_ACK_TTL)
         else {
-            return;
+            return false;
         };
         ack.signer_pubkey = self.identity.signing_pubkey().to_vec();
         let Ok(signing_bytes) = ack.signing_bytes() else {
-            return;
+            return false;
         };
         ack.signature = self.identity.sign(&signing_bytes).to_vec();
+        let Ok(raw) = encode_ack(&ack) else {
+            return false;
+        };
+        if raw.len() > self.max_frame_bytes {
+            return false;
+        }
+        if !self.consume_control_frame_budget() {
+            return false;
+        }
         self.remember_seen_ack((
             ack.packet_id.clone(),
             ack.bitmap.clone(),
             ack.signer_pubkey.clone(),
         ));
-        if let Ok(raw) = encode_ack(&ack) {
-            self.transmit_ack_frame(&raw, next_hop);
-        }
+        self.transmit_ack_frame(&raw, next_hop);
+        true
     }
 
     // Empty-bitmap ACK: "my reassembly of this packet failed
@@ -4440,9 +4649,14 @@ impl MeshNode {
     // Signed like any ACK, so only the real destination can reset
     // a sender's tracker.
     fn send_reset_ack(&mut self, packet_id: &str, total: usize, next_hop: Option<&str>) {
-        self.last_ack_sent
-            .retain(|(k, _)| k != &(packet_id.to_string(), total));
-        self.send_ack(packet_id, total, &[], next_hop);
+        // The last-ACK tracking is cleared only once the reset
+        // actually goes out: a budget-suppressed reset leaves
+        // the state as it was, so nothing about the suppression
+        // blocks a later retry.
+        if self.send_ack(packet_id, total, &[], next_hop) {
+            self.last_ack_sent
+                .retain(|(k, _)| k != &(packet_id.to_string(), total));
+        }
     }
 
     // Record an ACK against a tracked reliable send. True only
@@ -4525,13 +4739,28 @@ impl MeshNode {
         if self.seen_acks.contains(&key) {
             return; // already forwarded this exact ACK
         }
-        self.remember_seen_ack(key);
         if ack.ttl <= 1 {
+            self.remember_seen_ack(key);
             return; // last hop: no further forwarding
         }
         let Ok(forwarded) = encode_ack(&ack.forwarded()) else {
+            self.remember_seen_ack(key);
             return;
         };
+        if forwarded.len() > self.max_frame_bytes {
+            self.remember_seen_ack(key);
+            return; // the transport cannot carry it: not emitted
+        }
+        // Charged to the control-frame budget as one logical
+        // frame however it is transported (unicast with a flood
+        // fallback counts once). When the budget is exhausted
+        // the ACK is NOT remembered as seen, so a later copy
+        // retries the forwarding once the budget allows instead
+        // of reading as a duplicate of a frame never emitted.
+        if !self.consume_control_frame_budget() {
+            return;
+        }
+        self.remember_seen_ack(key);
         let next_hop = self
             .ack_breadcrumbs
             .iter()
@@ -4608,8 +4837,15 @@ impl MeshNode {
                         .map(|(_, received)| received.clone());
                     if last.as_ref() != Some(&received) {
                         let indices: Vec<usize> = received.iter().copied().collect();
-                        self.send_ack(&fragment.packet_id, total, &indices, from);
-                        self.remember_last_ack(&fragment.packet_id, total, received);
+                        // Last-ACK tracking updates only when the
+                        // ACK actually goes out: a budget-
+                        // suppressed partial ACK must not mark
+                        // this bitmap as ACKed, or the duplicate
+                        // fragment that retries later would draw
+                        // no ACK even once the budget allows.
+                        if self.send_ack(&fragment.packet_id, total, &indices, from) {
+                            self.remember_last_ack(&fragment.packet_id, total, received);
+                        }
                     }
                 }
             }
@@ -7367,6 +7603,122 @@ mod tests {
             .map(|(id, _)| id.as_str())
             .collect();
         assert_eq!(remembered, vec![sent[1].as_str(), sent[2].as_str()]);
+    }
+
+    #[test]
+    fn control_frame_budget_caps_ack_generation_and_rotation_forwarding() {
+        // The global control-frame budget caps attacker-
+        // triggerable emissions (generated ACKs, forwarded ACKs,
+        // forwarded rotation/revocation frames) per sliding
+        // window. The oracle is the frames actually emitted,
+        // counted through the capture harness. Simulation only:
+        // frames are captured, no radio is involved.
+        let defaults = plain_node("defaults", 9);
+        assert_eq!(defaults.control_frame_budget(), CONTROL_FRAME_BUDGET);
+        assert_eq!(defaults.control_frame_budget(), 256);
+        assert_eq!(
+            defaults.control_frame_window_ms(),
+            CONTROL_FRAME_WINDOW_MS
+        );
+        assert_eq!(defaults.control_frame_window_ms(), 60_000);
+        for (options, message) in [
+            (
+                NodeOptions {
+                    control_frame_budget: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "control_frame_budget must be a positive integer",
+            ),
+            (
+                NodeOptions {
+                    control_frame_window_ms: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "control_frame_window_ms must be > 0",
+            ),
+            (
+                NodeOptions {
+                    control_frame_window_ms: -1,
+                    ..NodeOptions::named("bad")
+                },
+                "control_frame_window_ms must be > 0",
+            ),
+        ] {
+            let error = MeshNode::from_seeds(options, seed(9), seed(109))
+                .err()
+                .expect("invalid control-frame budget option must be rejected");
+            assert_eq!(error.to_string(), message);
+        }
+
+        let options = NodeOptions {
+            control_frame_budget: 2,
+            control_frame_window_ms: 10_000,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, b_frames, b_clock) = capturing_node_with(options, 2);
+        assert_eq!(b.control_frame_budget(), 2);
+        assert_eq!(b.control_frame_window_ms(), 10_000);
+
+        // Three distinct fragmented packets addressed to B; only
+        // the first fragment of each arrives, so each draws one
+        // partial ACK — until the budget of 2 is spent.
+        let mut first_fragments = Vec::new();
+        for i in 0..3u64 {
+            let frames = fragment_bytes(
+                &vec![b'x'; 500],
+                &format!("{i:032x}"),
+                MAX_FRAGMENT_BYTES,
+                Some(&b.node_id),
+                Some(DEFAULT_TTL),
+            )
+            .unwrap();
+            assert!(frames.len() > 1);
+            first_fragments.push(frames[0].clone());
+        }
+        for frame in &first_fragments[..2] {
+            assert_eq!(b.receive(frame), ReceiveStatus::Fragment);
+        }
+        assert_eq!(b_frames.borrow().len(), 2);
+        for frame in b_frames.borrow().iter() {
+            assert_eq!(decode_ack(frame).unwrap().received, vec![0]);
+        }
+        // The third distinct fragment draws no ACK: budget spent.
+        assert_eq!(b.receive(&first_fragments[2]), ReceiveStatus::Fragment);
+        assert_eq!(b_frames.borrow().len(), 2);
+
+        // A valid rotation arriving with the budget spent is
+        // applied locally but not forwarded, and a duplicate
+        // copy while the budget is still spent forwards nothing
+        // either.
+        let old = plain_node("old", 7);
+        let new = plain_node("new", 8);
+        let rotation_frame = encode_rotation(&make_rotation(&old, &new)).unwrap();
+        assert_eq!(b.receive(&rotation_frame), ReceiveStatus::Rotation);
+        assert_eq!(b.resolve(&old.node_id), new.node_id);
+        assert_eq!(b_frames.borrow().len(), 2);
+        assert_eq!(b.receive(&rotation_frame), ReceiveStatus::Rotation);
+        assert_eq!(b_frames.borrow().len(), 2);
+
+        // Once the window advances past the spent emissions,
+        // both suppressed emissions retry: the duplicate third
+        // fragment draws its partial ACK (the suppression left
+        // no last-ACK tracking behind), and the duplicate
+        // rotation copy is forwarded (the suppression never
+        // marked it seen).
+        b_clock.set(T0 + 10_001);
+        assert_eq!(b.receive(&first_fragments[2]), ReceiveStatus::Fragment);
+        assert_eq!(b_frames.borrow().len(), 3);
+        assert_eq!(decode_ack(&b_frames.borrow()[2]).unwrap().received, vec![0]);
+        assert_eq!(b.receive(&rotation_frame), ReceiveStatus::Rotation);
+        assert_eq!(b_frames.borrow().len(), 4);
+        let forwarded = decode_rotation(&b_frames.borrow()[3]).unwrap();
+        assert_eq!(forwarded.old_node_id, old.node_id);
+        assert_eq!(forwarded.new_node_id, new.node_id);
+        assert_eq!(forwarded.ttl, MAX_KEY_FRAME_TTL - 1);
+        // Now it has been forwarded and marked seen: a further
+        // copy forwards nothing.
+        assert_eq!(b.receive(&rotation_frame), ReceiveStatus::Rotation);
+        assert_eq!(b_frames.borrow().len(), 4);
     }
 
     // -- distance-vector routing (SPEC section 4.7) --------------------

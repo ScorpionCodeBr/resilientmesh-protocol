@@ -142,8 +142,7 @@ were at the edges:
   (96/96 cells).
 
 Remaining adversarial findings, recorded not yet fixed (next
-rounds, in order): fragment-ACK generation and rotation flooding
-without a control-frame budget, reassembler slot exhaustion;
+rounds, in order): reassembler slot exhaustion;
 control frames over 200 bytes / extra keys accepted and
 repeated CBOR decode cost on junk frames; payment-intent replay
 by rewrap (`intent_id` dedup only in the external queue); TCP
@@ -163,6 +162,19 @@ entry's destination), expiry and the entry cap apply on load
 clamped to now, and saved store files are owner-only (0600)
 where modes exist. Pinned by the 25th behavioral-matrix case
 (100/100 cells).
+
+**Control-frame budget (following round):** attacker-triggerable
+control emissions — generated ACKs (partial/complete/reset),
+forwarded ACKs, forwarded rotations and revocations — are
+capped per node at 256 per 60 s by default in all four
+implementations (SPEC section 4.5; two maximum-size fragmented
+packets' worth of partial ACKs, ~4.3 emissions/s against a
+flood). Suppression never blocks local application and leaves
+no retry-blocking state; only a genuine duplicate of the
+recorded frame may retry a suppressed forward (forged copies
+are neither forwarded nor remembered, conflicting rotations/
+revocations are remembered and never flooded). Pinned by the
+26th behavioral-matrix case (104/104 cells).
 
 Verdict: the gate again **found real flaws; the user-blocking and
 relay-crashing ones are fixed and tested**, the rest are recorded

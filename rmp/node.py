@@ -223,6 +223,22 @@ MAX_HEARD_NEIGHBORS = 256
 #: distant key is re-learned from that node's next beacon in range.
 MAX_CONTACT_KEYS = 1_024
 
+#: Default global budget for attacker-triggerable control frames
+#: (generated ACKs, forwarded ACKs, forwarded rotations and
+#: forwarded revocations) per `DEFAULT_CONTROL_FRAME_WINDOW_S`.
+#: One maximum-size fragmented packet (128 fragments) legitimately
+#: draws up to 128 partial ACKs at its destination, so 256 allows
+#: two such packets per minute while capping attacker-triggered
+#: control emissions at about 4.3 per second. Frames this node
+#: originates on its own decision (its own rotation/revocation,
+#: beacons, route updates, packets and fragments) are not charged:
+#: nobody else can make this node emit them.
+DEFAULT_CONTROL_FRAME_BUDGET = 256
+
+#: Default sliding window, in seconds, for the control-frame
+#: budget above.
+DEFAULT_CONTROL_FRAME_WINDOW_S = 60.0
+
 #: How many node_ids a node remembers having heard from directly
 #: over TCP (see `_on_tcp_receive`): the set the store-and-forward
 #: heuristic reads to count a destination "reached via TCP" (SPEC,
@@ -485,6 +501,8 @@ class Node:
         reassembly_max_concurrent: int | None = None,
         reassembly_max_total_bytes: int | None = None,
         reassembly_timeout_s: float | None = None,
+        control_frame_budget: int = DEFAULT_CONTROL_FRAME_BUDGET,
+        control_frame_window_s: float = DEFAULT_CONTROL_FRAME_WINDOW_S,
     ):
         if max_inbox_messages < 1:
             raise ValueError(
@@ -744,6 +762,35 @@ class Node:
                 "reassembly_timeout_s must be > 0, "
                 f"got {reassembly_timeout_s!r}"
             )
+        # The global control-frame emission budget (see
+        # DEFAULT_CONTROL_FRAME_BUDGET): how many
+        # attacker-triggerable control frames — generated ACKs,
+        # forwarded ACKs, forwarded rotations, forwarded
+        # revocations — this node emits per sliding window. The
+        # per-origin packet rate limiter does not bound these:
+        # fragments are unauthenticated, so one forged fragment
+        # addressed here drew one signed ACK, and distinct valid
+        # rotations/revocations each drew one flood forward, at
+        # whatever rate the attacker could transmit. A budget of
+        # at least 1 and a window above 0, like the other limits.
+        if (
+            isinstance(control_frame_budget, bool)
+            or not isinstance(control_frame_budget, int)
+            or control_frame_budget < 1
+        ):
+            raise ValueError(
+                "control_frame_budget must be >= 1, "
+                f"got {control_frame_budget!r}"
+            )
+        if (
+            isinstance(control_frame_window_s, bool)
+            or not isinstance(control_frame_window_s, (int, float))
+            or not control_frame_window_s > 0
+        ):
+            raise ValueError(
+                "control_frame_window_s must be > 0, "
+                f"got {control_frame_window_s!r}"
+            )
         self.identity = identity
         # Where the current identity persists (the PEM file the
         # caller loaded it from), so `rotate_identity` can re-save
@@ -802,6 +849,14 @@ class Node:
         self.max_heard_neighbors = max_heard_neighbors
         self.max_contact_keys = max_contact_keys
         self.max_tcp_known_ids = max_tcp_known_ids
+        # The control-frame budget and the monotonic emission
+        # times still inside its sliding window (see
+        # `_reserve_control_frame`). Bounded by the budget itself:
+        # a suppressed frame records nothing, so the list never
+        # holds more than `control_frame_budget` times.
+        self.control_frame_budget = control_frame_budget
+        self.control_frame_window_s = float(control_frame_window_s)
+        self._control_frame_times: list[float] = []
         # Delivered messages dropped because the inbox was full
         # (oldest first — see MAX_INBOX_MESSAGES).
         self.inbox_dropped = 0
@@ -2502,6 +2557,36 @@ class Node:
 
     # -- key rotation and revocation (v0.7, SPEC section 4.6) -------------
 
+    def _reserve_control_frame(self) -> bool:
+        """Charge one attacker-triggerable control frame against
+        the global emission budget (see
+        DEFAULT_CONTROL_FRAME_BUDGET). True when the frame may be
+        emitted — and is then counted, whatever transport carries
+        it: one logical frame is one count, across every profile
+        and TCP peer, and a unicast that falls back to flooding
+        is still one. False when the sliding window is full: the
+        caller emits nothing and records nothing, so a suppressed
+        frame neither extends the window nor leaves state that
+        blocks a later retry once the window slides.
+
+        The window runs on the presence table's monotonic clock
+        (injectable in tests), the same clock packet-heard
+        neighbors are timestamped on. The charge is recorded
+        before transmission: delivery is synchronous on the
+        simulated medium, so a frame emitted in reaction to this
+        one, re-entering this node on the same thread, must
+        already see it counted or the cap would not hold.
+        """
+        now = self.presence.now()
+        cutoff = now - self.control_frame_window_s
+        self._control_frame_times = [
+            t for t in self._control_frame_times if t > cutoff
+        ]
+        if len(self._control_frame_times) >= self.control_frame_budget:
+            return False
+        self._control_frame_times.append(now)
+        return True
+
     def _remember_rotation(self, key: tuple[str, str]) -> None:
         """Remember a forwarded rotation (bounded flood deduplication)."""
         self._seen_rotations[key] = None
@@ -2535,6 +2620,16 @@ class Node:
         at once, so the genuine frame still applies when it
         arrives; the price is one verification per forged copy,
         the same price packets already pay (SPEC section 4.5).
+
+        Forwarding is charged to the control-frame budget (see
+        `_reserve_control_frame`): distinct valid rotations are
+        cheap to mint, and each one used to draw a flood forward
+        here at the attacker's rate. When the budget is spent the
+        rotation still applies locally — registry, contact key,
+        official trust — but is not forwarded and NOT remembered
+        as seen, so a later duplicate copy (the registry calls
+        it a duplicate; the seen set does not know it) attempts
+        the forward again once the window slides.
         """
         try:
             announcement = RotationAnnouncement.from_bytes(raw)
@@ -2546,24 +2641,46 @@ class Node:
         result = self.key_registry.apply_rotation(announcement)
         if result not in ("applied", "duplicate"):
             return
-        self._remember_rotation(key)
-        if result != "applied":
+        if result == "duplicate" and (
+            self.key_registry.rotation_for(announcement.old_node_id)
+            != announcement.new_node_id
+        ):
+            # A conflicting second rotation for the same old key:
+            # the registry keeps the first, and this node does not
+            # forward a rotation it did not apply — a downstream
+            # node that never saw the first would apply the second
+            # and the mesh would diverge.
+            self._remember_rotation(key)
             return
-        # The announcement carries the new X25519 key: peers encrypt
-        # to it immediately, even if they never saw the node's new
-        # beacon. The old address's key is dropped with the move.
-        self._contact_keys.pop(announcement.old_node_id, None)
-        self._remember_contact_key(
-            announcement.new_node_id, announcement.new_enc_pubkey
-        )
-        if announcement.old_pubkey in self.trusted_official_keys:
-            self.trusted_official_keys.discard(announcement.old_pubkey)
-            self.trusted_official_keys.add(announcement.new_pubkey)
-        if announcement.ttl > 1:
-            self._broadcast_raw(
-                announcement.forwarded().to_bytes(),
-                f"rotation:{announcement.old_node_id}:{announcement.new_node_id}",
+        if result == "duplicate" and not announcement.verify():
+            # The registry answers "duplicate" before verifying, so
+            # a forged copy naming the recorded old/new pair
+            # reaches here too. It is neither forwarded nor
+            # remembered: remembering it would block the genuine
+            # copy's forwarding retry (see the budget below).
+            return
+        if result == "applied":
+            # The announcement carries the new X25519 key: peers
+            # encrypt to it immediately, even if they never saw
+            # the node's new beacon. The old address's key is
+            # dropped with the move.
+            self._contact_keys.pop(announcement.old_node_id, None)
+            self._remember_contact_key(
+                announcement.new_node_id, announcement.new_enc_pubkey
             )
+            if announcement.old_pubkey in self.trusted_official_keys:
+                self.trusted_official_keys.discard(announcement.old_pubkey)
+                self.trusted_official_keys.add(announcement.new_pubkey)
+        if announcement.ttl <= 1:
+            self._remember_rotation(key)
+            return
+        if not self._reserve_control_frame():
+            return  # applied locally, not forwarded, not seen
+        self._remember_rotation(key)
+        self._broadcast_raw(
+            announcement.forwarded().to_bytes(),
+            f"rotation:{announcement.old_node_id}:{announcement.new_node_id}",
+        )
 
     def _handle_revocation(self, raw: bytes) -> None:
         """A revocation frame arrived: verify it (self-signed or by a
@@ -2586,6 +2703,13 @@ class Node:
         here, and the compromised key kept working. A rejected
         frame (forged, untrusted revoker, future-dated) is
         forgotten at once.
+
+        Forwarding is charged to the control-frame budget, like
+        rotations above: when the budget is spent the revocation
+        still applies locally — registry, neighbor and route
+        removal, trust — but is not forwarded and NOT remembered
+        as seen, so a later duplicate copy attempts the forward
+        again once the window slides.
         """
         try:
             revocation = Revocation.from_bytes(raw)
@@ -2598,25 +2722,56 @@ class Node:
         )
         if result not in ("applied", "duplicate"):
             return
-        self._remember_revocation(revocation.node_id)
-        if result != "applied":
+        if result == "duplicate":
+            # The registry answers "duplicate" before verifying.
+            # Only a duplicate copy of the recorded revocation
+            # itself (same signed fields; TTL may differ hop to
+            # hop) falls through, as the retry of a
+            # budget-suppressed forwarding. A forged copy is
+            # neither forwarded nor remembered (remembering it
+            # would block the genuine retry); a different genuine
+            # revocation of the same key is remembered and never
+            # flooded — first valid wins, as before the budget.
+            known = self.key_registry.revocation_for(revocation.node_id)
+            if known is None or (
+                known.pubkey,
+                known.revoker_pubkey,
+                known.reason,
+                known.timestamp_us,
+                known.signature,
+            ) != (
+                revocation.pubkey,
+                revocation.revoker_pubkey,
+                revocation.reason,
+                revocation.timestamp_us,
+                revocation.signature,
+            ):
+                if revocation.verify(self.trusted_official_keys):
+                    self._remember_revocation(revocation.node_id)
+                return
+        if result == "applied":
+            self.neighbors.discard(revocation.node_id)
+            self._heard_neighbors.pop(revocation.node_id, None)
+            self._contact_keys.pop(revocation.node_id, None)
+            self.presence.remove(revocation.node_id)
+            # Routes via the revoked node are dropped (silently:
+            # the revocation itself already floods, and it says
+            # nothing about routes — the next periodic
+            # advertisement simply omits them).
+            self.routes.remove_via(revocation.node_id)
+            self.trusted_official_keys.discard(revocation.pubkey)
+            if revocation.node_id == self.node_id:
+                self._revoked_self = True
+        if revocation.ttl <= 1:
+            self._remember_revocation(revocation.node_id)
             return
-        self.neighbors.discard(revocation.node_id)
-        self._heard_neighbors.pop(revocation.node_id, None)
-        self._contact_keys.pop(revocation.node_id, None)
-        self.presence.remove(revocation.node_id)
-        # Routes via the revoked node are dropped (silently: the
-        # revocation itself already floods, and it says nothing about
-        # routes — the next periodic advertisement simply omits them).
-        self.routes.remove_via(revocation.node_id)
-        self.trusted_official_keys.discard(revocation.pubkey)
-        if revocation.node_id == self.node_id:
-            self._revoked_self = True
-        if revocation.ttl > 1:
-            self._broadcast_raw(
-                revocation.forwarded().to_bytes(),
-                f"revocation:{revocation.node_id}",
-            )
+        if not self._reserve_control_frame():
+            return  # applied locally, not forwarded, not seen
+        self._remember_revocation(revocation.node_id)
+        self._broadcast_raw(
+            revocation.forwarded().to_bytes(),
+            f"revocation:{revocation.node_id}",
+        )
 
     # -- ACKs (v0.4, SPEC section 6.6) ---------------------------------------
 
@@ -2696,12 +2851,13 @@ class Node:
             while len(self._ack_breadcrumbs) > self.max_ack_breadcrumbs:
                 self._ack_breadcrumbs.pop(next(iter(self._ack_breadcrumbs)))
 
-    def _send_ack(self, ack: Ack, next_hop: str | None = None) -> None:
-        """Send an ACK frame for a fragmented packet (partial or
-        complete). The ACK is signed with this node's identity key
-        (v0.7): only the destination can produce an ACK the sender
-        trusts. Marks it as seen first, so the copy that comes back
-        through the flood is not forwarded again by this node.
+    def _send_ack(self, ack: Ack, next_hop: str | None = None) -> bool:
+        """Send an ACK frame for a fragmented packet (partial,
+        complete or reset). The ACK is signed with this node's
+        identity key (v0.7): only the destination can produce an
+        ACK the sender trusts. Marks it as seen first, so the copy
+        that comes back through the flood is not forwarded again
+        by this node.
 
         Routed ACKs (v0.7): when `next_hop` is given — the neighbor
         that delivered the fragment this ACK answers — the ACK is
@@ -2710,15 +2866,29 @@ class Node:
         unicast that reaches nobody falls back to flooding, so a dead
         next hop costs airtime, never delivery. Without `next_hop`
         the ACK floods as before.
+
+        Charged to the control-frame budget (see
+        `_reserve_control_frame`): fragments are unauthenticated,
+        so anyone could draw a signed ACK per forged fragment
+        addressed here. Returns False when the budget is spent —
+        nothing is signed, emitted or remembered as seen, and the
+        caller must not record the ACK as sent (a partial ACK's
+        bitmap in `_last_ack_sent`), so a duplicate fragment
+        draws the ACK again once the window slides. The
+        unicast-with-flood-fallback is one logical frame and is
+        charged once.
         """
+        if not self._reserve_control_frame():
+            return False
         ack = ack.sign(self.identity.sign, self.identity.public_key_bytes)
         self._remember_ack((ack.packet_id, ack.bitmap(), ack.signer_pubkey))
         raw = encode_ack(ack)
         if next_hop is not None:
             if self._transmit_raw_to(raw, ack.packet_id, next_hop):
-                return
+                return True
             # Next hop unreachable: fall back to flooding below.
         self._broadcast_raw(raw, ack.packet_id)
+        return True
 
     def _handle_ack(self, raw: bytes) -> None:
         """An ACK frame arrived: record it if it answers a packet this
@@ -2788,9 +2958,18 @@ class Node:
         key = (ack.packet_id, ack.bitmap(), ack.signer_pubkey)
         if key in self._seen_acks:
             return  # already forwarded this exact ACK
-        self._remember_ack(key)
         if ack.ttl <= 1:
+            self._remember_ack(key)
             return  # last hop: no further forwarding
+        # Forwarding is charged to the control-frame budget: a
+        # validly signed ACK is cheap for its signer to mint in
+        # bulk, and each distinct one used to draw a forward
+        # here. When the budget is spent the ACK is neither
+        # forwarded nor remembered as seen, so a later copy
+        # attempts the forward again once the window slides.
+        if not self._reserve_control_frame():
+            return
+        self._remember_ack(key)
         forwarded = encode_ack(ack.forwarded())
         next_hop = self._ack_breadcrumbs.get((ack.packet_id, signer_id))
         if next_hop is not None:
@@ -2836,12 +3015,18 @@ class Node:
         """Empty-bitmap ACK: "my reassembly of this packet failed
         verification and was discarded -- retransmit everything"
         (see rmp/ack.py). Signed like any ACK, so only the real
-        destination can reset a sender's tracker."""
-        self._last_ack_sent.pop((fragment.packet_id, fragment.total), None)
-        self._send_ack(
+        destination can reset a sender's tracker. The partial
+        bitmap is forgotten only when the reset actually goes
+        out: a budget-suppressed reset leaves the sender still
+        believing that bitmap, and this node must not pretend
+        otherwise."""
+        if self._send_ack(
             Ack(fragment.packet_id, fragment.total, frozenset()),
             next_hop=from_node,
-        )
+        ):
+            self._last_ack_sent.pop(
+                (fragment.packet_id, fragment.total), None
+            )
 
     def _handle_fragment(self, raw: bytes, from_node: str | None) -> str:
         """A fragment arrived. Returns "fragment" while the packet is
@@ -2931,13 +3116,19 @@ class Node:
                     if self._last_ack_sent.get(
                         (fragment.packet_id, total)
                     ) != received:
-                        self._send_ack(
+                        # Remembered only when the ACK actually
+                        # goes out: a budget-suppressed partial
+                        # ACK must not mark this bitmap as ACKed,
+                        # or the duplicate fragment that would
+                        # re-draw it after the window slides would
+                        # be suppressed as a repeat.
+                        if self._send_ack(
                             Ack(fragment.packet_id, total, received),
                             next_hop=from_node,
-                        )
-                        self._remember_last_ack(
-                            fragment.packet_id, total, received
-                        )
+                        ):
+                            self._remember_last_ack(
+                                fragment.packet_id, total, received
+                            )
             return "fragment"
         # The packet completed (or failed verification below): the
         # partial-ACK bitmap has done its job either way. Dropping

@@ -191,6 +191,18 @@ export const RATE_LIMIT_PACKETS = 30;
 export const RATE_LIMIT_WINDOW_MS = 60_000;
 export const RATE_LIMIT_BLOCK_MS = 300_000;
 export const MAX_TRACKED_ORIGINS = 1_024;
+// Global control-frame emission budget: attacker-triggerable
+// control emissions only — generated ACKs (partial, complete and
+// reset), forwarded ACKs, and forwarded rotation/revocation
+// announcements. Own originated rotation/revocation, beacons,
+// route updates and packets/fragments are not covered. One
+// max-size fragmented packet (128 fragments) legitimately draws
+// up to 128 partial ACKs, so the default 256 is two max packets
+// per minute; attacker-triggered control emissions are capped
+// at ~4.3/s. The controlFrameBudget/controlFrameWindowMs
+// constructor options tune it.
+export const CONTROL_FRAME_BUDGET = 256;
+export const CONTROL_FRAME_WINDOW_MS = 60_000;
 const MAX_BEACON_NAME_LEN = 32;
 // Key registry bounds (SPEC section 4.6, rmp/rotation.py + rmp/node.py).
 export const MAX_ROTATIONS = 1_024;
@@ -594,6 +606,8 @@ export class MeshNode {
       rateLimitWindowMs = RATE_LIMIT_WINDOW_MS,
       rateLimitBlockMs = RATE_LIMIT_BLOCK_MS,
       rateLimitMaxTrackedOrigins = MAX_TRACKED_ORIGINS,
+      controlFrameBudget = CONTROL_FRAME_BUDGET,
+      controlFrameWindowMs = CONTROL_FRAME_WINDOW_MS,
       reassemblyMaxConcurrent = REASSEMBLY_MAX_CONCURRENT,
       reassemblyMaxTotalBytes = REASSEMBLY_MAX_TOTAL_BYTES,
       reassemblyTimeoutMs = REASSEMBLY_TIMEOUT_MS,
@@ -626,6 +640,7 @@ export class MeshNode {
       ["maxSeenDestinations", maxSeenDestinations],
       ["rateLimitPackets", rateLimitPackets],
       ["rateLimitMaxTrackedOrigins", rateLimitMaxTrackedOrigins],
+      ["controlFrameBudget", controlFrameBudget],
       ["reassemblyMaxConcurrent", reassemblyMaxConcurrent],
       ["reassemblyMaxTotalBytes", reassemblyMaxTotalBytes],
       ["reassemblyTimeoutMs", reassemblyTimeoutMs],
@@ -639,6 +654,10 @@ export class MeshNode {
     // whole milliseconds as in the Kotlin limiter.
     if (!Number.isInteger(rateLimitWindowMs) || rateLimitWindowMs <= 0)
       throw new TypeError("rateLimitWindowMs must be a positive integer");
+    // Control-frame budget window, validated like the rate-limit
+    // window above (budget >= 1 in the caps loop, window > 0).
+    if (!Number.isInteger(controlFrameWindowMs) || controlFrameWindowMs <= 0)
+      throw new TypeError("controlFrameWindowMs must be a positive integer");
     // Route expiry (how long a route lives without a refresh),
     // validated like the rate-limit window above, in whole
     // milliseconds as in the Kotlin/Rust nodes (Python takes
@@ -741,6 +760,10 @@ export class MeshNode {
     this.rateLimitWindowMs = rateLimitWindowMs;
     this.rateLimitBlockMs = rateLimitBlockMs;
     this.rateLimitMaxTrackedOrigins = rateLimitMaxTrackedOrigins;
+    // Global control-frame emission budget (see
+    // CONTROL_FRAME_BUDGET), readable like the caps above.
+    this.controlFrameBudget = controlFrameBudget;
+    this.controlFrameWindowMs = controlFrameWindowMs;
     // Fragment-reassembly DoS limits (SPEC section 6.5),
     // readable like the caps above: simultaneous incomplete
     // reassemblies, total bytes held across them, and the
@@ -846,6 +869,9 @@ export class MeshNode {
     this._routeFrameSeq = 0;
     this._seen = new Map(); // "origin:packet_id" -> best TTL processed, or null if originated here
     this._rate = new Map(); // origin -> {arrivals: [ms], blockedUntil: ms}
+    // Emission times (node clock) of covered control frames in
+    // the current sliding window; only actual emissions count.
+    this._controlFrameEmissions = [];
     this._reassembler = new FragmentReassembler({
       maxConcurrent: reassemblyMaxConcurrent,
       maxTotalBytes: reassemblyMaxTotalBytes,
@@ -1214,6 +1240,27 @@ export class MeshNode {
     while (set.size > cap) set.delete(set.keys().next().value);
   }
 
+  // Spend one unit of the global control-frame budget for one
+  // logical covered emission (see CONTROL_FRAME_BUDGET): true
+  // when the frame may go out — counted once here, however many
+  // transports/profiles it then crosses (a unicast that falls
+  // back to flooding is still one) — false when the sliding
+  // window over the node's clock is already full. A suppressed
+  // emission counts nothing and callers must leave no state
+  // behind that would block a later retry (no seen-set entry,
+  // no last-ACK-sent update), so a duplicate copy arriving
+  // after the window advances can still draw/forward the frame.
+  _spendControlFrameBudget() {
+    const nowMs = this._now();
+    this._controlFrameEmissions = this._controlFrameEmissions.filter(
+      (t) => t > nowMs - this.controlFrameWindowMs,
+    );
+    if (this._controlFrameEmissions.length >= this.controlFrameBudget)
+      return false;
+    this._controlFrameEmissions.push(nowMs);
+    return true;
+  }
+
   // Registry rules (rmp/rotation.py KeyRegistry): first valid
   // announcement wins, a revoked key cannot rotate, far-future
   // announcements are not credible.
@@ -1254,16 +1301,46 @@ export class MeshNode {
     // forged copy racing ahead cannot poison the seen set and block
     // the genuine announcement (rmp/node.py _handle_rotation).
     if (result !== "applied" && result !== "duplicate") return "invalid";
+    if (
+      result === "duplicate" &&
+      this._rotations.get(announcement.old_node_id) !== announcement.new_node_id
+    ) {
+      // A conflicting second rotation for the same old key: the
+      // registry keeps the first, and this node does not forward
+      // a rotation it did not apply — a downstream node that
+      // never saw the first would apply the second and the mesh
+      // would diverge.
+      this._rememberSeen(this._seenRotations, key, this.maxSeenRotations);
+      return "rotation";
+    }
+    if (result === "duplicate" && !announcement.verify()) {
+      // The registry answers "duplicate" before verifying, so a
+      // forged copy naming the recorded old/new pair reaches
+      // here too. Neither forwarded nor remembered: remembering
+      // it would block the genuine copy's forwarding retry.
+      return "invalid";
+    }
+    if (result === "applied") {
+      // Local application happens even when forwarding below is
+      // suppressed by the control-frame budget.
+      this._contactKeys.delete(announcement.old_node_id);
+      this._rememberContactKey(announcement.new_node_id, announcement.new_enc_pubkey);
+      // A rotated official key moves the trust with it.
+      const oldHex = announcement.old_pubkey.toString("hex");
+      if (this.trustedOfficialKeys.delete(oldHex))
+        this.trustedOfficialKeys.add(announcement.new_pubkey.toString("hex"));
+    }
+    if (announcement.ttl <= 1) {
+      this._rememberSeen(this._seenRotations, key, this.maxSeenRotations);
+      return "rotation";
+    }
+    // Forwarding is a covered control emission. When the budget
+    // is exhausted, emit nothing and do not mark the announcement
+    // seen: a later duplicate copy (a registry duplicate, not
+    // seen) attempts forwarding again once the budget allows.
+    if (!this._spendControlFrameBudget()) return "rotation";
     this._rememberSeen(this._seenRotations, key, this.maxSeenRotations);
-    if (result !== "applied") return "rotation";
-    this._contactKeys.delete(announcement.old_node_id);
-    this._rememberContactKey(announcement.new_node_id, announcement.new_enc_pubkey);
-    // A rotated official key moves the trust with it.
-    const oldHex = announcement.old_pubkey.toString("hex");
-    if (this.trustedOfficialKeys.delete(oldHex))
-      this.trustedOfficialKeys.add(announcement.new_pubkey.toString("hex"));
-    if (announcement.ttl > 1)
-      this._transmitFrame(encodeRotation({ ...announcement, ttl: announcement.ttl - 1 }));
+    this._transmitFrame(encodeRotation({ ...announcement, ttl: announcement.ttl - 1 }));
     return "rotation";
   }
 
@@ -1277,19 +1354,56 @@ export class MeshNode {
     if (this._seenRevocations.has(revocation.node_id)) return "revocation";
     const result = this._applyRevocation(revocation);
     if (result !== "applied" && result !== "duplicate") return "invalid";
+    if (result === "duplicate") {
+      // The registry answers "duplicate" before verifying. Only
+      // a duplicate copy of the recorded revocation itself
+      // (same signed fields; TTL may differ hop to hop) falls
+      // through, as the retry of a budget-suppressed forwarding.
+      // A forged copy is neither forwarded nor remembered; a
+      // different genuine revocation of the same key is
+      // remembered and never flooded — first valid wins.
+      const known = this._revocations.get(revocation.node_id);
+      const same =
+        known &&
+        known.pubkey.equals(revocation.pubkey) &&
+        known.revoker_pubkey.equals(revocation.revoker_pubkey) &&
+        known.reason === revocation.reason &&
+        known.timestamp_us === revocation.timestamp_us &&
+        known.signature.equals(revocation.signature);
+      if (!same) {
+        if (revocation.verify(this.trustedOfficialKeys))
+          this._rememberSeen(
+            this._seenRevocations,
+            revocation.node_id,
+            this.maxSeenRevocations,
+          );
+        return "revocation";
+      }
+    }
+    if (result === "applied") {
+      // Local application happens even when forwarding below is
+      // suppressed by the control-frame budget.
+      this.neighbors.delete(revocation.node_id);
+      this._heardNeighbors.delete(revocation.node_id);
+      this._contactKeys.delete(revocation.node_id);
+      // Routes via the revoked node are dropped (silently: the
+      // revocation itself already floods, and it says nothing about
+      // routes — the next periodic advertisement simply omits them).
+      this.routes.removeVia(revocation.node_id);
+      this.trustedOfficialKeys.delete(revocation.pubkey.toString("hex"));
+      if (revocation.node_id === this.nodeId) this._revokedSelf = true;
+    }
+    if (revocation.ttl <= 1) {
+      this._rememberSeen(this._seenRevocations, revocation.node_id, this.maxSeenRevocations);
+      return "revocation";
+    }
+    // Forwarding is a covered control emission. When the budget
+    // is exhausted, emit nothing and do not mark the revocation
+    // seen: a later duplicate copy (a registry duplicate, not
+    // seen) attempts forwarding again once the budget allows.
+    if (!this._spendControlFrameBudget()) return "revocation";
     this._rememberSeen(this._seenRevocations, revocation.node_id, this.maxSeenRevocations);
-    if (result !== "applied") return "revocation";
-    this.neighbors.delete(revocation.node_id);
-    this._heardNeighbors.delete(revocation.node_id);
-    this._contactKeys.delete(revocation.node_id);
-    // Routes via the revoked node are dropped (silently: the
-    // revocation itself already floods, and it says nothing about
-    // routes — the next periodic advertisement simply omits them).
-    this.routes.removeVia(revocation.node_id);
-    this.trustedOfficialKeys.delete(revocation.pubkey.toString("hex"));
-    if (revocation.node_id === this.nodeId) this._revokedSelf = true;
-    if (revocation.ttl > 1)
-      this._transmitFrame(encodeRevocation({ ...revocation, ttl: revocation.ttl - 1 }));
+    this._transmitFrame(encodeRevocation({ ...revocation, ttl: revocation.ttl - 1 }));
     return "revocation";
   }
 
@@ -2353,7 +2467,14 @@ export class MeshNode {
   // frame lost, or a broadcast-only transport with no
   // transmitTo) falls back to flooding, so a dead next hop costs
   // airtime, never delivery. Without nextHop the ACK floods.
+  // A generated ACK is a covered control emission (one count,
+  // unicast-with-flood-fallback included): when the budget is
+  // exhausted nothing is signed, remembered or emitted and
+  // false is returned, so the caller leaves its last-ACK-sent
+  // tracking untouched and a later duplicate fragment can draw
+  // the ACK again. Returns true when the ACK was emitted.
   _sendAck(packetId, total, received, nextHop = null) {
+    if (!this._spendControlFrameBudget()) return false;
     const ack = {
       packet_id: packetId,
       total,
@@ -2375,9 +2496,10 @@ export class MeshNode {
     );
     const meta = { packetId };
     if (nextHop !== null && this._transmitFrameTo(frame, nextHop, meta) > 0)
-      return;
+      return true;
     // No next hop, or it was unreachable: flood as before.
     this._transmitFrame(frame, meta);
+    return true;
   }
 
   _sendResetAck(fragment, fromNode = null) {
@@ -2385,9 +2507,11 @@ export class MeshNode {
     // discarded — retransmit everything" (rmp/node.py). Signed
     // like any ACK, so only the real destination can reset a
     // sender's tracker, and sent back to the delivering neighbor
-    // like any ACK.
-    this._lastAckSent.delete(`${fragment.packet_id}:${fragment.total}`);
-    this._sendAck(fragment.packet_id, fragment.total, [], fromNode);
+    // like any ACK. A budget-suppressed reset leaves the
+    // last-ACK-sent tracking untouched, like a suppressed
+    // partial ACK.
+    if (this._sendAck(fragment.packet_id, fragment.total, [], fromNode))
+      this._lastAckSent.delete(`${fragment.packet_id}:${fragment.total}`);
   }
 
   // An ACK arrived: record it when it answers a packet this node
@@ -2409,8 +2533,14 @@ export class MeshNode {
   // needs a single complete ACK — a union of partial bitmaps can
   // cover every index while no version ever verified — and an
   // empty bitmap is the destination's reset, clearing every
-  // confirmation. Returns "ack" when recorded or relayed, "dropped"
-  // for a duplicate/forged/spent ACK, "invalid" when malformed.
+  // confirmation. Forwarding is a covered control emission
+  // (one count, unicast-with-flood-fallback included); a
+  // budget-suppressed forward emits nothing and is not
+  // remembered in the seen set, so a later duplicate copy can
+  // still be forwarded once the budget allows. Returns "ack"
+  // when recorded or relayed, "dropped" for a
+  // duplicate/forged/spent/budget-suppressed ACK, "invalid"
+  // when malformed.
   _handleAck(frame) {
     let ack;
     try {
@@ -2440,8 +2570,12 @@ export class MeshNode {
     if (!ack.verifySigner()) return "dropped"; // forged: unremembered
     const key = `${ack.packet_id}:${ack.bitmap.toString("hex")}:${ack.signer_pubkey.toString("hex")}`;
     if (this._seenAcks.has(key)) return "dropped";
+    if (ack.ttl <= 1) {
+      this._rememberSeen(this._seenAcks, key, this.maxSeenAcks);
+      return "dropped"; // last hop: no emission, nothing spent
+    }
+    if (!this._spendControlFrameBudget()) return "dropped"; // unremembered
     this._rememberSeen(this._seenAcks, key, this.maxSeenAcks);
-    if (ack.ttl <= 1) return "dropped"; // last hop
     const forwarded = encodeAck({ ...ack, ttl: ack.ttl - 1 });
     const meta = { packetId: ack.packet_id };
     // The ACK's signer is the destination it answers for, which
@@ -2508,7 +2642,10 @@ export class MeshNode {
       // Partial: ACK what this version holds, only when the bitmap
       // changed, so a duplicate fragment draws no repeat ACK. The
       // ACK goes straight back to the neighbor that delivered
-      // this fragment (the first step of the return path).
+      // this fragment (the first step of the return path). A
+      // budget-suppressed ACK does not update the last-ACK-sent
+      // tracking, so a later duplicate fragment draws it again
+      // once the budget allows.
       if (mine) {
         const snapshot = this._reassembler.snapshot(fragment.packet_id, {
           total: fragment.total,
@@ -2519,16 +2656,18 @@ export class MeshNode {
           const key = `${fragment.packet_id}:${snapshot.total}`;
           const receivedKey = snapshot.received.join(",");
           if (this._lastAckSent.get(key) !== receivedKey) {
-            this._sendAck(
+            const emitted = this._sendAck(
               fragment.packet_id,
               snapshot.total,
               snapshot.received,
               fromNode,
             );
-            this._lastAckSent.delete(key);
-            this._lastAckSent.set(key, receivedKey);
-            while (this._lastAckSent.size > this.maxLastAckSent)
-              this._lastAckSent.delete(this._lastAckSent.keys().next().value);
+            if (emitted) {
+              this._lastAckSent.delete(key);
+              this._lastAckSent.set(key, receivedKey);
+              while (this._lastAckSent.size > this.maxLastAckSent)
+                this._lastAckSent.delete(this._lastAckSent.keys().next().value);
+            }
           }
         }
       }
@@ -2587,7 +2726,9 @@ export class MeshNode {
     // revoked origin — and confirming it would report a delivery
     // that never happened. Anything else gets the reset. A TTL-0
     // completion is a dead copy, not a poisoning: no ACK, no reset,
-    // not remembered, so a later live version still arrives.
+    // not remembered, so a later live version still arrives. The
+    // completed-fragment memory below stays even when the complete
+    // ACK is budget-suppressed: a duplicate fragment re-draws it.
     const addressedHere =
       packet.destination === this.nodeId ||
       this._aliases.has(packet.destination);

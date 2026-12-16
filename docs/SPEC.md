@@ -610,8 +610,49 @@ Rules:
 The store-and-forward queue was already bounded before this (500
 packets, oldest evicted first — section 4.3), and the fragment
 reassembler already caps simultaneous reassemblies and total bytes
-(section 6.5), so the rate limiter closes the last unbounded intake:
-packets accepted for relay.
+(section 6.5), so the rate limiter bounds packets accepted for
+relay. It does not by itself bound what a node can be made to
+*emit*: fragments are unauthenticated, so distinct fragments
+addressed to a node each drew a signed partial ACK, and distinct
+valid ACK, rotation and revocation frames were each flooded
+onward at the sender's rate — a control-frame flood with no
+budget at all.
+
+**Control-frame emission budget.** Each node therefore also caps
+the control frames a third party can make it emit — generated
+ACKs (partial, complete and reset, section 6.6), forwarded ACKs,
+forwarded rotation announcements and forwarded revocations
+(section 4.6) — at **256 emissions per 60 seconds** by default
+(sliding window, one count per logical frame regardless of how
+many transports carry it). The default is calibrated to the
+fragmentation cap: one maximum-size fragmented packet (128
+fragments, section 6.5) legitimately draws up to 128 partial
+ACKs, so 256 is two maximum packets per minute, while an
+attacker's amplification through this node is capped at about
+4.3 emissions per second. Frames a node originates on its own
+behalf (its own rotation or revocation, beacons, route updates)
+and ordinary packets/fragments are not charged. When the budget
+is spent the emission is suppressed, but nothing else changes:
+a rotation or revocation still applies locally, and suppression
+leaves no state that blocks a later retry — a suppressed
+partial ACK is not recorded as sent, a suppressed forward is
+not marked seen, so a later genuine duplicate copy attempts
+the forward again once the window slides. Only a genuine
+duplicate of the recorded frame may retry that way: a forged
+copy (the registry answers "duplicate" before verifying) is
+neither forwarded nor remembered, and a conflicting second
+rotation/revocation for the same key is remembered and never
+flooded (first valid wins, section 4.6). The budget and window
+are node options in all four implementations
+(`control_frame_budget`/`control_frame_window_s`,
+`controlFrameBudget`/`controlFrameWindowMs`,
+`NodeOptions.control_frame_budget`/`control_frame_window_ms`;
+budget >= 1, window > 0), pinned by the behavioral conformance
+matrix. What it does not stop: the inbound cost of receiving
+and verifying the flood itself (one signature verification per
+forged frame, as above), and a Sybil flood's aggregate across
+many victim nodes — each node's own emissions are bounded,
+the attacker's transmissions are not.
 
 Implementation: `rmp/limits.py` (`RateLimiter`), `rmp/router.py`
 (the check), `rmp/node.py` (optional `rate_limiter` parameter);

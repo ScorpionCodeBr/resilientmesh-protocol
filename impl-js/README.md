@@ -105,6 +105,22 @@ in simulation, mirroring the reference node's core behavior
   when addressed to this node), relayed flooded with TTL-1, and a
   TTL-0 copy is dropped unremembered so a later live copy still
   arrives — the Python router's semantics.
+- A global control-frame emission budget caps the
+  attacker-triggerable control frames — generated ACKs (partial,
+  complete, reset), forwarded ACKs, and forwarded
+  rotation/revocation announcements — at 256 per 60 s sliding
+  window by default (one max-size fragmented packet legitimately
+  draws up to 128 partial ACKs, so 256 is two max packets per
+  minute, ~4.3/s); the `controlFrameBudget`/
+  `controlFrameWindowMs` constructor options tune it. Own
+  originated rotation/revocation, beacons, route updates and
+  packets/fragments are not covered, and one logical frame
+  counts once even when a unicast falls back to flooding. A
+  budget-suppressed emission leaves no state blocking a retry:
+  the partial-ACK tracking is not updated, a forwarded ACK is
+  not remembered as seen, and a rotation/revocation is still
+  applied locally but not marked seen, so a duplicate copy
+  after the window advances forwards it then.
 - Store-and-forward (`store.mjs`, mirroring `rmp/store.py`): a
   send or relay that reaches nobody is queued and retried by
   `retryPending()`, when a new neighbor's beacon arrives, and on

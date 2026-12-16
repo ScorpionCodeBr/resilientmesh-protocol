@@ -4111,4 +4111,86 @@ class MeshNodeTest {
         defaults.stop()
         node.stop()
     }
+
+    @Test
+    fun `control-frame budget caps ack generation and rotation forwarding`() {
+        // Fragments are unauthenticated and rotation frames
+        // flood, so without a global budget anyone in range
+        // could make this node emit ACKs and forward rotations
+        // without bound. The budget counts actual emissions in
+        // a sliding window over the node's monotonic (presence)
+        // clock; suppression leaves no state that blocks a
+        // later retry. The oracle is the frames the transport
+        // actually emitted.
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(256, defaults.controlFrameBudget)
+        assertEquals(60_000L, defaults.controlFrameWindowMs)
+        defaults.stop()
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("bad"), controlFrameBudget = 0)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("bad"), controlFrameWindowMs = 0)
+        }
+
+        var nowMs = 1_000_000L
+        val medium = FakeMedium()
+        val node = MeshNode(
+            identity = Identity.generate("node"),
+            transports = listOf(
+                FakeTransport("wifi-direct", 1_000_000, medium, "node"),
+            ),
+            presence = NeighborTable(clock = { nowMs }),
+            controlFrameBudget = 2,
+            controlFrameWindowMs = 60_000,
+        )
+        val transport = node.transports[0] as FakeTransport
+
+        // Three distinct incomplete packets addressed here:
+        // each first fragment would draw a partial ACK, but
+        // only the budget's two are emitted.
+        fun fragment(packetIndex: Int) = encodeFragment(
+            Fragment(
+                packetId = "%032x".format(packetIndex + 1),
+                index = 0,
+                total = 2,
+                data = "data".toByteArray(),
+                destination = node.nodeId,
+            ),
+        )
+        node.receive(fragment(0))
+        node.receive(fragment(1))
+        assertEquals(2, transport.ackBroadcastCalls)
+        node.receive(fragment(2))
+        assertEquals(2, transport.ackBroadcastCalls)
+        // The suppressed ACK left no last-ACK bitmap behind:
+        // only the two emitted ACKs are remembered.
+        assertEquals(2, node.lastAckSentCount)
+
+        // A valid rotation arriving with the budget exhausted
+        // is applied locally but not forwarded.
+        val old = Identity.generate("old")
+        val new = Identity.generate("new")
+        val announcement = RotationAnnouncement.create(old, new)
+        val broadcastsBefore = transport.broadcastCalls
+        node.receive(announcement.toBytes())
+        assertEquals(new.nodeId, node.resolve(old.nodeId))
+        assertEquals(broadcastsBefore, transport.broadcastCalls)
+
+        // Once the window slides past the two ACK emissions,
+        // the suppressed triggers succeed on retry: the same
+        // fragment re-draws its partial ACK (no last-ACK state
+        // blocked it), and a duplicate copy of the rotation —
+        // a registry duplicate that was never marked seen — is
+        // forwarded.
+        nowMs += 60_000
+        node.receive(fragment(2))
+        assertEquals(3, transport.ackBroadcastCalls)
+        node.receive(announcement.toBytes())
+        assertEquals(broadcastsBefore + 2, transport.broadcastCalls)
+        // Forwarded once: a further copy is a seen duplicate.
+        node.receive(announcement.toBytes())
+        assertEquals(broadcastsBefore + 2, transport.broadcastCalls)
+        node.stop()
+    }
 }
