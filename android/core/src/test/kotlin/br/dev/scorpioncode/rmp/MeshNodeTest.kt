@@ -3398,6 +3398,60 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `route expiry is a constructor option`() {
+        // Route expiry was hardcoded at 90 s in every node,
+        // unlike the route-table caps: a deployment could not
+        // tune how long a route lives without a refresh via
+        // the node options.
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(DEFAULT_ROUTE_EXPIRY_MS, defaults.routeExpiryMs)
+        assertEquals(90_000L, defaults.routeExpiryMs)
+        assertEquals(DEFAULT_ROUTE_EXPIRY_MS, defaults.routes.expiryMs)
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), routeExpiryMs = 0)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), routeExpiryMs = -1)
+        }
+        // With an injected table the expiry belongs on that
+        // table: passing both is refused instead of one
+        // silently winning.
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                routeTable = RouteTable("self", expiryMs = 5_000),
+                routeExpiryMs = 1_000,
+            )
+        }
+        // An injected table keeps its own expiry, and the node
+        // reports it.
+        val injectedId = Identity.generate("injected")
+        val injected = MeshNode(
+            identity = injectedId,
+            routeTable = RouteTable(injectedId.nodeId, expiryMs = 5_000),
+        )
+        assertEquals(5_000L, injected.routeExpiryMs)
+        // A short expiry is enforced: the route learned at
+        // t=1,000,000 is live just before the horizon and gone
+        // just after it.
+        val node = MeshNode(
+            identity = Identity.generate("a"),
+            routeExpiryMs = 5_000,
+        )
+        assertEquals(5_000L, node.routeExpiryMs)
+        assertEquals(5_000L, node.routes.expiryMs)
+        assertEquals(
+            "accepted",
+            node.routes.update("d1", "n", 1, 0, nowMs = 1_000_000),
+        )
+        assertNotNull(node.routes.lookup("d1", nowMs = 1_004_000))
+        assertNull(node.routes.lookup("d1", nowMs = 1_006_000))
+        defaults.stop()
+        injected.stop()
+        node.stop()
+    }
+
+    @Test
     fun `store queue cap and expiry are constructor options`() {
         // The store-and-forward queue cap and expiry were only
         // reachable by injecting a whole PacketStore, unlike the

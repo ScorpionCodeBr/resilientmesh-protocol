@@ -24,7 +24,7 @@
 > custo medido igual ao caminho mais curto). Desde a v0.6 há também um **app Android** (Kotlin)
 > com transportes reais de BLE e Wi-Fi Direct e uma tela única — o APK
 > agora **compila aqui**, mas **nunca foi instalado nem rodado num
-> celular**: o núcleo Kotlin está verificado (320 testes,
+> celular**: o núcleo Kotlin está verificado (321 testes,
 > formato de fio idêntico ao Python). Ver
 > [`android/BUILD.md`](android/BUILD.md) e
 > [`docs/FIELD_TEST.md`](docs/FIELD_TEST.md). Os transportes de rádio
@@ -96,7 +96,7 @@ android/        app Android (v0.6.0) — Kotlin, rádios reais; o APK
                 compila aqui (ver android/BUILD.md), mas nunca foi
                 instalado nem rodado num celular
   core/          porte em Kotlin puro de rmp/ (formato de fio idêntico,
-                 320 testes) — MeshNode, Packet, Cbor, Crypto, Fragment,
+                 321 testes) — MeshNode, Packet, Cbor, Crypto, Fragment,
                  Ack, Presence, Rotation, Routing, Transport (interface)
   app/           transportes BLE + Wi-Fi Direct, MeshService em primeiro
                  plano, tela única (vizinhos, inbox, envio, SOS)

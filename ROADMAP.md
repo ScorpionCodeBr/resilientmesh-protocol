@@ -2219,6 +2219,26 @@ limiting against DoS; no PKI/automatic key exchange.
   eviction behavior unchanged). Simulation only — no radio
   claim (388 Python tests, 64 JS node checks, 320 Kotlin
   `:core` tests, 134 Rust tests).
+* **Route-expiry node option in all four nodes (Dec/2026):**
+  route expiry — how long a route lives without a refresh —
+  was hardcoded at 90 s in the Python, JavaScript, Kotlin
+  and Rust nodes, unlike the route-table caps, so a
+  deployment could not tune it (a denser mesh may want
+  routes to die sooner, a sparser one to keep them longer)
+  and a test could not reach expiry without waiting out the
+  horizon. `route_expiry_s` (Python, seconds) and
+  `routeExpiryMs`/`route_expiry_ms` (JavaScript/Kotlin/Rust,
+  milliseconds) are now validated constructor options
+  (> 0) with the same default (90 s), wired into the route
+  table the node creates; in Python and Kotlin, where the
+  table can be injected, the expiry belongs on that table,
+  so passing both is refused instead of one silently
+  winning (the `max_routes`/`maxRoutes` rule), and the
+  readable `route_expiry_s`/`routeExpiryMs`/
+  `route_expiry_ms` reports the effective value either way
+  (expiry behavior unchanged). Simulation only — no radio
+  claim (389 Python tests, 65 JS node checks, 321 Kotlin
+  `:core` tests, 135 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

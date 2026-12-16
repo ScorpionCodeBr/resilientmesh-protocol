@@ -6,7 +6,7 @@
 > was installed on this machine (platform 34, build-tools 34.0.0,
 > platform-tools, cmdline-tools under `~/workspace/.toolchain/android-sdk/`;
 > Gradle 8.5 under `~/workspace/.toolchain/gradle-8.5/`). What *was* compiled
-> and tested here is the `:core` module (pure Kotlin/JVM, 320 tests
+> and tested here is the `:core` module (pure Kotlin/JVM, 321 tests
 > — see below) plus the full `:app` module (BLE + Wi-Fi Direct + UI).
 > The `:app` module is written against the Android SDK 34 APIs and
 > still carries `VERIFY IN ANDROID STUDIO` markers where a signature
@@ -136,7 +136,7 @@ android/
   settings.gradle.kts / build.gradle.kts / gradle.properties
   gradle/wrapper/gradle-wrapper.properties   (Gradle 8.5)
   core/            pure Kotlin/JVM port of rmp/ (packet, CBOR, crypto,
-                   fragment, ACK, presence, limits, MeshNode) + 320 tests
+                   fragment, ACK, presence, limits, MeshNode) + 321 tests
   core/README.md   wire-format contract (read before touching :core)
   app/             Android app: BLE + Wi-Fi Direct transports,
                    foreground MeshService, one-screen UI

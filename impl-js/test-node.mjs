@@ -2231,6 +2231,30 @@ check("table caps are constructor options, as in the other nodes", () => {
   assert.ok(keys.knownEncryptionKey(e.nodeId).equals(e.encryptionPubkey));
 });
 
+check("route expiry is a constructor option, as in the other nodes", () => {
+  const dflt = new MeshNode({ name: "defaults" });
+  assert.equal(dflt.routeExpiryMs, 90_000);
+  assert.equal(dflt.routes.expiryMs, 90_000);
+  for (const bad of [0, -1, 1.5, "90000"]) {
+    assert.throws(
+      () => new MeshNode({ routeExpiryMs: bad }),
+      /routeExpiryMs must be a positive integer/,
+    );
+  }
+  // A short expiry is enforced on the node's own clock: the
+  // route learned now is live just before the horizon and gone
+  // just after it.
+  let nowMs = 1_000_000;
+  const node = new MeshNode({ name: "a", now: () => nowMs, routeExpiryMs: 5_000 });
+  assert.equal(node.routeExpiryMs, 5_000);
+  assert.equal(node.routes.expiryMs, 5_000);
+  assert.equal(node.routes.update("d1", "n", 1, 0), "accepted");
+  nowMs += 4_000;
+  assert.ok(node.routeTo("d1"));
+  nowMs += 2_000;
+  assert.equal(node.routeTo("d1"), null);
+});
+
 check("dedup/remember caps are constructor options, as in the other nodes", () => {
   const dflt = new MeshNode({ name: "defaults" });
   assert.equal(dflt.maxCompletedFragments, 256);

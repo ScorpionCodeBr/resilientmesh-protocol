@@ -137,6 +137,7 @@ import {
 import {
   DEFAULT_MAX_ROUTES,
   DEFAULT_MAX_SEEN_DESTINATIONS,
+  DEFAULT_ROUTE_EXPIRY_MS,
   DEFAULT_ROUTE_UPDATE_INTERVAL_MS,
   INFINITY_METRIC,
   LINK_QUALITY_WINDOW,
@@ -315,6 +316,7 @@ export class MeshNode {
       maxRevocations = MAX_REVOCATIONS,
       maxRoutes = DEFAULT_MAX_ROUTES,
       maxSeenDestinations = DEFAULT_MAX_SEEN_DESTINATIONS,
+      routeExpiryMs = DEFAULT_ROUTE_EXPIRY_MS,
       rateLimitPackets = RATE_LIMIT_PACKETS,
       rateLimitWindowMs = RATE_LIMIT_WINDOW_MS,
       rateLimitBlockMs = RATE_LIMIT_BLOCK_MS,
@@ -356,6 +358,12 @@ export class MeshNode {
     // whole milliseconds as in the Kotlin limiter.
     if (!Number.isInteger(rateLimitWindowMs) || rateLimitWindowMs <= 0)
       throw new TypeError("rateLimitWindowMs must be a positive integer");
+    // Route expiry (how long a route lives without a refresh),
+    // validated like the rate-limit window above, in whole
+    // milliseconds as in the Kotlin/Rust nodes (Python takes
+    // route_expiry_s in seconds).
+    if (!Number.isInteger(routeExpiryMs) || routeExpiryMs <= 0)
+      throw new TypeError("routeExpiryMs must be a positive integer");
     if (!Number.isInteger(rateLimitBlockMs) || rateLimitBlockMs < 0)
       throw new TypeError("rateLimitBlockMs must be a non-negative integer");
     if (maxPending !== null && (!Number.isInteger(maxPending) || maxPending < 1))
@@ -419,6 +427,7 @@ export class MeshNode {
     this.maxRevocations = maxRevocations;
     this.maxRoutes = maxRoutes;
     this.maxSeenDestinations = maxSeenDestinations;
+    this.routeExpiryMs = routeExpiryMs;
     // Per-origin rate limiter (SPEC section 4.5), readable like
     // the table caps above.
     this.rateLimitPackets = rateLimitPackets;
@@ -502,6 +511,7 @@ export class MeshNode {
     // flooded; without a route it floods as before.
     this.routes = new RouteTable(this.nodeId, {
       now: this._now,
+      expiryMs: routeExpiryMs,
       maxRoutes,
       maxSeenDestinations,
     });

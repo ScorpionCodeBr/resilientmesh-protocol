@@ -71,6 +71,7 @@ from rmp.router import Router
 from rmp.routing import (
     DEFAULT_MAX_ROUTES,
     DEFAULT_MAX_SEEN_DESTINATIONS,
+    DEFAULT_ROUTE_EXPIRY_S,
     INFINITY_METRIC,
     MAX_ROUTES_PER_UPDATE,
     RouteTable,
@@ -273,6 +274,7 @@ class Node:
         max_neighbors: int | None = None,
         max_routes: int | None = None,
         max_seen_destinations: int | None = None,
+        route_expiry_s: float | None = None,
         max_rotations: int | None = None,
         max_revocations: int | None = None,
         max_pending: int | None = None,
@@ -331,12 +333,16 @@ class Node:
                 "max_neighbors belongs on the NeighborTable passed "
                 "as presence"
             )
-        # The route-table caps as node options (mirrors
-        # `maxRoutes`/`maxSeenDestinations` in the JavaScript node
-        # and `NodeOptions.max_routes`/`max_seen_destinations` in
-        # the Rust node): a small-memory deployment can shrink them
-        # without building a whole RouteTable just to set two
-        # numbers. With an injected table the caps belong on that
+        # The route-table caps and expiry as node options
+        # (mirrors `maxRoutes`/`maxSeenDestinations`/
+        # `routeExpiryMs` in the JavaScript node,
+        # `maxRoutes`/`maxSeenDestinations`/`routeExpiryMs` in
+        # the Kotlin node and `NodeOptions.max_routes`/
+        # `max_seen_destinations`/`route_expiry_ms` in the Rust
+        # node): a deployment can shrink the caps or tune how
+        # long a route lives without a refresh without building
+        # a whole RouteTable just to set three numbers. With an
+        # injected table the caps and expiry belong on that
         # table, so passing both is refused instead of one
         # silently winning (the `max_neighbors` rule above).
         if max_routes is not None and max_routes < 1:
@@ -348,12 +354,22 @@ class Node:
                 "max_seen_destinations must be >= 1, "
                 f"got {max_seen_destinations}"
             )
-        if route_table is not None and (
-            max_routes is not None or max_seen_destinations is not None
+        if route_expiry_s is not None and (
+            isinstance(route_expiry_s, bool)
+            or not isinstance(route_expiry_s, (int, float))
+            or not route_expiry_s > 0
         ):
             raise ValueError(
-                "max_routes/max_seen_destinations belong on the "
-                "RouteTable passed as route_table"
+                f"route_expiry_s must be > 0, got {route_expiry_s!r}"
+            )
+        if route_table is not None and (
+            max_routes is not None
+            or max_seen_destinations is not None
+            or route_expiry_s is not None
+        ):
+            raise ValueError(
+                "max_routes/max_seen_destinations/route_expiry_s "
+                "belong on the RouteTable passed as route_table"
             )
         # The key-registry table caps as node options (mirrors
         # `maxRotations`/`maxRevocations` in the JavaScript and
@@ -569,6 +585,11 @@ class Node:
             route_table if route_table is not None
             else RouteTable(
                 self.node_id,
+                expiry_s=(
+                    route_expiry_s
+                    if route_expiry_s is not None
+                    else DEFAULT_ROUTE_EXPIRY_S
+                ),
                 max_routes=(
                     max_routes
                     if max_routes is not None
@@ -709,6 +730,17 @@ class Node:
         JavaScript/Kotlin nodes). Read from the table, so it
         never disagrees with the table in use."""
         return self.routes.max_seen_destinations
+
+    @property
+    def route_expiry_s(self) -> float:
+        """The effective route expiry, in seconds: how long a
+        route lives without a refresh. The `route_expiry_s`
+        constructor option, or the injected table's own expiry
+        when `route_table` was passed in (mirrors
+        `routeExpiryMs` in the JavaScript/Kotlin nodes). Read
+        from the table, so it never disagrees with the table in
+        use."""
+        return self.routes.expiry_s
 
     @property
     def max_rotations(self) -> int:

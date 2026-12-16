@@ -202,18 +202,24 @@ class MeshNode(
     // rule). The readable effective cap is the `maxNeighbors`
     // property.
     maxNeighbors: Int? = null,
-    // The route-table caps as node options (mirrors
-    // `maxRoutes`/`maxSeenDestinations` in the JavaScript node
-    // and `NodeOptions.max_routes`/`max_seen_destinations` in
-    // the Rust node): a small-memory deployment can shrink them
-    // without building a whole RouteTable just to set two
-    // numbers. Null keeps the defaults; with an injected
-    // `routeTable` the caps belong on that table, so passing
-    // both is refused instead of one silently winning (the
-    // `maxNeighbors` rule above). The readable effective caps
-    // are the `maxRoutes`/`maxSeenDestinations` properties.
+    // The route-table caps and expiry as node options
+    // (mirrors `maxRoutes`/`maxSeenDestinations`/
+    // `routeExpiryMs` in the JavaScript node,
+    // `max_routes`/`max_seen_destinations`/`route_expiry_s`
+    // in the Python node and `NodeOptions.max_routes`/
+    // `max_seen_destinations`/`route_expiry_ms` in the Rust
+    // node): a deployment can shrink the caps or tune how
+    // long a route lives without a refresh without building
+    // a whole RouteTable just to set three numbers. Null
+    // keeps the defaults; with an injected `routeTable` the
+    // caps and expiry belong on that table, so passing both
+    // is refused instead of one silently winning (the
+    // `maxNeighbors` rule above). The readable effective
+    // values are the `maxRoutes`/`maxSeenDestinations`/
+    // `routeExpiryMs` properties.
     maxRoutes: Int? = null,
     maxSeenDestinations: Int? = null,
+    routeExpiryMs: Long? = null,
     // The store-and-forward queue cap and expiry as node options
     // (mirrors `maxPending`/`storeMaxAgeSeconds` in the
     // JavaScript node and `NodeOptions.max_pending`/
@@ -302,12 +308,16 @@ class MeshNode(
         require(maxSeenDestinations == null || maxSeenDestinations >= 1) {
             "maxSeenDestinations must be >= 1, got $maxSeenDestinations"
         }
+        require(routeExpiryMs == null || routeExpiryMs > 0) {
+            "routeExpiryMs must be > 0, got $routeExpiryMs"
+        }
         require(
             routeTable == null ||
-                (maxRoutes == null && maxSeenDestinations == null),
+                (maxRoutes == null && maxSeenDestinations == null &&
+                    routeExpiryMs == null),
         ) {
-            "maxRoutes/maxSeenDestinations belong on the " +
-                "RouteTable passed as routeTable"
+            "maxRoutes/maxSeenDestinations/routeExpiryMs belong " +
+                "on the RouteTable passed as routeTable"
         }
         require(maxPending == null || maxPending >= 1) {
             "maxPending must be >= 1, got $maxPending"
@@ -355,6 +365,13 @@ class MeshNode(
      * `routeTable` was passed in. Read from the table, so it
      * never disagrees with the table in use. */
     val maxSeenDestinations: Int get() = routes.maxSeenDestinations
+
+    /** The effective route expiry, in milliseconds: how long
+     * a route lives without a refresh. The `routeExpiryMs`
+     * constructor option, or the injected table's own expiry
+     * when `routeTable` was passed in. Read from the table,
+     * so it never disagrees with the table in use. */
+    val routeExpiryMs: Long get() = routes.expiryMs
 
     /** The effective store-and-forward queue cap: the
      * `maxPending` constructor option, or the injected store's
@@ -641,6 +658,7 @@ class MeshNode(
     // without a route it floods as before.
     val routes = routeTable ?: RouteTable(
         nodeId,
+        expiryMs = routeExpiryMs ?: DEFAULT_ROUTE_EXPIRY_MS,
         maxRoutes = maxRoutes ?: DEFAULT_MAX_ROUTES,
         maxSeenDestinations =
             maxSeenDestinations ?: DEFAULT_MAX_SEEN_DESTINATIONS,

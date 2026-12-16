@@ -488,6 +488,11 @@ pub struct NodeOptions {
     pub max_pending: usize,
     pub max_routes: usize,
     pub max_seen_destinations: usize,
+    /// Route expiry in milliseconds: how long a route lives
+    /// without a refresh (mirrors the Python node's
+    /// `route_expiry_s` and the JavaScript/Kotlin nodes'
+    /// `routeExpiryMs`). Must be > 0.
+    pub route_expiry_ms: i64,
     /// Largest frame the transport carries. A packet whose encoded
     /// form exceeds it is fragmented on send and on relay (SPEC
     /// section 6.5), so a relay on a small-frame transport
@@ -580,6 +585,7 @@ impl Default for NodeOptions {
             max_pending: MAX_PENDING_PACKETS,
             max_routes: MAX_ROUTES,
             max_seen_destinations: MAX_SEEN_DESTINATIONS,
+            route_expiry_ms: ROUTE_EXPIRY_MS,
             max_frame_bytes: usize::MAX,
             max_last_ack_sent: MAX_LAST_ACK_SENT,
             max_completed_fragments: MAX_COMPLETED_FRAGMENTS,
@@ -1607,6 +1613,7 @@ pub struct MeshNode {
     rate_limit_window_ms: i64,
     rate_limit_block_ms: i64,
     rate_limit_max_tracked_origins: usize,
+    route_expiry_ms: i64,
     now_ms: Box<dyn FnMut() -> i64>,
 
     inbox: VecDeque<InboxEntry>,
@@ -1803,6 +1810,9 @@ impl MeshNode {
         if options.rate_limit_window_ms <= 0 {
             return fail("rate_limit_window_ms must be > 0");
         }
+        if options.route_expiry_ms <= 0 {
+            return fail("route_expiry_ms must be > 0");
+        }
         if options.rate_limit_block_ms < 0 {
             return fail("rate_limit_block_ms must be >= 0");
         }
@@ -1867,7 +1877,7 @@ impl MeshNode {
             name,
             routes: RouteTable::new(
                 node_id.clone(),
-                ROUTE_EXPIRY_MS,
+                options.route_expiry_ms,
                 options.max_routes,
                 options.max_seen_destinations,
             ),
@@ -1894,6 +1904,7 @@ impl MeshNode {
             rate_limit_window_ms: options.rate_limit_window_ms,
             rate_limit_block_ms: options.rate_limit_block_ms,
             rate_limit_max_tracked_origins: options.rate_limit_max_tracked_origins,
+            route_expiry_ms: options.route_expiry_ms,
             now_ms: Box::new(|| {
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -2016,6 +2027,14 @@ impl MeshNode {
 
     pub fn rate_limit_max_tracked_origins(&self) -> usize {
         self.rate_limit_max_tracked_origins
+    }
+
+    /// The effective route expiry, in milliseconds: how long a
+    /// route lives without a refresh (the
+    /// `NodeOptions.route_expiry_ms` constructor option),
+    /// readable as in the other nodes.
+    pub fn route_expiry_ms(&self) -> i64 {
+        self.route_expiry_ms
     }
 
     /// The effective dedup/remember table caps, readable as in
@@ -5746,6 +5765,47 @@ mod tests {
         assert_eq!(capped.receive(&first_frames[1]), ReceiveStatus::RateLimited);
         assert_eq!(capped.receive(&second_frame), ReceiveStatus::Delivered);
         assert_eq!(capped.receive(&first_frames[2]), ReceiveStatus::Delivered);
+    }
+
+    #[test]
+    fn route_expiry_is_a_constructor_option() {
+        // Route expiry was hardcoded at 90 s in every node,
+        // unlike the route-table caps: a deployment could not
+        // tune how long a route lives without a refresh via
+        // the node options.
+        let defaults = plain_node("defaults", 9);
+        assert_eq!(defaults.route_expiry_ms(), ROUTE_EXPIRY_MS);
+        assert_eq!(defaults.route_expiry_ms(), 90_000);
+        for bad in [0, -1] {
+            let error = MeshNode::from_seeds(
+                NodeOptions {
+                    route_expiry_ms: bad,
+                    ..NodeOptions::named("bad")
+                },
+                seed(9),
+                seed(109),
+            )
+            .err()
+            .expect("invalid route expiry must be rejected");
+            assert_eq!(error.to_string(), "route_expiry_ms must be > 0");
+        }
+        // A short expiry is enforced on the node's own clock:
+        // the route learned now is live just before the horizon
+        // and gone just after it.
+        let options = NodeOptions {
+            route_expiry_ms: 5_000,
+            ..NodeOptions::named("a")
+        };
+        let (mut node, _, clock) = capturing_node_with(options, 3);
+        assert_eq!(node.route_expiry_ms(), 5_000);
+        assert_eq!(
+            node.routes.update("d1", "n", 1, 0, LINK_COST, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        clock.set(T0 + 4_000);
+        assert!(node.route_to("d1").is_some());
+        clock.set(T0 + 6_000);
+        assert!(node.route_to("d1").is_none());
     }
 
     #[test]

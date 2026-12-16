@@ -313,6 +313,47 @@ def test_max_routes_e_opcao_do_no():
     assert seen.routes.seen_seqno("r2") == 1
 
 
+def test_route_expiry_e_opcao_do_no():
+    """Route expiry was hardcoded at 90 s in every node, unlike
+    the route-table caps: a deployment could not tune how long
+    a route lives without a refresh via the node options. It is
+    now a validated constructor option wired into the table
+    the node creates; with an injected table the expiry
+    belongs on that table, so passing both is refused instead
+    of one silently winning."""
+    from rmp.routing import DEFAULT_ROUTE_EXPIRY_S, RouteTable
+
+    defaults = Node(Identity.generate("Defaults"))
+    assert DEFAULT_ROUTE_EXPIRY_S == 90.0
+    assert defaults.route_expiry_s == 90.0
+    assert defaults.routes.expiry_s == 90.0
+    for bad in (0, -1, True, "90"):
+        with pytest.raises(ValueError):
+            Node(Identity.generate("C"), route_expiry_s=bad)
+    with pytest.raises(ValueError):
+        Node(
+            Identity.generate("C"),
+            route_table=RouteTable("self", expiry_s=5.0),
+            route_expiry_s=1.0,
+        )
+    # An injected table keeps its own expiry, and the node
+    # reports it.
+    injected_id = Identity.generate("Injected")
+    injected = Node(
+        injected_id,
+        route_table=RouteTable(injected_id.node_id, expiry_s=5.0),
+    )
+    assert injected.route_expiry_s == 5.0
+    # A short expiry is enforced: the route learned at t=1000
+    # is live just before the horizon and gone just after it.
+    node = Node(Identity.generate("A"), route_expiry_s=5.0)
+    assert node.route_expiry_s == 5.0
+    assert node.routes.expiry_s == 5.0
+    assert node.routes.update("d1", "n", 1, 0, now=1000.0) == "accepted"
+    assert node.routes.lookup("d1", now=1004.0) is not None
+    assert node.routes.lookup("d1", now=1006.0) is None
+
+
 def test_max_rotations_e_opcao_do_no():
     """The key-registry caps were only reachable by injecting a
     whole KeyRegistry, unlike the JavaScript/Rust/Kotlin node
