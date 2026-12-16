@@ -47,7 +47,14 @@ def _print_incoming(packet: Packet) -> None:
         print(f"\n[LOC from {origin}] {payload.get('latitude')}, "
               f"{payload.get('longitude')} — {payload.get('note', '')}")
     elif packet.type == PacketType.BROADCAST:
-        print(f"\n[OFFICIAL ANNOUNCEMENT] {payload.get('text', '')}")
+        # The node only delivers an official announcement signed by
+        # a trusted key (SPEC section 9), so an official claim that
+        # reaches this printer is authentic; a plain broadcast is
+        # just a broadcast and must not borrow the label.
+        if payload.get("official"):
+            print(f"\n[OFFICIAL ANNOUNCEMENT] {payload.get('text', '')}")
+        else:
+            print(f"\n[BROADCAST from {origin}] {payload.get('text', '')}")
     elif packet.type == PacketType.PAYMENT_INTENT:
         intent = payload.get("intent", {})
         print(f"\n[PAYMENT from {origin}] {intent.get('amount')} "
@@ -76,6 +83,11 @@ def cmd_demo(_args) -> int:
 def cmd_node(args) -> int:
     identity = Identity.load(args.identity)
     node = Node(identity, on_message=_print_incoming)
+    for key_hex in args.official_key or []:
+        # Official-channel trust is configured out of band (SPEC
+        # section 9): without a key here, no official announcement
+        # is ever displayed as official on this node.
+        node.trusted_official_keys.add(bytes.fromhex(key_hex))
     node.start_tcp(args.port)
     for peer in args.peer or []:
         host, port = peer.rsplit(":", 1)
@@ -150,6 +162,9 @@ def main(argv: list[str] | None = None) -> int:
     p_node.add_argument("--port", type=int, required=True, help="local TCP port")
     p_node.add_argument("--peer", action="append", default=[],
                         help="TCP peer host:port (repeatable)")
+    p_node.add_argument("--official-key", action="append", default=[],
+                        help="trusted official-channel public key, hex "
+                             "(repeatable; SPEC section 9)")
     p_node.set_defaults(func=cmd_node)
 
     args = parser.parse_args(argv)

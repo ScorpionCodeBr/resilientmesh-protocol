@@ -35,7 +35,10 @@ from rmp.ack import (
     encode_ack,
     is_ack,
 )
-from rmp.broadcast import OfficialChannel  # noqa: F401  (re-exported for convenience)
+from rmp.broadcast import (  # noqa: F401  (OfficialChannel re-exported)
+    OfficialChannel,
+    is_authentic_official_broadcast,
+)
 from rmp.fragment import (
     FragmentReassembler,
     decode_fragment,
@@ -271,6 +274,12 @@ class Node:
         # Delivered messages dropped because the inbox was full
         # (oldest first — see MAX_INBOX_MESSAGES).
         self.inbox_dropped = 0
+        # Official announcements NOT delivered locally because the
+        # signing key is not on this node's trust list (SPEC
+        # section 9). They are still relayed — a downstream node may
+        # trust a different official — but never shown as official
+        # here. Counted so the drop is visible, never silent.
+        self.official_dropped = 0
         self.neighbors: set[str] = set()  # nodes we have heard something from
         # Neighbors discovered by signed presence beacon (v0.5, see
         # presence.py): direct radio range, with expiry. `neighbors`
@@ -1864,7 +1873,26 @@ class Node:
         The inbox is capped (MAX_INBOX_MESSAGES): past the cap the
         oldest message is dropped and counted, never the new one —
         and `on_message` fires either way.
+
+        An official announcement (BROADCAST marked ``official``) is
+        delivered only when its signing key is on this node's trust
+        list (SPEC section 9): anyone can sign a packet claiming to
+        be official, and showing it as an official announcement is
+        exactly the fake-announcement attack the channel exists to
+        stop. An untrusted official claim is counted in
+        ``official_dropped`` and not delivered — relaying is the
+        router's separate decision and continues, because a
+        downstream node may trust a different official key.
         """
+        if (
+            packet.type == PacketType.BROADCAST
+            and packet.payload.get("official")
+            and not is_authentic_official_broadcast(
+                packet, self.trusted_official_keys
+            )
+        ):
+            self.official_dropped += 1
+            return
         self.inbox.append(packet)
         while len(self.inbox) > self.max_inbox_messages:
             self.inbox.pop(0)

@@ -254,6 +254,52 @@ check("SOS broadcast is delivered and relayed, once per node", () => {
   assert.equal(a.pending.length, 0); // reached B, so not stored
 });
 
+check("official announcement delivered only from a trusted key, relayed regardless", () => {
+  const official = new MeshNode({ name: "official" });
+  const impostor = new MeshNode({ name: "impostor" });
+  const b = new MeshNode({ name: "B" }); // trusts nobody
+  const c = new MeshNode({
+    name: "C",
+    trustedOfficialKeys: [official.signingPubkey],
+  });
+  linkNodes(official, b);
+  linkNodes(impostor, b);
+  linkNodes(b, c);
+  const announce = (from, text) =>
+    from._send(
+      from._createPacket("BROADCAST", "*", {
+        text,
+        category: "alert",
+        official: true,
+      }),
+    );
+  // Forged: signed by a key nobody trusts — delivered nowhere,
+  // counted at both nodes it crossed.
+  announce(impostor, "Flee via the bridge! (lie)");
+  assert.equal(b.inbox.length, 0);
+  assert.equal(c.inbox.length, 0);
+  assert.equal(b.officialDropped, 1);
+  assert.equal(c.officialDropped, 1);
+  // Real: B does not trust the channel, so B does not display it —
+  // but B relays it, and C, which trusts the channel, receives it.
+  announce(official, "Shelter open at the gym.");
+  assert.equal(b.inbox.length, 0);
+  assert.equal(b.officialDropped, 2);
+  assert.deepEqual(c.inbox.map((e) => e.text), ["Shelter open at the gym."]);
+  // A plain broadcast claiming nothing official needs no trust.
+  b._send(
+    b._createPacket("BROADCAST", "*", {
+      text: "neighborhood meeting at 18h",
+      category: "info",
+      official: false,
+    }),
+  );
+  assert.deepEqual(c.inbox.map((e) => e.text), [
+    "Shelter open at the gym.",
+    "neighborhood meeting at 18h",
+  ]);
+});
+
 check("location unicast and SOS coordinates reach the peer intact", () => {
   const a = new MeshNode({ name: "A" });
   const b = new MeshNode({ name: "B" });

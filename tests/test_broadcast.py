@@ -49,6 +49,10 @@ def test_anuncio_oficial_viaja_pela_malha():
     """The official announcement crosses the mesh (multi-hop) and stays authentic."""
     _m, a, b, c = make_chain()
     canal = OfficialChannel.generate("Civil Defense")
+    # B and C trust the channel out of band (SPEC section 9) — that
+    # trust is what lets the node deliver it as official at all.
+    b.trusted_official_keys.add(canal.public_key_bytes)
+    c.trusted_official_keys.add(canal.public_key_bytes)
     pkt = canal.sign_announcement("Flood alert in neighborhood X.")
     # Node A relays the announcement as it would any broadcast.
     a.router.mark_seen(pkt.packet_id)
@@ -57,3 +61,51 @@ def test_anuncio_oficial_viaja_pela_malha():
     assert any(p.packet_id == pkt.packet_id for p in c.inbox)
     recebido = next(p for p in c.inbox if p.packet_id == pkt.packet_id)
     assert is_authentic_official_broadcast(recebido, {canal.public_key_bytes}) is True
+
+
+def test_anuncio_forjado_nao_e_entregue_mas_e_retransmitido():
+    """A forged official announcement is never delivered locally
+    (SPEC section 9) — but the relay still forwards it, because a
+    downstream node may trust a different official key than this
+    one. B trusts nobody, C trusts the real channel: the impostor's
+    announcement reaches neither inbox, and the real one crosses B
+    (undelivered there) into C's inbox."""
+    _m, a, b, c = make_chain()
+    canal = OfficialChannel.generate("Civil Defense")
+    impostor = OfficialChannel.generate("Fake authority")
+    c.trusted_official_keys.add(canal.public_key_bytes)
+
+    forged = impostor.sign_announcement("Flee via the bridge! (lie)")
+    a.router.mark_seen(forged.packet_id)
+    a._transmit(forged)
+    assert not any(p.packet_id == forged.packet_id for p in b.inbox)
+    assert not any(p.packet_id == forged.packet_id for p in c.inbox)
+    assert b.official_dropped == 1
+    assert c.official_dropped == 1
+
+    real = canal.sign_announcement("Shelter open at the gym.")
+    a.router.mark_seen(real.packet_id)
+    a._transmit(real)
+    # B does not trust the channel, so B does not display it — but
+    # B relayed it, and C, which trusts the channel, received it.
+    assert not any(p.packet_id == real.packet_id for p in b.inbox)
+    assert b.official_dropped == 2
+    assert any(p.packet_id == real.packet_id for p in c.inbox)
+
+
+def test_broadcast_comum_continua_entregue():
+    """A plain BROADCAST that does not claim to be official is an
+    ordinary broadcast: delivered without any trust list."""
+    _m, a, b, _c = make_chain()
+    pkt = Packet(
+        type=PacketType.BROADCAST,
+        origin=a.identity.node_id,
+        origin_pubkey=a.identity.public_key_bytes,
+        destination=BROADCAST_DESTINATION,
+        payload={"text": "neighborhood meeting at 18h", "official": False},
+    )
+    pkt.sign(a.identity.sign)
+    a.router.mark_seen(pkt.packet_id)
+    a._transmit(pkt)
+    assert any(p.packet_id == pkt.packet_id for p in b.inbox)
+    assert b.official_dropped == 0

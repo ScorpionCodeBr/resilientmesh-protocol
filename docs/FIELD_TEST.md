@@ -1318,15 +1318,23 @@
 > and key-rotation persistence (a rotation swapped the identity only
 > in memory, so STOP/START resurrected the retired key; the node now
 > re-saves `identity.pem` before announcing — inference from the
-> code, not a phone measurement) —
-> 7,853,140 bytes,
-> md5 `4c0d57ffedf2115e04802dfad042946a`,
-> sha256 `530765e90ff541ed10d644f05694d58b4bf9b1d8eca54a1f02389779bb36a663`.
-> Verified before the rebuild: 354 Python tests and 300 Kotlin
+> code, not a phone measurement), and the official-announcement
+> delivery gate (SPEC section 9 always said a forged official
+> announcement is discarded, but delivery never checked the trust
+> list, so any key's `official` broadcast landed in the inbox; now
+> an untrusted official claim is counted in `officialDropped` and
+> never delivered locally, relaying continues for downstream nodes
+> that may trust a different official — inference from the code,
+> not a phone measurement) —
+> 7,575,812 bytes,
+> md5 `78d697486fdb180f26bf4554f41aa44d`,
+> sha256 `9c45e3d17074f01a6d720b853950dfa0536774696a23589d73ec3dc7d4f50416`.
+> Verified before the rebuild: 356 Python tests and 301 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
 > SUCCESSFUL.
 > Do not use an older APK copy (the previous 2026-12-15 build
-> predates the rotation-persistence fix; the one before it predates
+> predates the official-announcement delivery-gate fix; the one
+> before it predates the rotation-persistence fix; the one before it predates
 > the queue-persistence fix; the 2026-12-15 10:08 build predates
 > the peer-handle directed-send change; the 2026-12-15 08:57 build predates
 > the destination-aware reassembly fix; the 2026-12-15 07:57 build predates

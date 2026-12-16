@@ -221,6 +221,15 @@ class MeshNode(
     var inboxDropped: Int = 0
         private set
 
+    /** Official announcements NOT delivered locally because the
+     * signing key is not on this node's trust list (SPEC section
+     * 9). Still relayed — a downstream node may trust a different
+     * official — but never shown as official here. Volatile like
+     * [inboxDropped] so the field-test screen can read it. */
+    @Volatile
+    var officialDropped: Int = 0
+        private set
+
     /** Nodes we have heard something from (kept in sync with [presence]). */
     val neighbors = mutableSetOf<String>()
 
@@ -1982,6 +1991,33 @@ class MeshNode(
     }
 
     private fun deliver(packet: RmpPacket) {
+        // An official announcement (BROADCAST marked official) is
+        // delivered only when its signing key is on this node's
+        // trust list (SPEC section 9): anyone can sign a packet
+        // claiming to be official, and showing it as an official
+        // announcement is exactly the fake-announcement attack the
+        // channel exists to stop. An untrusted official claim is
+        // counted and not delivered — relaying is the router's
+        // separate decision and continues, because a downstream
+        // node may trust a different official key. Mirrors
+        // rmp/node.py Node._deliver.
+        // The claim is truthiness, not just `true`: a JSON packet
+        // can carry official as 1 or "yes", and that still claims
+        // the channel (the Python/JS/Rust gates read it the same).
+        val officialClaim = packet.payload["official"]
+        val claimsOfficial = officialClaim != null &&
+            officialClaim != false &&
+            officialClaim != 0L && officialClaim != 0.0 &&
+            officialClaim != ""
+        if (packet.type == PacketType.BROADCAST &&
+            claimsOfficial &&
+            !(packet.originPubkey.toHex() in trustedOfficialKeys &&
+                Crypto.nodeIdFromPublicKey(packet.originPubkey) == packet.origin &&
+                packet.verify())
+        ) {
+            officialDropped += 1
+            return
+        }
         // The inbox is capped (MAX_INBOX_MESSAGES): past the cap
         // the oldest message is dropped and counted, never the new
         // one — and onMessage fires either way.

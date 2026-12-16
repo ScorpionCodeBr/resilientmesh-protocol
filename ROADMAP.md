@@ -1798,6 +1798,23 @@ limiting against DoS; no PKI/automatic key exchange.
   `send_sos` unchanged). Coordinates cross as CBOR floats and
   arrive intact in simulation (50 JS node checks, 124 Rust tests,
   354 Python tests). Simulation only — no radio claim.
+* **Official announcements gated at delivery (Dec/2026):** SPEC
+  section 9 always said a forged official announcement is discarded,
+  but no node's delivery path actually checked the trust list — any
+  key could sign a `BROADCAST` marked `official` and it landed in
+  every inbox, with the CLI printing it as `[OFFICIAL ANNOUNCEMENT]`.
+  All four implementations now gate local delivery: an official
+  claim is delivered only when the signing key is on the node's
+  trusted-official list (and the signature verifies), otherwise it
+  is counted (`official_dropped` / `officialDropped`) and never
+  shown. Relaying continues either way, because a downstream node
+  may trust a different official key than the relay — dropping the
+  packet at the relay would censor a legitimate announcement for
+  everyone behind it. A plain broadcast claiming nothing official
+  still delivers without a trust list and never borrows the official
+  label (CLI and Android screen label only the gated claim); the CLI
+  gained `--official-key` to configure trust out of band. Simulation
+  only — no radio claim.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

@@ -1431,6 +1431,39 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `official announcement delivered only from a trusted key`() {
+        // SPEC section 9: anyone can sign a packet claiming to be
+        // official; only a trusted key's announcement is delivered
+        // locally. Relaying continues either way — a downstream
+        // node may trust a different official.
+        val medium = FakeMedium()
+        val bob = wifiNode("bob", medium, "carol") // trusts nobody
+        val carol = wifiNode("carol", medium, "bob")
+        val official = Identity.generate("Civil Defense")
+        val impostor = Identity.generate("Fake authority")
+        carol.trustedOfficialKeys.add(official.publicKeyBytes.toHex())
+        fun announce(signer: Identity, text: String): RmpPacket =
+            RmpPacket(
+                PacketType.BROADCAST, signer.nodeId, signer.publicKeyBytes,
+                BROADCAST_DESTINATION,
+                linkedMapOf("text" to text, "category" to "alert", "official" to true),
+            ).sign { signer.sign(it) }
+        // Forged: delivered nowhere, counted at both nodes crossed.
+        bob.receive(announce(impostor, "Flee via the bridge! (lie)").toCbor())
+        assertEquals(0, bob.inbox.size)
+        assertEquals(0, carol.inbox.size)
+        assertEquals(1, bob.officialDropped)
+        assertEquals(1, carol.officialDropped)
+        // Real: Bob does not display it but relays it; Carol trusts
+        // the channel and receives it.
+        bob.receive(announce(official, "Shelter open at the gym.").toCbor())
+        assertEquals(0, bob.inbox.size)
+        assertEquals(2, bob.officialDropped)
+        assertEquals(1, carol.inbox.size)
+        assertEquals("Shelter open at the gym.", carol.inbox[0].payload["text"])
+    }
+
+    @Test
     fun `official key rotation moves trust`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "official")

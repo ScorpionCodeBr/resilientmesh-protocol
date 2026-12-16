@@ -1413,6 +1413,11 @@ pub struct MeshNode {
 
     inbox: VecDeque<InboxEntry>,
     inbox_dropped: usize,
+    // Official announcements NOT delivered locally because the
+    // signing key is not on this node's trust list (SPEC section
+    // 9). Still relayed — a downstream node may trust a different
+    // official — but never shown as official here.
+    official_dropped: usize,
     // Oldest first; refreshing a neighbor moves it to the newest
     // place, so the cap and expiry judge the longest-silent first.
     neighbors: Vec<Neighbor>,
@@ -1645,6 +1650,7 @@ impl MeshNode {
             }),
             inbox: VecDeque::new(),
             inbox_dropped: 0,
+            official_dropped: 0,
             neighbors: Vec::new(),
             beacon_counter: 0,
             seen: HashMap::new(),
@@ -2057,6 +2063,12 @@ impl MeshNode {
 
     pub fn inbox_dropped(&self) -> usize {
         self.inbox_dropped
+    }
+
+    /// Official announcements dropped at local delivery because
+    /// the signing key is not trusted here (SPEC section 9).
+    pub fn official_dropped(&self) -> usize {
+        self.official_dropped
     }
 
     pub fn neighbors(&self) -> &[Neighbor] {
@@ -3863,6 +3875,27 @@ impl MeshNode {
     }
 
     fn deliver(&mut self, packet: Packet) {
+        // An official announcement (BROADCAST marked official) is
+        // delivered only when its signing key is on this node's
+        // trust list (SPEC section 9): anyone can sign a packet
+        // claiming to be official, and showing it as an official
+        // announcement is exactly the fake-announcement attack the
+        // channel exists to stop. An untrusted official claim is
+        // counted and not delivered — relaying is the router's
+        // separate decision and continues, because a downstream
+        // node may trust a different official key. Mirrors
+        // rmp/node.py Node._deliver.
+        if packet.packet_type == "BROADCAST"
+            && truthy(packet.payload.get_text_key("official"))
+            && !(self
+                .trusted_official_keys
+                .iter()
+                .any(|key| key.as_slice() == packet.origin_pubkey.as_slice())
+                && packet.verify())
+        {
+            self.official_dropped += 1;
+            return;
+        }
         let mut text = None;
         match packet.packet_type.as_str() {
             "TEXT" => {
@@ -4399,6 +4432,51 @@ mod tests {
         // The copy coming back to the origin is a duplicate.
         assert_eq!(a.receive(&relayed), ReceiveStatus::Duplicate);
         assert_eq!(a.pending().len(), 0); // reached B, so not stored
+    }
+
+    #[test]
+    fn official_announcement_delivered_only_from_a_trusted_key() {
+        // SPEC section 9: anyone can sign a packet claiming to be
+        // official; only a trusted key's announcement is delivered
+        // locally. Relaying continues either way — a downstream
+        // node may trust a different official.
+        let (mut official, official_frames, _) = capturing_node("official", 11);
+        let (mut impostor, impostor_frames, _) = capturing_node("impostor", 12);
+        let (mut b, b_frames, _) = capturing_node("B", 2); // trusts nobody
+        let mut c = plain_node("C", 3);
+        c.trust_official_key(official.signing_pubkey());
+        let announce = |node: &mut MeshNode, text: &str| {
+            let payload = text_map(vec![
+                ("text", Value::Text(text.to_string())),
+                ("category", Value::Text("alert".to_string())),
+                ("official", Value::Bool(true)),
+            ]);
+            let packet = node
+                .create_packet("BROADCAST", BROADCAST_DESTINATION, payload)
+                .unwrap();
+            node.send(packet);
+        };
+        // Forged: delivered nowhere, counted at both nodes crossed.
+        announce(&mut impostor, "Flee via the bridge! (lie)");
+        let forged = impostor_frames.borrow()[0].clone();
+        assert_eq!(b.receive(&forged), ReceiveStatus::Relayed);
+        let relayed = b_frames.borrow()[0].clone();
+        assert_eq!(c.receive(&relayed), ReceiveStatus::Relayed);
+        assert_eq!(b.inbox().len(), 0);
+        assert_eq!(c.inbox().len(), 0);
+        assert_eq!(b.official_dropped(), 1);
+        assert_eq!(c.official_dropped(), 1);
+        // Real: B does not display it but relays it; C trusts the
+        // channel and receives it.
+        announce(&mut official, "Shelter open at the gym.");
+        let real = official_frames.borrow()[0].clone();
+        assert_eq!(b.receive(&real), ReceiveStatus::Relayed);
+        let relayed = b_frames.borrow()[1].clone();
+        assert_eq!(c.receive(&relayed), ReceiveStatus::Relayed);
+        assert_eq!(b.inbox().len(), 0);
+        assert_eq!(b.official_dropped(), 2);
+        assert_eq!(c.inbox().len(), 1);
+        assert_eq!(c.inbox()[0].text.as_deref(), Some("Shelter open at the gym."));
     }
 
     #[test]

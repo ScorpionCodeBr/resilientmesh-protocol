@@ -1459,7 +1459,7 @@ section should be repeated as fact on the basis of a field result.
   here, on the JVM, with cross-language test vectors
   (`android/scripts/gen_vectors.py` generates them from the real
   Python implementation; `VectorsTest` decodes and re-encodes every
-  one): **300 Kotlin `:core` tests**, plus the Python suite
+  one): **301 Kotlin `:core` tests**, plus the Python suite
   (section 11). The debug APK builds here (`android/BUILD.md`); it
   has never been installed or run on a phone.
 * **Transports.** `BleTransport` (advertising + GATT server/client,
@@ -1565,11 +1565,23 @@ delivers/displays the announcement if:
 3. the origin key is on the trust list.
 
 A forged or tampered announcement is discarded — and the tests prove it.
-This protects **authenticity** ("it really was the Civil Defense"), not
-availability (an attacker may try to drown out the announcement by flooding
-the network — see SECURITY.md).
+"Discarded" means **not delivered locally**: it never enters the inbox
+and is never shown as an official announcement (each node counts these
+in `official_dropped` / `officialDropped`, so the drop is visible, never
+silent). Relaying is separate and continues — a downstream node may
+trust a different official key than the relay does, so a relay that
+dropped the packet outright would censor a legitimate announcement for
+everyone behind it. A plain `BROADCAST` that does not claim to be
+official is an ordinary broadcast and needs no trust list; it must
+never be displayed with the official label. This protects
+**authenticity** ("it really was the Civil Defense"), not availability
+(an attacker may try to drown out the announcement by flooding the
+network — see SECURITY.md).
 
-Implementation: `rmp/broadcast.py`.
+Implementation: `rmp/broadcast.py` (signing and the authenticity check);
+the delivery gate itself is in each node's delivery path
+(`rmp/node.py`, `impl-js/node.mjs`, `impl-rs/src/node.rs`,
+`android/core/.../MeshNode.kt`).
 
 ---
 
@@ -2039,9 +2051,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 300 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 45 vector/negative checks, 49 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 123 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 301 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 45 vector/negative checks, 51 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 125 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

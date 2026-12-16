@@ -379,6 +379,12 @@ export class MeshNode {
 
     this.inbox = []; // {packet, text} — text is the readable text or null
     this.inboxDropped = 0;
+    // Official announcements NOT delivered locally because the
+    // signing key is not on this node's trust list (SPEC section
+    // 9). Still relayed — a downstream node may trust a different
+    // official — but never shown as official here. Counted so the
+    // drop is visible, never silent.
+    this.officialDropped = 0;
     this.neighbors = new Map(); // nodeId -> neighbor record (see _handleBeacon)
 
     this._beaconCounter = 0;
@@ -1884,6 +1890,26 @@ export class MeshNode {
   }
 
   _deliver(packet) {
+    // An official announcement (BROADCAST marked official) is
+    // delivered only when its signing key is on this node's trust
+    // list (SPEC section 9): anyone can sign a packet claiming to
+    // be official, and showing it as an official announcement is
+    // exactly the fake-announcement attack the channel exists to
+    // stop. An untrusted official claim is counted and not
+    // delivered — relaying is the router's separate decision and
+    // continues, because a downstream node may trust a different
+    // official key. Mirrors rmp/node.py Node._deliver.
+    if (
+      packet.type === "BROADCAST" &&
+      packet.payload.official &&
+      !(
+        this.trustedOfficialKeys.has(packet.origin_pubkey.toString("hex")) &&
+        packet.verify()
+      )
+    ) {
+      this.officialDropped += 1;
+      return;
+    }
     let text = null;
     if (packet.type === "TEXT") {
       if (!packet.payload.encrypted)

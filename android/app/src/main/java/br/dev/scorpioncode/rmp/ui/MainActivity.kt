@@ -498,7 +498,15 @@ class MainActivity : AppCompatActivity() {
             }
             PacketType.BROADCAST -> {
                 val text = packet.payload["text"] as? String ?: ""
-                "BROADCAST from $from: $text"
+                // The core only delivers an official announcement
+                // signed by a trusted key (SPEC section 9), so an
+                // official claim in the inbox is authentic; a plain
+                // broadcast must not borrow the label.
+                if (packet.payload["official"] == true) {
+                    "OFFICIAL ANNOUNCEMENT: $text"
+                } else {
+                    "BROADCAST from $from: $text"
+                }
             }
             else -> "${packet.type} from $from"
         }
