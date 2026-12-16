@@ -477,6 +477,11 @@ impl ReliableState {
 pub struct NodeOptions {
     pub name: String,
     pub max_neighbors: usize,
+    /// Neighbor expiry in milliseconds: how long a neighbor
+    /// survives silence (mirrors the Python node's
+    /// `neighbor_expiry_s` and the JavaScript/Kotlin nodes'
+    /// `neighborExpiryMs`). Must be > 0.
+    pub neighbor_expiry_ms: i64,
     /// Packet-heard neighbors remembered (see `MAX_HEARD_NEIGHBORS`).
     pub max_heard_neighbors: usize,
     pub max_inbox: usize,
@@ -580,6 +585,7 @@ impl Default for NodeOptions {
         NodeOptions {
             name: String::new(),
             max_neighbors: MAX_NEIGHBORS,
+            neighbor_expiry_ms: NEIGHBOR_EXPIRY_MS,
             max_heard_neighbors: MAX_HEARD_NEIGHBORS,
             max_inbox: MAX_INBOX_MESSAGES,
             max_pending: MAX_PENDING_PACKETS,
@@ -1598,6 +1604,7 @@ pub struct MeshNode {
     store: PacketStore,
 
     max_neighbors: usize,
+    neighbor_expiry_ms: i64,
     max_heard_neighbors: usize,
     max_inbox: usize,
     max_frame_bytes: usize,
@@ -1813,6 +1820,9 @@ impl MeshNode {
         if options.route_expiry_ms <= 0 {
             return fail("route_expiry_ms must be > 0");
         }
+        if options.neighbor_expiry_ms <= 0 {
+            return fail("neighbor_expiry_ms must be > 0");
+        }
         if options.rate_limit_block_ms < 0 {
             return fail("rate_limit_block_ms must be >= 0");
         }
@@ -1889,6 +1899,7 @@ impl MeshNode {
             identity_path,
             store,
             max_neighbors: options.max_neighbors,
+            neighbor_expiry_ms: options.neighbor_expiry_ms,
             max_heard_neighbors: options.max_heard_neighbors,
             max_inbox: options.max_inbox,
             max_frame_bytes: options.max_frame_bytes,
@@ -2035,6 +2046,14 @@ impl MeshNode {
     /// readable as in the other nodes.
     pub fn route_expiry_ms(&self) -> i64 {
         self.route_expiry_ms
+    }
+
+    /// The effective neighbor expiry, in milliseconds: how long
+    /// a neighbor survives silence (the
+    /// `NodeOptions.neighbor_expiry_ms` constructor option),
+    /// readable as in the other nodes.
+    pub fn neighbor_expiry_ms(&self) -> i64 {
+        self.neighbor_expiry_ms
     }
 
     /// The effective dedup/remember table caps, readable as in
@@ -2566,7 +2585,8 @@ impl MeshNode {
         let now_ms = self.now_ms();
         let route = self.routes.lookup(&destination, now_ms)?;
         let neighbor_current = self.neighbors.iter().any(|info| {
-            info.node_id == route.next_hop && now_ms - info.last_seen_ms <= NEIGHBOR_EXPIRY_MS
+            info.node_id == route.next_hop
+                && now_ms - info.last_seen_ms <= self.neighbor_expiry_ms
         });
         if neighbor_current {
             Some(route)
@@ -2770,9 +2790,10 @@ impl MeshNode {
     }
 
     fn prune_neighbors_at(&mut self, now_ms: i64) -> Vec<String> {
+        let neighbor_expiry_ms = self.neighbor_expiry_ms;
         let mut removed = Vec::new();
         self.neighbors.retain(|info| {
-            if now_ms - info.last_seen_ms > NEIGHBOR_EXPIRY_MS {
+            if now_ms - info.last_seen_ms > neighbor_expiry_ms {
                 removed.push(info.node_id.clone());
                 false
             } else {
@@ -2785,7 +2806,7 @@ impl MeshNode {
         // in range (`rmp/node.py` prune_neighbors). Their learned
         // keys and routes go with them, as a beacon neighbor's do.
         self.heard_neighbors.retain(|(node_id, last_heard_ms)| {
-            if now_ms - last_heard_ms > NEIGHBOR_EXPIRY_MS {
+            if now_ms - last_heard_ms > neighbor_expiry_ms {
                 if !removed.contains(node_id) {
                     removed.push(node_id.clone());
                 }
@@ -5806,6 +5827,50 @@ mod tests {
         assert!(node.route_to("d1").is_some());
         clock.set(T0 + 6_000);
         assert!(node.route_to("d1").is_none());
+    }
+
+    #[test]
+    fn neighbor_expiry_is_a_constructor_option() {
+        // Neighbor expiry was hardcoded at 90 s here and in the
+        // JavaScript node and only reachable by injecting a whole
+        // neighbor table in Python and Kotlin, unlike the
+        // neighbor cap: a deployment could not tune how long a
+        // neighbor survives silence via the node options.
+        let defaults = plain_node("defaults", 9);
+        assert_eq!(defaults.neighbor_expiry_ms(), NEIGHBOR_EXPIRY_MS);
+        assert_eq!(defaults.neighbor_expiry_ms(), 90_000);
+        for bad in [0, -1] {
+            let error = MeshNode::from_seeds(
+                NodeOptions {
+                    neighbor_expiry_ms: bad,
+                    ..NodeOptions::named("bad")
+                },
+                seed(9),
+                seed(109),
+            )
+            .err()
+            .expect("invalid neighbor expiry must be rejected");
+            assert_eq!(error.to_string(), "neighbor_expiry_ms must be > 0");
+        }
+        // A short expiry is enforced on the node's own clock: the
+        // neighbor heard from is still listed just before the
+        // horizon and gone (key included) just after it.
+        let options = NodeOptions {
+            neighbor_expiry_ms: 5_000,
+            ..NodeOptions::named("A")
+        };
+        let (mut a, _, a_clock) = capturing_node_with(options, 1);
+        assert_eq!(a.neighbor_expiry_ms(), 5_000);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        b.send_beacon().unwrap();
+        let b_frame = b_frames.borrow()[0].clone();
+        assert_eq!(a.receive(&b_frame), ReceiveStatus::Beacon);
+        a_clock.set(T0 + 4_000);
+        assert_eq!(a.prune_neighbors(), Vec::<String>::new());
+        assert!(a.known_encryption_key(&b.node_id).is_some());
+        a_clock.set(T0 + 6_000);
+        assert_eq!(a.prune_neighbors(), vec![b.node_id.clone()]);
+        assert_eq!(a.known_encryption_key(&b.node_id), None);
     }
 
     #[test]

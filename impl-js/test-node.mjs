@@ -2255,6 +2255,35 @@ check("route expiry is a constructor option, as in the other nodes", () => {
   assert.equal(node.routeTo("d1"), null);
 });
 
+check("neighbor expiry is a constructor option, as in the other nodes", () => {
+  const dflt = new MeshNode({ name: "defaults" });
+  assert.equal(dflt.neighborExpiryMs, 90_000);
+  for (const bad of [0, -1, 1.5, "90000"]) {
+    assert.throws(
+      () => new MeshNode({ neighborExpiryMs: bad }),
+      /neighborExpiryMs must be a positive integer/,
+    );
+  }
+  // A short expiry is enforced on the node's own clock: the
+  // neighbor heard from is still listed just before the horizon
+  // and gone (key included) just after it.
+  let nowMs = 1_700_000_000_000;
+  const a = new MeshNode({ name: "A", now: () => nowMs, neighborExpiryMs: 5_000 });
+  assert.equal(a.neighborExpiryMs, 5_000);
+  const { node: b, frames: bFrames } = capturingNode({
+    name: "B",
+    now: () => nowMs,
+  });
+  b.sendBeacon();
+  assert.equal(a.receive(bFrames[0]), "beacon");
+  nowMs += 4_000;
+  assert.deepEqual(a.pruneNeighbors(), []);
+  assert.ok(a.knownEncryptionKey(b.nodeId));
+  nowMs += 2_000;
+  assert.deepEqual(a.pruneNeighbors(), [b.nodeId]);
+  assert.equal(a.knownEncryptionKey(b.nodeId), null);
+});
+
 check("dedup/remember caps are constructor options, as in the other nodes", () => {
   const dflt = new MeshNode({ name: "defaults" });
   assert.equal(dflt.maxCompletedFragments, 256);

@@ -2239,6 +2239,29 @@ limiting against DoS; no PKI/automatic key exchange.
   (expiry behavior unchanged). Simulation only — no radio
   claim (389 Python tests, 65 JS node checks, 321 Kotlin
   `:core` tests, 135 Rust tests).
+* **Neighbor-expiry node option in all four nodes (Dec/2026):**
+  neighbor expiry — how long a neighbor survives silence — was
+  hardcoded at 90 s in the JavaScript and Rust nodes and only
+  reachable by injecting a whole neighbor table in Python and
+  Kotlin, unlike the neighbor cap, so a deployment could not
+  tune it (a denser mesh may want silent neighbors forgotten
+  sooner, a sparser one kept longer) and a test could not reach
+  expiry without waiting out the horizon.
+  `neighbor_expiry_s` (Python, seconds) and
+  `neighborExpiryMs`/`neighbor_expiry_ms` (JavaScript/Kotlin/
+  Rust, milliseconds) are now validated constructor options
+  (> 0) with the same default (90 s), wired into the neighbor
+  table the node creates (an explicit expiry override on the
+  Python/Kotlin table, winning over its beacon-interval x
+  missed-intervals product); in Python and Kotlin, where the
+  table can be injected, the expiry belongs on that table, so
+  passing both is refused instead of one silently winning (the
+  `max_neighbors`/`maxNeighbors` rule), and the readable
+  `neighbor_expiry_s`/`neighborExpiryMs`/`neighbor_expiry_ms`
+  reports the effective value either way (expiry behavior
+  unchanged, packet-heard neighbors included). Simulation only
+  — no radio claim (390 Python tests, 66 JS node checks, 322
+  Kotlin `:core` tests, 136 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

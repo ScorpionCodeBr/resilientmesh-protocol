@@ -3398,6 +3398,62 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `neighbor expiry is a constructor option`() {
+        // Neighbor expiry was hardcoded at 90 s in the JavaScript
+        // and Rust nodes and only reachable by injecting a whole
+        // NeighborTable here and in Python, unlike the neighbor
+        // cap: a deployment could not tune how long a neighbor
+        // survives silence via the node options.
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(DEFAULT_NEIGHBOR_EXPIRY_MS, defaults.neighborExpiryMs)
+        assertEquals(90_000L, defaults.neighborExpiryMs)
+        assertEquals(DEFAULT_NEIGHBOR_EXPIRY_MS, defaults.presence.expiryMs)
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), neighborExpiryMs = 0)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), neighborExpiryMs = -1)
+        }
+        // With an injected table the expiry belongs on that
+        // table: passing both is refused instead of one
+        // silently winning.
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                presence = NeighborTable(expiryOverrideMs = 5_000),
+                neighborExpiryMs = 1_000,
+            )
+        }
+        // An injected table keeps its own expiry, and the node
+        // reports it.
+        val injected = MeshNode(
+            identity = Identity.generate("injected"),
+            presence = NeighborTable(expiryOverrideMs = 5_000),
+        )
+        assertEquals(5_000L, injected.neighborExpiryMs)
+        // A short expiry is enforced: the neighbor heard from is
+        // still listed just before the horizon and gone just
+        // after it (prune judged at explicit times on the
+        // table's clock).
+        val node = MeshNode(
+            identity = Identity.generate("a"),
+            neighborExpiryMs = 5_000,
+        )
+        assertEquals(5_000L, node.neighborExpiryMs)
+        assertEquals(5_000L, node.presence.expiryMs)
+        val peer = Identity.generate("peer")
+        assertEquals("beacon", node.receive(Beacon.create(peer, 1).toBytes()))
+        val lastSeen = node.presence.get(peer.nodeId)!!.lastSeen
+        assertEquals(emptyList<String>(), node.presence.prune(lastSeen + 4_000))
+        assertTrue(peer.nodeId in node.presence)
+        assertEquals(listOf(peer.nodeId), node.presence.prune(lastSeen + 6_000))
+        assertFalse(peer.nodeId in node.presence)
+        defaults.stop()
+        injected.stop()
+        node.stop()
+    }
+
+    @Test
     fun `route expiry is a constructor option`() {
         // Route expiry was hardcoded at 90 s in every node,
         // unlike the route-table caps: a deployment could not

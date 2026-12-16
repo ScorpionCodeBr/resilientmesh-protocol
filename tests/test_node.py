@@ -239,6 +239,52 @@ def test_max_neighbors_e_opcao_do_no():
     assert [info.node_id for info in node.neighbor_infos()] == [first.node_id]
 
 
+def test_neighbor_expiry_e_opcao_do_no():
+    """Neighbor expiry was hardcoded at 90 s in the JavaScript and
+    Rust nodes and only reachable by injecting a whole
+    NeighborTable here and in Kotlin, unlike the neighbor cap: a
+    deployment could not tune how long a neighbor survives
+    silence via the node options. It is now a validated
+    constructor option wired into the table the node creates;
+    with an injected table the expiry belongs on that table, so
+    passing both is refused instead of one silently winning."""
+    from rmp.presence import DEFAULT_NEIGHBOR_EXPIRY_S
+
+    defaults = Node(Identity.generate("Defaults"))
+    assert DEFAULT_NEIGHBOR_EXPIRY_S == 90.0
+    assert defaults.neighbor_expiry_s == 90.0
+    assert defaults.presence.expiry_s == 90.0
+    for bad in (0, -1, True, "90"):
+        with pytest.raises(ValueError):
+            Node(Identity.generate("C"), neighbor_expiry_s=bad)
+    with pytest.raises(ValueError):
+        Node(
+            Identity.generate("C"),
+            presence=NeighborTable(expiry_s=5.0),
+            neighbor_expiry_s=1.0,
+        )
+    # An injected table keeps its own expiry, and the node
+    # reports it.
+    injected = Node(
+        Identity.generate("Injected"),
+        presence=NeighborTable(expiry_s=5.0),
+    )
+    assert injected.neighbor_expiry_s == 5.0
+    # A short expiry is enforced: the neighbor heard from is
+    # still listed just before the horizon and gone just after
+    # it (prune judged at explicit times on the table's clock).
+    node = Node(Identity.generate("A"), neighbor_expiry_s=5.0)
+    assert node.neighbor_expiry_s == 5.0
+    assert node.presence.expiry_s == 5.0
+    peer = Identity.generate("Peer")
+    assert node.receive(Beacon.create(peer, counter=1).to_bytes()) == "beacon"
+    last_seen = node.presence.get(peer.node_id).last_seen
+    assert node.presence.prune(now=last_seen + 4.0) == []
+    assert peer.node_id in node.presence
+    assert node.presence.prune(now=last_seen + 6.0) == [peer.node_id]
+    assert peer.node_id not in node.presence
+
+
 def test_max_routes_e_opcao_do_no():
     """The route-table caps were only reachable by injecting a
     whole RouteTable, unlike the JavaScript/Rust node options

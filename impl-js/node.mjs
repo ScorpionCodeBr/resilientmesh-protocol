@@ -302,6 +302,7 @@ export class MeshNode {
       transmitTo = null,
       onMessage = null,
       maxNeighbors = MAX_NEIGHBORS,
+      neighborExpiryMs = NEIGHBOR_EXPIRY_MS,
       maxHeardNeighbors = MAX_HEARD_NEIGHBORS,
       maxInbox = MAX_INBOX_MESSAGES,
       maxLastAckSent = MAX_LAST_ACK_SENT,
@@ -364,6 +365,12 @@ export class MeshNode {
     // route_expiry_s in seconds).
     if (!Number.isInteger(routeExpiryMs) || routeExpiryMs <= 0)
       throw new TypeError("routeExpiryMs must be a positive integer");
+    // Neighbor expiry (how long a neighbor survives silence),
+    // validated like the route expiry above, in whole
+    // milliseconds as in the Kotlin/Rust nodes (Python takes
+    // neighbor_expiry_s in seconds).
+    if (!Number.isInteger(neighborExpiryMs) || neighborExpiryMs <= 0)
+      throw new TypeError("neighborExpiryMs must be a positive integer");
     if (!Number.isInteger(rateLimitBlockMs) || rateLimitBlockMs < 0)
       throw new TypeError("rateLimitBlockMs must be a non-negative integer");
     if (maxPending !== null && (!Number.isInteger(maxPending) || maxPending < 1))
@@ -403,6 +410,7 @@ export class MeshNode {
     this.transmitTo = transmitTo;
     this.onMessage = onMessage;
     this.maxNeighbors = maxNeighbors;
+    this.neighborExpiryMs = neighborExpiryMs;
     this.maxHeardNeighbors = maxHeardNeighbors;
     this.maxInbox = maxInbox;
     // Table caps the other nodes take as constructor options too
@@ -1214,7 +1222,7 @@ export class MeshNode {
   pruneNeighbors(nowMs = this._now()) {
     const removed = [];
     for (const [nodeId, info] of this.neighbors) {
-      if (nowMs - info.lastSeenMs > NEIGHBOR_EXPIRY_MS) {
+      if (nowMs - info.lastSeenMs > this.neighborExpiryMs) {
         this.neighbors.delete(nodeId);
         this._contactKeys.delete(nodeId);
         removed.push(nodeId);
@@ -1226,7 +1234,7 @@ export class MeshNode {
     // range (rmp/node.py prune_neighbors). Their learned keys and
     // routes go with them, as a beacon neighbor's do.
     for (const [nodeId, lastHeardMs] of this._heardNeighbors) {
-      if (nowMs - lastHeardMs > NEIGHBOR_EXPIRY_MS) {
+      if (nowMs - lastHeardMs > this.neighborExpiryMs) {
         this._heardNeighbors.delete(nodeId);
         if (!removed.includes(nodeId)) {
           this._contactKeys.delete(nodeId);

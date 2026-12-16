@@ -107,6 +107,12 @@ DEFAULT_BEACON_INTERVAL_S = 30.0
 #: considered gone (default: 3 * 30 s = 90 s).
 DEFAULT_MISSED_INTERVALS = 3
 
+#: Default neighbor expiry: silence after which a neighbor is
+#: considered gone (3 missed 30 s beacon rounds). The node option
+#: `neighbor_expiry_s` overrides it directly, as `neighborExpiryMs`
+#: / `neighbor_expiry_ms` do in the other nodes.
+DEFAULT_NEIGHBOR_EXPIRY_S = DEFAULT_BEACON_INTERVAL_S * DEFAULT_MISSED_INTERVALS
+
 #: Largest neighbor table. When full, new nodes are ignored (existing
 #: neighbors are never evicted to make room for a stranger).
 DEFAULT_MAX_NEIGHBORS = 256
@@ -338,8 +344,12 @@ class NeighborTable:
     A neighbor is added when its first valid beacon arrives and stays
     listed while its beacons keep arriving. After
     ``beacon_interval_s * missed_intervals`` of silence it is removed
-    by ``prune()``. ``clock`` is the monotonic clock (injectable, so
-    tests can control time without sleeping).
+    by ``prune()`` — or after ``expiry_s`` of silence when that
+    explicit override is given (the node's `neighbor_expiry_s`
+    option; it wins over the interval product, so a deployment can
+    state the horizon directly instead of factoring it into an
+    interval and a miss count). ``clock`` is the monotonic clock
+    (injectable, so tests can control time without sleeping).
     """
 
     def __init__(
@@ -349,7 +359,15 @@ class NeighborTable:
         max_neighbors: int = DEFAULT_MAX_NEIGHBORS,
         min_beacon_gap_s: float = DEFAULT_MIN_BEACON_GAP_S,
         clock=None,
+        expiry_s: float | None = None,
     ):
+        if expiry_s is not None and (
+            isinstance(expiry_s, bool)
+            or not isinstance(expiry_s, (int, float))
+            or not expiry_s > 0
+        ):
+            raise ValueError(f"expiry_s must be > 0, got {expiry_s!r}")
+        self._expiry_s = expiry_s
         self.beacon_interval_s = beacon_interval_s
         self.missed_intervals = missed_intervals
         self.max_neighbors = max_neighbors
@@ -368,7 +386,11 @@ class NeighborTable:
 
     @property
     def expiry_s(self) -> float:
-        """Silence after which a neighbor is considered gone."""
+        """Silence after which a neighbor is considered gone: the
+        explicit `expiry_s` override when given, else
+        ``beacon_interval_s * missed_intervals``."""
+        if self._expiry_s is not None:
+            return self._expiry_s
         return self.beacon_interval_s * self.missed_intervals
 
     def now(self) -> float:

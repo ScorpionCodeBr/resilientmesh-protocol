@@ -191,17 +191,21 @@ class MeshNode(
     val maxPeerBindings: Int = MAX_PEER_BINDINGS,
     val maxRotations: Int = DEFAULT_MAX_ROTATIONS,
     val maxRevocations: Int = DEFAULT_MAX_REVOCATIONS,
-    // The beacon-neighbor table cap as a node option (mirrors
-    // `maxNeighbors` in the JavaScript node and
-    // `NodeOptions.max_neighbors` in the Rust node): a
-    // small-memory deployment can shrink it without building a
-    // whole NeighborTable just to set one number. Null keeps the
-    // default; with an injected `presence` table the cap belongs
-    // on that table, so passing both is refused instead of one
+    // The beacon-neighbor table cap and expiry as node options
+    // (mirrors `maxNeighbors`/`neighborExpiryMs` in the
+    // JavaScript node, `max_neighbors`/`neighbor_expiry_s` in
+    // the Python node and `NodeOptions.max_neighbors`/
+    // `neighbor_expiry_ms` in the Rust node): a deployment can
+    // shrink the cap or tune how long a neighbor survives
+    // silence without building a whole NeighborTable just to
+    // set two numbers. Null keeps the defaults; with an
+    // injected `presence` table the cap and expiry belong on
+    // that table, so passing both is refused instead of one
     // silently winning (the JavaScript node's store/maxPending
-    // rule). The readable effective cap is the `maxNeighbors`
-    // property.
+    // rule). The readable effective values are the
+    // `maxNeighbors`/`neighborExpiryMs` properties.
     maxNeighbors: Int? = null,
+    neighborExpiryMs: Long? = null,
     // The route-table caps and expiry as node options
     // (mirrors `maxRoutes`/`maxSeenDestinations`/
     // `routeExpiryMs` in the JavaScript node,
@@ -299,8 +303,15 @@ class MeshNode(
         require(maxNeighbors == null || maxNeighbors >= 1) {
             "maxNeighbors must be >= 1, got $maxNeighbors"
         }
-        require(presence == null || maxNeighbors == null) {
-            "maxNeighbors belongs on the NeighborTable passed as presence"
+        require(neighborExpiryMs == null || neighborExpiryMs > 0) {
+            "neighborExpiryMs must be > 0, got $neighborExpiryMs"
+        }
+        require(
+            presence == null ||
+                (maxNeighbors == null && neighborExpiryMs == null),
+        ) {
+            "maxNeighbors/neighborExpiryMs belong on the " +
+                "NeighborTable passed as presence"
         }
         require(maxRoutes == null || maxRoutes >= 1) {
             "maxRoutes must be >= 1, got $maxRoutes"
@@ -345,6 +356,7 @@ class MeshNode(
      * `maxNeighbors` constructor option. */
     val presence: NeighborTable = presence ?: NeighborTable(
         maxNeighbors = maxNeighbors ?: DEFAULT_MAX_NEIGHBORS,
+        expiryOverrideMs = neighborExpiryMs ?: DEFAULT_NEIGHBOR_EXPIRY_MS,
     )
 
     /** The effective beacon-neighbor table cap: the
@@ -352,6 +364,13 @@ class MeshNode(
      * own cap when `presence` was passed in. Read from the
      * table, so it never disagrees with the table in use. */
     val maxNeighbors: Int get() = presence.maxNeighbors
+
+    /** The effective neighbor expiry, in milliseconds: how long
+     * a neighbor survives silence. The `neighborExpiryMs`
+     * constructor option, or the injected table's own expiry
+     * when `presence` was passed in. Read from the table, so it
+     * never disagrees with the table in use. */
+    val neighborExpiryMs: Long get() = presence.expiryMs
 
     /** The effective route-table cap: the `maxRoutes`
      * constructor option, or the injected table's own cap when

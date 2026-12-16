@@ -48,6 +48,14 @@ const val DEFAULT_BEACON_INTERVAL_S = 30.0
 /** How many beacon intervals of silence before a neighbor is considered gone (default: 3 * 30 s = 90 s). */
 const val DEFAULT_MISSED_INTERVALS = 3
 
+/**
+ * Default neighbor expiry in millis: silence after which a neighbor
+ * is considered gone (3 missed 30 s beacon rounds). The node option
+ * `neighborExpiryMs` overrides it directly, as `neighbor_expiry_s` /
+ * `neighbor_expiry_ms` do in the Python/Rust nodes.
+ */
+const val DEFAULT_NEIGHBOR_EXPIRY_MS = 90_000L
+
 /** Largest neighbor table. When full, new nodes are ignored. */
 const val DEFAULT_MAX_NEIGHBORS = 256
 
@@ -283,7 +291,11 @@ data class NeighborInfo(
  * A neighbor is added when its first valid beacon arrives and stays
  * listed while its beacons keep arriving. After
  * `beaconIntervalS * missedIntervals` of silence it is removed by
- * [prune]. The clock is the monotonic clock in millis (injectable, so
+ * [prune] — or after [expiryOverrideMs] of silence when that explicit
+ * override is given (the node's `neighborExpiryMs` option; it wins
+ * over the interval product, so a deployment can state the horizon
+ * directly instead of factoring it into an interval and a miss
+ * count). The clock is the monotonic clock in millis (injectable, so
  * tests can control time without sleeping); the wall clock (also
  * injectable) is used only for the future-timestamp guard.
  */
@@ -294,10 +306,22 @@ class NeighborTable(
     val minBeaconGapS: Double = DEFAULT_MIN_BEACON_GAP_S,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
     private val wallClockMs: () -> Long = { System.currentTimeMillis() },
+    private val expiryOverrideMs: Long? = null,
 ) {
-    /** Silence after which a neighbor is considered gone (millis). */
+    init {
+        require(expiryOverrideMs == null || expiryOverrideMs > 0) {
+            "expiryOverrideMs must be > 0, got $expiryOverrideMs"
+        }
+    }
+
+    /**
+     * Silence after which a neighbor is considered gone (millis):
+     * the explicit [expiryOverrideMs] when given, else
+     * `beaconIntervalS * missedIntervals`.
+     */
     val expiryMs: Long
-        get() = (beaconIntervalS * missedIntervals * 1000).toLong()
+        get() = expiryOverrideMs
+            ?: (beaconIntervalS * missedIntervals * 1000).toLong()
 
     /**
      * The table's monotonic clock in millis (injectable in tests).
