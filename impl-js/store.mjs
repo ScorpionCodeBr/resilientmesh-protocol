@@ -89,6 +89,14 @@ export class PacketStore {
     // (the node's pendingDropped reads this). Expiry is not an
     // eviction and does not count here.
     this.evicted = 0;
+    // The last save failure, if the file could not be written
+    // (the in-memory queue still holds the packets; only a
+    // restart would lose them). A failure is still thrown from
+    // the mutating call, as before — but it is also recorded
+    // here for the node to surface (`storeError`), as in the
+    // Rust store's `last_save_error` / the Kotlin store's
+    // `lastSaveError`. Cleared by the next successful save.
+    this.lastSaveError = null;
     if (this.path) this._load();
   }
 
@@ -133,6 +141,16 @@ export class PacketStore {
 
   _save() {
     if (!this.path) return;
+    try {
+      this._saveToFile();
+    } catch (error) {
+      this.lastSaveError = error?.message ?? String(error);
+      throw error;
+    }
+    this.lastSaveError = null;
+  }
+
+  _saveToFile() {
     mkdirSync(dirname(this.path), { recursive: true });
     // The reference's temp name: the path with its suffix replaced
     // by ".tmp" (store.json -> store.tmp), renamed over the target

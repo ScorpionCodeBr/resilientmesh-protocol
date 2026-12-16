@@ -2047,6 +2047,22 @@ limiting against DoS; no PKI/automatic key exchange.
   rotation moves the listing to the new key, revocation removes
   it), and the Python CLI gained `/trust` printing them in hex.
   Simulation only — no radio claim.
+* **Store-error query parity (Dec/2026):** only the Rust node
+  could say whether the store-and-forward queue was actually
+  surviving a restart (`store_error`, backed by the store's
+  `last_save_error`); the Kotlin store recorded `lastSaveError`
+  but the node exposed no accessor, and in Python and JavaScript
+  a save failure was raised and then forgotten — an operator
+  reporting a queued send could not tell whether the queue was
+  persisted or would vanish on restart. All three now expose
+  `store_error`/`storeError` with the same contract (the last
+  save failure, or None/null when the last save landed; the
+  in-memory queue still holds the packets; cleared by the next
+  successful save), the Python/JavaScript stores record
+  `last_save_error`/`lastSaveError` while still raising/throwing
+  from the mutating call as before, and the Python CLI's
+  `/pending` prints the warning. Simulation only — no radio
+  claim.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

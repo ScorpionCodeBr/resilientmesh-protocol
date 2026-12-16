@@ -1545,6 +1545,7 @@ node.prune_neighbors()                        # drop neighbors silent too long (
 node.known_encryption_key(node_id)            # X25519 key learned from a beacon (v0.5); expired neighbors pruned first
 node.neighbor_infos()                         # live beacon neighbors, sorted snapshot (name, key, last-seen)
 node.all_trusted_official_keys()              # trusted official keys, sorted raw-key snapshot (section 9)
+node.store_error                              # last queue save failure, or None (queue survives only until restart)
 node.start_tcp(porta) / node.add_tcp_peer(host, porta)
 node.inbox                                    # delivered messages
 node.neighbors                                # known neighbors

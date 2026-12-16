@@ -274,6 +274,30 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `storeError surfaces the queue save failure and clears`() {
+        // Node-level parity with the Rust node's store_error: the
+        // store already recorded lastSaveError, but an operator
+        // (field-test screen) had to reach into the store to read
+        // it. The queue holds the packet in memory; only a restart
+        // would lose it.
+        val dir = Files.createTempDirectory("rmp-node-store-error")
+        val blocker = dir.resolve("blocker")
+        Files.writeString(blocker, "not a directory")
+        val store = PacketStore(path = blocker.resolve("store.json"))
+        val node = MeshNode(identity = Identity.generate("queued"), store = store)
+        val bob = Identity.generate("B")
+        assertNull(node.storeError)
+        val packet = node.sendText(bob.nodeId, "queued offline")
+        assertTrue(node.isQueued(packet.packetId))
+        assertNotNull(node.storeError)
+        assertEquals(store.lastSaveError, node.storeError)
+        Files.delete(blocker)
+        store.markAttempt(packet.packetId, packet.origin)
+        assertNull(node.storeError)
+        node.stop()
+    }
+
+    @Test
     fun `encrypted unicast rides BLE as CBOR when JSON does not fit`() {
         // An encrypted unicast is ~648 bytes as JSON — over BLE's
         // 512-byte cap — and ~245 as CBOR. With JSON-or-nothing on

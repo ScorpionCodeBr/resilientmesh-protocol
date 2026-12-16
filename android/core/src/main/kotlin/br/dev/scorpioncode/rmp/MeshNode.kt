@@ -2677,6 +2677,17 @@ class MeshNode(
      * node was created. Expiry does not count here, so a shortened
      * queue is never read as the whole record.
      */
+    /**
+     * The store-and-forward queue's last save failure, or null
+     * when the last save landed (mirrors the Rust node's
+     * `store_error`). The in-memory queue still holds the
+     * packets; only a restart would lose them, so the
+     * field-test screen can say the queue is not surviving a
+     * restart. Cleared by the next successful save.
+     */
+    val storeError: String?
+        get() = store.lastSaveError
+
     val pendingDropped: Int
         get() = store.evicted
 

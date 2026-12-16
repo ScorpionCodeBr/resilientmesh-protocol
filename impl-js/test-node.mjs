@@ -2143,4 +2143,33 @@ check("packet-heard neighbors: expiry, cap, retry, beacon takeover", () => {
   );
 });
 
+check("storeError: save failure recorded, still thrown, clears", () => {
+  withTempDir((dir) => {
+    const blocker = join(dir, "blocker");
+    writeFileSync(blocker, "not a directory");
+    const path = join(blocker, "store.json");
+    const store = new PacketStore({ path });
+    const node = new MeshNode({ name: "queued", store });
+    const b = new MeshNode({ name: "B" });
+    const { node: a, frames } = capturingNode({ name: "A" });
+    a.sendText(b.nodeId, "stored");
+    const packet = Packet.fromBytes(frames[0]);
+    assert.equal(store.lastSaveError, null);
+    assert.equal(node.storeError, null);
+    assert.throws(() => store.add(packet));
+    assert.ok(store.lastSaveError);
+    assert.equal(node.storeError, store.lastSaveError);
+    // Still queued in memory.
+    assert.deepEqual(
+      node.pending.map((e) => e.packet.packet_id),
+      [packet.packet_id],
+    );
+    rmSync(blocker);
+    store.markAttempt(packet.packet_id, packet.origin);
+    assert.equal(store.lastSaveError, null);
+    assert.equal(node.storeError, null);
+    assert.equal(new PacketStore({ path }).size, 1);
+  });
+});
+
 console.log(`\n${checks} checks passed`);

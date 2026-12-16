@@ -150,7 +150,7 @@ def cmd_node(args) -> int:
           "/revoke-other <pubkey_hex> [reason] | /rotate | "
           "/revoke-self [reason] | /block <node_id> [reason] | "
           "/location <node_id> <lat> <lon> [note] | "
-          "/whoami | /inbox | /peers | /routes | /pending | /quit")
+          "/whoami | /inbox | /peers | /routes | /trust | /pending | /quit")
     print("rmp> ", end="", flush=True)
 
     try:
@@ -219,6 +219,11 @@ def cmd_node(args) -> int:
                 if node.pending_dropped:
                     print(f"  ({node.pending_dropped} queued packet(s) "
                           f"were evicted to make room)")
+                if node.store_error:
+                    print(f"  (warning: the queue could not be saved "
+                          f"to disk — {node.store_error}; queued "
+                          f"packets survive only until this node "
+                          f"restarts)")
             elif line.startswith("/sos "):
                 try:
                     packet = node.send_sos(line[5:].strip())
@@ -348,7 +353,8 @@ def cmd_node(args) -> int:
             else:
                 print("unknown command. Try /msg, /sos, /broadcast, /official, "
                       "/pay, /revoke-other, /rotate, /revoke-self, /block, "
-                      "/location, /whoami, /inbox, /peers, /routes, /pending or /quit.")
+                      "/location, /whoami, /inbox, /peers, /routes, /trust, "
+                      "/pending or /quit.")
             print("rmp> ", end="", flush=True)
     except KeyboardInterrupt:
         print("\nExiting...")

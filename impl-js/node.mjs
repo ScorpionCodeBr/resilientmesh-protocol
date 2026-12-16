@@ -508,6 +508,15 @@ export class MeshNode {
 
   // Queued packets evicted to make room (oldest first) since this
   // node was created. Expiry does not count here.
+  // The store-and-forward queue's last save failure, or null
+  // when the last save landed (mirrors the Rust node's
+  // store_error). The in-memory queue still holds the packets;
+  // only a restart would lose them. Cleared by the next
+  // successful save.
+  get storeError() {
+    return this.store.lastSaveError;
+  }
+
   get pendingDropped() {
     return this.store.evicted;
   }

@@ -400,3 +400,38 @@ def test_pending_expiry_is_not_counted_as_dropped():
     time.sleep(0.1)
     assert node.pending == ()
     assert node.pending_dropped == 0
+
+
+def test_store_save_failure_is_recorded_and_clears(tmp_path):
+    """store_error/last_save_error parity (Rust/Kotlin already had
+    them): a save failure is still raised from the mutating call,
+    but it is also recorded for the operator — the in-memory queue
+    holds the packet, only a restart would lose it — and the next
+    successful save clears it."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    path = blocker / "store.json"
+    store = PacketStore(path)
+    node = make_node("queued", store=store)
+    b = Identity.generate("B")
+    pkt = _packet(node.identity, b.node_id)
+    assert store.last_save_error is None
+    assert node.store_error is None
+    try:
+        store.add(pkt)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("save failure must still raise")
+    assert store.last_save_error
+    assert node.store_error == store.last_save_error
+    # Still queued in memory.
+    assert [e.packet.packet_id for e in node.pending] == [pkt.packet_id]
+    # Once the path is writable, the next save lands and clears.
+    blocker.unlink()
+    store.mark_attempt(pkt.packet_id, pkt.origin)
+    assert store.last_save_error is None
+    assert node.store_error is None
+    assert [p.packet_id for p in PacketStore(path).all_pending()] == [
+        pkt.packet_id
+    ]

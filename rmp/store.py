@@ -55,6 +55,14 @@ class PacketStore:
         # node's `pending_dropped` reads this (mirrors the
         # JavaScript/Rust stores' `evicted`).
         self.evicted = 0
+        # The last save failure, if the file could not be written
+        # (the in-memory queue still holds the packets; only a
+        # restart would lose them). A failure is still raised from
+        # the mutating call, as before — but it is also recorded
+        # here for the node to surface (`Node.store_error`), as in
+        # the Rust store's `last_save_error` / the Kotlin store's
+        # `lastSaveError`. Cleared by the next successful save.
+        self.last_save_error: str | None = None
         if self.path and self.path.exists():
             self._load()
 
@@ -82,10 +90,15 @@ class PacketStore:
     def _save(self) -> None:
         if not self.path:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._entries), encoding="utf-8")
-        tmp.replace(self.path)  # atomic write: never leaves a half file
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._entries), encoding="utf-8")
+            tmp.replace(self.path)  # atomic write: never leaves a half file
+        except OSError as exc:
+            self.last_save_error = str(exc)
+            raise
+        self.last_save_error = None
 
     # -- operations -------------------------------------------------------
 

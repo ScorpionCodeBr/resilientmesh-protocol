@@ -2455,6 +2455,17 @@ class Node:
             )
 
     @property
+    def store_error(self) -> str | None:
+        """The store-and-forward queue's last save failure, or None
+        when the last save landed (mirrors the Rust node's
+        `store_error`). The in-memory queue still holds the
+        packets; only a restart would lose them, so an operator
+        reporting a queued send must be able to say the queue is
+        not surviving a restart. Cleared by the next successful
+        save."""
+        return self.store.last_save_error
+
+    @property
     def pending_dropped(self) -> int:
         """Queued packets evicted to make room (oldest first) since
         this node was created. Expiry does not count here, so a
