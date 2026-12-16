@@ -1193,7 +1193,14 @@ Rules:
   crosses simulated LoRa; a 5,000-character text is 5,176 bytes as
   CBOR, 44 fragments). When the reassembler is full, fragments of a
   new packet are ignored — existing reassemblies are never dropped to
-  make room for a stranger.
+  make room for a stranger. All three limits are node constructor
+  options with those defaults, so a small-memory deployment can
+  shrink them (`reassembly_max_concurrent`/
+  `reassembly_max_total_bytes`/`reassembly_timeout_s` in Python,
+  `reassemblyMaxConcurrent`/`reassemblyMaxTotalBytes`/
+  `reassemblyTimeoutMs` in JavaScript and Kotlin, and the
+  `NodeOptions.reassembly_*` fields in Rust; each validated
+  >= 1 / > 0 as its unit requires).
 * **Retransmission (v0.4, section 6.6).** A lost fragment no longer
   means a lost message for unicast packets sent with
   `send_text_reliable`: the destination ACKs the fragments it holds
@@ -1487,7 +1494,7 @@ section should be repeated as fact on the basis of a field result.
   here, on the JVM, with cross-language test vectors
   (`android/scripts/gen_vectors.py` generates them from the real
   Python implementation; `VectorsTest` decodes and re-encodes every
-  one): **323 Kotlin `:core` tests**, plus the Python suite
+  one): **324 Kotlin `:core` tests**, plus the Python suite
   (section 11). The debug APK builds here (`android/BUILD.md`); it
   has never been installed or run on a phone.
 * **Transports.** `BleTransport` (advertising + GATT server/client,
@@ -2117,9 +2124,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 323 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 45 vector/negative checks, 66 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 136 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 324 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 45 vector/negative checks, 67 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 137 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

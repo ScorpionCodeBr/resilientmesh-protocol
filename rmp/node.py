@@ -40,6 +40,9 @@ from rmp.broadcast import (  # noqa: F401  (OfficialChannel re-exported)
     is_authentic_official_broadcast,
 )
 from rmp.fragment import (
+    DEFAULT_MAX_CONCURRENT as DEFAULT_REASSEMBLY_MAX_CONCURRENT,
+    DEFAULT_MAX_TOTAL_BYTES as DEFAULT_REASSEMBLY_MAX_TOTAL_BYTES,
+    DEFAULT_TIMEOUT_SECONDS as DEFAULT_REASSEMBLY_TIMEOUT_S,
     FragmentReassembler,
     decode_fragment,
     encode_fragment,
@@ -292,6 +295,9 @@ class Node:
         rate_limit_window_s: float | None = None,
         rate_limit_block_s: float | None = None,
         rate_limit_max_tracked_origins: int | None = None,
+        reassembly_max_concurrent: int | None = None,
+        reassembly_max_total_bytes: int | None = None,
+        reassembly_timeout_s: float | None = None,
     ):
         if max_inbox_messages < 1:
             raise ValueError(
@@ -505,6 +511,36 @@ class Node:
                 "rate_limit_block_s/rate_limit_max_tracked_origins "
                 "belong on the RateLimiter passed as rate_limiter"
             )
+        # The fragment-reassembly DoS limits as node options
+        # (mirrors `reassemblyMaxConcurrent`/
+        # `reassemblyMaxTotalBytes`/`reassemblyTimeoutMs` in the
+        # JavaScript and Kotlin nodes and the
+        # `NodeOptions.reassembly_*` fields in the Rust node;
+        # Python takes seconds, as the reassembler itself does):
+        # a small-memory deployment can shrink the caps or tune
+        # how long an incomplete reassembly is held without
+        # building a whole FragmentReassembler just to set three
+        # numbers. No node takes an injected reassembler, so
+        # there is no both-passed case to refuse.
+        for _name, _cap in (
+            ("reassembly_max_concurrent", reassembly_max_concurrent),
+            ("reassembly_max_total_bytes", reassembly_max_total_bytes),
+        ):
+            if _cap is not None and (
+                isinstance(_cap, bool)
+                or not isinstance(_cap, int)
+                or _cap < 1
+            ):
+                raise ValueError(f"{_name} must be >= 1, got {_cap!r}")
+        if reassembly_timeout_s is not None and (
+            isinstance(reassembly_timeout_s, bool)
+            or not isinstance(reassembly_timeout_s, (int, float))
+            or not reassembly_timeout_s > 0
+        ):
+            raise ValueError(
+                "reassembly_timeout_s must be > 0, "
+                f"got {reassembly_timeout_s!r}"
+            )
         self.identity = identity
         # Where the current identity persists (the PEM file the
         # caller loaded it from), so `rotate_identity` can re-save
@@ -642,8 +678,25 @@ class Node:
                 for key in trusted_official_keys
             }
         # Fragments of large packets arriving over LoRa are reassembled
-        # here, before the router sees anything (see fragment.py).
-        self._reassembler = FragmentReassembler()
+        # here, before the router sees anything (see fragment.py),
+        # under the `reassembly_*` options above.
+        self._reassembler = FragmentReassembler(
+            max_concurrent=(
+                reassembly_max_concurrent
+                if reassembly_max_concurrent is not None
+                else DEFAULT_REASSEMBLY_MAX_CONCURRENT
+            ),
+            max_total_bytes=(
+                reassembly_max_total_bytes
+                if reassembly_max_total_bytes is not None
+                else DEFAULT_REASSEMBLY_MAX_TOTAL_BYTES
+            ),
+            timeout_seconds=(
+                reassembly_timeout_s
+                if reassembly_timeout_s is not None
+                else DEFAULT_REASSEMBLY_TIMEOUT_S
+            ),
+        )
         # ACKs for fragmented packets this node sent reliably
         # (v0.4, see ack.py): which fragments the receiver confirmed.
         self._ack_tracker = AckTracker()
@@ -949,6 +1002,33 @@ class Node:
         was passed in (mirrors `rateLimitMaxTrackedOrigins` in
         the JavaScript node). Read from the limiter."""
         return self.rate_limiter.max_tracked_senders
+
+    @property
+    def reassembly_max_concurrent(self) -> int:
+        """The effective cap on simultaneous incomplete
+        reassemblies: the `reassembly_max_concurrent`
+        constructor option (mirrors `reassemblyMaxConcurrent`
+        in the JavaScript/Kotlin nodes). Read from the
+        reassembler, so it never disagrees with the one in
+        use."""
+        return self._reassembler.max_concurrent
+
+    @property
+    def reassembly_max_total_bytes(self) -> int:
+        """The effective cap on total bytes held across
+        incomplete reassemblies: the
+        `reassembly_max_total_bytes` constructor option
+        (mirrors `reassemblyMaxTotalBytes` in the
+        JavaScript/Kotlin nodes). Read from the reassembler."""
+        return self._reassembler.max_total_bytes
+
+    @property
+    def reassembly_timeout_s(self) -> float:
+        """The effective incomplete-reassembly lifetime, in
+        seconds: the `reassembly_timeout_s` constructor
+        option (mirrors `reassemblyTimeoutMs` in the
+        JavaScript/Kotlin nodes). Read from the reassembler."""
+        return self._reassembler.timeout_seconds
 
     @property
     def signing_pubkey(self) -> bytes:

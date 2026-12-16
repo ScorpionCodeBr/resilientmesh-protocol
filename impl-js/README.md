@@ -98,7 +98,12 @@ in simulation, mirroring the reference node's core behavior
   keys rekeyed from the stored packet — so a store file written
   by Python loads here, retries and delivers, and one written
   here loads in Python. Without paths, identity and queue live
-  in memory. Received fragments are reassembled before routing.
+  in memory. Received fragments are reassembled before routing,
+  under the reassembly DoS limits (16 simultaneous incomplete
+  reassemblies, 1,000,000 bytes held, 60 s incomplete lifetime
+  by default; `reassemblyMaxConcurrent`/
+  `reassemblyMaxTotalBytes`/`reassemblyTimeoutMs` constructor
+  options shrink them for a small-memory deployment).
 - Fragmentation and reliable delivery (SPEC sections 6.5-6.6):
   with `maxFrameBytes` set (200 for a LoRa-sized frame) an oversized
   packet fragments on send and on relay; the destination answers

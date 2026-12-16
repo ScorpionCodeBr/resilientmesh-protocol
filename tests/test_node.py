@@ -326,6 +326,84 @@ def test_rate_limit_e_opcao_do_no():
     assert len(node.inbox) == 2
 
 
+def test_reassembly_limits_e_opcao_do_no():
+    """The fragment-reassembly DoS limits (simultaneous
+    incomplete reassemblies, total bytes held, incomplete
+    lifetime) were hardcoded at the reassembler's defaults in
+    every node: a small-memory deployment could not shrink
+    them, and a node-level test could not reach the cap without
+    flooding. They are now validated constructor options in
+    all four nodes, wired into the reassembler the node
+    creates (no node takes an injected reassembler)."""
+    from rmp.fragment import (
+        DEFAULT_MAX_CONCURRENT,
+        DEFAULT_MAX_TOTAL_BYTES,
+        DEFAULT_TIMEOUT_SECONDS,
+        Fragment,
+        encode_fragment,
+    )
+
+    defaults = Node(Identity.generate("Defaults"))
+    assert DEFAULT_MAX_CONCURRENT == 16
+    assert DEFAULT_MAX_TOTAL_BYTES == 1_000_000
+    assert DEFAULT_TIMEOUT_SECONDS == 60.0
+    assert defaults.reassembly_max_concurrent == 16
+    assert defaults.reassembly_max_total_bytes == 1_000_000
+    assert defaults.reassembly_timeout_s == 60.0
+    assert defaults._reassembler.max_concurrent == 16
+    for kwargs in (
+        {"reassembly_max_concurrent": 0},
+        {"reassembly_max_concurrent": True},
+        {"reassembly_max_total_bytes": 0},
+        {"reassembly_max_total_bytes": 1.5},
+        {"reassembly_timeout_s": 0},
+        {"reassembly_timeout_s": -1},
+        {"reassembly_timeout_s": True},
+        {"reassembly_timeout_s": "60"},
+    ):
+        with pytest.raises(ValueError):
+            Node(Identity.generate("C"), **kwargs)
+    # A one-slot table is enforced: the first fragment of packet
+    # A is held, the first fragment of packet B is ignored
+    # (existing reassemblies are never dropped for a stranger),
+    # and completing A frees the slot for B.
+    node = Node(
+        Identity.generate("A"),
+        reassembly_max_concurrent=1,
+        reassembly_max_total_bytes=4096,
+        reassembly_timeout_s=5.0,
+    )
+    assert node.reassembly_max_concurrent == 1
+    assert node.reassembly_max_total_bytes == 4096
+    assert node.reassembly_timeout_s == 5.0
+    assert node._reassembler.max_total_bytes == 4096
+    assert node._reassembler.timeout_seconds == 5.0
+
+    def fragment(packet_id, index):
+        return encode_fragment(
+            Fragment(
+                packet_id, index, 2, b"chunk",
+                destination=node.node_id, ttl=5,
+            )
+        )
+
+    assert node.receive(fragment("aa" * 16, 0)) == "fragment"
+    assert node._reassembler.pending_count() == 1
+    assert node.receive(fragment("bb" * 16, 0)) == "fragment"
+    assert node._reassembler.pending_count() == 1
+    assert node._reassembler.snapshot(
+        "bb" * 16, ttl=5, total=2, destination=node.node_id
+    ) is None
+    # Completing A (its chunks are not a real packet, so the
+    # reassembly is invalid and nothing delivers) frees the only
+    # slot; B's fragment is then held.
+    assert node.receive(fragment("aa" * 16, 1)) == "invalid"
+    assert node._reassembler.pending_count() == 0
+    assert node.inbox == []
+    assert node.receive(fragment("bb" * 16, 0)) == "fragment"
+    assert node._reassembler.pending_count() == 1
+
+
 def test_neighbor_expiry_e_opcao_do_no():
     """Neighbor expiry was hardcoded at 90 s in the JavaScript and
     Rust nodes and only reachable by injecting a whole

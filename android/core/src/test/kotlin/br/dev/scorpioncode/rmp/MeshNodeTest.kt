@@ -3498,6 +3498,107 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `reassembly limits are constructor options`() {
+        // The fragment-reassembly DoS limits (simultaneous
+        // incomplete reassemblies, total bytes held, incomplete
+        // lifetime) were hardcoded at the reassembler's
+        // defaults in every node: a small-memory deployment
+        // could not shrink them, and a node-level test could
+        // not reach the cap without flooding.
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(DEFAULT_MAX_CONCURRENT, defaults.reassemblyMaxConcurrent)
+        assertEquals(16, defaults.reassemblyMaxConcurrent)
+        assertEquals(
+            DEFAULT_MAX_TOTAL_BYTES,
+            defaults.reassemblyMaxTotalBytes,
+        )
+        assertEquals(1_000_000, defaults.reassemblyMaxTotalBytes)
+        assertEquals(DEFAULT_TIMEOUT_MS, defaults.reassemblyTimeoutMs)
+        assertEquals(60_000L, defaults.reassemblyTimeoutMs)
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                reassemblyMaxConcurrent = 0,
+            )
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                reassemblyMaxTotalBytes = 0,
+            )
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                reassemblyTimeoutMs = 0,
+            )
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = Identity.generate("carol"),
+                reassemblyTimeoutMs = -1,
+            )
+        }
+        // A one-slot table is enforced: the first fragment of
+        // packet A is held, packet B's fragments are ignored
+        // while the slot is taken (existing reassemblies are
+        // never dropped for a stranger), completing A delivers
+        // it and frees the slot, and B then reassembles.
+        val node = MeshNode(
+            identity = Identity.generate("a"),
+            reassemblyMaxConcurrent = 1,
+            reassemblyMaxTotalBytes = 4096,
+            reassemblyTimeoutMs = 5_000,
+        )
+        assertEquals(1, node.reassemblyMaxConcurrent)
+        assertEquals(4096, node.reassemblyMaxTotalBytes)
+        assertEquals(5_000L, node.reassemblyTimeoutMs)
+        val peer = Identity.generate("peer")
+        fun packet(text: String) = RmpPacket(
+            PacketType.TEXT, peer.nodeId, peer.publicKeyBytes,
+            node.nodeId,
+            linkedMapOf<String, JsonValue>(
+                "encrypted" to false, "text" to text,
+            ),
+        ).sign { peer.sign(it) }
+        fun halves(packet: RmpPacket): List<ByteArray> {
+            val whole = packet.toCbor()
+            val half = (whole.size + 1) / 2
+            return (0..1).map { index ->
+                encodeFragment(
+                    Fragment(
+                        packet.packetId, index, 2,
+                        whole.copyOfRange(
+                            index * half,
+                            minOf((index + 1) * half, whole.size),
+                        ),
+                        destination = node.nodeId, ttl = packet.ttl,
+                    ),
+                )
+            }
+        }
+        val fragA = halves(packet("first packet, held first"))
+        val fragB = halves(packet("second packet, waits its turn"))
+        assertEquals("fragment", node.receive(fragA[0]))
+        assertEquals("fragment", node.receive(fragB[0])) // ignored: full
+        assertEquals("fragment", node.receive(fragB[1])) // still full
+        assertEquals(0, node.inbox.size)
+        assertEquals("delivered", node.receive(fragA[1]))
+        assertEquals(
+            "first packet, held first",
+            node.inbox[0].payload["text"],
+        )
+        assertEquals("fragment", node.receive(fragB[0]))
+        assertEquals("delivered", node.receive(fragB[1]))
+        assertEquals(
+            "second packet, waits its turn",
+            node.inbox[1].payload["text"],
+        )
+        defaults.stop()
+        node.stop()
+    }
+
+    @Test
     fun `neighbor expiry is a constructor option`() {
         // Neighbor expiry was hardcoded at 90 s in the JavaScript
         // and Rust nodes and only reachable by injecting a whole

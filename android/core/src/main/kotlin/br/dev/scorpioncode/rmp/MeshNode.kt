@@ -269,6 +269,24 @@ class MeshNode(
     rateLimitWindowMs: Long? = null,
     rateLimitBlockMs: Long? = null,
     rateLimitMaxTrackedOrigins: Int? = null,
+    // The fragment-reassembly DoS limits as node options
+    // (mirrors `reassemblyMaxConcurrent`/
+    // `reassemblyMaxTotalBytes`/`reassemblyTimeoutMs` in the
+    // JavaScript node, `reassembly_max_concurrent`/
+    // `reassembly_max_total_bytes`/`reassembly_timeout_s` in
+    // the Python node and the `NodeOptions.reassembly_*`
+    // fields in the Rust node): a small-memory deployment can
+    // shrink the caps or tune how long an incomplete
+    // reassembly is held without building a whole
+    // FragmentReassembler just to set three numbers. Null
+    // keeps the defaults; no node takes an injected
+    // reassembler, so there is no both-passed case to refuse.
+    // The readable effective values are the
+    // `reassemblyMaxConcurrent`/`reassemblyMaxTotalBytes`/
+    // `reassemblyTimeoutMs` properties.
+    reassemblyMaxConcurrent: Int? = null,
+    reassemblyMaxTotalBytes: Int? = null,
+    reassemblyTimeoutMs: Long? = null,
 ) {
     init {
         require(maxInboxMessages >= 1) {
@@ -394,6 +412,23 @@ class MeshNode(
                 "rateLimitMaxTrackedOrigins belong on the " +
                 "RateLimiter passed as rateLimiter"
         }
+        require(
+            reassemblyMaxConcurrent == null ||
+                reassemblyMaxConcurrent >= 1,
+        ) {
+            "reassemblyMaxConcurrent must be >= 1, " +
+                "got $reassemblyMaxConcurrent"
+        }
+        require(
+            reassemblyMaxTotalBytes == null ||
+                reassemblyMaxTotalBytes >= 1,
+        ) {
+            "reassemblyMaxTotalBytes must be >= 1, " +
+                "got $reassemblyMaxTotalBytes"
+        }
+        require(reassemblyTimeoutMs == null || reassemblyTimeoutMs > 0) {
+            "reassemblyTimeoutMs must be > 0, got $reassemblyTimeoutMs"
+        }
     }
 
     /** Neighbors discovered by signed presence beacon: direct
@@ -480,6 +515,25 @@ class MeshNode(
      * JavaScript node). Read from the limiter. */
     val rateLimitMaxTrackedOrigins: Int
         get() = rateLimiter.maxTrackedSenders
+
+    /** The effective cap on simultaneous incomplete
+     * reassemblies: the `reassemblyMaxConcurrent` constructor
+     * option (mirrors `reassemblyMaxConcurrent` in the
+     * JavaScript node). Read from the reassembler, so it never
+     * disagrees with the one in use. */
+    val reassemblyMaxConcurrent: Int get() = reassembler.maxConcurrent
+
+    /** The effective cap on total bytes held across
+     * incomplete reassemblies: the `reassemblyMaxTotalBytes`
+     * constructor option (mirrors `reassemblyMaxTotalBytes`
+     * in the JavaScript node). Read from the reassembler. */
+    val reassemblyMaxTotalBytes: Int get() = reassembler.maxTotalBytes
+
+    /** The effective incomplete-reassembly lifetime, in
+     * milliseconds: the `reassemblyTimeoutMs` constructor
+     * option (mirrors `reassemblyTimeoutMs` in the JavaScript
+     * node). Read from the reassembler. */
+    val reassemblyTimeoutMs: Long get() = reassembler.timeoutMs
 
     val nodeId: String get() = identity.nodeId
     val shortId: String get() = identity.shortId
@@ -645,8 +699,13 @@ class MeshNode(
     private var beaconThread: Thread? = null
 
     // Fragments of large packets arriving over LoRa are reassembled
-    // here, before the router sees anything.
-    private val reassembler = FragmentReassembler()
+    // here, before the router sees anything, under the
+    // `reassembly*` options above.
+    private val reassembler = FragmentReassembler(
+        maxConcurrent = reassemblyMaxConcurrent ?: DEFAULT_MAX_CONCURRENT,
+        maxTotalBytes = reassemblyMaxTotalBytes ?: DEFAULT_MAX_TOTAL_BYTES,
+        timeoutMs = reassemblyTimeoutMs ?: DEFAULT_TIMEOUT_MS,
+    )
 
     // ACKs for fragmented packets this node sent reliably: which
     // fragments the receiver confirmed.

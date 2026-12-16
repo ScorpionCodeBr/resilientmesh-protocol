@@ -114,6 +114,9 @@ import {
   FragmentReassembler,
   MAX_FRAGMENT_BYTES,
   Packet,
+  REASSEMBLY_MAX_CONCURRENT,
+  REASSEMBLY_MAX_TOTAL_BYTES,
+  REASSEMBLY_TIMEOUT_MS,
   ackSigningBytes,
   canonicalJson,
   decodeAck,
@@ -322,6 +325,9 @@ export class MeshNode {
       rateLimitWindowMs = RATE_LIMIT_WINDOW_MS,
       rateLimitBlockMs = RATE_LIMIT_BLOCK_MS,
       rateLimitMaxTrackedOrigins = MAX_TRACKED_ORIGINS,
+      reassemblyMaxConcurrent = REASSEMBLY_MAX_CONCURRENT,
+      reassemblyMaxTotalBytes = REASSEMBLY_MAX_TOTAL_BYTES,
+      reassemblyTimeoutMs = REASSEMBLY_TIMEOUT_MS,
       maxPending = null,
       maxFrameBytes = null,
       trustedOfficialKeys = [],
@@ -349,6 +355,9 @@ export class MeshNode {
       ["maxSeenDestinations", maxSeenDestinations],
       ["rateLimitPackets", rateLimitPackets],
       ["rateLimitMaxTrackedOrigins", rateLimitMaxTrackedOrigins],
+      ["reassemblyMaxConcurrent", reassemblyMaxConcurrent],
+      ["reassemblyMaxTotalBytes", reassemblyMaxTotalBytes],
+      ["reassemblyTimeoutMs", reassemblyTimeoutMs],
     ]) {
       if (!Number.isInteger(cap) || cap < 1)
         throw new TypeError(`${what} must be a positive integer`);
@@ -442,6 +451,14 @@ export class MeshNode {
     this.rateLimitWindowMs = rateLimitWindowMs;
     this.rateLimitBlockMs = rateLimitBlockMs;
     this.rateLimitMaxTrackedOrigins = rateLimitMaxTrackedOrigins;
+    // Fragment-reassembly DoS limits (SPEC section 6.5),
+    // readable like the caps above: simultaneous incomplete
+    // reassemblies, total bytes held across them, and the
+    // incomplete lifetime. Validated as positive integers in
+    // the caps loop above, as the reassembler itself requires.
+    this.reassemblyMaxConcurrent = reassemblyMaxConcurrent;
+    this.reassemblyMaxTotalBytes = reassemblyMaxTotalBytes;
+    this.reassemblyTimeoutMs = reassemblyTimeoutMs;
     // Largest frame the caller's transport carries (200 for LoRa);
     // null means frames are unbounded and packets go out whole.
     // Oversized packets fragment when this is set (SPEC 6.5).
@@ -530,7 +547,12 @@ export class MeshNode {
     this._routeFrameSeq = 0;
     this._seen = new Map(); // "origin:packet_id" -> best TTL processed, or null if originated here
     this._rate = new Map(); // origin -> {arrivals: [ms], blockedUntil: ms}
-    this._reassembler = new FragmentReassembler({ now: this._now });
+    this._reassembler = new FragmentReassembler({
+      maxConcurrent: reassemblyMaxConcurrent,
+      maxTotalBytes: reassemblyMaxTotalBytes,
+      timeoutMs: reassemblyTimeoutMs,
+      now: this._now,
+    });
     this._linkedPeers = new Set();
     this._retrying = false;
     // Key registry (SPEC section 4.6): rotations old id -> new id,

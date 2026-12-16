@@ -2287,6 +2287,26 @@ limiting against DoS; no PKI/automatic key exchange.
   unchanged). Simulation only — no radio claim (391 Python
   tests, 66 JS node checks, 323 Kotlin `:core` tests, 136
   Rust tests).
+* **Fragment-reassembly DoS limits as node options (Dec/2026):**
+  the reassembler's caps (simultaneous incomplete
+  reassemblies, total bytes held, incomplete lifetime)
+  accepted limits in every implementation's reassembler
+  component, but every node hardcoded the defaults, so a
+  small-memory deployment could not shrink them and a
+  node-level test could not reach the cap without flooding.
+  `reassembly_max_concurrent`/`reassembly_max_total_bytes`/
+  `reassembly_timeout_s` (Python, seconds),
+  `reassemblyMaxConcurrent`/`reassemblyMaxTotalBytes`/
+  `reassemblyTimeoutMs` (JavaScript/Kotlin, milliseconds) and
+  the `NodeOptions.reassembly_*` fields (Rust) are now
+  validated constructor options with the same defaults (16
+  simultaneous / 1,000,000 bytes held / 60 s), wired into the
+  reassembler each node creates — no node takes an injected
+  reassembler, so there is no both-passed case to refuse —
+  and the readable `reassembly_*`/`reassembly*` values report
+  the effective limits (reassembly behavior unchanged).
+  Simulation only — no radio claim (392 Python tests, 67 JS
+  node checks, 324 Kotlin `:core` tests, 137 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

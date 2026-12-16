@@ -23,8 +23,8 @@ spelling, canonical base64, timestamp conversion, strict JSON),
 unit tests in `src/node.rs` pin the node behavior below, unit
 tests in `src/identity.rs`/`src/store.rs` pin the persistence
 formats and semantics, and unit tests in `src/transport.rs` pin
-the transports — 136 Rust tests in total (44 vector and
-negative-case checks, 11 codec unit tests, 70 node unit tests,
+the transports — 137 Rust tests in total (44 vector and
+negative-case checks, 11 codec unit tests, 71 node unit tests,
 3 identity tests, 2 store tests, 6 transport tests).
 
 ## Wire layer (`src/lib.rs`)
@@ -132,7 +132,12 @@ reliably, rotates and revokes keys, and persists:
   `is_queued()` mirrors the reference. Seen/dedup ids, inbox,
   neighbors, routes and the key registry are not persisted —
   exactly what Python does not persist either. Received
-  fragments are reassembled before routing.
+  fragments are reassembled before routing, under the
+  reassembly DoS limits (16 simultaneous incomplete
+  reassemblies, 1,000,000 bytes held, 60 s incomplete lifetime
+  by default; `NodeOptions.reassembly_max_concurrent`/
+  `reassembly_max_total_bytes`/`reassembly_timeout_ms` shrink
+  them for a small-memory deployment).
 - Fragment-sending and reliable ACKs (SPEC sections 6.5/6.6,
   mirroring `rmp/ack.py`/`rmp/fragment.py`): `send_text_reliable`
   splits a long unicast into LoRa-sized fragments (at most 200

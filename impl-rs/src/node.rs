@@ -130,7 +130,8 @@ use crate::{
     encode_base64, encode_beacon, encode_fragment, encode_revocation, encode_rotation,
     encode_route_update, fragment_bytes, micros_to_iso, needs_fragmentation,
     node_id_from_public_key, to_hex, verify_signature, Ack, Beacon, FragmentReassembler, Packet,
-    Revocation, Rotation, RouteEntry, RouteUpdate, Value, MAX_ACK_TTL, MAX_FRAGMENT_BYTES,
+    Revocation, Rotation, RouteEntry, RouteUpdate, Value, MAX_ACK_TTL, MAX_CONCURRENT_REASSEMBLIES,
+    MAX_FRAGMENT_BYTES, MAX_REASSEMBLED_BYTES, REASSEMBLY_TIMEOUT_MS,
 };
 
 pub const DEFAULT_TTL: i32 = 5;
@@ -544,6 +545,20 @@ pub struct NodeOptions {
     /// Origins the limiter tracks at most (least recently active
     /// unblocked origin forgotten first). Must be >= 1.
     pub rate_limit_max_tracked_origins: usize,
+    /// Fragment-reassembly DoS limits (SPEC section 6.5;
+    /// mirrors the Python node's `reassembly_max_concurrent`/
+    /// `reassembly_max_total_bytes`/`reassembly_timeout_s` and
+    /// the JavaScript/Kotlin nodes' `reassemblyMaxConcurrent`/
+    /// `reassemblyMaxTotalBytes`/`reassemblyTimeoutMs`):
+    /// simultaneous incomplete reassemblies held at most.
+    /// Must be >= 1.
+    pub reassembly_max_concurrent: usize,
+    /// Total bytes held across incomplete reassemblies at
+    /// most. Must be >= 1.
+    pub reassembly_max_total_bytes: usize,
+    /// Incomplete-reassembly lifetime in milliseconds.
+    /// Must be > 0.
+    pub reassembly_timeout_ms: i64,
     /// A caller-owned identity object, as the Python Node takes
     /// (the caller owns saving it; rotation then replaces the
     /// node's identity and nothing is written). Mutually exclusive
@@ -607,6 +622,9 @@ impl Default for NodeOptions {
             rate_limit_window_ms: RATE_LIMIT_WINDOW_MS,
             rate_limit_block_ms: RATE_LIMIT_BLOCK_MS,
             rate_limit_max_tracked_origins: MAX_TRACKED_ORIGINS,
+            reassembly_max_concurrent: MAX_CONCURRENT_REASSEMBLIES,
+            reassembly_max_total_bytes: MAX_REASSEMBLED_BYTES,
+            reassembly_timeout_ms: REASSEMBLY_TIMEOUT_MS,
             identity: None,
             identity_path: None,
             store: None,
@@ -1620,6 +1638,9 @@ pub struct MeshNode {
     rate_limit_window_ms: i64,
     rate_limit_block_ms: i64,
     rate_limit_max_tracked_origins: usize,
+    reassembly_max_concurrent: usize,
+    reassembly_max_total_bytes: usize,
+    reassembly_timeout_ms: i64,
     route_expiry_ms: i64,
     now_ms: Box<dyn FnMut() -> i64>,
 
@@ -1806,6 +1827,14 @@ impl MeshNode {
                 "rate_limit_max_tracked_origins",
                 options.rate_limit_max_tracked_origins,
             ),
+            (
+                "reassembly_max_concurrent",
+                options.reassembly_max_concurrent,
+            ),
+            (
+                "reassembly_max_total_bytes",
+                options.reassembly_max_total_bytes,
+            ),
         ] {
             if cap < 1 {
                 return fail(format!("{what} must be a positive integer"));
@@ -1825,6 +1854,9 @@ impl MeshNode {
         }
         if options.rate_limit_block_ms < 0 {
             return fail("rate_limit_block_ms must be >= 0");
+        }
+        if options.reassembly_timeout_ms <= 0 {
+            return fail("reassembly_timeout_ms must be > 0");
         }
         if options.identity.is_some() && options.identity_path.is_some() {
             return fail("pass identity or identity_path, not both");
@@ -1915,6 +1947,9 @@ impl MeshNode {
             rate_limit_window_ms: options.rate_limit_window_ms,
             rate_limit_block_ms: options.rate_limit_block_ms,
             rate_limit_max_tracked_origins: options.rate_limit_max_tracked_origins,
+            reassembly_max_concurrent: options.reassembly_max_concurrent,
+            reassembly_max_total_bytes: options.reassembly_max_total_bytes,
+            reassembly_timeout_ms: options.reassembly_timeout_ms,
             route_expiry_ms: options.route_expiry_ms,
             now_ms: Box::new(|| {
                 SystemTime::now()
@@ -1935,7 +1970,11 @@ impl MeshNode {
             seen_order: VecDeque::new(),
             rate: Vec::new(),
             last_accepted_beacon: Vec::new(),
-            reassembler: FragmentReassembler::new(),
+            reassembler: FragmentReassembler::with_limits(
+                options.reassembly_max_concurrent,
+                options.reassembly_max_total_bytes,
+                options.reassembly_timeout_ms,
+            ),
             retrying: false,
             ack_tracker: Vec::new(),
             seen_acks: VecDeque::new(),
@@ -2038,6 +2077,24 @@ impl MeshNode {
 
     pub fn rate_limit_max_tracked_origins(&self) -> usize {
         self.rate_limit_max_tracked_origins
+    }
+
+    /// The effective fragment-reassembly DoS limits (SPEC
+    /// section 6.5), readable as in the other nodes: at most
+    /// `reassembly_max_concurrent` simultaneous incomplete
+    /// reassemblies holding at most
+    /// `reassembly_max_total_bytes` bytes in total, each
+    /// discarded after `reassembly_timeout_ms` incomplete.
+    pub fn reassembly_max_concurrent(&self) -> usize {
+        self.reassembly_max_concurrent
+    }
+
+    pub fn reassembly_max_total_bytes(&self) -> usize {
+        self.reassembly_max_total_bytes
+    }
+
+    pub fn reassembly_timeout_ms(&self) -> i64 {
+        self.reassembly_timeout_ms
     }
 
     /// The effective route expiry, in milliseconds: how long a
@@ -5786,6 +5843,157 @@ mod tests {
         assert_eq!(capped.receive(&first_frames[1]), ReceiveStatus::RateLimited);
         assert_eq!(capped.receive(&second_frame), ReceiveStatus::Delivered);
         assert_eq!(capped.receive(&first_frames[2]), ReceiveStatus::Delivered);
+    }
+
+    #[test]
+    fn reassembly_limits_are_constructor_options() {
+        // The fragment-reassembly DoS limits (simultaneous
+        // incomplete reassemblies, total bytes held, incomplete
+        // lifetime) were hardcoded at the reassembler's
+        // defaults in every node: a small-memory deployment
+        // could not shrink them, and a node-level test could
+        // not reach the cap without flooding.
+        let defaults = plain_node("defaults", 9);
+        assert_eq!(
+            defaults.reassembly_max_concurrent(),
+            MAX_CONCURRENT_REASSEMBLIES
+        );
+        assert_eq!(defaults.reassembly_max_concurrent(), 16);
+        assert_eq!(defaults.reassembly_max_total_bytes(), MAX_REASSEMBLED_BYTES);
+        assert_eq!(defaults.reassembly_max_total_bytes(), 1_000_000);
+        assert_eq!(defaults.reassembly_timeout_ms(), REASSEMBLY_TIMEOUT_MS);
+        assert_eq!(defaults.reassembly_timeout_ms(), 60_000);
+
+        for (options, message) in [
+            (
+                NodeOptions {
+                    reassembly_max_concurrent: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "reassembly_max_concurrent must be a positive integer",
+            ),
+            (
+                NodeOptions {
+                    reassembly_max_total_bytes: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "reassembly_max_total_bytes must be a positive integer",
+            ),
+            (
+                NodeOptions {
+                    reassembly_timeout_ms: 0,
+                    ..NodeOptions::named("bad")
+                },
+                "reassembly_timeout_ms must be > 0",
+            ),
+            (
+                NodeOptions {
+                    reassembly_timeout_ms: -1,
+                    ..NodeOptions::named("bad")
+                },
+                "reassembly_timeout_ms must be > 0",
+            ),
+        ] {
+            let error = MeshNode::from_seeds(options, seed(9), seed(109))
+                .err()
+                .expect("invalid reassembly option must be rejected");
+            assert_eq!(error.to_string(), message);
+        }
+
+        // Two real packets to B, each split in two fragments by
+        // hand (the fragmented-delivery test's shape).
+        fn halves(packet: &Packet, whole: &[u8], destination: &str) -> [Vec<u8>; 2] {
+            let half = whole.len().div_ceil(2);
+            [0usize, 1].map(|index| {
+                let start = index * half;
+                let end = (start + half).min(whole.len());
+                encode_fragment(&Fragment {
+                    packet_id: packet.packet_id.clone(),
+                    index: index as i128,
+                    total: 2,
+                    chunk: whole[start..end].to_vec(),
+                    destination: Some(destination.to_string()),
+                    ttl: Some(packet.ttl),
+                })
+                .unwrap()
+            })
+        }
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        // A one-slot table is enforced: A's first fragment is
+        // held, B's fragments are ignored while the slot is
+        // taken (existing reassemblies are never dropped for a
+        // stranger), completing A delivers it and frees the
+        // slot, and B then reassembles.
+        let options = NodeOptions {
+            reassembly_max_concurrent: 1,
+            reassembly_max_total_bytes: 4096,
+            reassembly_timeout_ms: 5_000,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, _, _) = capturing_node_with(options, 2);
+        assert_eq!(b.reassembly_max_concurrent(), 1);
+        assert_eq!(b.reassembly_max_total_bytes(), 4096);
+        assert_eq!(b.reassembly_timeout_ms(), 5_000);
+        let packet_a = a
+            .send_text(
+                &b.node_id.clone(),
+                "first packet, held first",
+                Encryption::Auto,
+            )
+            .unwrap();
+        let packet_b = a
+            .send_text(
+                &b.node_id.clone(),
+                "second packet, waits its turn",
+                Encryption::Auto,
+            )
+            .unwrap();
+        let frames: Vec<Vec<u8>> = a_frames.borrow().clone();
+        let frag_a = halves(&packet_a, &frames[0], &b.node_id.clone());
+        let frag_b = halves(&packet_b, &frames[1], &b.node_id.clone());
+        assert_eq!(b.receive(&frag_a[0]), ReceiveStatus::Fragment);
+        assert_eq!(b.receive(&frag_b[0]), ReceiveStatus::Fragment); // ignored: table full
+        assert_eq!(b.receive(&frag_b[1]), ReceiveStatus::Fragment); // still full
+        assert_eq!(b.inbox().len(), 0);
+        assert_eq!(b.receive(&frag_a[1]), ReceiveStatus::Delivered);
+        assert_eq!(
+            b.inbox()[0].text.as_deref(),
+            Some("first packet, held first")
+        );
+        assert_eq!(b.receive(&frag_b[0]), ReceiveStatus::Fragment);
+        assert_eq!(b.receive(&frag_b[1]), ReceiveStatus::Delivered);
+        assert_eq!(
+            b.inbox()[1].text.as_deref(),
+            Some("second packet, waits its turn")
+        );
+
+        // A short timeout is enforced on the node's own clock:
+        // the held half expires, so the second half alone
+        // delivers nothing; resending the first half completes
+        // it.
+        let options = NodeOptions {
+            reassembly_timeout_ms: 5_000,
+            ..NodeOptions::named("timed")
+        };
+        let (mut timed, _, timed_clock) = capturing_node_with(options, 3);
+        let packet_c = a
+            .send_text(
+                &timed.node_id.clone(),
+                "half now, rest after expiry",
+                Encryption::Auto,
+            )
+            .unwrap();
+        let frame_c = a_frames.borrow()[2].clone();
+        let frag_c = halves(&packet_c, &frame_c, &timed.node_id.clone());
+        assert_eq!(timed.receive(&frag_c[0]), ReceiveStatus::Fragment);
+        timed_clock.set(T0 + 6_000); // past the 5 s reassembly timeout
+        assert_eq!(timed.receive(&frag_c[1]), ReceiveStatus::Fragment);
+        assert_eq!(timed.inbox().len(), 0);
+        assert_eq!(timed.receive(&frag_c[0]), ReceiveStatus::Delivered);
+        assert_eq!(
+            timed.inbox()[0].text.as_deref(),
+            Some("half now, rest after expiry")
+        );
     }
 
     #[test]

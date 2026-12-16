@@ -53,6 +53,9 @@ import {
 import { SimulatedMedium, WIFI_DIRECT } from "./transport.mjs";
 import {
   Packet,
+  REASSEMBLY_MAX_CONCURRENT,
+  REASSEMBLY_MAX_TOTAL_BYTES,
+  REASSEMBLY_TIMEOUT_MS,
   canonicalJson,
   decodeAck,
   decodeFragment,
@@ -2419,6 +2422,93 @@ check("rate-limiter parameters are constructor options, as in Python/Kotlin", ()
   assert.equal(capped.receive(firstFrames[1]), "rate_limited");
   assert.equal(capped.receive(secondFrames[0]), "delivered");
   assert.equal(capped.receive(firstFrames[2]), "delivered"); // evicted, fresh
+});
+
+check("reassembly DoS limits are constructor options, as in the other nodes", () => {
+  // The fragment-reassembly DoS limits (simultaneous incomplete
+  // reassemblies, total bytes held, incomplete lifetime) were
+  // hardcoded at the reassembler's defaults in every node: a
+  // small-memory deployment could not shrink them, and a
+  // node-level test could not reach the cap without flooding.
+  const dflt = new MeshNode({ name: "defaults" });
+  assert.equal(dflt.reassemblyMaxConcurrent, REASSEMBLY_MAX_CONCURRENT);
+  assert.equal(dflt.reassemblyMaxConcurrent, 16);
+  assert.equal(dflt.reassemblyMaxTotalBytes, REASSEMBLY_MAX_TOTAL_BYTES);
+  assert.equal(dflt.reassemblyMaxTotalBytes, 1_000_000);
+  assert.equal(dflt.reassemblyTimeoutMs, REASSEMBLY_TIMEOUT_MS);
+  assert.equal(dflt.reassemblyTimeoutMs, 60_000);
+  for (const cap of [
+    "reassemblyMaxConcurrent",
+    "reassemblyMaxTotalBytes",
+    "reassemblyTimeoutMs",
+  ]) {
+    for (const bad of [0, -1, 1.5, "16"]) {
+      assert.throws(
+        () => new MeshNode({ [cap]: bad }),
+        new RegExp(`${cap} must be a positive integer`),
+      );
+    }
+  }
+  // Two real packets to B, each split in two fragments by hand
+  // (the stale-partial test's shape).
+  const { node: a, frames } = capturingNode({ name: "A" });
+  const halves = (b, packet, whole) => {
+    const half = Math.ceil(whole.length / 2);
+    return [0, 1].map((index) =>
+      encodeFragment({
+        packet_id: packet.packet_id,
+        index,
+        total: 2,
+        chunk: whole.subarray(index * half, (index + 1) * half),
+        destination: b.nodeId,
+        ttl: packet.ttl,
+      }),
+    );
+  };
+  // A one-slot table is enforced: A's first fragment is held,
+  // B's fragments are ignored while the slot is taken (existing
+  // reassemblies are never dropped for a stranger), completing
+  // A delivers it and frees the slot, and B then reassembles.
+  const b = new MeshNode({
+    name: "B",
+    reassemblyMaxConcurrent: 1,
+    reassemblyMaxTotalBytes: 4096,
+    reassemblyTimeoutMs: 5_000,
+  });
+  assert.equal(b.reassemblyMaxConcurrent, 1);
+  assert.equal(b.reassemblyMaxTotalBytes, 4096);
+  assert.equal(b.reassemblyTimeoutMs, 5_000);
+  assert.equal(b._reassembler.maxConcurrent, 1);
+  const packetA = a.sendText(b.nodeId, "first packet, held first");
+  const packetB = a.sendText(b.nodeId, "second packet, waits its turn");
+  const fragA = halves(b, packetA, frames[0]);
+  const fragB = halves(b, packetB, frames[1]);
+  assert.equal(b.receive(fragA[0]), "fragment");
+  assert.equal(b.receive(fragB[0]), "fragment"); // ignored: table full
+  assert.equal(b.receive(fragB[1]), "fragment"); // still full
+  assert.equal(b.inbox.length, 0);
+  assert.equal(b.receive(fragA[1]), "delivered");
+  assert.equal(b.inbox[0].text, "first packet, held first");
+  assert.equal(b.receive(fragB[0]), "fragment");
+  assert.equal(b.receive(fragB[1]), "delivered");
+  assert.equal(b.inbox[1].text, "second packet, waits its turn");
+  // A short timeout is enforced on the node's own clock: the
+  // held half expires, so the second half alone delivers
+  // nothing; resending the first half completes it.
+  let nowMs = 1_000_000;
+  const timed = new MeshNode({
+    name: "timed",
+    now: () => nowMs,
+    reassemblyTimeoutMs: 5_000,
+  });
+  const packetC = a.sendText(timed.nodeId, "half now, rest after expiry");
+  const fragC = halves(timed, packetC, frames[2]);
+  assert.equal(timed.receive(fragC[0]), "fragment");
+  nowMs += 6_000; // past the 5 s reassembly timeout
+  assert.equal(timed.receive(fragC[1]), "fragment");
+  assert.equal(timed.inbox.length, 0);
+  assert.equal(timed.receive(fragC[0]), "delivered");
+  assert.equal(timed.inbox[0].text, "half now, rest after expiry");
 });
 
 console.log(`\n${checks} checks passed`);
