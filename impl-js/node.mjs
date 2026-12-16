@@ -1213,6 +1213,16 @@ export class MeshNode {
     return this._routeTo(destination);
   }
 
+  // This node's router sequence number, advertised with its own
+  // route at metric 0 (mirrors the Rust node's own_seqno). It
+  // starts at 1 and changes only when the origin must override
+  // stale information about itself (SPEC section 4.7) — never
+  // periodically — so a peer's route to this node carries exactly
+  // this value.
+  get ownSeqno() {
+    return this.routes.ownSeqno;
+  }
+
   knownEncryptionKey(nodeId) {
     this.pruneNeighbors();
     const resolved = this.resolve(nodeId);

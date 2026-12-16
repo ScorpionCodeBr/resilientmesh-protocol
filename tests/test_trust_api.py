@@ -76,6 +76,16 @@ def test_route_to_public_query():
     snapshot.clear()  # a snapshot: mutating it leaves the table alone
     assert a.all_routes()
     assert make_node("solo").all_routes() == []  # unicast would flood
+    # own_seqno: advertised with the node's own route at metric 0,
+    # so the route a peer learned to c carries c's value exactly.
+    assert c.own_seqno == 1
+    assert route.seqno == c.own_seqno
+    c.routes.bump_own_seqno()  # origin overrides stale self-info
+    assert c.own_seqno == 2
+    for _ in range(2):  # c -> b, then b re-advertises to a
+        for node in (a, b, c):
+            node.advertise_routes()
+    assert a.route_to(c.node_id).seqno == 2  # newer generation wins
 
 
 def test_identity_state_queries_mirror_rust_node():

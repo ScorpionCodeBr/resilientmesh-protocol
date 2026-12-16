@@ -1332,13 +1332,13 @@
 > trust, the official claim is delivered only where the sender's
 > key is trusted — inference from the code, not a phone
 > measurement) —
-> 7,875,500 bytes,
-> md5 `f5994e70faa7665bf8b1d0d69f0f0e13`,
-> sha256 `f26903c7d7c23d9c6f86fda7ac8e76bbb15b3a51d438e2bebdba6910863680b8`.
+> 7,587,116 bytes,
+> md5 `3900945ab3a0980222654fb561d7466b`,
+> sha256 `3abb60795601f5238c4ffcabeae23da15075bccadd00d8216f82aee7f948d4dd`.
 > Verified before the rebuild (2026-12-16): 379 Python tests and
 > 313 Kotlin `:core` tests pass, `:core:test :app:assembleDebug`
 > BUILD SUCCESSFUL. This APK includes the payment-intent send/gate
-> core change and everything through the `neighborInfos` query
+> core change and everything through the `ownSeqno` query
 > parity.
 > Do not use an older APK copy (the previous 2026-12-15 build
 > predates the broadcast send API; the one before it predates the

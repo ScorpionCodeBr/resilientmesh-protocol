@@ -185,11 +185,14 @@ def cmd_node(args) -> int:
                     print(f"  {neighbor[:16]}... (heard, no beacon yet)")
             elif line == "/routes":
                 routes = node.all_routes()
+                print(f"(own seqno {node.own_seqno}, advertised at "
+                      f"metric 0)")
                 if not routes:
                     print("(no routes known yet — unicast floods)")
                 for route in sorted(routes, key=lambda r: r.destination):
                     print(f"  {route.destination[:16]}... via "
-                          f"{route.next_hop[:16]}... metric {route.metric}")
+                          f"{route.next_hop[:16]}... metric {route.metric} "
+                          f"seqno {route.seqno}")
             elif line == "/pending":
                 pending = node.pending
                 if not pending:

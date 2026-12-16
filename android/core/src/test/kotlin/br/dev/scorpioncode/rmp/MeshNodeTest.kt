@@ -3029,6 +3029,14 @@ class MeshNodeTest {
         val snapshot = a.allRoutes()
         assertEquals(snapshot.map { it.destination }.sorted(), snapshot.map { it.destination })
         assertTrue(snapshot.any { it.destination == b.nodeId })
+        // ownSeqno: advertised with the node's own route at metric
+        // 0, so the route a peer learned to b carries b's value.
+        assertEquals(1, b.ownSeqno)
+        assertEquals(b.ownSeqno, route?.seqno)
+        b.routes.bumpOwnSeqno() // origin overrides stale self-info
+        assertEquals(2, b.ownSeqno)
+        b.advertiseRoutes()
+        assertEquals(2, a.routeTo(b.nodeId)?.seqno) // newer wins
         a.stop()
         b.stop()
     }

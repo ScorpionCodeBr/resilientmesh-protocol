@@ -717,6 +717,16 @@ class Node:
         table. An empty list means unicast floods."""
         return self.routes.all_routes()
 
+    @property
+    def own_seqno(self) -> int:
+        """This node's router sequence number, advertised with its
+        own route at metric 0 (mirrors the Rust node's
+        ``own_seqno``). It starts at 1 and changes only when the
+        origin must override stale information about itself
+        (SPEC section 4.7) — never periodically — so a peer's
+        route to this node carries exactly this value."""
+        return self.routes.own_seqno
+
     @staticmethod
     def _official_key_bytes(pubkey: bytes) -> bytes:
         """Validate an official key argument: the raw 32-byte

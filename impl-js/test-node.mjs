@@ -1992,6 +1992,14 @@ check("routeTo: public query mirrors the Rust node", () => {
   snapshot.length = 0; // a snapshot: mutating it leaves the table alone
   assert.ok(a.allRoutes().length > 0);
   assert.deepEqual(new MeshNode({ name: "solo" }).allRoutes(), []);
+  // ownSeqno: advertised with the node's own route at metric 0, so
+  // the route a peer learned to b carries b's value exactly.
+  assert.equal(b.ownSeqno, 1);
+  assert.equal(route.seqno, b.ownSeqno);
+  b.routes.bumpOwnSeqno(); // origin overrides stale self-info
+  assert.equal(b.ownSeqno, 2);
+  b.advertiseRoutes();
+  assert.equal(a.routeTo(b.nodeId).seqno, 2); // newer generation wins
 });
 
 

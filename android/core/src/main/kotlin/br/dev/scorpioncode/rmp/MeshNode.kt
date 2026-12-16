@@ -737,6 +737,16 @@ class MeshNode(
     fun allRoutes(): List<Route> = routes.allRoutes()
 
     /**
+     * This node's router sequence number, advertised with its own
+     * route at metric 0 (mirrors the Rust node's `own_seqno`). It
+     * starts at 1 and changes only when the origin must override
+     * stale information about itself (SPEC section 4.7) — never
+     * periodically — so a peer's route to this node carries exactly
+     * this value.
+     */
+    val ownSeqno: Int get() = routes.ownSeqno
+
+    /**
      * Live beacon neighbors, sorted by nodeId (mirrors the Rust
      * node's `neighbors`; named [neighborInfos] here because
      * [neighbors] is the heard-from set). Expired neighbors are

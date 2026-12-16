@@ -2009,6 +2009,19 @@ limiting against DoS; no PKI/automatic key exchange.
   `neighbor_infos`), and `/peers` reads through it. Simulation
   only — no radio claim (379 Python tests, 313 Kotlin `:core`
   tests).
+* **Own-seqno query parity (Dec/2026):** only the Rust node
+  exposed its router sequence number at node level
+  (`own_seqno()`); in Python, JavaScript and Kotlin it was
+  reachable only by reaching into the route table, so an
+  application could not state the generation it advertises its
+  own route under (SPEC section 4.7) or check that a peer's route
+  to it carries that generation. All three now expose
+  `own_seqno`/`ownSeqno` with the same contract (starts at 1,
+  changes only when the origin overrides stale information about
+  itself, never periodically; a peer's learned route carries
+  exactly this value, and a bumped generation wins on
+  re-advertisement), and the CLI's `/routes` prints the own seqno
+  and each route's seqno. Simulation only — no radio claim.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a
