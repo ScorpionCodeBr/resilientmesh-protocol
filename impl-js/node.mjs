@@ -1284,10 +1284,30 @@ export class MeshNode {
     );
   }
 
-  // SOS is a broadcast: every node delivers and relays it.
-  sendSos(text) {
+  // Send a location (latitude/longitude) to a node, mirroring
+  // rmp/node.py send_location. The note defaults to "" exactly as
+  // in the reference, so the payload shape matches on the wire.
+  sendLocation(destination, latitude, longitude, note = "") {
     return this._send(
-      this._createPacket("SOS", BROADCAST_DESTINATION, { text }),
+      this._createPacket("LOCATION", destination, {
+        latitude,
+        longitude,
+        note,
+      }),
+    );
+  }
+
+  // SOS is a broadcast: every node delivers and relays it. The
+  // optional coordinates ride along for the rescue, as in
+  // rmp/node.py send_sos: both or neither.
+  sendSos(text, latitude = null, longitude = null) {
+    const payload = { text };
+    if (latitude !== null && longitude !== null) {
+      payload.latitude = latitude;
+      payload.longitude = longitude;
+    }
+    return this._send(
+      this._createPacket("SOS", BROADCAST_DESTINATION, payload),
     );
   }
 

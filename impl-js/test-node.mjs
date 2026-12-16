@@ -254,6 +254,28 @@ check("SOS broadcast is delivered and relayed, once per node", () => {
   assert.equal(a.pending.length, 0); // reached B, so not stored
 });
 
+check("location unicast and SOS coordinates reach the peer intact", () => {
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  linkNodes(a, b);
+  const pkt = a.sendLocation(b.nodeId, -16.68, -49.25, "I'm here");
+  assert.equal(pkt.type, "LOCATION");
+  assert.equal(b.inbox.length, 1);
+  // Coordinates cross as CBOR floats (CborFloat wrappers).
+  assert.equal(b.inbox[0].packet.payload.latitude.value, -16.68);
+  assert.equal(b.inbox[0].packet.payload.longitude.value, -49.25);
+  assert.equal(b.inbox[0].packet.payload.note, "I'm here");
+  // The note defaults to "" like the Python reference.
+  a.sendLocation(b.nodeId, 1.5, 2.5);
+  assert.equal(b.inbox[1].packet.payload.note, "");
+  // SOS coordinates: both or neither, as in send_sos.
+  a.sendSos("help", -16.68, -49.25);
+  assert.equal(b.inbox[2].packet.payload.latitude.value, -16.68);
+  assert.equal(b.inbox[2].packet.payload.longitude.value, -49.25);
+  a.sendSos("help again", -16.68);
+  assert.equal("latitude" in b.inbox[3].packet.payload, false);
+});
+
 check("store-and-forward: queued while alone, retried on a new neighbor's beacon", () => {
   const a = new MeshNode({ name: "A" });
   const b = new MeshNode({ name: "B" });

@@ -1786,6 +1786,18 @@ limiting against DoS; no PKI/automatic key exchange.
   in-memory queue and surfaces through `store_error()` where the
   reference raises. That closes the last recorded Rust parity
   gap.
+* **Location sends in the JavaScript and Rust nodes (Dec/2026):**
+  the LOCATION packet type was on the wire in every implementation
+  and Python/Kotlin could send one, but the JS and Rust nodes had
+  no `sendLocation`/`send_location`, and their SOS could not carry
+  coordinates — a JS/Rust node could receive a location it could
+  never originate. Both now mirror `rmp/node.py`: `sendLocation`
+  (note defaulting to `""`, same payload shape) and SOS with
+  optional latitude/longitude, both or neither (`sendSos(text,
+  lat, lon)` / `send_sos_at(text, Option<(lat, lon)>)`, plain
+  `send_sos` unchanged). Coordinates cross as CBOR floats and
+  arrive intact in simulation (50 JS node checks, 124 Rust tests,
+  354 Python tests). Simulation only — no radio claim.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

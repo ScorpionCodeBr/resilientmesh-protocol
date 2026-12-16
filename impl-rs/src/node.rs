@@ -3106,9 +3106,45 @@ impl MeshNode {
         Some(state.pending_result())
     }
 
+    /// Send a location (latitude/longitude) to a node, mirroring
+    /// rmp/node.py `send_location`. Pass an empty note for the
+    /// reference's default, so the payload shape matches on the
+    /// wire.
+    pub fn send_location(
+        &mut self,
+        destination: &str,
+        latitude: f64,
+        longitude: f64,
+        note: &str,
+    ) -> NodeResult<Packet> {
+        let payload = text_map(vec![
+            ("latitude", Value::Float(latitude)),
+            ("longitude", Value::Float(longitude)),
+            ("note", Value::Text(note.to_string())),
+        ]);
+        let packet = self.create_packet("LOCATION", destination, payload)?;
+        Ok(self.send(packet))
+    }
+
     /// SOS is a broadcast: every node delivers and relays it.
     pub fn send_sos(&mut self, text: &str) -> NodeResult<Packet> {
-        let payload = text_map(vec![("text", Value::Text(text.to_string()))]);
+        self.send_sos_at(text, None)
+    }
+
+    /// SOS with the sender's coordinates riding along for the
+    /// rescue, mirroring rmp/node.py `send_sos` with latitude and
+    /// longitude: both coordinates or neither.
+    pub fn send_sos_at(
+        &mut self,
+        text: &str,
+        location: Option<(f64, f64)>,
+    ) -> NodeResult<Packet> {
+        let mut fields = vec![("text", Value::Text(text.to_string()))];
+        if let Some((latitude, longitude)) = location {
+            fields.push(("latitude", Value::Float(latitude)));
+            fields.push(("longitude", Value::Float(longitude)));
+        }
+        let payload = text_map(fields);
         let packet = self.create_packet("SOS", BROADCAST_DESTINATION, payload)?;
         Ok(self.send(packet))
     }
@@ -4363,6 +4399,44 @@ mod tests {
         // The copy coming back to the origin is a duplicate.
         assert_eq!(a.receive(&relayed), ReceiveStatus::Duplicate);
         assert_eq!(a.pending().len(), 0); // reached B, so not stored
+    }
+
+    #[test]
+    fn location_unicast_and_sos_coordinates_reach_the_peer() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let mut b = plain_node("B", 2);
+        let pkt = a
+            .send_location(&b.node_id.clone(), -16.68, -49.25, "I'm here")
+            .unwrap();
+        assert_eq!(pkt.packet_type, "LOCATION");
+        let frame = a_frames.borrow()[0].clone();
+        assert_eq!(b.receive(&frame), ReceiveStatus::Delivered);
+        let payload = &b.inbox()[0].packet.payload;
+        assert_eq!(
+            payload.get_text_key("latitude"),
+            Some(&Value::Float(-16.68))
+        );
+        assert_eq!(
+            payload.get_text_key("longitude"),
+            Some(&Value::Float(-49.25))
+        );
+        assert_eq!(
+            payload.get_text_key("note").and_then(Value::as_text),
+            Some("I'm here")
+        );
+        // SOS coordinates ride along; a plain SOS carries none.
+        a.send_sos_at("help", Some((-16.68, -49.25))).unwrap();
+        let frame = a_frames.borrow()[1].clone();
+        assert_eq!(b.receive(&frame), ReceiveStatus::Relayed);
+        let payload = &b.inbox()[1].packet.payload;
+        assert_eq!(
+            payload.get_text_key("latitude"),
+            Some(&Value::Float(-16.68))
+        );
+        a.send_sos("help again").unwrap();
+        let frame = a_frames.borrow()[2].clone();
+        assert_eq!(b.receive(&frame), ReceiveStatus::Relayed);
+        assert_eq!(b.inbox()[2].packet.payload.get_text_key("latitude"), None);
     }
 
     #[test]

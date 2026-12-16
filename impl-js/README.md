@@ -70,7 +70,9 @@ in simulation, mirroring the reference node's core behavior
 - `sendText` encrypts end to end (X25519 ephemeral + HKDF-SHA256 +
   ChaCha20-Poly1305, the Python envelope) when the recipient's key
   is known from its beacon or passed explicitly, and sends readable
-  signed text otherwise; `sendSos` broadcasts. Received packets are
+  signed text otherwise; `sendSos` broadcasts (optional
+  latitude/longitude ride along); `sendLocation` sends coordinates
+  to one node. Received packets are
   signature-checked, deduplicated by (origin, packet_id) with the
   better-TTL re-relay rule, rate-limited per origin (30/minute),
   delivered to a capped inbox (readable text exposed, decrypted

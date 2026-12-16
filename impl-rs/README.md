@@ -106,7 +106,8 @@ reliably, rotates and revokes keys, and persists:
   ChaCha20-Poly1305, 12-byte nonce, tag appended — the Python
   envelope in `rmp/crypto.py`) when the recipient's key is known
   from its beacon or passed explicitly, and sends readable signed
-  text otherwise; `send_sos` broadcasts. Received packets are
+  text otherwise; `send_sos` broadcasts (`send_sos_at` adds
+  coordinates); `send_location` sends coordinates to one node. Received packets are
   signature-checked, deduplicated by (origin, packet_id) with the
   better-TTL re-relay rule, rate-limited per origin (30/minute,
   then a 5-minute block), delivered to a capped inbox (readable
