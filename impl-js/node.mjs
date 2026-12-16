@@ -612,6 +612,17 @@ export class MeshNode {
     return this.trustedOfficialKeys.has(this._officialKeyHex(pubkey));
   }
 
+  // Every trusted official key, sorted, as raw 32-byte keys
+  // (mirrors the Rust node's trusted_official_keys query; the
+  // set attribute holds hex, so this is the raw-key snapshot —
+  // mutating it changes nothing). Rotation moves trust to the
+  // new key, revocation removes it.
+  allTrustedOfficialKeys() {
+    return [...this.trustedOfficialKeys]
+      .sort()
+      .map((hex) => Buffer.from(hex, "hex"));
+  }
+
   // Block nodeId on this node only (no signature, no broadcast):
   // its packets and beacons are dropped and it is forgotten as a
   // neighbor, but nobody else is told. Returns true when newly

@@ -779,6 +779,16 @@ class Node:
         """True when `pubkey` is a trusted official key here."""
         return self._official_key_bytes(pubkey) in self.trusted_official_keys
 
+    def all_trusted_official_keys(self) -> tuple[bytes, ...]:
+        """Every trusted official key, sorted, as raw 32-byte keys
+        (mirrors the Rust node's `trusted_official_keys` query,
+        which the mutable set attribute cannot offer safely: a
+        snapshot, so mutating it changes nothing). Rotation moves
+        trust to the new key, revocation removes it — both show
+        here exactly as `is_trusted_official` answers."""
+        with self._lock:
+            return tuple(sorted(self.trusted_official_keys))
+
     # -- sending (application) ------------------------------------------------
 
     def _create_packet(

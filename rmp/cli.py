@@ -42,6 +42,7 @@ Usage:
                                  send your location to a node
         /inbox                   show received messages
         /peers                   show known neighbors
+        /trust                   show trusted official keys (hex)
         /quit                    exit
 
     Two terminals, two identities, different ports: the nodes talk to
@@ -198,6 +199,14 @@ def cmd_node(args) -> int:
                     print(f"  {route.destination[:16]}... via "
                           f"{route.next_hop[:16]}... metric {route.metric} "
                           f"seqno {route.seqno}")
+            elif line == "/trust":
+                keys = node.all_trusted_official_keys()
+                if not keys:
+                    print("(no trusted official keys — official "
+                          "announcements are delivered as ordinary "
+                          "broadcasts here)")
+                for key in keys:
+                    print(f"  {key.hex()}")
             elif line == "/pending":
                 pending = node.pending
                 if not pending:

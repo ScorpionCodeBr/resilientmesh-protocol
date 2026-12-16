@@ -2992,10 +2992,17 @@ class MeshNodeTest {
         b.trustOfficialKey(official.identity.publicKeyBytes)
         b.trustOfficialKey(official.identity.publicKeyBytes) // idempotent
         assertTrue(b.isTrustedOfficial(official.identity.publicKeyBytes))
+        // allTrustedOfficialKeys: sorted raw-key snapshot, once.
+        val snapshot = b.allTrustedOfficialKeys()
+        assertEquals(1, snapshot.size)
+        assertTrue(snapshot[0].contentEquals(official.identity.publicKeyBytes))
+        snapshot[0][0] = (snapshot[0][0] + 1).toByte() // copy, not live
+        assertTrue(b.isTrustedOfficial(official.identity.publicKeyBytes))
         official.sendOfficialAnnouncement("Shelter open at the gym.")
         assertEquals(1, b.inbox.size)
         b.removeTrustedOfficialKey(official.identity.publicKeyBytes)
         assertFalse(b.isTrustedOfficial(official.identity.publicKeyBytes))
+        assertEquals(emptyList<ByteArray>(), b.allTrustedOfficialKeys())
         official.sendOfficialAnnouncement("Shelter closed.")
         assertEquals(1, b.inbox.size)
         assertEquals(1, b.officialDropped)

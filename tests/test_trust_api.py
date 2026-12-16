@@ -32,6 +32,30 @@ def test_trust_then_announcement_delivered_untrust_then_dropped():
     assert b.official_dropped == 1
 
 
+def test_all_trusted_official_keys_snapshot():
+    _m, a, b, _c = make_chain()
+    assert b.all_trusted_official_keys() == ()
+    canal = OfficialChannel.generate("Civil Defense")
+    b.trust_official_key(canal.public_key_bytes)
+    b.trust_official_key(a.signing_pubkey)
+    b.trust_official_key(a.signing_pubkey)  # idempotent: listed once
+    snapshot = b.all_trusted_official_keys()
+    assert snapshot == tuple(
+        sorted([canal.public_key_bytes, a.signing_pubkey])
+    )
+    assert all(len(key) == 32 for key in snapshot)
+    # A snapshot: the tuple cannot be mutated into the trust list,
+    # and later trust changes do not rewrite it.
+    b.remove_trusted_official_key(canal.public_key_bytes)
+    assert canal.public_key_bytes in snapshot
+    assert b.all_trusted_official_keys() == (a.signing_pubkey,)
+    # Rotation of a trusted key moves the listing to the new key.
+    old_key = a.signing_pubkey
+    a.rotate_identity()
+    assert b.all_trusted_official_keys() == (a.signing_pubkey,)
+    assert old_key not in b.all_trusted_official_keys()
+
+
 def test_remove_untrusted_is_harmless_and_invalid_key_rejected():
     node = make_node("solo")
     node.remove_trusted_official_key(b"\x01" * 32)  # never trusted

@@ -20,8 +20,8 @@
 > ```bash
 > ~/workspace/.toolchain/build-rmp.sh :core:test :app:assembleDebug
 > # APK: android/app/build/outputs/apk/debug/app-debug.apk
-> # Verified 2026-12-16: BUILD SUCCESSFUL, 7,877,388 bytes,
-> # sha256 33083d0786400801a5b3ad7b4a5bb5c099bad78eb9488a4489442c7479c5398f,
+> # Verified 2026-12-16: BUILD SUCCESSFUL, 7,877,904 bytes,
+> # sha256 94ab6f7693274aea781575c6750c45737a47ffe31bdbaa8e947d6b8d4411c579,
 > # package br.dev.scorpioncode.rmp 0.6.0, minSdk 33, targetSdk 34,
 > # apksigner v2 verified, launchable MainActivity.
 > ```

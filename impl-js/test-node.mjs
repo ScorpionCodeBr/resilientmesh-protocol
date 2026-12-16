@@ -1951,10 +1951,17 @@ check("trust API: trust delivers, untrust drops, invalid key rejected", () => {
   b.trustOfficialKey(official.signingPubkey.toString("hex"));
   b.trustOfficialKey(official.signingPubkey); // idempotent
   assert.equal(b.isTrustedOfficial(official.signingPubkey), true);
+  // allTrustedOfficialKeys: sorted raw-key snapshot, listed once.
+  const snapshot = b.allTrustedOfficialKeys();
+  assert.deepEqual(snapshot, [official.signingPubkey]);
+  snapshot[0][0] ^= 0xff; // mutating the snapshot changes nothing
+  assert.equal(b.isTrustedOfficial(official.signingPubkey), true);
+  assert.deepEqual(b.allTrustedOfficialKeys(), [official.signingPubkey]);
   official.sendOfficialAnnouncement("Shelter open at the gym.");
   assert.deepEqual(b.inbox.map((e) => e.text), ["Shelter open at the gym."]);
   b.removeTrustedOfficialKey(official.signingPubkey);
   assert.equal(b.isTrustedOfficial(official.signingPubkey), false);
+  assert.deepEqual(b.allTrustedOfficialKeys(), []);
   official.sendOfficialAnnouncement("Shelter closed.");
   assert.equal(b.inbox.length, 1);
   assert.equal(b.officialDropped, 1);

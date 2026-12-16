@@ -826,6 +826,18 @@ class MeshNode(
     fun isTrustedOfficial(pubkey: ByteArray): Boolean =
         officialKeyHex(pubkey) in trustedOfficialKeys
 
+    /**
+     * Every trusted official key, sorted, as raw 32-byte keys
+     * (mirrors the Rust node's `trusted_official_keys` query; the
+     * set holds hex, so this is the raw-key snapshot — mutating
+     * it changes nothing). Rotation moves trust to the new key,
+     * revocation removes it.
+     */
+    fun allTrustedOfficialKeys(): List<ByteArray> =
+        synchronized(lock) {
+            trustedOfficialKeys.sorted().map { it.hexToBytes() }
+        }
+
     // -- sending (application) ------------------------------------------------
 
     private fun createPacket(type: PacketType, destination: String, payload: Map<String, JsonValue>): RmpPacket {

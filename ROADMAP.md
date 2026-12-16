@@ -2034,6 +2034,19 @@ limiting against DoS; no PKI/automatic key exchange.
   peer learns from the beacon, both change on rotation; Kotlin
   hands out a copy), and the Python CLI gained `/whoami` printing
   node_id and both keys in hex. Simulation only — no radio claim.
+* **Trusted-official-keys listing parity (Dec/2026):** only the
+  Rust node could list the trusted official keys
+  (`trusted_official_keys`); in Python, JavaScript and Kotlin the
+  trust set was a public mutable attribute — hex strings in
+  JavaScript/Kotlin — so an operator auditing who this node
+  trusts as official had to convert encodings by hand, and
+  mutating the handed-out set silently rewrote trust. All three
+  now expose `all_trusted_official_keys` /
+  `allTrustedOfficialKeys`: every trusted key, sorted, as raw
+  32-byte keys in a snapshot (mutating it changes nothing;
+  rotation moves the listing to the new key, revocation removes
+  it), and the Python CLI gained `/trust` printing them in hex.
+  Simulation only — no radio claim.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a
