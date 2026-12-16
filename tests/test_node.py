@@ -311,3 +311,91 @@ def test_max_routes_e_opcao_do_no():
     assert seen.routes.update("r2", "n", 1, INFINITY_METRIC) == "ignored"
     assert seen.routes.seen_seqno("r1") is None
     assert seen.routes.seen_seqno("r2") == 1
+
+
+def test_max_rotations_e_opcao_do_no():
+    """The key-registry caps were only reachable by injecting a
+    whole KeyRegistry, unlike the JavaScript/Rust/Kotlin node
+    options (maxRotations/maxRevocations /
+    NodeOptions.max_rotations/max_revocations) and the other
+    caps here: a small-memory deployment could not shrink them
+    via the node options. They are now validated constructor
+    options wired into the registry the node creates; with an
+    injected registry the caps belong on that registry, so
+    passing both is refused instead of one silently winning."""
+    from rmp.rotation import (
+        DEFAULT_MAX_REVOCATIONS,
+        DEFAULT_MAX_ROTATIONS,
+        KeyRegistry,
+        Revocation,
+        RotationAnnouncement,
+    )
+
+    defaults = Node(Identity.generate("Defaults"))
+    assert DEFAULT_MAX_ROTATIONS == 1024
+    assert DEFAULT_MAX_REVOCATIONS == 1024
+    assert defaults.max_rotations == 1024
+    assert defaults.max_revocations == 1024
+    assert defaults.key_registry.max_rotations == 1024
+    assert defaults.key_registry.max_revocations == 1024
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), max_rotations=0)
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), max_rotations=-1)
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), max_revocations=0)
+    with pytest.raises(ValueError):
+        Node(Identity.generate("C"), max_revocations=-1)
+    with pytest.raises(ValueError):
+        Node(
+            Identity.generate("C"),
+            key_registry=KeyRegistry(max_rotations=2),
+            max_rotations=1,
+        )
+    with pytest.raises(ValueError):
+        Node(
+            Identity.generate("C"),
+            key_registry=KeyRegistry(max_revocations=2),
+            max_revocations=1,
+        )
+    # An injected registry keeps its own caps, and the node
+    # reports them.
+    injected = Node(
+        Identity.generate("Injected"),
+        key_registry=KeyRegistry(max_rotations=2, max_revocations=3),
+    )
+    assert injected.max_rotations == 2
+    assert injected.max_revocations == 3
+    # A one-entry registry forgets the oldest rotation and the
+    # oldest revocation when the next frame arrives.
+    node = Node(
+        Identity.generate("A"), max_rotations=1, max_revocations=1
+    )
+    assert node.max_rotations == 1
+    assert node.max_revocations == 1
+    assert node.key_registry.max_rotations == 1
+    assert node.key_registry.max_revocations == 1
+    first_old = Identity.generate("FirstOld")
+    first_new = Identity.generate("FirstNew")
+    second_old = Identity.generate("SecondOld")
+    second_new = Identity.generate("SecondNew")
+    first_rotation = RotationAnnouncement.create(first_old, first_new)
+    second_rotation = RotationAnnouncement.create(second_old, second_new)
+    assert node.receive(first_rotation.to_bytes()) == "rotation"
+    assert node.rotation_for(first_old.node_id) == first_new.node_id
+    assert node.receive(second_rotation.to_bytes()) == "rotation"
+    assert node.rotation_for(first_old.node_id) is None
+    assert node.rotation_for(second_old.node_id) == second_new.node_id
+    first_dead = Identity.generate("FirstDead")
+    second_dead = Identity.generate("SecondDead")
+    first_revocation = Revocation.create(
+        first_dead, first_dead.public_key_bytes
+    )
+    second_revocation = Revocation.create(
+        second_dead, second_dead.public_key_bytes
+    )
+    assert node.receive(first_revocation.to_bytes()) == "revocation"
+    assert node.is_revoked(first_dead.node_id)
+    assert node.receive(second_revocation.to_bytes()) == "revocation"
+    assert not node.is_revoked(first_dead.node_id)
+    assert node.is_revoked(second_dead.node_id)

@@ -2125,6 +2125,24 @@ limiting against DoS; no PKI/automatic key exchange.
   effective caps either way (table-full and source-table
   eviction behavior unchanged). Simulation only — no radio
   claim (384 Python tests, 317 Kotlin `:core` tests).
+* **Key-registry cap node options in Python (Dec/2026):** the
+  JavaScript node (`maxRotations`/`maxRevocations`), the Rust
+  node (`NodeOptions.max_rotations`/`max_revocations`) and the
+  Kotlin `MeshNode` (`maxRotations`/`maxRevocations`) take the
+  key-registry table caps as node constructor options, but the
+  Python `Node` did not — there the caps were only reachable by
+  constructing and injecting a whole `KeyRegistry`, unlike the
+  other table caps — so a small-memory deployment could not
+  shrink them via the node options.
+  `max_rotations`/`max_revocations` are now validated
+  constructor options with the same defaults (1,024 each),
+  wired into the registry the node creates; with an injected
+  registry the caps belong on that registry, so passing both
+  is refused instead of one silently winning (the
+  `max_neighbors` rule), and the readable
+  `max_rotations`/`max_revocations` report the effective caps
+  either way (oldest-first eviction behavior unchanged).
+  Simulation only — no radio claim (385 Python tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

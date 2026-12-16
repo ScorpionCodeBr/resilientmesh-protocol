@@ -59,6 +59,8 @@ from rmp.presence import (
     is_beacon,
 )
 from rmp.rotation import (
+    DEFAULT_MAX_REVOCATIONS,
+    DEFAULT_MAX_ROTATIONS,
     KeyRegistry,
     Revocation,
     RotationAnnouncement,
@@ -261,6 +263,8 @@ class Node:
         max_neighbors: int | None = None,
         max_routes: int | None = None,
         max_seen_destinations: int | None = None,
+        max_rotations: int | None = None,
+        max_revocations: int | None = None,
     ):
         if max_inbox_messages < 1:
             raise ValueError(
@@ -322,6 +326,30 @@ class Node:
             raise ValueError(
                 "max_routes/max_seen_destinations belong on the "
                 "RouteTable passed as route_table"
+            )
+        # The key-registry table caps as node options (mirrors
+        # `maxRotations`/`maxRevocations` in the JavaScript and
+        # Kotlin nodes and `NodeOptions.max_rotations`/
+        # `max_revocations` in the Rust node): a small-memory
+        # deployment can shrink them without building a whole
+        # KeyRegistry just to set two numbers. With an injected
+        # registry the caps belong on that registry, so passing
+        # both is refused instead of one silently winning (the
+        # `max_neighbors` rule above).
+        if max_rotations is not None and max_rotations < 1:
+            raise ValueError(
+                f"max_rotations must be >= 1, got {max_rotations}"
+            )
+        if max_revocations is not None and max_revocations < 1:
+            raise ValueError(
+                f"max_revocations must be >= 1, got {max_revocations}"
+            )
+        if key_registry is not None and (
+            max_rotations is not None or max_revocations is not None
+        ):
+            raise ValueError(
+                "max_rotations/max_revocations belong on the "
+                "KeyRegistry passed as key_registry"
             )
         self.identity = identity
         # Where the current identity persists (the PEM file the
@@ -422,7 +450,19 @@ class Node:
         # using the old address — which still works, because the
         # rotated node keeps it as an alias (see `rotate_identity`).
         self.key_registry = (
-            key_registry if key_registry is not None else KeyRegistry()
+            key_registry if key_registry is not None
+            else KeyRegistry(
+                max_rotations=(
+                    max_rotations
+                    if max_rotations is not None
+                    else DEFAULT_MAX_ROTATIONS
+                ),
+                max_revocations=(
+                    max_revocations
+                    if max_revocations is not None
+                    else DEFAULT_MAX_REVOCATIONS
+                ),
+            )
         )
         # Distance-vector routes (v0.7, see routing.py): destination
         # -> next hop, sequence number, metric. A unicast packet with
@@ -572,6 +612,26 @@ class Node:
         JavaScript/Kotlin nodes). Read from the table, so it
         never disagrees with the table in use."""
         return self.routes.max_seen_destinations
+
+    @property
+    def max_rotations(self) -> int:
+        """The effective rotation-table cap: the `max_rotations`
+        constructor option, or the injected registry's own cap
+        when `key_registry` was passed in (mirrors
+        `maxRotations` in the JavaScript/Kotlin nodes). Read from
+        the registry, so it never disagrees with the registry in
+        use."""
+        return self.key_registry.max_rotations
+
+    @property
+    def max_revocations(self) -> int:
+        """The effective revocation-table cap: the
+        `max_revocations` constructor option, or the injected
+        registry's own cap when `key_registry` was passed in
+        (mirrors `maxRevocations` in the JavaScript/Kotlin
+        nodes). Read from the registry, so it never disagrees
+        with the registry in use."""
+        return self.key_registry.max_revocations
 
     @property
     def signing_pubkey(self) -> bytes:
