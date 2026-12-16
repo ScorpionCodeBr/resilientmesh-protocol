@@ -672,6 +672,48 @@ class MeshNode(
         }
     }
 
+    /** True when [nodeId] is dead here: signed revocation, local block, or it rotated into a revoked id. A revoked id never comes back. */
+    fun isRevoked(nodeId: String): Boolean = keyRegistry.isRevoked(nodeId)
+
+    /**
+     * Fraction of [nodeId]'s beacons received over the last
+     * LINK_QUALITY_WINDOW expected beacons (1.0 = every beacon
+     * arrived), or null when the neighbor is unknown. A fresh
+     * neighbor measures 1.0: a new link is assumed good until
+     * proven otherwise (see Presence.kt).
+     */
+    fun linkQuality(nodeId: String): Double? = presence.linkQuality(nodeId)
+
+    private fun officialKeyHex(pubkey: ByteArray): String {
+        // The raw 32-byte Ed25519 public key, as the Rust node's
+        // [u8; 32] parameter enforces by type. Returns hex, the
+        // set's storage form.
+        require(pubkey.size == 32) {
+            "official key must be the raw 32-byte Ed25519 public key"
+        }
+        return pubkey.toHex()
+    }
+
+    /**
+     * Trust an official key (raw Ed25519 public key), configured
+     * out of band: its announcements are delivered as official
+     * here, its revocations count, and if it rotates, the trust
+     * moves to the new key when the announcement arrives.
+     * Idempotent, like the Rust node.
+     */
+    fun trustOfficialKey(pubkey: ByteArray) {
+        synchronized(lock) { trustedOfficialKeys.add(officialKeyHex(pubkey)) }
+    }
+
+    /** Stop trusting an official key locally. Removing a key that was never trusted is harmless. */
+    fun removeTrustedOfficialKey(pubkey: ByteArray) {
+        synchronized(lock) { trustedOfficialKeys.remove(officialKeyHex(pubkey)) }
+    }
+
+    /** True when [pubkey] is a trusted official key here. */
+    fun isTrustedOfficial(pubkey: ByteArray): Boolean =
+        officialKeyHex(pubkey) in trustedOfficialKeys
+
     // -- sending (application) ------------------------------------------------
 
     private fun createPacket(type: PacketType, destination: String, payload: Map<String, JsonValue>): RmpPacket {

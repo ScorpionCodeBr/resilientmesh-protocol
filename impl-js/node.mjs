@@ -518,6 +518,43 @@ export class MeshNode {
     return this._revocations.has(resolved) || this._localBlocks.has(resolved);
   }
 
+  // Validate an official key argument: the raw 32-byte Ed25519
+  // public key (Buffer/Uint8Array or 64-char hex, as the
+  // constructor's trustedOfficialKeys accepts), as the Rust
+  // node's [u8; 32] parameter enforces by type. Returns hex,
+  // the set's storage form.
+  _officialKeyHex(pubkey) {
+    let bytes = null;
+    if (pubkey instanceof Uint8Array) bytes = Buffer.from(pubkey);
+    else if (typeof pubkey === "string" && /^[0-9a-fA-F]{64}$/.test(pubkey))
+      bytes = Buffer.from(pubkey, "hex");
+    if (bytes === null || bytes.length !== 32)
+      throw new TypeError(
+        "official key must be the raw 32-byte Ed25519 public key",
+      );
+    return bytes.toString("hex");
+  }
+
+  // Trust an official key (raw Ed25519 public key), configured
+  // out of band: its announcements are delivered as official
+  // here, its revocations count, and if it rotates, the trust
+  // moves to the new key when the announcement arrives.
+  // Idempotent, like the Rust node.
+  trustOfficialKey(pubkey) {
+    this.trustedOfficialKeys.add(this._officialKeyHex(pubkey));
+  }
+
+  // Stop trusting an official key locally. Removing a key that
+  // was never trusted is harmless.
+  removeTrustedOfficialKey(pubkey) {
+    this.trustedOfficialKeys.delete(this._officialKeyHex(pubkey));
+  }
+
+  // True when pubkey is a trusted official key here.
+  isTrustedOfficial(pubkey) {
+    return this.trustedOfficialKeys.has(this._officialKeyHex(pubkey));
+  }
+
   // Block nodeId on this node only (no signature, no broadcast):
   // its packets and beacons are dropped and it is forgotten as a
   // neighbor, but nobody else is told. Returns true when newly

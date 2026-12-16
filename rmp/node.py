@@ -632,6 +632,57 @@ class Node:
                 self.routes.remove_via(node_id)
             return blocked
 
+    def is_revoked(self, node_id: str) -> bool:
+        """True when `node_id` is dead here: signed revocation,
+        local block, or it rotated into a revoked id. A revoked id
+        never comes back."""
+        return self.key_registry.is_revoked(node_id)
+
+    def link_quality(self, node_id: str) -> float | None:
+        """Fraction of `node_id`'s beacons received over the last
+        ``LINK_QUALITY_WINDOW`` expected beacons (1.0 = every beacon
+        arrived), or None when the neighbor is unknown. A fresh
+        neighbor measures 1.0: a new link is assumed good until
+        proven otherwise (see `rmp/presence.py`)."""
+        return self.presence.link_quality(node_id)
+
+    @staticmethod
+    def _official_key_bytes(pubkey: bytes) -> bytes:
+        """Validate an official key argument: the raw 32-byte
+        Ed25519 public key, as the Rust node's ``[u8; 32]``
+        parameter enforces by type."""
+        if not isinstance(pubkey, (bytes, bytearray, memoryview)):
+            raise TypeError(
+                "official key must be the raw 32-byte Ed25519 public key"
+            )
+        key = bytes(pubkey)
+        if len(key) != 32:
+            raise ValueError(
+                "official key must be the raw 32-byte Ed25519 public key"
+            )
+        return key
+
+    def trust_official_key(self, pubkey: bytes) -> None:
+        """Trust an official key (raw Ed25519 public key),
+        configured out of band: its announcements are delivered as
+        official here, its revocations count, and if it rotates,
+        the trust moves to the new key when the announcement
+        arrives. Idempotent, like the Rust node."""
+        with self._lock:
+            self.trusted_official_keys.add(self._official_key_bytes(pubkey))
+
+    def remove_trusted_official_key(self, pubkey: bytes) -> None:
+        """Stop trusting an official key locally. Removing a key
+        that was never trusted is harmless."""
+        with self._lock:
+            self.trusted_official_keys.discard(
+                self._official_key_bytes(pubkey)
+            )
+
+    def is_trusted_official(self, pubkey: bytes) -> bool:
+        """True when `pubkey` is a trusted official key here."""
+        return self._official_key_bytes(pubkey) in self.trusted_official_keys
+
     # -- sending (application) ------------------------------------------------
 
     def _create_packet(

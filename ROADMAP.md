@@ -1882,6 +1882,20 @@ limiting against DoS; no PKI/automatic key exchange.
   from a revoked identity are refused in the prompt instead of
   crashing it (queued sends say so, like broadcasts already did).
   Simulation/loopback only — no radio claim (370 Python tests).
+* **Official-trust API parity across the four nodes (Dec/2026):**
+  the Rust node exposed `trust_official_key` /
+  `remove_trusted_official_key` / `is_trusted_official`, but
+  Python, JavaScript and Kotlin only exposed the raw mutable set,
+  which callers had to poke with the right encoding (raw bytes,
+  hex) — error-prone and inconsistent. All three now mirror the
+  Rust semantics (idempotent trust, harmless removal, the raw
+  32-byte Ed25519 key validated on entry; JS also accepts the
+  64-char hex form its constructor accepts), the raw set keeps
+  working, and the Python and Kotlin nodes gained the public
+  `is_revoked`/`isRevoked` and `link_quality`/`linkQuality`
+  queries JavaScript and Rust already had (unknown neighbor:
+  `None`/`null`). Simulation only — no radio claim (373 Python
+  tests, 55 JS node checks, 308 Kotlin `:core` tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

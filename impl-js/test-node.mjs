@@ -1869,4 +1869,29 @@ check("persistence: rotation saves the new identity over the file", () => {
   });
 });
 
+check("trust API: trust delivers, untrust drops, invalid key rejected", () => {
+  const official = new MeshNode({ name: "official" });
+  const b = new MeshNode({ name: "B" });
+  linkNodes(official, b);
+  assert.equal(b.isTrustedOfficial(official.signingPubkey), false);
+  // Hex form is accepted, as in the constructor.
+  b.trustOfficialKey(official.signingPubkey.toString("hex"));
+  b.trustOfficialKey(official.signingPubkey); // idempotent
+  assert.equal(b.isTrustedOfficial(official.signingPubkey), true);
+  official.sendOfficialAnnouncement("Shelter open at the gym.");
+  assert.deepEqual(b.inbox.map((e) => e.text), ["Shelter open at the gym."]);
+  b.removeTrustedOfficialKey(official.signingPubkey);
+  assert.equal(b.isTrustedOfficial(official.signingPubkey), false);
+  official.sendOfficialAnnouncement("Shelter closed.");
+  assert.equal(b.inbox.length, 1);
+  assert.equal(b.officialDropped, 1);
+  b.removeTrustedOfficialKey(Buffer.alloc(32, 1)); // never trusted: harmless
+  assert.throws(() => b.trustOfficialKey(Buffer.alloc(31)), TypeError);
+  assert.throws(() => b.trustOfficialKey("not-a-key"), TypeError);
+  assert.equal(b.isRevoked(official.nodeId), false);
+  assert.equal(b.linkQuality("0".repeat(64)), null); // unknown neighbor
+  assert.equal(b.revokeLocal(official.nodeId), true);
+  assert.equal(b.isRevoked(official.nodeId), true);
+});
+
 console.log(`\n${checks} checks passed`);

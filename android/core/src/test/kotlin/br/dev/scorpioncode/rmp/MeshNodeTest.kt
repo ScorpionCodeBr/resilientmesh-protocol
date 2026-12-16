@@ -2855,4 +2855,32 @@ class MeshNodeTest {
         assertFalse(alice.nodeId in alice.presence)
         alice.stop()
     }
+
+    @Test
+    fun `trust API delivers then drops, invalid key rejected`() {
+        // Mirrors the Rust node's trust_official_key semantics:
+        // idempotent trust, harmless removal, 32-byte keys only.
+        val medium = FakeMedium()
+        val official = wifiNode("official", medium, "b")
+        val b = wifiNode("b", medium, "official")
+        assertFalse(b.isTrustedOfficial(official.identity.publicKeyBytes))
+        b.trustOfficialKey(official.identity.publicKeyBytes)
+        b.trustOfficialKey(official.identity.publicKeyBytes) // idempotent
+        assertTrue(b.isTrustedOfficial(official.identity.publicKeyBytes))
+        official.sendOfficialAnnouncement("Shelter open at the gym.")
+        assertEquals(1, b.inbox.size)
+        b.removeTrustedOfficialKey(official.identity.publicKeyBytes)
+        assertFalse(b.isTrustedOfficial(official.identity.publicKeyBytes))
+        official.sendOfficialAnnouncement("Shelter closed.")
+        assertEquals(1, b.inbox.size)
+        assertEquals(1, b.officialDropped)
+        b.removeTrustedOfficialKey(ByteArray(32) { 1 }) // never trusted
+        assertThrows<IllegalArgumentException> { b.trustOfficialKey(ByteArray(31)) }
+        assertFalse(b.isRevoked(official.nodeId))
+        assertNull(b.linkQuality("0".repeat(64))) // unknown neighbor
+        assertTrue(b.revokeLocal(official.nodeId))
+        assertTrue(b.isRevoked(official.nodeId))
+        official.stop()
+        b.stop()
+    }
 }
