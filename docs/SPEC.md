@@ -242,8 +242,14 @@ order:
    the same way, so the reused id cannot replace or block the stored
    genuine packet either. A forged copy claiming the genuine origin
    still cannot poison the entry: only verified packets are
-   remembered (step 2). Each node remembers the last 10,000 pairs;
-   this prevents infinite storms, even
+   remembered (step 2). Each node remembers the last 10,000 pairs
+   by default; the cap is a node constructor option with that
+   default (`max_seen_packets` in Python, `maxSeenPackets` in
+   JavaScript and Kotlin, and the `NodeOptions.max_seen_packets`
+   field in Rust; each validated >= 1), so a busy deployment can
+   raise it and a small-memory one can shrink it — past the cap
+   the oldest pair is forgotten and a very old copy would be
+   processed again. This prevents infinite storms, even
    in meshes with cycles (A→B→C→A). Exception: a copy with MORE hops
    left than the best copy already processed is processed again
    (relayed further) — a node that first heard the packet via a long
@@ -1508,7 +1514,7 @@ section should be repeated as fact on the basis of a field result.
   here, on the JVM, with cross-language test vectors
   (`android/scripts/gen_vectors.py` generates them from the real
   Python implementation; `VectorsTest` decodes and re-encodes every
-  one): **326 Kotlin `:core` tests**, plus the Python suite
+  one): **327 Kotlin `:core` tests**, plus the Python suite
   (section 11). The debug APK builds here (`android/BUILD.md`); it
   has never been installed or run on a phone.
 * **Transports.** `BleTransport` (advertising + GATT server/client,
@@ -2138,9 +2144,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 326 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 45 vector/negative checks, 70 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 139 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 327 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 45 vector/negative checks, 71 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 140 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

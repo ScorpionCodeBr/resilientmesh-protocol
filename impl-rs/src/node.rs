@@ -538,6 +538,14 @@ pub struct NodeOptions {
     /// messages at once can raise it and a small-memory one
     /// can shrink it. Must be >= 1.
     pub max_tracked_packets: usize,
+    /// Deduplication table cap (mirrors the Python node's
+    /// `max_seen_packets` and the JavaScript/Kotlin nodes'
+    /// `maxSeenPackets`): how many (origin, packet_id) pairs
+    /// are remembered before the oldest is forgotten and a
+    /// very old copy would be processed again, so a busy
+    /// deployment can raise it and a small-memory one can
+    /// shrink it. Must be >= 1.
+    pub max_seen_packets: usize,
     /// Rotations the key registry keeps (oldest forgotten first).
     pub max_rotations: usize,
     /// Revocations the key registry keeps (oldest forgotten first).
@@ -631,6 +639,7 @@ impl Default for NodeOptions {
             max_sent_packets: MAX_SENT_PACKETS,
             max_seen_acks: MAX_SEEN_ACKS,
             max_tracked_packets: MAX_TRACKED_PACKETS,
+            max_seen_packets: MAX_SEEN_PACKETS,
             max_rotations: DEFAULT_MAX_ROTATIONS,
             max_revocations: DEFAULT_MAX_REVOCATIONS,
             max_contact_keys: MAX_CONTACT_KEYS,
@@ -1651,6 +1660,7 @@ pub struct MeshNode {
     max_sent_packets: usize,
     max_seen_acks: usize,
     max_tracked_packets: usize,
+    max_seen_packets: usize,
     max_contact_keys: usize,
     rate_limit_packets: usize,
     rate_limit_window_ms: i64,
@@ -1838,6 +1848,7 @@ impl MeshNode {
             ("max_sent_packets", options.max_sent_packets),
             ("max_seen_acks", options.max_seen_acks),
             ("max_tracked_packets", options.max_tracked_packets),
+            ("max_seen_packets", options.max_seen_packets),
             ("max_rotations", options.max_rotations),
             ("max_revocations", options.max_revocations),
             ("max_contact_keys", options.max_contact_keys),
@@ -1966,6 +1977,7 @@ impl MeshNode {
             max_sent_packets: options.max_sent_packets,
             max_seen_acks: options.max_seen_acks,
             max_tracked_packets: options.max_tracked_packets,
+            max_seen_packets: options.max_seen_packets,
             max_contact_keys: options.max_contact_keys,
             rate_limit_packets: options.rate_limit_packets,
             rate_limit_window_ms: options.rate_limit_window_ms,
@@ -2177,6 +2189,13 @@ impl MeshNode {
     /// readable as in the other nodes.
     pub fn max_tracked_packets(&self) -> usize {
         self.max_tracked_packets
+    }
+
+    /// Deduplication table cap (the
+    /// `NodeOptions.max_seen_packets` constructor option),
+    /// readable as in the other nodes.
+    pub fn max_seen_packets(&self) -> usize {
+        self.max_seen_packets
     }
 
     pub fn short_id(&self) -> &str {
@@ -4651,7 +4670,7 @@ impl MeshNode {
             }
             return;
         }
-        while self.seen.len() >= MAX_SEEN_PACKETS {
+        while self.seen.len() >= self.max_seen_packets {
             match self.seen_order.pop_front() {
                 Some(oldest) => {
                     self.seen.remove(&oldest); // oldest forgotten
@@ -7622,6 +7641,54 @@ mod tests {
         assert_eq!(a.ack_tracker[0].packet.packet_id, second.packet_id);
         assert_eq!(a.pending().len(), 1);
         assert_eq!(a.pending()[0].packet.packet_id, first.packet_id);
+    }
+
+    #[test]
+    fn max_seen_packets_is_a_constructor_option() {
+        // The deduplication table cap was hardcoded at 10,000
+        // (origin, packet_id) pairs in every node: a busy
+        // deployment could not raise it, and a small-memory one
+        // could not shrink it.
+        let defaults = plain_node("defaults", 9);
+        assert_eq!(defaults.max_seen_packets(), MAX_SEEN_PACKETS);
+        assert_eq!(defaults.max_seen_packets(), 10_000);
+        let error = MeshNode::from_seeds(
+            NodeOptions {
+                max_seen_packets: 0,
+                ..NodeOptions::named("bad")
+            },
+            seed(9),
+            seed(109),
+        )
+        .err()
+        .expect("invalid max_seen_packets must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "max_seen_packets must be a positive integer"
+        );
+        // A two-slot table is enforced: the third distinct
+        // packet evicts the first, whose copy is then processed
+        // again instead of reading as a duplicate.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let options = NodeOptions {
+            max_seen_packets: 2,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, _b_frames, _) = capturing_node_with(options, 2);
+        assert_eq!(b.max_seen_packets(), 2);
+        for text in ["one", "two", "three"] {
+            a.send_text(&b.node_id.clone(), text, Encryption::Auto)
+                .unwrap();
+        }
+        let frames: Vec<Vec<u8>> = a_frames.borrow().clone();
+        assert_eq!(b.receive(&frames[0]), ReceiveStatus::Delivered);
+        assert_eq!(b.receive(&frames[0]), ReceiveStatus::Duplicate);
+        assert_eq!(b.receive(&frames[1]), ReceiveStatus::Delivered);
+        assert_eq!(b.receive(&frames[2]), ReceiveStatus::Delivered);
+        assert_eq!(b.seen.len(), 2);
+        assert_eq!(b.receive(&frames[0]), ReceiveStatus::Delivered);
+        assert_eq!(b.seen.len(), 2);
+        assert_eq!(b.inbox().len(), 4);
     }
 
     #[test]

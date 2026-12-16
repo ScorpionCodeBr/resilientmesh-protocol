@@ -79,7 +79,7 @@ from rmp.rotation import (
     is_revocation,
     is_rotation,
 )
-from rmp.router import Router
+from rmp.router import MAX_SEEN_IDS, Router
 from rmp.routing import (
     DEFAULT_MAX_ROUTES,
     DEFAULT_MAX_SEEN_DESTINATIONS,
@@ -281,6 +281,7 @@ class Node:
         max_sent_packets: int = MAX_SENT_PACKETS,
         max_seen_acks: int = MAX_SEEN_ACKS,
         max_tracked_packets: int = MAX_TRACKED_PACKETS,
+        max_seen_packets: int = MAX_SEEN_IDS,
         max_heard_neighbors: int = MAX_HEARD_NEIGHBORS,
         max_contact_keys: int = MAX_CONTACT_KEYS,
         max_tcp_known_ids: int = MAX_TCP_KNOWN_IDS,
@@ -324,6 +325,7 @@ class Node:
             ("max_sent_packets", max_sent_packets),
             ("max_seen_acks", max_seen_acks),
             ("max_tracked_packets", max_tracked_packets),
+            ("max_seen_packets", max_seen_packets),
         ):
             if _cap < 1:
                 raise ValueError(f"{_name} must be >= 1, got {_cap}")
@@ -607,6 +609,14 @@ class Node:
         # `maxTrackedPackets` in the JavaScript/Kotlin nodes and
         # `NodeOptions.max_tracked_packets` in the Rust node).
         self.max_tracked_packets = max_tracked_packets
+        # Deduplication table cap (see Router): how many
+        # (packet_id, origin) pairs are remembered before the
+        # oldest is forgotten and a very old copy would be
+        # processed again, so a busy deployment can raise it and
+        # a small-memory one can shrink it (mirrors
+        # `maxSeenPackets` in the JavaScript/Kotlin nodes and
+        # `NodeOptions.max_seen_packets` in the Rust node).
+        self.max_seen_packets = max_seen_packets
         self.max_heard_neighbors = max_heard_neighbors
         self.max_contact_keys = max_contact_keys
         self.max_tcp_known_ids = max_tcp_known_ids
@@ -893,6 +903,7 @@ class Node:
             transmit_fn=self._transmit,
             store=self.store,
             rate_limiter=self.rate_limiter,
+            max_seen_packets=max_seen_packets,
         )
         if medium is not None:
             medium.register(self, 0.0, 0.0)

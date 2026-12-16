@@ -23,8 +23,8 @@ spelling, canonical base64, timestamp conversion, strict JSON),
 unit tests in `src/node.rs` pin the node behavior below, unit
 tests in `src/identity.rs`/`src/store.rs` pin the persistence
 formats and semantics, and unit tests in `src/transport.rs` pin
-the transports — 139 Rust tests in total (44 vector and
-negative-case checks, 11 codec unit tests, 73 node unit tests,
+the transports — 140 Rust tests in total (44 vector and
+negative-case checks, 11 codec unit tests, 74 node unit tests,
 3 identity tests, 2 store tests, 6 transport tests).
 
 ## Wire layer (`src/lib.rs`)
@@ -108,7 +108,10 @@ reliably, rotates and revokes keys, and persists:
   text otherwise; `send_sos` broadcasts (`send_sos_at` adds
   coordinates); `send_location` sends coordinates to one node. Received packets are
   signature-checked, deduplicated by (origin, packet_id) with the
-  better-TTL re-relay rule, rate-limited per origin (30/minute,
+  better-TTL re-relay rule — the table holds 10,000 pairs by
+  default, past which the oldest is forgotten;
+  `NodeOptions.max_seen_packets` raises or shrinks it —
+  rate-limited per origin (30/minute,
   then a 5-minute block, by default;
   `NodeOptions.rate_limit_packets`/`rate_limit_window_ms`/
   `rate_limit_block_ms`/`rate_limit_max_tracked_origins` tune

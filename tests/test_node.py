@@ -433,6 +433,52 @@ def test_max_tracked_packets_e_opcao_do_no():
     assert "cc" * 16 in node._ack_tracker
 
 
+def test_max_seen_packets_e_opcao_do_no():
+    """The deduplication table cap was hardcoded at 10,000
+    (packet_id, origin) pairs in every node: a busy deployment
+    could not raise it, and a small-memory one could not shrink
+    it. It is now a validated constructor option in all four
+    nodes, wired into the router the node creates (no node takes
+    an injected router)."""
+    from rmp.router import MAX_SEEN_IDS
+
+    defaults = Node(Identity.generate("Defaults"))
+    assert MAX_SEEN_IDS == 10_000
+    assert defaults.max_seen_packets == 10_000
+    assert defaults.router.max_seen_packets == 10_000
+    for bad in (0, -1):
+        with pytest.raises(ValueError):
+            Node(Identity.generate("C"), max_seen_packets=bad)
+    # A two-slot table is enforced: the third distinct packet
+    # evicts the first, whose copy is then processed again
+    # instead of reading as a duplicate.
+    node = Node(Identity.generate("B"), max_seen_packets=2)
+    assert node.max_seen_packets == 2
+    assert node.router.max_seen_packets == 2
+    peer = Identity.generate("Peer")
+
+    def packet(text):
+        pkt = Packet(
+            type=PacketType.TEXT,
+            origin=peer.node_id,
+            origin_pubkey=peer.public_key_bytes,
+            destination=node.node_id,
+            payload={"text": text},
+        )
+        pkt.sign(peer.sign)
+        return pkt
+
+    first, second, third = packet("one"), packet("two"), packet("three")
+    assert node.receive(first.to_bytes()) == "delivered"
+    assert node.receive(first.to_bytes()) == "duplicate"
+    assert node.receive(second.to_bytes()) == "delivered"
+    assert node.receive(third.to_bytes()) == "delivered"
+    assert node.router.seen_count() == 2
+    assert node.receive(first.to_bytes()) == "delivered"
+    assert node.router.seen_count() == 2
+    assert len(node.inbox) == 4
+
+
 def test_neighbor_expiry_e_opcao_do_no():
     """Neighbor expiry was hardcoded at 90 s in the JavaScript and
     Rust nodes and only reachable by injecting a whole

@@ -45,9 +45,11 @@ from rmp import crypto
 from rmp.limits import RateLimiter
 from rmp.packet import BROADCAST_DESTINATION, DEFAULT_TTL, Packet
 
-# How many (packet_id, origin) pairs we remember for deduplication. When it fills up, the
-# oldest ones are forgotten (a very old packet reappearing would be
-# relayed again — unlikely, and the TTL would kill it quickly).
+# How many (packet_id, origin) pairs we remember for deduplication
+# by default (the node's `max_seen_packets` option). When it fills
+# up, the oldest ones are forgotten (a very old packet reappearing
+# would be relayed again — unlikely, and the TTL would kill it
+# quickly).
 MAX_SEEN_IDS = 10_000
 
 
@@ -62,6 +64,7 @@ class Router:
         transmit_fn: Callable[[Packet], set[str]],
         store=None,
         rate_limiter: RateLimiter | None = None,
+        max_seen_packets: int = MAX_SEEN_IDS,
     ):
         """
         node_id: this node's address.
@@ -72,13 +75,21 @@ class Router:
         store: PacketStore (optional) for store-and-forward.
         rate_limiter: per-origin DoS defense (v0.7, SPEC section 4.5);
             a default limiter is created when none is given.
+        max_seen_packets: deduplication table cap — how many
+            (packet_id, origin) pairs are remembered before the
+            oldest is forgotten (see MAX_SEEN_IDS).
         """
+        if max_seen_packets < 1:
+            raise ValueError(
+                f"max_seen_packets must be >= 1, got {max_seen_packets}"
+            )
+        self.max_seen_packets = max_seen_packets
         self.node_id = node_id
         self._deliver = deliver_fn
         self._transmit = transmit_fn
         self.store = store
         self.rate_limiter = rate_limiter if rate_limiter is not None else RateLimiter()
-        self._seen: deque[tuple[str, str]] = deque(maxlen=MAX_SEEN_IDS)
+        self._seen: deque[tuple[str, str]] = deque(maxlen=max_seen_packets)
         self._seen_set: set[tuple[str, str]] = set()
         # Best (highest) TTL at which each seen packet was processed.
         # A packet is normally processed once — but in a flooding mesh

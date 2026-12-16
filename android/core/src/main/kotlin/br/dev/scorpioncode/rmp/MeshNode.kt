@@ -194,6 +194,14 @@ class MeshNode(
     // deployment sending many long messages at once can raise
     // it and a small-memory one can shrink it.
     val maxTrackedPackets: Int = MAX_TRACKED_PACKETS,
+    // Deduplication table cap (mirrors `maxSeenPackets` in the
+    // JavaScript node, `max_seen_packets` in the Python node
+    // and `NodeOptions.max_seen_packets` in the Rust node):
+    // how many (packet_id, origin) pairs are remembered before
+    // the oldest is forgotten and a very old copy would be
+    // processed again, so a busy deployment can raise it and a
+    // small-memory one can shrink it.
+    val maxSeenPackets: Int = MAX_SEEN_IDS,
     val maxHeardNeighbors: Int = MAX_HEARD_NEIGHBORS,
     val maxContactKeys: Int = MAX_CONTACT_KEYS,
     val maxPeerBindings: Int = MAX_PEER_BINDINGS,
@@ -335,6 +343,9 @@ class MeshNode(
         }
         require(maxTrackedPackets >= 1) {
             "maxTrackedPackets must be >= 1, got $maxTrackedPackets"
+        }
+        require(maxSeenPackets >= 1) {
+            "maxSeenPackets must be >= 1, got $maxSeenPackets"
         }
         require(maxHeardNeighbors >= 1) {
             "maxHeardNeighbors must be >= 1, got $maxHeardNeighbors"
@@ -847,6 +858,7 @@ class MeshNode(
         transmitFn = ::transmit,
         store = this.store,
         rateLimiter = this.rateLimiter,
+        maxSeenPackets = maxSeenPackets,
     )
 
     // Distance-vector routes (v0.7, see Routing.kt): destination ->
@@ -3148,7 +3160,9 @@ class MeshNode(
 // because it only exists to serve MeshNode.
 // ---------------------------------------------------------------------------
 
-/** How many (packet_id, origin) pairs we remember for deduplication. */
+/** How many (packet_id, origin) pairs we remember for
+ * deduplication by default (the node's `maxSeenPackets`
+ * option). */
 const val MAX_SEEN_IDS = 10_000
 
 class Router(
@@ -3158,7 +3172,15 @@ class Router(
     val store: PacketStore? = null,
     // Per-origin DoS defense (SPEC, section 4.5 — see Limits.kt).
     val rateLimiter: RateLimiter = RateLimiter(),
+    // Deduplication table cap (see MAX_SEEN_IDS).
+    val maxSeenPackets: Int = MAX_SEEN_IDS,
 ) {
+    init {
+        require(maxSeenPackets >= 1) {
+            "maxSeenPackets must be >= 1, got $maxSeenPackets"
+        }
+    }
+
     // Deduplication keys are (packet_id, origin) pairs: a packet_id
     // is only unique per origin (the origin chooses it), so keying on
     // the id alone let any node that learned a packet's id — it
@@ -3318,7 +3340,7 @@ class Router(
 
     private fun remember(key: Pair<String, String>) {
         if (key in seenSet) return // already recorded (better-TTL re-processing)
-        if (seen.size == MAX_SEEN_IDS) {
+        if (seen.size == maxSeenPackets) {
             val oldest = seen.removeFirst()
             seenSet.remove(oldest)
             bestTtl.remove(oldest)

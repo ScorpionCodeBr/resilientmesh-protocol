@@ -3650,6 +3650,49 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `maxSeenPackets is a constructor option`() {
+        // The deduplication table cap was hardcoded at 10,000
+        // (packet_id, origin) pairs in every node: a busy
+        // deployment could not raise it, and a small-memory one
+        // could not shrink it.
+        val defaults = MeshNode(identity = Identity.generate("defaults"))
+        assertEquals(MAX_SEEN_IDS, defaults.maxSeenPackets)
+        assertEquals(10_000, defaults.maxSeenPackets)
+        assertEquals(10_000, defaults.router.maxSeenPackets)
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxSeenPackets = 0)
+        }
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxSeenPackets = -1)
+        }
+        // A two-slot table is enforced: the third distinct
+        // packet evicts the first, whose copy is then processed
+        // again instead of reading as a duplicate.
+        val bob = MeshNode(
+            identity = Identity.generate("bob"),
+            maxSeenPackets = 2,
+        )
+        assertEquals(2, bob.maxSeenPackets)
+        assertEquals(2, bob.router.maxSeenPackets)
+        val alice = Identity.generate("alice")
+        fun packet(text: String) = RmpPacket(
+            PacketType.TEXT, alice.nodeId, alice.publicKeyBytes, bob.nodeId,
+            linkedMapOf("encrypted" to false, "text" to text),
+        ).sign { alice.sign(it) }
+        val first = packet("one")
+        assertEquals("delivered", bob.receive(first.toJsonBytes()))
+        assertEquals("duplicate", bob.receive(first.toJsonBytes()))
+        assertEquals("delivered", bob.receive(packet("two").toJsonBytes()))
+        assertEquals("delivered", bob.receive(packet("three").toJsonBytes()))
+        assertEquals(2, bob.router.seenCount())
+        assertEquals("delivered", bob.receive(first.toJsonBytes()))
+        assertEquals(2, bob.router.seenCount())
+        assertEquals(4, bob.inbox.size)
+        defaults.stop()
+        bob.stop()
+    }
+
+    @Test
     fun `neighbor expiry is a constructor option`() {
         // Neighbor expiry was hardcoded at 90 s in the JavaScript
         // and Rust nodes and only reachable by injecting a whole

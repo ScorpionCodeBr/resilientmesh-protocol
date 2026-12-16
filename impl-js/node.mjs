@@ -320,6 +320,7 @@ export class MeshNode {
       maxSentPackets = MAX_SENT_PACKETS,
       maxSeenAcks = MAX_SEEN_ACKS,
       maxTrackedPackets = MAX_TRACKED_PACKETS,
+      maxSeenPackets = MAX_SEEN_PACKETS,
       maxContactKeys = MAX_CONTACT_KEYS,
       maxRotations = MAX_ROTATIONS,
       maxRevocations = MAX_REVOCATIONS,
@@ -354,6 +355,7 @@ export class MeshNode {
       ["maxSentPackets", maxSentPackets],
       ["maxSeenAcks", maxSeenAcks],
       ["maxTrackedPackets", maxTrackedPackets],
+      ["maxSeenPackets", maxSeenPackets],
       ["maxContactKeys", maxContactKeys],
       ["maxRotations", maxRotations],
       ["maxRevocations", maxRevocations],
@@ -457,6 +459,13 @@ export class MeshNode {
     // messages at once can raise it and a small-memory one can
     // shrink it.
     this.maxTrackedPackets = maxTrackedPackets;
+    // Deduplication table cap (Python max_seen_packets; Kotlin
+    // and Rust carry the same cap): how many (origin, packet_id)
+    // pairs are remembered before the oldest is forgotten and a
+    // very old copy would be processed again, so a busy
+    // deployment can raise it and a small-memory one can shrink
+    // it.
+    this.maxSeenPackets = maxSeenPackets;
     this.maxContactKeys = maxContactKeys;
     this.maxRotations = maxRotations;
     this.maxRevocations = maxRevocations;
@@ -2584,7 +2593,7 @@ export class MeshNode {
         this._seen.set(key, bestTtl);
       return;
     }
-    while (this._seen.size >= MAX_SEEN_PACKETS)
+    while (this._seen.size >= this.maxSeenPackets)
       this._seen.delete(this._seen.keys().next().value); // oldest forgotten
     this._seen.set(key, bestTtl);
   }

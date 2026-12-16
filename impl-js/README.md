@@ -80,7 +80,10 @@ in simulation, mirroring the reference node's core behavior
   latitude/longitude ride along); `sendLocation` sends coordinates
   to one node. Received packets are
   signature-checked, deduplicated by (origin, packet_id) with the
-  better-TTL re-relay rule, rate-limited per origin (30/minute
+  better-TTL re-relay rule — the table holds 10,000 pairs by
+  default, past which the oldest is forgotten; the
+  `maxSeenPackets` constructor option raises or shrinks it —
+  rate-limited per origin (30/minute
   by default; `rateLimitPackets`/`rateLimitWindowMs`/
   `rateLimitBlockMs`/`rateLimitMaxTrackedOrigins` constructor
   options tune the budget, window, block and tracked-origins

@@ -30,6 +30,7 @@ import { join } from "node:path";
 import { Identity } from "./identity.mjs";
 import {
   MAX_ACK_BREADCRUMBS,
+  MAX_SEEN_PACKETS,
   MAX_TRACKED_PACKETS,
   MAX_TRACKED_ORIGINS,
   MIN_BEACON_GAP_MS,
@@ -2666,6 +2667,39 @@ await checkAsync("maxTrackedPackets is a constructor option, as in the other nod
   const [firstResult, secondResult] = await Promise.all([first, second]);
   assert.equal(firstResult.result.delivered, false);
   assert.equal(secondResult.result.delivered, false);
+});
+
+check("maxSeenPackets is a constructor option, as in the other nodes", () => {
+  // The deduplication table cap was hardcoded at 10,000
+  // (origin, packet_id) pairs in every node: a busy deployment
+  // could not raise it, and a small-memory one could not shrink
+  // it.
+  const dflt = new MeshNode({ name: "defaults" });
+  assert.equal(dflt.maxSeenPackets, MAX_SEEN_PACKETS);
+  assert.equal(dflt.maxSeenPackets, 10_000);
+  for (const bad of [0, -1, 1.5, "10000"]) {
+    assert.throws(
+      () => new MeshNode({ maxSeenPackets: bad }),
+      /maxSeenPackets must be a positive integer/,
+    );
+  }
+  // A two-slot table is enforced: the third distinct packet
+  // evicts the first, whose copy is then processed again
+  // instead of reading as a duplicate.
+  const { node: a, frames } = capturingNode({ name: "A" });
+  const b = new MeshNode({ name: "B", maxSeenPackets: 2 });
+  assert.equal(b.maxSeenPackets, 2);
+  a.sendText(b.nodeId, "one");
+  a.sendText(b.nodeId, "two");
+  a.sendText(b.nodeId, "three");
+  assert.equal(b.receive(frames[0]), "delivered");
+  assert.equal(b.receive(frames[0]), "duplicate");
+  assert.equal(b.receive(frames[1]), "delivered");
+  assert.equal(b.receive(frames[2]), "delivered");
+  assert.equal(b._seen.size, 2);
+  assert.equal(b.receive(frames[0]), "delivered");
+  assert.equal(b._seen.size, 2);
+  assert.equal(b.inbox.length, 4);
 });
 
 console.log(`\n${checks} checks passed`);

@@ -2352,6 +2352,23 @@ limiting against DoS; no PKI/automatic key exchange.
   replay. Simulation only — no radio claim (394 Python tests,
   70 JS node checks, 326 Kotlin `:core` tests, 139 Rust
   tests).
+* **Deduplication table cap as a node option (Dec/2026):** how
+  many (packet_id, origin) pairs a node remembers for flood
+  deduplication was hardcoded at 10,000 in every node, so a
+  busy deployment could not raise it and a small-memory one
+  could not shrink it. `max_seen_packets` (Python),
+  `maxSeenPackets` (JavaScript/Kotlin) and the
+  `NodeOptions.max_seen_packets` field (Rust) are now
+  validated constructor options with the same default
+  (10,000), wired into the deduplication table each node
+  creates — no node takes an injected router, so there is no
+  both-passed case to refuse — and the readable
+  `max_seen_packets`/`maxSeenPackets` values report the
+  effective cap (eviction behavior unchanged: past the cap
+  the oldest pair is forgotten, and a very old copy would be
+  processed again). Simulation only — no radio claim (395
+  Python tests, 71 JS node checks, 327 Kotlin `:core` tests,
+  140 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a
