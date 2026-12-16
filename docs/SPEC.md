@@ -1549,7 +1549,35 @@ Intent rules: value in **cents (integer)**, currency as a code
 expired, or duplicated. Any document saying RMP "validates offline
 transactions" is wrong — see SECURITY.md.
 
-Implementation: `rmp/payment.py`.
+The intent is signed twice. The intent's own Ed25519 signature covers
+the canonical JSON (section 2.2 spelling: sorted keys, no spaces,
+`ensure_ascii` escapes) of its eight fields (`intent_id`, `payer`,
+`payee`, `amount`, `currency`, `memo`, `created_at`, `expires_at` —
+epoch seconds); the packet signature covers the transport. Sending is
+part of every node's public API — `send_payment_intent` (camelCase in
+JavaScript/Kotlin), plus `/pay <node_id> <cents> <currency> [memo]` in
+the Python CLI — and the packet travels like any unicast (routed,
+flooded, or queued in store-and-forward).
+
+Delivery is gated, like the official channel (section 9): a node
+delivers a `PAYMENT_INTENT` to its inbox/application only when the
+intent's signature verifies against the packet's origin key with
+`payer` equal to the packet origin, `payee` equal to the packet
+destination, a positive integer amount, and an expiry still in the
+future. The packet signature alone proves who sent the packet, not
+who promised to pay — anyone can wrap an intent claiming someone else
+promised, or inflating a genuine amount, and showing that as a payment
+is the fake-payment attack. A failed intent is counted in
+`payment_dropped` / `paymentDropped` and never shown; relaying
+continues, because the destination's gate is the one that decides and
+a relay dropping it would censor a genuine intent downstream. Even a
+delivered intent is only a signed promise: not money received, not
+settled, no balance or double-spend check.
+
+Implementation: `rmp/payment.py` (intent, queue, authenticity check);
+sending and the delivery gate in each node (`rmp/node.py`,
+`impl-js/node.mjs`, `impl-rs/src/node.rs`,
+`android/core/.../MeshNode.kt`).
 
 ---
 

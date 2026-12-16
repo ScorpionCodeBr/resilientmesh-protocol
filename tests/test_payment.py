@@ -122,3 +122,75 @@ def test_format_amount():
     assert format_amount(1500, "BRL") == "R$ 15,00"
     assert format_amount(99, "BRL") == "R$ 0,99"
     assert format_amount(100, "USD") == "US$ 1,00"
+
+
+def test_no_envia_intencao_pela_api_publica_e_entrega_verificada():
+    """send_payment_intent: the payee's inbox gets the packet only
+    because the intent's own signature verifies as the payer's
+    commitment to them (SPEC section 8)."""
+    from tests.conftest import make_chain
+
+    _m, a, b, _c = make_chain()
+    pkt = a.send_payment_intent(b.node_id, 1500, "BRL", "bread and milk")
+    recebido = next(p for p in b.inbox if p.packet_id == pkt.packet_id)
+    intent = PaymentIntent.from_packet(recebido)
+    assert intent.payer == a.node_id
+    assert intent.payee == b.node_id
+    assert intent.amount == 1500
+    assert intent.verify(a.identity.public_key_bytes) is True
+    assert b.payment_dropped == 0
+
+
+def test_intencao_forjada_ou_adulterada_nao_entrega():
+    """Anyone can sign a packet wrapping an intent that claims
+    someone else promised to pay, or inflating a genuine amount.
+    The packet signature verifies; the intent's does not — so it
+    never reaches the inbox, and the drop is counted."""
+    from rmp.packet import Packet, PacketType
+    from tests.conftest import make_chain
+
+    _m, a, b, c = make_chain()
+    genuine = create_intent(a.identity, b.node_id, 1500, "BRL", "bread")
+    forged = genuine.to_dict()
+    forged["amount"] = 999999  # inflated after signing
+    pkt = Packet(
+        type=PacketType.PAYMENT_INTENT,
+        origin=c.identity.node_id,
+        origin_pubkey=c.identity.public_key_bytes,
+        destination=b.node_id,
+        payload={"intent": forged},
+    )
+    pkt.sign(c.identity.sign)
+    c._send(pkt)
+    assert all(p.packet_id != pkt.packet_id for p in b.inbox)
+    assert b.payment_dropped == 1
+    # Even the payer's own packet cannot inflate the amount: the
+    # intent signature covers it.
+    pkt2 = Packet(
+        type=PacketType.PAYMENT_INTENT,
+        origin=a.identity.node_id,
+        origin_pubkey=a.identity.public_key_bytes,
+        destination=b.node_id,
+        payload={"intent": forged},
+    )
+    pkt2.sign(a.identity.sign)
+    a._send(pkt2)
+    assert all(p.packet_id != pkt2.packet_id for p in b.inbox)
+    assert b.payment_dropped == 2
+
+
+def test_intencao_vencida_nao_entrega_e_valor_invalido_recusado():
+    from tests.conftest import make_chain
+
+    _m, a, b, _c = make_chain()
+    expired = create_intent(a.identity, b.node_id, 1500)
+    expired.expires_at = expired.created_at - 1
+    expired.signature = None
+    expired.sign(a.identity)
+    a._send(expired.to_packet(a.identity))
+    assert b.inbox == []
+    assert b.payment_dropped == 1
+    with pytest.raises(ValueError):
+        a.send_payment_intent(b.node_id, 0)
+    with pytest.raises(ValueError):
+        a.send_payment_intent(b.node_id, 1500, valid_days=0)

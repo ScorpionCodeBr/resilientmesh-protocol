@@ -1827,6 +1827,27 @@ limiting against DoS; no PKI/automatic key exchange.
   where the sender's key is trusted (relayed undelivered in
   between), and a broadcast reaching nobody queues in
   store-and-forward like an SOS. Simulation only — no radio claim.
+* **Payment intents sendable and gated at delivery (Dec/2026):** the
+  signed payment intent (SPEC section 8) existed only as a Python
+  helper module — no node could originate one through its public
+  API, and delivery never checked the intent's own signature, so
+  anyone could wrap an intent claiming someone else promised to pay
+  (or inflating a genuine amount) and it landed in the payee's inbox
+  as a "[PAYMENT]". All four implementations now expose
+  `send_payment_intent`/`sendPaymentIntent` (CLI: `/pay <node_id>
+  <cents> <currency> [memo]`), the intent is double-signed (its own
+  signature over the canonical JSON of its eight fields, plus the
+  packet signature), and delivery is gated like the official
+  channel: payer must equal the packet origin, payee the packet
+  destination, amount a positive integer, expiry in the future, and
+  the intent signature must verify against the origin key —
+  otherwise it is counted (`payment_dropped`/`paymentDropped`),
+  never shown, and still relayed for the destination's own gate.
+  Live interop in simulation both ways with Python for the
+  JavaScript and Rust nodes, forged intents included. Even a
+  delivered intent is only a signed promise — not money, settlement,
+  balance, or double-spend protection. Simulation only — no radio
+  claim.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

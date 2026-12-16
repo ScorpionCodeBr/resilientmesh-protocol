@@ -50,6 +50,7 @@ from rmp.fragment import (
 from rmp.identity import Identity
 from rmp.limits import RateLimiter
 from rmp.packet import BROADCAST_DESTINATION, DEFAULT_TTL, Packet, PacketType, _b64decode
+from rmp.payment import create_intent, is_authentic_payment_intent
 from rmp.presence import (
     DEFAULT_BEACON_INTERVAL_S,
     Beacon,
@@ -280,6 +281,14 @@ class Node:
         # trust a different official — but never shown as official
         # here. Counted so the drop is visible, never silent.
         self.official_dropped = 0
+        # Payment intents NOT delivered locally because the intent's
+        # own signature did not verify as the origin's commitment to
+        # this destination (SPEC section 8) — a forged or inflated
+        # "[PAYMENT]" must never reach the inbox. Still relayed: the
+        # destination's gate is the one that decides, and a relay
+        # dropping it would censor a genuine intent downstream.
+        # Counted so the drop is visible, never silent.
+        self.payment_dropped = 0
         self.neighbors: set[str] = set()  # nodes we have heard something from
         # Neighbors discovered by signed presence beacon (v0.5, see
         # presence.py): direct radio range, with expiry. `neighbors`
@@ -938,6 +947,46 @@ class Node:
         (SPEC section 9; see `send_broadcast`). Delivered as official
         only at nodes that trust this key out of band."""
         return self.send_broadcast(text, category=category, official=True)
+
+    def send_payment_intent(
+        self,
+        payee: str,
+        amount_cents: int,
+        currency: str = "BRL",
+        memo: str = "",
+        valid_days: float = 7.0,
+    ) -> Packet:
+        """Send a signed payment intent to `payee` (SPEC section 8).
+
+        The intent is signed twice: the intent's own signature is
+        the payer's commitment ("I promise to pay `amount_cents`
+        cents of `currency` to `payee`, until the expiry"), and the
+        packet signature covers its transport. It travels like any
+        unicast — routed when a route is known, flooded otherwise,
+        queued in store-and-forward when nobody is reached.
+
+        This is NOT money: no balance is checked, nothing settles,
+        and promising the same money twice offline cannot be
+        prevented — the signature only makes the promise provable
+        later, when an external system settles the queue online.
+        Receivers deliver it only when the intent's signature
+        verifies as this node's commitment to them (see `_deliver`).
+        """
+        # The payee follows the rotation chain, like every other
+        # destination: an intent addressed to a retired address
+        # names the current one, so payee == packet destination at
+        # the delivery gate. Building through _create_packet also
+        # keeps a revoked node from sending.
+        payee = self.key_registry.resolve(payee)
+        intent = create_intent(
+            self.identity, payee, amount_cents,
+            currency=currency, memo=memo, valid_days=valid_days,
+        )
+        packet = self._create_packet(
+            PacketType.PAYMENT_INTENT, payee, {"intent": intent.to_dict()}
+        )
+        self._send(packet)
+        return packet
 
     def decrypt_text(self, packet: Packet) -> str:
         """Decrypt the text of an encrypted TEXT packet, addressed to this node."""
@@ -1924,6 +1973,11 @@ class Node:
             )
         ):
             self.official_dropped += 1
+            return
+        if packet.type == PacketType.PAYMENT_INTENT and (
+            not is_authentic_payment_intent(packet)
+        ):
+            self.payment_dropped += 1
             return
         self.inbox.append(packet)
         while len(self.inbox) > self.max_inbox_messages:

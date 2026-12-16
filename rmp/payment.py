@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -131,8 +132,13 @@ class PaymentIntent:
             amount=int(data["amount"]),
             currency=str(data["currency"]),
             memo=str(data.get("memo", "")),
-            created_at=float(data["created_at"]),
-            expires_at=float(data["expires_at"]),
+            # Preserve the exact numeric type that was signed: an
+            # implementation whose clock lands on a whole second may
+            # sign 1765000000 where Python signs 1765000000.0, and
+            # coercing here would change the signing bytes and make
+            # a genuine intent fail verification.
+            created_at=data["created_at"],
+            expires_at=data["expires_at"],
             signature=_b64decode(data["signature"]) if data.get("signature") else None,
         )
 
@@ -160,6 +166,86 @@ class PaymentIntent:
         return cls.from_dict(packet.payload["intent"])
 
 
+def is_authentic_payment_intent(packet: Packet, now: float | None = None) -> bool:
+    """True when a PAYMENT_INTENT packet's intent is genuinely the
+    packet origin's signed commitment to the packet destination
+    (SPEC section 8).
+
+    The packet signature alone is not enough: anyone can sign a
+    packet wrapping an intent that *claims* someone else promised to
+    pay, or that inflates a genuine intent's amount — and a screen
+    showing "[PAYMENT] 999999" for that would be the fake-payment
+    attack the double signature exists to stop. So delivery requires
+    the intent's own signature to verify against the packet's origin
+    key, with payer == origin, payee == destination, a positive
+    integer amount and an expiry still in the future. This proves
+    WHO promised WHAT — never balance, settlement, or freedom from
+    double-spending (see the module docstring).
+    """
+    if packet.type != PacketType.PAYMENT_INTENT:
+        return False
+    intent = packet.payload.get("intent")
+    if not isinstance(intent, dict):
+        return False
+    amount = intent.get("amount")
+    created_at = intent.get("created_at")
+    expires_at = intent.get("expires_at")
+    signature = intent.get("signature")
+    if (
+        not isinstance(intent.get("intent_id"), str)
+        or not intent["intent_id"]
+        or intent.get("payer") != packet.origin
+        or intent.get("payee") != packet.destination
+        or not isinstance(amount, int)
+        or isinstance(amount, bool)
+        or amount <= 0
+        or not isinstance(intent.get("currency"), str)
+        or not intent["currency"]
+        or not isinstance(intent.get("memo", ""), str)
+        or not isinstance(created_at, (int, float))
+        or isinstance(created_at, bool)
+        or not isinstance(expires_at, (int, float))
+        or isinstance(expires_at, bool)
+        or not math.isfinite(created_at)
+        or not math.isfinite(expires_at)
+        or expires_at <= (time.time() if now is None else now)
+        or not isinstance(signature, str)
+    ):
+        return False
+    try:
+        signature_bytes = base64.b64decode(signature, validate=True)
+    except ValueError:
+        return False
+    # Canonical base64 only, exactly one Ed25519 signature: a second
+    # spelling of the same bytes must not become a second intent.
+    if len(signature_bytes) != 64 or (
+        base64.b64encode(signature_bytes).decode() != signature
+    ):
+        return False
+    if crypto.node_id_from_public_key(packet.origin_pubkey) != packet.origin:
+        return False
+    fields = {
+        "intent_id": intent["intent_id"],
+        "payer": intent["payer"],
+        "payee": intent["payee"],
+        "amount": amount,
+        "currency": intent["currency"],
+        "memo": intent.get("memo", ""),
+        "created_at": created_at,
+        "expires_at": expires_at,
+    }
+    signing_bytes = json.dumps(
+        fields, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    try:
+        crypto.verify_signature(
+            packet.origin_pubkey, signature_bytes, signing_bytes
+        )
+        return True
+    except Exception:
+        return False
+
+
 def create_intent(
     payer: Identity, payee_node_id: str, amount_cents: int,
     currency: str = "BRL", memo: str = "", valid_days: float = 7.0,
@@ -167,6 +253,10 @@ def create_intent(
     """Create and sign a new payment intent."""
     if amount_cents <= 0:
         raise ValueError("the amount must be positive")
+    if not currency:
+        raise ValueError("the currency must not be empty")
+    if not math.isfinite(valid_days) or valid_days <= 0:
+        raise ValueError("the validity must be a positive number of days")
     now = time.time()
     intent = PaymentIntent(
         intent_id=uuid.uuid4().hex,

@@ -16,6 +16,10 @@ Usage:
         /official <text>         send an official announcement (SPEC
                                  section 9: delivered as official only
                                  at nodes trusting this node's key)
+        /pay <node_id> <cents> <currency> [memo]
+                                 send a signed payment intent (SPEC
+                                 section 8: a provable promise, NOT
+                                 money or settlement)
         /inbox                   show received messages
         /peers                   show known neighbors
         /quit                    exit
@@ -34,6 +38,7 @@ import time
 from rmp.identity import Identity
 from rmp.node import Node
 from rmp.packet import Packet, PacketType
+from rmp.payment import format_amount
 
 
 def _print_incoming(packet: Packet) -> None:
@@ -60,9 +65,17 @@ def _print_incoming(packet: Packet) -> None:
         else:
             print(f"\n[BROADCAST from {origin}] {payload.get('text', '')}")
     elif packet.type == PacketType.PAYMENT_INTENT:
+        # Only an intent whose own signature verifies as the
+        # origin's commitment to this node reaches this printer
+        # (SPEC section 8) — and even then it is a signed promise,
+        # not money received or settled.
         intent = payload.get("intent", {})
-        print(f"\n[PAYMENT from {origin}] {intent.get('amount')} "
-              f"{intent.get('currency')} — {intent.get('memo', '')}")
+        amount = intent.get("amount")
+        shown = (format_amount(amount, intent.get("currency", "BRL"))
+                 if isinstance(amount, int) else str(amount))
+        print(f"\n[PAYMENT INTENT from {origin}] {shown} — "
+              f"{intent.get('memo', '')} "
+              f"(signed promise, not settled)")
     else:
         print(f"\n[{packet.type} from {origin}] {payload}")
     print("rmp> ", end="", flush=True)
@@ -101,7 +114,8 @@ def cmd_node(args) -> int:
     if args.peer:
         print(f"  TCP peers: {', '.join(args.peer)}")
     print("Commands: /msg <node_id> <text> | /sos <text> | /broadcast <text> | "
-          "/official <text> | /inbox | /peers | /quit")
+          "/official <text> | /pay <node_id> <cents> <currency> [memo] | "
+          "/inbox | /peers | /quit")
     print("rmp> ", end="", flush=True)
 
     try:
@@ -142,6 +156,24 @@ def cmd_node(args) -> int:
                       if node.is_queued(packet.packet_id)
                       else "(official announcement sent; delivered as official "
                            "only where this key is trusted)")
+            elif line.startswith("/pay "):
+                parts = line[5:].split(" ", 3)
+                if len(parts) < 3 or not parts[1].isdigit():
+                    print("usage: /pay <node_id> <cents> <currency> [memo]")
+                else:
+                    dest, cents, currency = parts[0], int(parts[1]), parts[2]
+                    memo = parts[3] if len(parts) > 3 else ""
+                    try:
+                        packet = node.send_payment_intent(
+                            dest, cents, currency=currency, memo=memo)
+                    except ValueError as exc:
+                        print(f"(payment intent refused: {exc})")
+                    else:
+                        print("(payment intent queued — no neighbor "
+                              "reached yet; signed promise, not money)"
+                              if node.is_queued(packet.packet_id)
+                              else "(payment intent sent — signed promise, "
+                                   "not money or settlement)")
             elif line.startswith("/msg "):
                 parts = line[5:].split(" ", 1)
                 if len(parts) != 2:
@@ -152,7 +184,7 @@ def cmd_node(args) -> int:
                     print(f"(sent to {dest[:8]}...)")
             else:
                 print("unknown command. Try /msg, /sos, /broadcast, /official, "
-                      "/inbox, /peers or /quit.")
+                      "/pay, /inbox, /peers or /quit.")
             print("rmp> ", end="", flush=True)
     except KeyboardInterrupt:
         print("\nExiting...")

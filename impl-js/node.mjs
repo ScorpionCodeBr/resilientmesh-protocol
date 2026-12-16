@@ -105,15 +105,19 @@ import {
   generateKeyPairSync,
   hkdfSync,
   randomBytes,
+  randomUUID,
   sign as cryptoSign,
 } from "node:crypto";
 
 import {
+  CborFloat,
   FragmentReassembler,
   MAX_FRAGMENT_BYTES,
   Packet,
   ackSigningBytes,
+  canonicalJson,
   decodeAck,
+  decodeBase64Canonical,
   decodeBeacon,
   decodeCbor,
   decodeFragment,
@@ -127,6 +131,7 @@ import {
   fragmentBytes,
   microsToIso,
   nodeIdFromPublicKey,
+  verifySignature,
 } from "./rmp.mjs";
 
 import {
@@ -385,6 +390,14 @@ export class MeshNode {
     // official — but never shown as official here. Counted so the
     // drop is visible, never silent.
     this.officialDropped = 0;
+    // Payment intents NOT delivered locally because the intent
+    // itself failed verification (bad/missing intent signature,
+    // payer/payee not matching the packet, expired, malformed
+    // fields — see _deliver). Still relayed, like an untrusted
+    // official claim: the destination is the node that decides,
+    // and a relay must not silently eat a packet addressed
+    // elsewhere. Counted so the drop is visible, never silent.
+    this.paymentDropped = 0;
     this.neighbors = new Map(); // nodeId -> neighbor record (see _handleBeacon)
 
     this._beaconCounter = 0;
@@ -1345,6 +1358,78 @@ export class MeshNode {
     return this.sendBroadcast(text, category, true);
   }
 
+  // Send a PAYMENT_INTENT packet to payee, mirroring
+  // rmp/payment.py create_intent + PaymentIntent.to_packet: the
+  // intent is signed by this node (the payer) over the canonical
+  // JSON of its eight fields, then wrapped in a packet addressed
+  // to the payee and signed again as a packet (the packet's
+  // signature proves the transport, the intent's proves the
+  // commitment). amountCents is an integer number of cents
+  // (1500 = 15.00 of the currency) — integers avoid float
+  // rounding on money amounts. The intent expires validDays
+  // after creation (default 7).
+  //
+  // Honesty, as in rmp/payment.py: a signed intent is a signed
+  // PROMISE to pay, nothing more. It is not money, not
+  // settlement, not proof of balance, and it does not stop the
+  // same payer promising the same money twice while offline
+  // (double-spending cannot be prevented without a ledger or
+  // consensus). What the signature gives is proof of WHO
+  // promised WHAT, so a queue of intents can be settled — or
+  // pursued as fraud — by a real settlement system later.
+  //
+  // Like a text, an intent that reaches nobody is queued in
+  // store-and-forward and retried when a neighbor appears.
+  sendPaymentIntent(
+    payee,
+    amountCents,
+    currency = "BRL",
+    memo = "",
+    validDays = 7,
+  ) {
+    if (typeof payee !== "string" || payee.length === 0)
+      throw new TypeError("payee must be a non-empty string");
+    if (!Number.isSafeInteger(amountCents) || amountCents <= 0)
+      throw new TypeError("amountCents must be a positive safe integer");
+    if (typeof currency !== "string" || currency.length === 0)
+      throw new TypeError("currency must be a non-empty string");
+    if (typeof memo !== "string")
+      throw new TypeError("memo must be a string");
+    if (
+      typeof validDays !== "number" ||
+      !Number.isFinite(validDays) ||
+      validDays <= 0
+    )
+      throw new TypeError("validDays must be a positive finite number");
+    if (this._revokedSelf)
+      throw new Error("cannot send: this identity was revoked");
+    const createdAt = this._now() / 1000;
+    const fields = {
+      intent_id: randomUUID().replaceAll("-", ""),
+      payer: this.nodeId,
+      // The resolved address, so intent.payee is the packet's
+      // destination even when payee named a retired (rotated)
+      // address — receivers check the two match (see _deliver).
+      payee: this.resolve(payee),
+      amount: amountCents,
+      currency,
+      memo,
+      created_at: createdAt,
+      expires_at: createdAt + validDays * 86400,
+    };
+    const intent = {
+      ...fields,
+      signature: cryptoSign(
+        null,
+        Buffer.from(canonicalJson(fields), "utf8"),
+        this._signingPrivateKey,
+      ).toString("base64"),
+    };
+    return this._send(
+      this._createPacket("PAYMENT_INTENT", fields.payee, { intent }),
+    );
+  }
+
   // Send a text with ACK and retransmission (SPEC section 6.6,
   // rmp/node.py send_text_reliable). Async because attempts wait
   // `ackWaitMs` (doubled each round) for ACKs to travel; on the
@@ -1917,6 +2002,80 @@ export class MeshNode {
     return "relayed";
   }
 
+  // Whether a PAYMENT_INTENT packet's intent may be delivered:
+  // payload.intent is a plain object whose payer is the packet
+  // origin and whose payee is the packet destination, the amount
+  // is a positive safe integer of cents, the intent has not
+  // expired on this node's clock, and its Ed25519 signature
+  // (canonical base64, 64 bytes) verifies against the origin
+  // key over the canonical JSON of the eight intent fields —
+  // the same bytes sendPaymentIntent / rmp/payment.py sign. A
+  // missing memo counts as "" when rebuilding those bytes,
+  // matching PaymentIntent.from_dict's default. The timestamps
+  // arrive as CborFloat wrappers off the wire (a float spelling
+  // is signed content, so the wrapper is kept for the signing
+  // bytes and only unwrapped for the finite/expiry checks).
+  _paymentIntentValid(packet) {
+    const intent = packet.payload?.intent;
+    if (
+      typeof intent !== "object" ||
+      intent === null ||
+      Array.isArray(intent) ||
+      intent instanceof Map ||
+      intent instanceof Uint8Array ||
+      intent instanceof CborFloat
+    )
+      return false;
+    const memo = intent.memo === undefined ? "" : intent.memo;
+    const createdAt =
+      intent.created_at instanceof CborFloat
+        ? intent.created_at.value
+        : intent.created_at;
+    const expiresAt =
+      intent.expires_at instanceof CborFloat
+        ? intent.expires_at.value
+        : intent.expires_at;
+    if (
+      typeof intent.intent_id !== "string" ||
+      intent.intent_id.length === 0 ||
+      intent.payer !== packet.origin ||
+      intent.payee !== packet.destination ||
+      !Number.isSafeInteger(intent.amount) ||
+      intent.amount <= 0 ||
+      typeof intent.currency !== "string" ||
+      intent.currency.length === 0 ||
+      typeof memo !== "string" ||
+      typeof createdAt !== "number" ||
+      !Number.isFinite(createdAt) ||
+      typeof expiresAt !== "number" ||
+      !Number.isFinite(expiresAt) ||
+      expiresAt <= this._now() / 1000
+    )
+      return false;
+    let signature;
+    try {
+      signature = decodeBase64Canonical(intent.signature, "intent signature");
+    } catch {
+      return false;
+    }
+    if (signature.length !== 64) return false;
+    const fields = {
+      intent_id: intent.intent_id,
+      payer: intent.payer,
+      payee: intent.payee,
+      amount: intent.amount,
+      currency: intent.currency,
+      memo,
+      created_at: intent.created_at,
+      expires_at: intent.expires_at,
+    };
+    return verifySignature(
+      packet.origin_pubkey,
+      Buffer.from(canonicalJson(fields), "utf8"),
+      signature,
+    );
+  }
+
   _deliver(packet) {
     // An official announcement (BROADCAST marked official) is
     // delivered only when its signing key is on this node's trust
@@ -1936,6 +2095,24 @@ export class MeshNode {
       )
     ) {
       this.officialDropped += 1;
+      return;
+    }
+    // A payment intent is delivered only when the INTENT itself
+    // verifies (see _paymentIntentValid): the packet signature
+    // alone proves who sent the packet, not that the named payer
+    // promised the named amount to this payee — anyone can wrap
+    // a forged or tampered intent in a packet they sign
+    // themselves. A failing intent is counted and not delivered;
+    // relaying is the router's separate decision and continues
+    // unchanged, because the destination decides, not the relay.
+    // Even a valid intent is only a signed promise — not money,
+    // settlement, proof of balance or double-spend protection
+    // (see sendPaymentIntent).
+    if (
+      packet.type === "PAYMENT_INTENT" &&
+      !this._paymentIntentValid(packet)
+    ) {
+      this.paymentDropped += 1;
       return;
     }
     let text = null;

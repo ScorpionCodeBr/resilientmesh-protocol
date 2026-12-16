@@ -15,6 +15,8 @@
 //   {"cmd":"send_text","destination":"<node_id>","text":"...",
 //    "recipient_enc_key":"<hex, optional>"}
 //   {"cmd":"send_sos","text":"..."}
+//   {"cmd":"send_payment","destination":"<node_id>","amount":1500,
+//    "currency":"BRL","memo":"..."}  (currency/memo optional)
 //   {"cmd":"set_max_frame","bytes":200}  (fragment oversized packets)
 //   {"cmd":"set_transmit","reached":0}  (nobody in range: sends queue)
 //   {"cmd":"retry_pending"}  (retry the store-and-forward queue)
@@ -92,6 +94,7 @@ function snapshot(extra = {}) {
       text: entry.text,
     })),
     pending: node.pending.length,
+    payment_dropped: node.paymentDropped,
     tcp_port: tcpLink ? tcpLink.port : null,
     outbox,
     directed_outbox: directedOutbox,
@@ -156,6 +159,17 @@ for await (const line of lines) {
         break;
       case "send_sos": {
         const packet = node.sendSos(command.text);
+        response = snapshot({ status: "sent", packet_id: packet.packet_id });
+        break;
+      }
+      case "send_payment": {
+        const packet = node.sendPaymentIntent(
+          command.destination,
+          command.amount,
+          command.currency ?? "BRL",
+          command.memo ?? "",
+          command.valid_days ?? 7,
+        );
         response = snapshot({ status: "sent", packet_id: packet.packet_id });
         break;
       }

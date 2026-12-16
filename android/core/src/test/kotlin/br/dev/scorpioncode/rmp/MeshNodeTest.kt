@@ -1487,6 +1487,144 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `payment intent delivered with a verifiable signature`() {
+        // SPEC section 8: A originates a signed intent, B receives
+        // it in the inbox, and the intent's own signature verifies
+        // against A's key over the eight signed fields. A verified
+        // intent is a signed promise, not money or settlement.
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        val packet = alice.sendPaymentIntent(bob.nodeId, 1500, memo = "bread and milk")
+        assertEquals(PacketType.PAYMENT_INTENT, packet.type)
+        assertEquals(bob.nodeId, packet.destination)
+        assertTrue(packet.verify())
+        assertEquals(1, bob.inbox.size)
+        assertEquals(0, bob.paymentDropped)
+        @Suppress("UNCHECKED_CAST")
+        val intent = bob.inbox[0].payload["intent"] as Map<String, JsonValue>
+        assertEquals(alice.nodeId, intent["payer"])
+        assertEquals(bob.nodeId, intent["payee"])
+        assertEquals(1500L, intent["amount"])
+        assertEquals("BRL", intent["currency"])
+        assertEquals("bread and milk", intent["memo"])
+        val intentId = intent["intent_id"] as String
+        assertTrue(intentId.matches(Regex("[0-9a-f]{32}")), "intent_id: $intentId")
+        val createdAt = intent["created_at"] as Double
+        val expiresAt = intent["expires_at"] as Double
+        assertEquals(7.0 * 86400.0, expiresAt - createdAt, 0.001)
+        val signature = (intent["signature"] as String).base64ToBytes()
+        assertEquals(64, signature.size)
+        val signedFields = LinkedHashMap(intent)
+        signedFields.remove("signature")
+        assertTrue(
+            Crypto.verifySignatureQuiet(
+                alice.identity.publicKeyBytes,
+                signature,
+                CanonicalJson.dumps(signedFields).toByteArray(Charsets.UTF_8),
+            ),
+        )
+    }
+
+    @Test
+    fun `tampered or forged payment intent dropped and counted, relay unchanged`() {
+        // The packet signature is valid in both cases below (the
+        // origin re-signed the packet), so only the intent gate can
+        // stop them: a tampered amount the payer never signed, and
+        // a signature that is not the payer's at all. Bob relays
+        // the tampered packet to Carol untouched — the gate is at
+        // delivery, never at relay — and Carol counts and drops
+        // both, with no inbox entry and no onMessage.
+        val medium = FakeMedium()
+        val alice = MeshNode(identity = Identity.generate("alice"))
+        val bob = wifiNode("bob", medium, "carol")
+        val messages = java.util.concurrent.atomic.AtomicInteger(0)
+        val carol = MeshNode(
+            identity = Identity.generate("carol"),
+            transports = listOf(FakeTransport("wifi-direct", 1_000_000, medium, "carol")),
+            onMessage = { messages.incrementAndGet() },
+        )
+        medium.link("carol", "bob")
+        val genuine = alice.sendPaymentIntent(carol.nodeId, 1500)
+        @Suppress("UNCHECKED_CAST")
+        val genuineIntent = genuine.payload["intent"] as Map<String, JsonValue>
+
+        val tamperedIntent = LinkedHashMap(genuineIntent)
+        tamperedIntent["amount"] = 999_999L
+        val tampered = genuine.copy(
+            payload = linkedMapOf<String, JsonValue>("intent" to tamperedIntent),
+        ).sign { alice.identity.sign(it) }
+        bob.receive(tampered.toCbor())
+        assertEquals(0, bob.inbox.size)
+        assertEquals(0, bob.paymentDropped) // relayed, not gated here
+        assertEquals(0, carol.inbox.size)
+        assertEquals(1, carol.paymentDropped)
+        assertEquals(0, messages.get())
+
+        val forgedIntent = LinkedHashMap(genuineIntent)
+        forgedIntent["signature"] = ByteArray(64).toBase64()
+        val forged = genuine.copy(
+            payload = linkedMapOf<String, JsonValue>("intent" to forgedIntent),
+            packetId = "0123456789abcdef0123456789abcdef",
+        ).sign { alice.identity.sign(it) }
+        carol.receive(forged.toJsonBytes())
+        assertEquals(0, carol.inbox.size)
+        assertEquals(2, carol.paymentDropped)
+        assertEquals(0, messages.get())
+    }
+
+    @Test
+    fun `expired payment intent dropped and counted`() {
+        // Properly signed, but the promise already expired: an
+        // expired intent is worthless and must not reach the inbox.
+        val medium = FakeMedium()
+        val alice = Identity.generate("alice")
+        val bob = wifiNode("bob", medium)
+        val now = System.currentTimeMillis() / 1000.0
+        val fields = linkedMapOf<String, JsonValue>(
+            "intent_id" to "0123456789abcdef0123456789abcdef",
+            "payer" to alice.nodeId,
+            "payee" to bob.nodeId,
+            "amount" to 1500L,
+            "currency" to "BRL",
+            "memo" to "",
+            "created_at" to now - 8 * 86400.0,
+            "expires_at" to now - 86400.0,
+        )
+        val intent = LinkedHashMap<String, JsonValue>(fields)
+        intent["signature"] = alice.sign(
+            CanonicalJson.dumps(fields).toByteArray(Charsets.UTF_8),
+        ).toBase64()
+        val packet = RmpPacket(
+            PacketType.PAYMENT_INTENT, alice.nodeId, alice.publicKeyBytes,
+            bob.nodeId,
+            linkedMapOf<String, JsonValue>("intent" to intent),
+        ).sign { alice.sign(it) }
+        bob.receive(packet.toCbor())
+        assertEquals(0, bob.inbox.size)
+        assertEquals(1, bob.paymentDropped)
+    }
+
+    @Test
+    fun `payment intent rejects invalid amount and terms`() {
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        assertThrows<IllegalArgumentException> { alice.sendPaymentIntent(bob.nodeId, 0) }
+        assertThrows<IllegalArgumentException> { alice.sendPaymentIntent(bob.nodeId, -1500) }
+        assertThrows<IllegalArgumentException> {
+            alice.sendPaymentIntent(bob.nodeId, 1500, currency = "")
+        }
+        assertThrows<IllegalArgumentException> {
+            alice.sendPaymentIntent(bob.nodeId, 1500, validDays = 0.0)
+        }
+        assertThrows<IllegalArgumentException> {
+            alice.sendPaymentIntent(bob.nodeId, 1500, validDays = Double.NaN)
+        }
+        assertEquals(0, bob.inbox.size)
+    }
+
+    @Test
     fun `official key rotation moves trust`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "official")

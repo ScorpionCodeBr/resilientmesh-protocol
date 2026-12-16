@@ -602,3 +602,58 @@ def test_python_loads_js_identity_and_store_files(tmp_path):
     assert c.receive(pending[0].to_cbor()) == "delivered"
     received = next(p for p in c.inbox if p.packet_id == sent["packet_id"])
     assert c.decrypt_text(received) == "stored by JS, delivered by Python"
+
+
+def test_payment_intent_crosses_between_js_and_python():
+    """Signed payment intent (SPEC section 8) both ways: the JS
+    node's intent is delivered at Python only because its own
+    signature verifies there, Python's intent likewise at JS, and
+    a forged intent claiming the JS node promised to pay is dropped
+    and counted at JS, never shown. Simulation only."""
+    from rmp.payment import PaymentIntent
+
+    a = Node(Identity.generate("A"))
+    mallory = Node(Identity.generate("Mallory"))
+    with js_node("B") as b:
+        exchange_beacons(b, a)
+
+        sent = b.command(
+            {"cmd": "send_payment", "destination": a.node_id,
+             "amount": 1500, "currency": "BRL", "memo": "bread and milk"}
+        )
+        frame = bytes.fromhex(sent["outbox"][0])
+        assert a.receive(frame) == "delivered"
+        received = next(
+            p for p in a.inbox if p.packet_id == sent["packet_id"]
+        )
+        intent = PaymentIntent.from_packet(received)
+        assert intent.payer == b.node_id
+        assert intent.payee == a.node_id
+        assert intent.amount == 1500
+        assert intent.verify(received.origin_pubkey) is True
+        assert a.payment_dropped == 0
+
+        reply = a.send_payment_intent(b.node_id, 2500, "BRL", "help")
+        delivered = b.receive(reply.to_cbor())
+        assert delivered["status"] == "delivered"
+        assert delivered["inbox"][-1]["type"] == "PAYMENT_INTENT"
+        assert delivered["payment_dropped"] == 0
+
+        forged_intent = dict(reply.payload["intent"])
+        forged_intent["payer"] = b.node_id
+        forged_intent["payee"] = b.node_id
+        forged_intent["amount"] = 999999
+        forged = Packet(
+            type=PacketType.PAYMENT_INTENT,
+            origin=mallory.node_id,
+            origin_pubkey=mallory.identity.public_key_bytes,
+            destination=b.node_id,
+            payload={"intent": forged_intent},
+        )
+        forged.sign(mallory.identity.sign)
+        dropped = b.receive(forged.to_cbor())
+        assert dropped["payment_dropped"] == 1
+        assert all(
+            entry["packet_id"] != forged.packet_id
+            for entry in dropped["inbox"]
+        )

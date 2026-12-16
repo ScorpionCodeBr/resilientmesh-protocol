@@ -125,12 +125,12 @@ use crate::identity::{load_or_create_identity, Identity};
 use crate::store::{PacketStore, DEFAULT_MAX_AGE_SECONDS};
 
 use crate::{
-    decode_ack, decode_base64_canonical, decode_beacon, decode_cbor, decode_fragment,
-    decode_revocation, decode_rotation, decode_route_update, encode_ack, encode_base64,
-    encode_beacon, encode_fragment, encode_revocation, encode_rotation, encode_route_update,
-    fragment_bytes, micros_to_iso, needs_fragmentation, node_id_from_public_key, to_hex, Ack,
-    Beacon, FragmentReassembler, Packet, Revocation, Rotation, RouteEntry, RouteUpdate, Value,
-    MAX_ACK_TTL, MAX_FRAGMENT_BYTES,
+    canonical_json, decode_ack, decode_base64_canonical, decode_beacon, decode_cbor,
+    decode_fragment, decode_revocation, decode_rotation, decode_route_update, encode_ack,
+    encode_base64, encode_beacon, encode_fragment, encode_revocation, encode_rotation,
+    encode_route_update, fragment_bytes, micros_to_iso, needs_fragmentation,
+    node_id_from_public_key, to_hex, verify_signature, Ack, Beacon, FragmentReassembler, Packet,
+    Revocation, Rotation, RouteEntry, RouteUpdate, Value, MAX_ACK_TTL, MAX_FRAGMENT_BYTES,
 };
 
 pub const DEFAULT_TTL: i32 = 5;
@@ -1367,6 +1367,133 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
+// -- payment intents (SPEC section 8, rmp/payment.py) ------------------
+//
+// A payment intent is a signed promise to pay, nothing more: it is
+// not money, not settlement, not proof of balance, and it carries
+// no double-spend protection — the same payer can sign two intents
+// against the same money while offline, and only an online
+// settlement system can sort that out later. What the signature
+// does prove is who promised what, so fraud leaves evidence.
+
+/// The eight signed intent fields as a map, in the shape
+/// `rmp/payment.py` `PaymentIntent._signing_bytes` canonicalizes
+/// (sorted keys, no spaces, ASCII-escaped): the caller passes the
+/// exact `Value`s, so an integer amount stays an integer and the
+/// timestamps stay floats, spelled the Python way by
+/// `canonical_json`.
+#[allow(clippy::too_many_arguments)]
+fn payment_intent_signing_map(
+    intent_id: &str,
+    payer: &str,
+    payee: &str,
+    amount: Value,
+    currency: &str,
+    memo: &str,
+    created_at: Value,
+    expires_at: Value,
+) -> Value {
+    text_map(vec![
+        ("intent_id", Value::Text(intent_id.to_string())),
+        ("payer", Value::Text(payer.to_string())),
+        ("payee", Value::Text(payee.to_string())),
+        ("amount", amount),
+        ("currency", Value::Text(currency.to_string())),
+        ("memo", Value::Text(memo.to_string())),
+        ("created_at", created_at),
+        ("expires_at", expires_at),
+    ])
+}
+
+/// Whether a PAYMENT_INTENT packet's intent may be delivered at
+/// `now_seconds`: the intent is an object whose own signature —
+/// separate from the packet signature, which the router already
+/// verified — checks out against the packet origin's key, names
+/// the packet's origin as payer and its destination as payee,
+/// carries a positive integer amount and a non-empty currency,
+/// and has not expired. A missing memo counts as "" when the
+/// signing bytes are rebuilt, matching `rmp/payment.py`
+/// `PaymentIntent.from_dict`. Anything else is not delivered
+/// (the caller counts it in `payment_dropped`); relaying is the
+/// router's separate decision and is unaffected, exactly as with
+/// an untrusted official announcement. Passing this gate proves
+/// only that the payer signed this promise — not that they can
+/// pay it (see the section note above).
+fn payment_intent_deliverable(packet: &Packet, now_seconds: f64) -> bool {
+    let Some(intent) = packet.payload.get_text_key("intent") else {
+        return false;
+    };
+    if !matches!(intent, Value::Map(_)) {
+        return false;
+    }
+    let text_field = |key: &str| intent.get_text_key(key).and_then(Value::as_text);
+    let Some(intent_id) = text_field("intent_id").filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    let Some(payer) = text_field("payer").filter(|payer| *payer == packet.origin) else {
+        return false;
+    };
+    let Some(payee) = text_field("payee").filter(|payee| *payee == packet.destination) else {
+        return false;
+    };
+    let Some(amount) = intent.get_text_key("amount") else {
+        return false;
+    };
+    if !matches!(amount, Value::Int(value) if *value > 0) {
+        return false;
+    }
+    let Some(currency) = text_field("currency").filter(|currency| !currency.is_empty()) else {
+        return false;
+    };
+    let memo = match intent.get_text_key("memo") {
+        None => "",
+        Some(Value::Text(memo)) => memo.as_str(),
+        Some(_) => return false,
+    };
+    let finite_number = |key: &str| match intent.get_text_key(key) {
+        Some(value @ Value::Int(_)) => Some(value.clone()),
+        Some(value @ Value::Float(number)) if number.is_finite() => Some(value.clone()),
+        _ => None,
+    };
+    let Some(created_at) = finite_number("created_at") else {
+        return false;
+    };
+    let Some(expires_at) = finite_number("expires_at") else {
+        return false;
+    };
+    let expires_seconds = match &expires_at {
+        Value::Int(value) => *value as f64,
+        Value::Float(value) => *value,
+        _ => unreachable!("finite_number only returns numbers"),
+    };
+    if !(expires_seconds > now_seconds) {
+        return false;
+    }
+    let Some(signature) = text_field("signature") else {
+        return false;
+    };
+    let Ok(signature) = decode_base64_canonical(signature, "payment intent signature") else {
+        return false;
+    };
+    if signature.len() != 64 {
+        return false;
+    }
+    let signing_map = payment_intent_signing_map(
+        intent_id,
+        payer,
+        payee,
+        amount.clone(),
+        currency,
+        memo,
+        created_at,
+        expires_at,
+    );
+    let Ok(signing_bytes) = canonical_json(&signing_map, false) else {
+        return false;
+    };
+    verify_signature(&packet.origin_pubkey, signing_bytes.as_bytes(), &signature)
+}
+
 struct RateEntry {
     arrivals: Vec<i64>,
     blocked_until_ms: i64,
@@ -1418,6 +1545,14 @@ pub struct MeshNode {
     // 9). Still relayed — a downstream node may trust a different
     // official — but never shown as official here.
     official_dropped: usize,
+    // Payment intents NOT delivered locally because the intent
+    // itself failed verification (bad/missing signature, payer or
+    // payee not matching the packet, non-positive amount, expired;
+    // SPEC section 8). Still relayed — the payee downstream is
+    // the node that judges it — but never shown here as a valid
+    // promise. A delivered intent is still only a signed promise,
+    // not money or settlement.
+    payment_dropped: usize,
     // Oldest first; refreshing a neighbor moves it to the newest
     // place, so the cap and expiry judge the longest-silent first.
     neighbors: Vec<Neighbor>,
@@ -1651,6 +1786,7 @@ impl MeshNode {
             inbox: VecDeque::new(),
             inbox_dropped: 0,
             official_dropped: 0,
+            payment_dropped: 0,
             neighbors: Vec::new(),
             beacon_counter: 0,
             seen: HashMap::new(),
@@ -2069,6 +2205,14 @@ impl MeshNode {
     /// the signing key is not trusted here (SPEC section 9).
     pub fn official_dropped(&self) -> usize {
         self.official_dropped
+    }
+
+    /// Payment intents dropped at local delivery because the
+    /// intent itself did not verify (SPEC section 8; see
+    /// `send_payment_intent`). A delivered intent is a signed
+    /// promise only — not money, settlement, or proof of balance.
+    pub fn payment_dropped(&self) -> usize {
+        self.payment_dropped
     }
 
     pub fn neighbors(&self) -> &[Neighbor] {
@@ -3194,6 +3338,81 @@ impl MeshNode {
         self.send_broadcast(text, category, true)
     }
 
+    /// Send a signed payment intent to `payee`, mirroring
+    /// `rmp/payment.py` `create_intent` + `PaymentIntent.to_packet`:
+    /// a PAYMENT_INTENT packet addressed to the payee whose payload
+    /// is `{"intent": {...}}`, the intent signed with this node's
+    /// key over its eight fields (canonical JSON, as in Python)
+    /// and the packet signed as usual — the packet signature
+    /// proves the transport, the intent signature proves the
+    /// commitment. `amount_cents` is integer cents (1500 = 15.00
+    /// of `currency`); the intent expires `valid_days` from now
+    /// on this node's clock. Like `send_text`, the packet is
+    /// routed/flooded and queued in store-and-forward when it
+    /// reaches nobody.
+    ///
+    /// Honest limit (SPEC section 8): this is a signed promise,
+    /// not money. It moves no balance, settles nothing, and does
+    /// not stop this node from signing a second intent against
+    /// the same money (double-spending) — only an online
+    /// settlement system, later, can judge balance and prior
+    /// settlement by `intent_id`.
+    pub fn send_payment_intent(
+        &mut self,
+        payee: &str,
+        amount_cents: i64,
+        currency: &str,
+        memo: &str,
+        valid_days: f64,
+    ) -> NodeResult<Packet> {
+        if amount_cents <= 0 {
+            return fail("the amount must be positive");
+        }
+        if currency.is_empty() {
+            return fail("the currency must not be empty");
+        }
+        if !valid_days.is_finite() || valid_days <= 0.0 {
+            return fail("valid_days must be a positive finite number");
+        }
+        // The destination follows the rotation chain (as in
+        // create_packet), and the intent names that same resolved
+        // payee, so the receiver's payee == destination check
+        // judges the address the packet actually went to.
+        let payee = self.key_registry.resolve(payee);
+        // uuid4 hex, as in Python: 16 random bytes with the
+        // version (4) and variant (10xx) bits set, spelled as 32
+        // lowercase hex characters with no dashes.
+        let mut intent_id = random_bytes::<16>()?;
+        intent_id[6] = (intent_id[6] & 0x0f) | 0x40;
+        intent_id[8] = (intent_id[8] & 0x3f) | 0x80;
+        let intent_id = to_hex(&intent_id);
+        let created_at = self.now_ms() as f64 / 1000.0;
+        let expires_at = created_at + valid_days * 86400.0;
+        if !expires_at.is_finite() {
+            return fail("valid_days is too large: the expiry is not finite");
+        }
+        let signing_map = payment_intent_signing_map(
+            &intent_id,
+            &self.node_id.clone(),
+            &payee,
+            Value::Int(amount_cents as i128),
+            currency,
+            memo,
+            Value::Float(created_at),
+            Value::Float(expires_at),
+        );
+        let signing_bytes =
+            canonical_json(&signing_map, false).map_err(|e| NodeError(e.to_string()))?;
+        let signature = encode_base64(&self.identity.sign(signing_bytes.as_bytes()));
+        let Value::Map(mut intent) = signing_map else {
+            unreachable!("the signing map is a map")
+        };
+        intent.push((Value::Text("signature".to_string()), Value::Text(signature)));
+        let payload = text_map(vec![("intent", Value::Map(intent))]);
+        let packet = self.create_packet("PAYMENT_INTENT", &payee, payload)?;
+        Ok(self.send(packet))
+    }
+
     /// Decrypt an encrypted TEXT packet addressed to this node
     /// (error when it was not encrypted for this node or was
     /// altered), or return the readable text of a plain one.
@@ -3929,6 +4148,23 @@ impl MeshNode {
             self.official_dropped += 1;
             return;
         }
+        // A payment intent is delivered only when the intent
+        // itself verifies (SPEC section 8): the packet signature
+        // proves who sent the packet, but the promise inside must
+        // also be signed by that same payer, name this packet's
+        // destination as payee, carry a positive amount, and be
+        // unexpired — otherwise anyone could relay (or fabricate)
+        // a promise in someone else's name, or resurrect an old
+        // one. An intent that fails is counted and not delivered;
+        // relaying continues, as with an untrusted official
+        // announcement. Passing proves a signed promise only, not
+        // money, balance, or settlement.
+        if packet.packet_type == "PAYMENT_INTENT"
+            && !payment_intent_deliverable(&packet, self.now_ms() as f64 / 1000.0)
+        {
+            self.payment_dropped += 1;
+            return;
+        }
         let mut text = None;
         match packet.packet_type.as_str() {
             "TEXT" => {
@@ -4513,6 +4749,171 @@ mod tests {
             Some("neighborhood meeting at 18h")
         );
         assert_eq!(c.official_dropped(), 1); // only the forged claim
+    }
+
+    #[test]
+    fn payment_intent_delivered_with_verifiable_signed_intent() {
+        // SPEC section 8: the intent inside the packet is signed
+        // separately from the packet, and the payee delivers it
+        // only when that signature verifies. A delivered intent is
+        // a signed promise, not money or settlement.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, _) = capturing_node("B", 2);
+        let packet = a
+            .send_payment_intent(&b.node_id.clone(), 1500, "BRL", "pão e leite", 7.0)
+            .unwrap();
+        assert_eq!(packet.packet_type, "PAYMENT_INTENT");
+        assert_eq!(packet.destination, b.node_id);
+        let intent = packet.payload.get_text_key("intent").unwrap();
+        let field = |key: &str| intent.get_text_key(key);
+        let intent_id = field("intent_id").and_then(Value::as_text).unwrap();
+        assert_eq!(intent_id.len(), 32);
+        assert!(intent_id
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(&intent_id[12..13], "4"); // uuid4 version bits
+        assert!("89ab".contains(&intent_id[16..17])); // uuid4 variant bits
+        assert_eq!(
+            field("payer").and_then(Value::as_text),
+            Some(a.node_id.as_str())
+        );
+        assert_eq!(
+            field("payee").and_then(Value::as_text),
+            Some(b.node_id.as_str())
+        );
+        assert_eq!(field("amount"), Some(&Value::Int(1500)));
+        assert_eq!(field("currency").and_then(Value::as_text), Some("BRL"));
+        assert_eq!(field("memo").and_then(Value::as_text), Some("pão e leite"));
+        let created_at = T0 as f64 / 1000.0;
+        assert_eq!(field("created_at"), Some(&Value::Float(created_at)));
+        assert_eq!(
+            field("expires_at"),
+            Some(&Value::Float(created_at + 7.0 * 86400.0))
+        );
+        // The intent signature verifies against the payer's key
+        // over the canonical JSON of the other eight fields, the
+        // bytes rmp/payment.py signs.
+        let signature = decode_base64_canonical(
+            field("signature").and_then(Value::as_text).unwrap(),
+            "signature",
+        )
+        .unwrap();
+        assert_eq!(signature.len(), 64);
+        let signing_map = payment_intent_signing_map(
+            intent_id,
+            &a.node_id,
+            &b.node_id,
+            Value::Int(1500),
+            "BRL",
+            "pão e leite",
+            Value::Float(created_at),
+            Value::Float(created_at + 7.0 * 86400.0),
+        );
+        assert!(verify_signature(
+            &a.signing_pubkey(),
+            canonical_json(&signing_map, false).unwrap().as_bytes(),
+            &signature,
+        ));
+        let frame = a_frames.borrow()[0].clone();
+        assert_eq!(b.receive(&frame), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.inbox()[0].packet.packet_type, "PAYMENT_INTENT");
+        assert_eq!(b.payment_dropped(), 0);
+    }
+
+    #[test]
+    fn forged_or_tampered_payment_intent_dropped_counted_relay_unchanged() {
+        // Tampering with the intent after it was signed — even in
+        // a packet the payer then signs for transport — fails the
+        // intent signature at the payee: counted, not delivered.
+        // A relay in between does not judge it and forwards it
+        // unchanged, exactly as with an untrusted official claim.
+        let (mut a, _, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let mut c = plain_node("C", 3);
+        let packet = a
+            .send_payment_intent(&c.node_id.clone(), 1500, "BRL", "bread", 7.0)
+            .unwrap();
+        let mut tampered = packet.clone();
+        let Value::Map(payload) = &mut tampered.payload else {
+            panic!("payload is a map")
+        };
+        let Value::Map(intent) = &mut payload[0].1 else {
+            panic!("intent is a map")
+        };
+        for (key, value) in intent.iter_mut() {
+            if key == &Value::text("amount") {
+                *value = Value::Int(999_999);
+            }
+        }
+        tampered.signature = Some(a.identity.sign(&tampered.signing_bytes().unwrap()).to_vec());
+        assert_eq!(
+            b.receive(&tampered.to_cbor().unwrap()),
+            ReceiveStatus::Relayed
+        );
+        assert_eq!(b.inbox().len(), 0);
+        assert_eq!(b.payment_dropped(), 0); // not B's promise to judge
+        let relayed = b_frames.borrow()[0].clone();
+        assert_eq!(c.receive(&relayed), ReceiveStatus::Delivered);
+        assert_eq!(c.inbox().len(), 0);
+        assert_eq!(c.payment_dropped(), 1);
+        // Forged: an impostor wraps A's genuine intent in its own
+        // packet — payer no longer matches the packet origin, so
+        // B drops and counts it instead of showing A's promise.
+        let (impostor, _, _) = capturing_node("impostor", 12);
+        let genuine = a
+            .send_payment_intent(&b.node_id.clone(), 1500, "BRL", "bread", 7.0)
+            .unwrap();
+        let mut forged = genuine.clone();
+        forged.origin = impostor.node_id.clone();
+        forged.origin_pubkey = impostor.signing_pubkey().to_vec();
+        forged.signature = Some(
+            impostor
+                .identity
+                .sign(&forged.signing_bytes().unwrap())
+                .to_vec(),
+        );
+        assert_eq!(
+            b.receive(&forged.to_cbor().unwrap()),
+            ReceiveStatus::Delivered
+        );
+        assert_eq!(b.inbox().len(), 0);
+        assert_eq!(b.payment_dropped(), 1);
+    }
+
+    #[test]
+    fn expired_payment_intent_dropped_and_counted() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, b_clock) = capturing_node("B", 2);
+        a.send_payment_intent(&b.node_id.clone(), 1500, "BRL", "", 1.0)
+            .unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        // At the expiry instant the intent is already worthless
+        // (expires_at must be strictly after now).
+        b_clock.set(T0 + 86_400_000);
+        assert_eq!(b.receive(&frame), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 0);
+        assert_eq!(b.payment_dropped(), 1);
+    }
+
+    #[test]
+    fn payment_intent_rejects_invalid_amount_currency_and_validity() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let b = plain_node("B", 2);
+        for amount in [0, -1500] {
+            assert!(a
+                .send_payment_intent(&b.node_id, amount, "BRL", "", 7.0)
+                .is_err());
+        }
+        assert!(a
+            .send_payment_intent(&b.node_id, 1500, "", "", 7.0)
+            .is_err());
+        for valid_days in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(a
+                .send_payment_intent(&b.node_id, 1500, "BRL", "", valid_days)
+                .is_err());
+        }
+        assert_eq!(a_frames.borrow().len(), 0); // nothing was sent
     }
 
     #[test]

@@ -20,6 +20,9 @@
 //!    "max_attempts":3,"ack_wait_ms":0}
 //!   {"cmd":"poll_reliable","packet_id":"<hex>"}
 //!   {"cmd":"send_sos","text":"..."}
+//!   {"cmd":"send_payment","destination":"<node_id>","amount":1500,
+//!    "currency":"BRL","memo":"...","valid_days":7}
+//!    (currency/memo/valid_days optional; a signed promise, not money)
 //!   {"cmd":"set_transmit","reached":0}  (nobody in range: sends queue)
 //!   {"cmd":"retry_pending"}  (retry the store-and-forward queue)
 //!   {"cmd":"rotate_identity"}
@@ -141,6 +144,10 @@ fn snapshot(
             ),
         ),
         ("pending", Value::Int(node.pending().len() as i128)),
+        (
+            "payment_dropped",
+            Value::Int(node.payment_dropped() as i128),
+        ),
         (
             "old_node_ids",
             Value::Array(
@@ -305,6 +312,15 @@ fn optional_int(command: &Value, key: &str) -> Result<Option<i128>, String> {
     }
 }
 
+fn optional_number(command: &Value, key: &str) -> Result<Option<f64>, String> {
+    match command.get_text_key(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Int(value)) => Ok(Some(*value as f64)),
+        Some(Value::Float(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("field {key} must be a number")),
+    }
+}
+
 fn explicit_key(command: &Value) -> Result<Option<[u8; 32]>, String> {
     match optional_text(&command, "recipient_enc_key")? {
         None => Ok(None),
@@ -443,6 +459,23 @@ fn handle(
         "send_sos" => {
             let text = required_text(&command, "text")?.to_string();
             let packet = node.send_sos(&text).map_err(|e| e.to_string())?;
+            Ok(vec![
+                ("status", Value::Text("sent".to_string())),
+                ("packet_id", Value::Text(packet.packet_id)),
+            ])
+        }
+        "send_payment" => {
+            let destination = required_text(&command, "destination")?.to_string();
+            let amount = optional_int(&command, "amount")?
+                .ok_or_else(|| "command is missing integer field amount".to_string())?;
+            let amount =
+                i64::try_from(amount).map_err(|_| "amount must be an integer".to_string())?;
+            let currency = optional_text(&command, "currency")?.unwrap_or("BRL");
+            let memo = optional_text(&command, "memo")?.unwrap_or("");
+            let valid_days = optional_number(&command, "valid_days")?.unwrap_or(7.0);
+            let packet = node
+                .send_payment_intent(&destination, amount, currency, memo, valid_days)
+                .map_err(|e| e.to_string())?;
             Ok(vec![
                 ("status", Value::Text("sent".to_string())),
                 ("packet_id", Value::Text(packet.packet_id)),

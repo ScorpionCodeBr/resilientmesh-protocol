@@ -7,6 +7,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.util.UUID
 
 // ---------------------------------------------------------------------------
 // RMP node: a participant in the mesh network (SPEC, section 7).
@@ -228,6 +229,19 @@ class MeshNode(
      * [inboxDropped] so the field-test screen can read it. */
     @Volatile
     var officialDropped: Int = 0
+        private set
+
+    /** Payment intents NOT delivered locally because the intent
+     * itself failed verification (see `paymentIntentVerifies`):
+     * malformed fields, payer/payee not matching the packet,
+     * expired, or a signature that does not verify against the
+     * packet origin's key. Still relayed — the payee's gate is the
+     * one that decides, and a relay must not censor a packet it
+     * cannot settle anyway — but never shown here as a valid
+     * promise to pay. Volatile like [officialDropped] so the
+     * field-test screen can read it. */
+    @Volatile
+    var paymentDropped: Int = 0
         private set
 
     /** Nodes we have heard something from (kept in sync with [presence]). */
@@ -916,6 +930,73 @@ class MeshNode(
      */
     fun sendOfficialAnnouncement(text: String, category: String = "alert"): RmpPacket =
         sendBroadcast(text, category, official = true)
+
+    /**
+     * Send a signed payment intent to [payee] (SPEC section 8;
+     * mirrors `rmp/payment.py` `create_intent`).
+     *
+     * Honesty first: a signed intent is a promise, NOT money. It
+     * is not settlement, not proof of balance, and it does not
+     * stop the same money being promised twice while offline
+     * (double-spending) — no offline protocol can. What the
+     * signature proves is WHO promised WHAT to WHOM, so the intent
+     * can be carried through the mesh and handed to a real
+     * settlement system later, and fraud leaves cryptographic
+     * proof. The intent is signed twice over: its own Ed25519
+     * signature covers the commitment (the eight fields below, as
+     * canonical JSON), and the packet signature covers the
+     * transport, like every packet.
+     *
+     * [amountCents] is integer cents (1500 = 15.00), always
+     * positive; [validDays] is how long the promise stays valid.
+     * Like a text, an intent that reaches nobody is queued
+     * store-and-forward and retried when a neighbor appears.
+     */
+    fun sendPaymentIntent(
+        payee: String,
+        amountCents: Long,
+        currency: String = "BRL",
+        memo: String = "",
+        validDays: Double = 7.0,
+    ): RmpPacket {
+        require(payee.isNotEmpty()) { "payee must not be empty" }
+        require(amountCents > 0) { "amountCents must be positive, got $amountCents" }
+        require(currency.isNotEmpty()) { "currency must not be empty" }
+        require(validDays.isFinite() && validDays > 0) {
+            "validDays must be positive and finite, got $validDays"
+        }
+        // The destination follows the rotation chain (v0.7), as in
+        // `createPacket`; resolve once here so the intent's payee
+        // and the packet destination are the same address — the
+        // delivery gate requires exactly that match.
+        val resolvedPayee = keyRegistry.resolve(payee)
+        val createdAt = System.currentTimeMillis() / 1000.0
+        // The eight signed fields. Types matter for the canonical
+        // JSON spelling every implementation must reproduce:
+        // amount is a Long (integer spelling, no ".0"), the
+        // timestamps are Doubles (Python float spelling).
+        val fields = linkedMapOf<String, JsonValue>(
+            "intent_id" to UUID.randomUUID().toString().replace("-", ""),
+            "payer" to nodeId,
+            "payee" to resolvedPayee,
+            "amount" to amountCents,
+            "currency" to currency,
+            "memo" to memo,
+            "created_at" to createdAt,
+            "expires_at" to createdAt + validDays * 86400.0,
+        )
+        val intent = LinkedHashMap<String, JsonValue>(fields)
+        intent["signature"] = identity.sign(
+            CanonicalJson.dumps(fields).toByteArray(Charsets.UTF_8),
+        ).toBase64()
+        val packet = createPacket(
+            PacketType.PAYMENT_INTENT,
+            resolvedPayee,
+            linkedMapOf<String, JsonValue>("intent" to intent),
+        )
+        send(packet)
+        return packet
+    }
 
     /** Decrypt the text of an encrypted TEXT packet, addressed to this node. */
     fun decryptText(packet: RmpPacket): String {
@@ -2051,6 +2132,25 @@ class MeshNode(
             officialDropped += 1
             return
         }
+        // A payment intent is delivered only when the intent's own
+        // signature verifies (SPEC section 8): the packet signature
+        // proves the origin sent these bytes, but only the intent
+        // signature proves the payer committed to this amount, this
+        // payee and this expiry — a relay (or a buggy sender) must
+        // not be able to put a promise in the inbox that the payer
+        // never made. An intent that fails is counted and not
+        // delivered — relaying is the router's separate decision
+        // and continues, because the payee's gate decides there.
+        // Even a verified intent is only a signed promise: not
+        // money, not settlement, not proof of balance, and no
+        // protection against the same money being promised twice
+        // offline (see `sendPaymentIntent`).
+        if (packet.type == PacketType.PAYMENT_INTENT &&
+            !paymentIntentVerifies(packet)
+        ) {
+            paymentDropped += 1
+            return
+        }
         // The inbox is capped (MAX_INBOX_MESSAGES): past the cap
         // the oldest message is dropped and counted, never the new
         // one — and onMessage fires either way.
@@ -2062,6 +2162,92 @@ class MeshNode(
             }
         }
         onMessage?.invoke(packet)
+    }
+
+    /**
+     * True when [packet]'s payment intent is well-formed, current
+     * and really signed by the payer (SPEC section 8; the delivery
+     * gate in `deliver`). Every field is checked exactly, never
+     * coerced: the intent must be an object with a non-empty
+     * `intent_id`, `payer` equal to the packet origin and `payee`
+     * equal to the packet destination (an intent promising someone
+     * else, carried in a packet addressed here, is not a promise
+     * to this node), a positive integer `amount` in cents, a
+     * non-empty `currency`, a string `memo` (missing means "",
+     * as in the Python `from_dict`), finite `created_at` /
+     * `expires_at` with the expiry still in the future, and a
+     * canonical-base64 64-byte Ed25519 `signature` that verifies
+     * against the packet origin's key over the canonical JSON of
+     * the other eight fields. The signed bytes are rebuilt from
+     * the values as received — an integer timestamp keeps its
+     * integer spelling, a float its float spelling — so the check
+     * reproduces exactly what the payer signed, in either wire
+     * encoding. This proves who promised what; it does not prove
+     * balance, settle anything, or stop double-promising offline.
+     */
+    private fun paymentIntentVerifies(packet: RmpPacket): Boolean {
+        // The router already rejects a packet whose origin is not
+        // the hash of its key; checked again here, like the
+        // official gate, so the gate stands on its own: without it
+        // an attacker could name a victim as payer/origin while
+        // signing with the attacker's own key.
+        if (Crypto.nodeIdFromPublicKey(packet.originPubkey) != packet.origin) return false
+        val rawIntent = packet.payload["intent"] as? Map<*, *> ?: return false
+        @Suppress("UNCHECKED_CAST")
+        val intent = rawIntent as Map<String, JsonValue>
+        val intentId = intent["intent_id"] as? String ?: return false
+        if (intentId.isEmpty()) return false
+        if (intent["payer"] != packet.origin) return false
+        if (intent["payee"] != packet.destination) return false
+        val amount = intent["amount"]
+        val amountOk = when (amount) {
+            is Long -> amount > 0
+            is Int -> amount > 0
+            else -> false
+        }
+        if (!amountOk) return false
+        val currency = intent["currency"] as? String ?: return false
+        if (currency.isEmpty()) return false
+        val memo = when {
+            !intent.containsKey("memo") -> ""
+            intent["memo"] is String -> intent["memo"] as String
+            else -> return false
+        }
+        val createdAt = intent["created_at"]
+        val expiresAt = intent["expires_at"]
+        fun finiteNumber(value: JsonValue): Boolean = when (value) {
+            is Long, is Int -> true
+            is Double -> value.isFinite()
+            is Float -> value.isFinite()
+            else -> false
+        }
+        if (!finiteNumber(createdAt) || !finiteNumber(expiresAt)) return false
+        val expiresAtSeconds = (expiresAt as Number).toDouble()
+        if (expiresAtSeconds <= System.currentTimeMillis() / 1000.0) return false
+        val signatureText = intent["signature"] as? String ?: return false
+        val signature = try {
+            // Canonical base64 only (see `base64ToBytes`): a second
+            // spelling of the same signature bytes is malformed.
+            signatureText.base64ToBytes()
+        } catch (e: IllegalArgumentException) {
+            return false
+        }
+        if (signature.size != 64) return false
+        val fields = linkedMapOf<String, JsonValue>(
+            "intent_id" to intentId,
+            "payer" to packet.origin,
+            "payee" to packet.destination,
+            "amount" to amount,
+            "currency" to currency,
+            "memo" to memo,
+            "created_at" to createdAt,
+            "expires_at" to expiresAt,
+        )
+        return Crypto.verifySignatureQuiet(
+            packet.originPubkey,
+            signature,
+            CanonicalJson.dumps(fields).toByteArray(Charsets.UTF_8),
+        )
     }
 
     // -- transmission (the router calls this) ---------------------------------

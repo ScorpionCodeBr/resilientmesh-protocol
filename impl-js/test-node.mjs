@@ -49,6 +49,7 @@ import {
 import { SimulatedMedium, WIFI_DIRECT } from "./transport.mjs";
 import {
   Packet,
+  canonicalJson,
   decodeAck,
   decodeFragment,
   decodeRevocation,
@@ -58,6 +59,7 @@ import {
   encodeRevocation,
   encodeRotation,
   fragmentBytes,
+  verifySignature,
 } from "./rmp.mjs";
 
 let checks = 0;
@@ -285,6 +287,124 @@ check("official announcement delivered only from a trusted key, relayed regardle
     "Shelter open at the gym.",
     "neighborhood meeting at 18h",
   ]);
+});
+
+check("payment intent is signed, delivered to the payee, fields intact", () => {
+  const nowMs = 1_700_000_000_123;
+  const a = new MeshNode({ name: "A", now: () => nowMs });
+  const b = new MeshNode({ name: "B", now: () => nowMs });
+  linkNodes(a, b);
+  const packet = a.sendPaymentIntent(b.nodeId, 1500, "BRL", "bread and milk");
+  assert.equal(packet.type, "PAYMENT_INTENT");
+  assert.equal(packet.destination, b.nodeId);
+  const intent = packet.payload.intent;
+  assert.match(intent.intent_id, /^[0-9a-f]{32}$/); // uuid4 hex, no dashes
+  assert.equal(intent.payer, a.nodeId);
+  assert.equal(intent.payee, b.nodeId);
+  assert.equal(intent.amount, 1500); // cents
+  assert.equal(intent.currency, "BRL");
+  assert.equal(intent.memo, "bread and milk");
+  assert.equal(intent.created_at, nowMs / 1000);
+  assert.equal(intent.expires_at, nowMs / 1000 + 7 * 86400); // default 7 days
+  const signature = Buffer.from(intent.signature, "base64");
+  assert.equal(signature.length, 64);
+  assert.equal(signature.toString("base64"), intent.signature); // canonical
+  // The intent signature verifies over the canonical JSON of the
+  // other eight fields, recomputed here from scratch.
+  const { signature: _ignored, ...fields } = intent;
+  assert.equal(
+    verifySignature(
+      a.signingPubkey,
+      Buffer.from(canonicalJson(fields), "utf8"),
+      signature,
+    ),
+    true,
+  );
+  assert.equal(b.inbox.length, 1);
+  assert.equal(b.inbox[0].packet.type, "PAYMENT_INTENT");
+  assert.equal(b.inbox[0].packet.payload.intent.amount, 1500);
+  assert.equal(b.inbox[0].packet.payload.intent.memo, "bread and milk");
+  // Timestamps cross the wire as CBOR floats (CborFloat wrappers).
+  assert.equal(
+    b.inbox[0].packet.payload.intent.created_at.value,
+    nowMs / 1000,
+  );
+  assert.equal(b.paymentDropped, 0);
+  assert.equal(a.inbox.length, 0); // origin does not deliver to itself
+  // Defaults: BRL, empty memo.
+  const plain = a.sendPaymentIntent(b.nodeId, 200);
+  assert.equal(plain.payload.intent.currency, "BRL");
+  assert.equal(plain.payload.intent.memo, "");
+  assert.equal(b.inbox.length, 2);
+});
+
+check("forged payment intents are dropped at the payee, relayed unchanged", () => {
+  const a = new MeshNode({ name: "A" });
+  const attacker = new MeshNode({ name: "attacker" });
+  const b = new MeshNode({ name: "B" });
+  const c = new MeshNode({ name: "C" });
+  linkNodes(a, b);
+  linkNodes(attacker, b);
+  linkNodes(b, c);
+  const genuine = a.sendPaymentIntent(b.nodeId, 1500, "BRL", "rent");
+  assert.equal(b.inbox.length, 1);
+  // Claiming payer=A inside a packet the attacker signs: the
+  // packet is genuine, the intent's payer is not its origin.
+  const impersonated = {
+    ...genuine.payload.intent,
+    intent_id: "f".repeat(32),
+  };
+  attacker._send(
+    attacker._createPacket("PAYMENT_INTENT", b.nodeId, {
+      intent: impersonated,
+    }),
+  );
+  assert.equal(b.inbox.length, 1); // not delivered
+  assert.equal(b.paymentDropped, 1);
+  // Tampered amount after signing, re-signed as a packet by the
+  // payer themself: payer matches the origin, but the intent
+  // signature no longer covers the amount.
+  const own = attacker.sendPaymentIntent(b.nodeId, 100, "BRL", "small");
+  assert.equal(b.inbox.length, 2); // the genuine one delivered
+  const tampered = { ...own.payload.intent, amount: 999_999 };
+  attacker._send(
+    attacker._createPacket("PAYMENT_INTENT", b.nodeId, {
+      intent: tampered,
+    }),
+  );
+  assert.equal(b.inbox.length, 2);
+  assert.equal(b.paymentDropped, 2);
+  // Relayed unchanged: a forged intent addressed past B still
+  // crosses B (a relay does not decide) and is dropped, counted,
+  // at its destination C.
+  const pastB = { ...own.payload.intent, payee: c.nodeId, amount: 555 };
+  attacker._send(
+    attacker._createPacket("PAYMENT_INTENT", c.nodeId, { intent: pastB }),
+  );
+  assert.equal(c.inbox.length, 0);
+  assert.equal(c.paymentDropped, 1);
+  assert.equal(b.paymentDropped, 2); // B relayed it, did not count it
+});
+
+check("expired payment intent is dropped; invalid arguments throw", () => {
+  let nowMs = 1_700_000_000_123;
+  const { node: a, frames } = capturingNode({
+    name: "A",
+    now: () => nowMs,
+  });
+  const b = new MeshNode({ name: "B", now: () => nowMs });
+  a.sendPaymentIntent(b.nodeId, 1500);
+  nowMs += 8 * 86400 * 1000; // past the 7-day validity
+  b.receive(frames[0]);
+  assert.equal(b.inbox.length, 0);
+  assert.equal(b.paymentDropped, 1);
+  // Amount must be a positive safe integer of cents.
+  for (const bad of [0, -5, 1.5, NaN, "1500", 2 ** 53])
+    assert.throws(() => a.sendPaymentIntent(b.nodeId, bad));
+  assert.throws(() => a.sendPaymentIntent(b.nodeId, 100, ""));
+  assert.throws(() => a.sendPaymentIntent(b.nodeId, 100, "BRL", 42));
+  assert.throws(() => a.sendPaymentIntent(b.nodeId, 100, "BRL", "", 0));
+  assert.throws(() => a.sendPaymentIntent(b.nodeId, 100, "BRL", "", NaN));
 });
 
 check("location unicast and SOS coordinates reach the peer intact", () => {
