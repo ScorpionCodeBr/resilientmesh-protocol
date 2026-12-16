@@ -1865,6 +1865,23 @@ limiting against DoS; no PKI/automatic key exchange.
   `revoke_self`; a revoked node cannot revoke anyone. Simulation
   only — no radio claim (366 Python tests, 307 Kotlin `:core`
   tests).
+* **Key lifecycle in the Python CLI, rotation persisted
+  (Dec/2026):** every implementation could rotate/revoke through
+  its library API, and the Kotlin/JS/Rust nodes re-saved the new
+  identity over the file they were loaded from — but the Python
+  reference had no `identity_path` at all and its CLI (how a person
+  actually runs a node) exposed none of it: no `/rotate`, no
+  `/revoke-self` for a compromised key, no `/block`, no
+  `/location`, and the store-and-forward queue died with the
+  process. The Python `Node` now takes `identity_path` and
+  re-saves the new identity before broadcasting the announcement
+  (a save failure raises unannounced, as in the other nodes), the
+  CLI gained `/rotate`, `/revoke-self [reason]`,
+  `/block <node_id> [reason]`, `/location <node_id> <lat> <lon>
+  [note]` and `--store <file>` for a persistent queue, and sends
+  from a revoked identity are refused in the prompt instead of
+  crashing it (queued sends say so, like broadcasts already did).
+  Simulation/loopback only — no radio claim (370 Python tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

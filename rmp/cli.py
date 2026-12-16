@@ -25,6 +25,21 @@ Usage:
                                  node's signature (SPEC section 4.6:
                                  counts only at nodes trusting this
                                  key as official; permanent)
+        /rotate                  retire this node's key and move to a
+                                 fresh one (SPEC section 4.6: peers
+                                 follow the signed announcement; the
+                                 new identity is saved over the
+                                 --identity file, so a restart does
+                                 not resurrect the retired key)
+        /revoke-self [reason]    revoke this node's own key (permanent:
+                                 this node stops sending and peers
+                                 drop its packets; use if the key may
+                                 be compromised)
+        /block <node_id> [reason]
+                                 block a node on this node only (no
+                                 broadcast; nobody else is told)
+        /location <node_id> <lat> <lon> [note]
+                                 send your location to a node
         /inbox                   show received messages
         /peers                   show known neighbors
         /quit                    exit
@@ -44,6 +59,7 @@ from rmp.identity import Identity
 from rmp.node import Node
 from rmp.packet import Packet, PacketType
 from rmp.payment import format_amount
+from rmp.store import PacketStore
 
 
 def _print_incoming(packet: Packet) -> None:
@@ -104,7 +120,17 @@ def cmd_demo(_args) -> int:
 
 def cmd_node(args) -> int:
     identity = Identity.load(args.identity)
-    node = Node(identity, on_message=_print_incoming)
+    # identity_path: /rotate re-saves the new identity over the file
+    # this one was loaded from, so a restart comes back as the
+    # current address instead of resurrecting the retired key.
+    # --store: the store-and-forward queue survives a restart too;
+    # without it the queue is in-memory only.
+    node = Node(
+        identity,
+        on_message=_print_incoming,
+        identity_path=args.identity,
+        store=PacketStore(args.store) if getattr(args, "store", None) else None,
+    )
     for key_hex in args.official_key or []:
         # Official-channel trust is configured out of band (SPEC
         # section 9): without a key here, no official announcement
@@ -120,7 +146,9 @@ def cmd_node(args) -> int:
         print(f"  TCP peers: {', '.join(args.peer)}")
     print("Commands: /msg <node_id> <text> | /sos <text> | /broadcast <text> | "
           "/official <text> | /pay <node_id> <cents> <currency> [memo] | "
-          "/revoke-other <pubkey_hex> [reason] | "
+          "/revoke-other <pubkey_hex> [reason] | /rotate | "
+          "/revoke-self [reason] | /block <node_id> [reason] | "
+          "/location <node_id> <lat> <lon> [note] | "
           "/inbox | /peers | /quit")
     print("rmp> ", end="", flush=True)
 
@@ -148,20 +176,35 @@ def cmd_node(args) -> int:
                 for neighbor in sorted(node.neighbors):
                     print(f"  {neighbor[:16]}...")
             elif line.startswith("/sos "):
-                node.send_sos(line[5:].strip())
-                print("(SOS sent as broadcast)")
+                try:
+                    packet = node.send_sos(line[5:].strip())
+                except RuntimeError as exc:
+                    print(f"(SOS refused: {exc})")
+                else:
+                    print("(SOS queued — no neighbor reached yet)"
+                          if node.is_queued(packet.packet_id)
+                          else "(SOS sent as broadcast)")
             elif line.startswith("/broadcast "):
-                packet = node.send_broadcast(line[11:].strip())
-                print("(broadcast queued — no neighbor reached yet)"
-                      if node.is_queued(packet.packet_id)
-                      else "(broadcast sent)")
+                try:
+                    packet = node.send_broadcast(line[11:].strip())
+                except RuntimeError as exc:
+                    print(f"(broadcast refused: {exc})")
+                else:
+                    print("(broadcast queued — no neighbor reached yet)"
+                          if node.is_queued(packet.packet_id)
+                          else "(broadcast sent)")
             elif line.startswith("/official "):
-                packet = node.send_official_announcement(line[10:].strip())
-                print("(official announcement queued — no neighbor reached yet; "
-                      "delivered as official only where this key is trusted)"
-                      if node.is_queued(packet.packet_id)
-                      else "(official announcement sent; delivered as official "
-                           "only where this key is trusted)")
+                try:
+                    packet = node.send_official_announcement(line[10:].strip())
+                except RuntimeError as exc:
+                    print(f"(official announcement refused: {exc})")
+                else:
+                    print("(official announcement queued — no neighbor "
+                          "reached yet; delivered as official only where "
+                          "this key is trusted)"
+                          if node.is_queued(packet.packet_id)
+                          else "(official announcement sent; delivered as "
+                               "official only where this key is trusted)")
             elif line.startswith("/pay "):
                 parts = line[5:].split(" ", 3)
                 if len(parts) < 3 or not parts[1].isdigit():
@@ -172,7 +215,7 @@ def cmd_node(args) -> int:
                     try:
                         packet = node.send_payment_intent(
                             dest, cents, currency=currency, memo=memo)
-                    except ValueError as exc:
+                    except (ValueError, RuntimeError) as exc:
                         print(f"(payment intent refused: {exc})")
                     else:
                         print("(payment intent queued — no neighbor "
@@ -200,17 +243,68 @@ def cmd_node(args) -> int:
                         print(f"(revoked {revocation.node_id[:8]}... — "
                               "permanent; counts only where this key "
                               "is trusted as official)")
+            elif line == "/rotate":
+                try:
+                    announcement = node.rotate_identity()
+                except (RuntimeError, OSError) as exc:
+                    print(f"(rotation refused: {exc})")
+                else:
+                    print(f"(rotated: {announcement.old_node_id[:8]}... -> "
+                          f"{node.node_id}; new identity saved to "
+                          f"{args.identity}; peers follow the signed "
+                          "announcement, the old address still delivers)")
+            elif line == "/revoke-self" or line.startswith("/revoke-self "):
+                reason = line[len("/revoke-self"):].strip() or "compromised"
+                try:
+                    node.revoke_self(reason)
+                except RuntimeError as exc:
+                    print(f"(revocation refused: {exc})")
+                else:
+                    print("(own key revoked — permanent; this node no "
+                          "longer sends and peers drop its packets. "
+                          "Generate a fresh identity to rejoin.)")
+            elif line.startswith("/block "):
+                parts = line[7:].split(" ", 1)
+                reason = parts[1] if len(parts) > 1 else "blocked"
+                blocked = node.revoke_local(parts[0], reason)
+                print(f"(blocked {parts[0][:8]}... on this node only)"
+                      if blocked else
+                      f"({parts[0][:8]}... was already blocked here)")
+            elif line.startswith("/location "):
+                parts = line[10:].split(" ", 3)
+                try:
+                    dest = parts[0]
+                    lat, lon = float(parts[1]), float(parts[2])
+                except (IndexError, ValueError):
+                    print("usage: /location <node_id> <lat> <lon> [note]")
+                else:
+                    note = parts[3] if len(parts) > 3 else ""
+                    try:
+                        packet = node.send_location(dest, lat, lon, note)
+                    except RuntimeError as exc:
+                        print(f"(location refused: {exc})")
+                    else:
+                        print("(location queued — no neighbor reached yet)"
+                              if node.is_queued(packet.packet_id)
+                              else f"(location sent to {dest[:8]}...)")
             elif line.startswith("/msg "):
                 parts = line[5:].split(" ", 1)
                 if len(parts) != 2:
                     print("usage: /msg <node_id> <text>")
                 else:
                     dest, text = parts
-                    node.send_text(dest, text)
-                    print(f"(sent to {dest[:8]}...)")
+                    try:
+                        packet = node.send_text(dest, text)
+                    except RuntimeError as exc:
+                        print(f"(message refused: {exc})")
+                    else:
+                        print("(message queued — no neighbor reached yet)"
+                              if node.is_queued(packet.packet_id)
+                              else f"(sent to {dest[:8]}...)")
             else:
                 print("unknown command. Try /msg, /sos, /broadcast, /official, "
-                      "/pay, /revoke-other, /inbox, /peers or /quit.")
+                      "/pay, /revoke-other, /rotate, /revoke-self, /block, "
+                      "/location, /inbox, /peers or /quit.")
             print("rmp> ", end="", flush=True)
     except KeyboardInterrupt:
         print("\nExiting...")
@@ -238,6 +332,10 @@ def main(argv: list[str] | None = None) -> int:
     p_node.add_argument("--port", type=int, required=True, help="local TCP port")
     p_node.add_argument("--peer", action="append", default=[],
                         help="TCP peer host:port (repeatable)")
+    p_node.add_argument("--store", default=None,
+                        help="store-and-forward queue file (JSON); "
+                             "without it the queue is in-memory only "
+                             "and queued packets are lost on exit")
     p_node.add_argument("--official-key", action="append", default=[],
                         help="trusted official-channel public key, hex "
                              "(repeatable; SPEC section 9)")

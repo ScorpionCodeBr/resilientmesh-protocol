@@ -595,7 +595,13 @@ address. Rotation and revocation close that gap:
   beacon. The frame is 197 bytes — it fits a 200-byte LoRa frame,
   with 3 bytes to spare. The rotated node keeps its old address as a
   router alias, so packets addressed to it are still delivered — a
-  peer that never heard the rotation keeps reaching the node.
+  peer that never heard the rotation keeps reaching the node. When
+  the node knows the identity file it was loaded from
+  (`identity_path`/`identityPath` in every implementation), rotation
+  re-saves the new identity over that file before the announcement
+  is broadcast, so a restart comes back as the current address
+  instead of resurrecting the retired key; without a path, rotation
+  is in-memory only. The alias and the registry are not persisted.
 * **Revocation.** A key that must stop working — compromised, lost,
   or retired — is revoked by a signed statement (175 bytes). Two
   signers count: the key itself (self-revocation: the owner still
@@ -608,7 +614,9 @@ address. Rotation and revocation close that gap:
   (`revoke_local`): a local trust decision, not a network statement.
   Every implementation's node can originate both signed forms
   (`revoke_self`/`revokeSelf` and `revoke_other`/`revokeOther`; the
-  CLI's `/revoke-other <pubkey_hex> [reason]`): the official form is
+  CLI's `/revoke-other <pubkey_hex> [reason]`, `/rotate`,
+  `/revoke-self [reason]` and `/block <node_id> [reason]`): the
+  official form is
   applied locally at once and counts elsewhere only where the
   revoker's key is trusted as official — a revocation signed by a
   key nobody trusts is ignored by receivers, and a node that does

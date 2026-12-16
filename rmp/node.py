@@ -234,6 +234,7 @@ class Node:
         rate_limiter: RateLimiter | None = None,
         key_registry: KeyRegistry | None = None,
         route_table: RouteTable | None = None,
+        identity_path: str | None = None,
         max_inbox_messages: int = MAX_INBOX_MESSAGES,
         max_last_ack_sent: int = MAX_LAST_ACK_SENT,
         max_heard_neighbors: int = MAX_HEARD_NEIGHBORS,
@@ -261,6 +262,16 @@ class Node:
                 f"max_tcp_known_ids must be >= 1, got {max_tcp_known_ids}"
             )
         self.identity = identity
+        # Where the current identity persists (the PEM file the
+        # caller loaded it from), so `rotate_identity` can re-save
+        # the new identity over it; None keeps rotation in-memory
+        # only. Mirrors `identityPath` in the Kotlin/JS nodes and
+        # `identity_path` in the Rust node — the Python reference
+        # was the only one without it, so a CLI node that rotated
+        # would resurrect the retired key on restart.
+        if identity_path is not None and not str(identity_path):
+            raise ValueError("identity_path must be a non-empty path")
+        self.identity_path = identity_path
         self.medium = medium
         # Simulated transports active on this node (default: Wi-Fi Direct).
         self.profiles = profiles if profiles is not None else []
@@ -500,6 +511,16 @@ class Node:
                 self.medium.reidentify(
                     old_identity.node_id, new_identity.node_id
                 )
+            # With an identity_path, the file must name the CURRENT
+            # identity: saved before the announcement goes out, so a
+            # restart after a crash here comes back as the new
+            # address instead of resurrecting the retired key the
+            # announcement just told peers to stop using (the alias
+            # itself is not persisted, as in the other nodes). A
+            # save failure raises with the rotation applied locally
+            # but not yet announced.
+            if self.identity_path is not None:
+                new_identity.save(self.identity_path)
             self._beacon_counter = 0
             self._rotation_history.append(announcement)
             self._remember_rotation(
