@@ -136,6 +136,11 @@ use crate::{
 pub const DEFAULT_TTL: i32 = 5;
 pub const BROADCAST_DESTINATION: &str = "*";
 pub const MAX_NEIGHBORS: usize = 256;
+/// Neighbors learned from packets alone (no accepted beacon yet):
+/// at most this many are remembered, longest-silent forgotten
+/// first, expiring on the beacon silence horizon (SPEC section
+/// 4.2; `rmp/node.py` MAX_HEARD_NEIGHBORS).
+pub const MAX_HEARD_NEIGHBORS: usize = 256;
 pub const NEIGHBOR_EXPIRY_MS: i64 = 90_000; // 3 missed 30 s beacon rounds
 pub const MAX_FUTURE_SKEW_MS: i64 = 300_000;
 /// Minimum gap between accepted beacons from one node (SPEC 4.4).
@@ -468,6 +473,8 @@ impl ReliableState {
 pub struct NodeOptions {
     pub name: String,
     pub max_neighbors: usize,
+    /// Packet-heard neighbors remembered (see `MAX_HEARD_NEIGHBORS`).
+    pub max_heard_neighbors: usize,
     pub max_inbox: usize,
     /// Store-and-forward cap for a queue this node creates
     /// (`store_path` or in memory). With a `PacketStore` object
@@ -527,6 +534,7 @@ impl Default for NodeOptions {
         NodeOptions {
             name: String::new(),
             max_neighbors: MAX_NEIGHBORS,
+            max_heard_neighbors: MAX_HEARD_NEIGHBORS,
             max_inbox: MAX_INBOX_MESSAGES,
             max_pending: MAX_PENDING_PACKETS,
             max_routes: MAX_ROUTES,
@@ -1532,6 +1540,7 @@ pub struct MeshNode {
     store: PacketStore,
 
     max_neighbors: usize,
+    max_heard_neighbors: usize,
     max_inbox: usize,
     max_frame_bytes: usize,
     max_last_ack_sent: usize,
@@ -1556,6 +1565,12 @@ pub struct MeshNode {
     // Oldest first; refreshing a neighbor moves it to the newest
     // place, so the cap and expiry judge the longest-silent first.
     neighbors: Vec<Neighbor>,
+    // Neighbors learned from packets alone (no accepted beacon
+    // yet), (node_id, last-heard ms), longest-silent first.
+    // Bounded and expiring (see MAX_HEARD_NEIGHBORS); an accepted
+    // beacon moves the neighbor under the beacon table's own
+    // expiry and drops it here (`rmp/node.py` _heard_neighbors).
+    heard_neighbors: Vec<(String, i64)>,
     // Set when a neighbor's beacon is rejected as future-dated (its
     // clock far ahead of this one's): discovery then looks one-way
     // with no radio cause, so the rejection names the skew and the
@@ -1694,6 +1709,7 @@ impl MeshNode {
     fn validate_options(options: &NodeOptions) -> NodeResult<()> {
         for (what, cap) in [
             ("max_neighbors", options.max_neighbors),
+            ("max_heard_neighbors", options.max_heard_neighbors),
             ("max_inbox", options.max_inbox),
             ("max_pending", options.max_pending),
             ("max_routes", options.max_routes),
@@ -1781,6 +1797,7 @@ impl MeshNode {
             identity_path,
             store,
             max_neighbors: options.max_neighbors,
+            max_heard_neighbors: options.max_heard_neighbors,
             max_inbox: options.max_inbox,
             max_frame_bytes: options.max_frame_bytes,
             max_last_ack_sent: options.max_last_ack_sent,
@@ -1796,6 +1813,7 @@ impl MeshNode {
             official_dropped: 0,
             payment_dropped: 0,
             neighbors: Vec::new(),
+            heard_neighbors: Vec::new(),
             last_beacon_warning: String::new(),
             beacon_warning_node: None,
             beacon_counter: 0,
@@ -2044,6 +2062,7 @@ impl MeshNode {
         }
         // The retired address is still this node, never a neighbor.
         self.neighbors.retain(|info| info.node_id != old_node_id);
+        self.heard_neighbors.retain(|(id, _)| id != &old_node_id);
         self.contact_keys.retain(|(id, _)| id != &old_node_id);
         self.identity = new_identity;
         self.node_id = new_node_id.clone();
@@ -2181,6 +2200,7 @@ impl MeshNode {
     // advertisement simply omits them.
     fn drop_revoked_node(&mut self, node_id: &str, pubkey: &[u8; 32]) {
         self.neighbors.retain(|info| info.node_id != node_id);
+        self.heard_neighbors.retain(|(id, _)| id != node_id);
         self.contact_keys.retain(|(id, _)| id != node_id);
         self.routes.remove_via(node_id);
         self.trusted_official_keys.retain(|key| key != pubkey);
@@ -2195,6 +2215,7 @@ impl MeshNode {
         let blocked = self.key_registry.revoke_local(node_id, reason);
         if blocked {
             self.neighbors.retain(|info| info.node_id != node_id);
+            self.heard_neighbors.retain(|(id, _)| id != node_id);
             self.contact_keys.retain(|(id, _)| id != node_id);
             // Routes via the blocked node are dropped silently
             // (a local decision: no retraction is advertised).
@@ -2227,6 +2248,22 @@ impl MeshNode {
 
     pub fn neighbors(&self) -> &[Neighbor] {
         &self.neighbors
+    }
+
+    /// Node ids heard from directly by packet alone (no accepted
+    /// beacon yet), sorted. Expired entries are pruned first, as
+    /// in the JavaScript node's `heardNeighbors`, so a sender
+    /// silent past the horizon is never listed as current. Beacon
+    /// neighbors are not listed here; they are in `neighbors()`.
+    pub fn heard_neighbors(&mut self) -> Vec<String> {
+        self.prune_neighbors();
+        let mut ids: Vec<String> = self
+            .heard_neighbors
+            .iter()
+            .map(|(node_id, _)| node_id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// The clock-skew warning from the last future-dated beacon
@@ -2576,6 +2613,21 @@ impl MeshNode {
                 true
             }
         });
+        // Packet-heard neighbors expire on the same silence
+        // horizon: without this they stayed "current" forever, so
+        // the queued-send retry kept treating a long-gone peer as
+        // in range (`rmp/node.py` prune_neighbors). Their learned
+        // keys and routes go with them, as a beacon neighbor's do.
+        self.heard_neighbors.retain(|(node_id, last_heard_ms)| {
+            if now_ms - last_heard_ms > NEIGHBOR_EXPIRY_MS {
+                if !removed.contains(node_id) {
+                    removed.push(node_id.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
         let mut retracted: Vec<(String, i64, i64)> = Vec::new();
         for node_id in &removed {
             // The learned key goes with the neighbor, so automatic
@@ -2778,6 +2830,16 @@ impl MeshNode {
             self.last_beacon_warning.clear();
         }
         self.remember_contact_key(&beacon.node_id, encryption_pubkey);
+        // The beacon table governs this neighbor's expiry now. A
+        // sender already known by packet alone is not new: its
+        // arrival already triggered the retry (`rmp/node.py`
+        // _handle_beacon).
+        let was_heard = self
+            .heard_neighbors
+            .iter()
+            .any(|(id, _)| id == &beacon.node_id);
+        self.heard_neighbors
+            .retain(|(id, _)| id != &beacon.node_id);
         // Accepted: this beacon — and only an accepted one —
         // advances the rate-limiter clock.
         self.last_accepted_beacon
@@ -2789,7 +2851,7 @@ impl MeshNode {
         // A new neighbor is the first chance to hand over whatever
         // was stored while nobody was in range (flooding: any
         // neighbor can carry it onward).
-        if existing.is_none() {
+        if existing.is_none() && !was_heard {
             self.retry_pending();
         }
         ReceiveStatus::Beacon
@@ -3526,19 +3588,24 @@ impl MeshNode {
     /// — never from a lone unauthenticated fragment, whose
     /// packet_id and destination travel in cleartext and could
     /// plant the return path at an attacker. Without it, ACKs
-    /// flood, exactly as before routed ACKs existed. It is not
-    /// neighbor discovery: beacons alone teach neighbors and keys.
+    /// flood, exactly as before routed ACKs existed. It is also
+    /// neighbor discovery (SPEC section 4.2): a packet handed
+    /// over directly teaches its sender as a packet-heard
+    /// neighbor, expiring and capped like a beacon neighbor, and
+    /// a newly heard sender triggers the store-and-forward retry
+    /// for what was stored for it. Keys still come from beacons
+    /// alone.
     pub fn receive_from(&mut self, frame: &[u8], from: Option<&str>) -> ReceiveStatus {
         if frame.is_empty() {
             return ReceiveStatus::Invalid;
         }
         if frame[0] == b'{' {
-            return self.receive_packet_bytes(frame); // JSON packet
+            return self.receive_packet_bytes(frame, from); // JSON packet
         }
         let marker = match decode_cbor(frame) {
             Ok(decoded) => match decoded.get_int_key(1) {
                 Some(Value::Text(marker)) => marker.clone(),
-                _ => return self.receive_packet_bytes(frame),
+                _ => return self.receive_packet_bytes(frame, from),
             },
             Err(_) => return ReceiveStatus::Invalid,
         };
@@ -3560,7 +3627,7 @@ impl MeshNode {
             "RMP-ROTATE" => self.handle_rotation(frame),
             "RMP-REVOKE" => self.handle_revocation(frame),
             _ if marker.starts_with("RMP-") => ReceiveStatus::Dropped,
-            _ => self.receive_packet_bytes(frame),
+            _ => self.receive_packet_bytes(frame, from),
         }
     }
 
@@ -4051,7 +4118,7 @@ impl MeshNode {
             if packet.ttl > 0 {
                 self.send_reset_ack(&fragment.packet_id, total, from);
             }
-            return self.handle_packet(packet);
+            return self.handle_packet(packet, from);
         }
         if packet.destination == self.node_id && packet.ttl > 0 {
             // Route first, then confirm: the sender stops
@@ -4062,7 +4129,7 @@ impl MeshNode {
             // budget). A duplicate was delivered by its first
             // copy, so it confirms too. Anything else gets the
             // reset, like a poisoned reassembly.
-            let result = self.handle_packet(packet.clone());
+            let result = self.handle_packet(packet.clone(), from);
             if matches!(result, ReceiveStatus::Delivered | ReceiveStatus::Duplicate) {
                 self.remember_completed(&packet.packet_id, total, &chunks);
                 let all: Vec<usize> = (0..total).collect();
@@ -4072,12 +4139,12 @@ impl MeshNode {
             }
             return result;
         }
-        self.handle_packet(packet)
+        self.handle_packet(packet, from)
     }
 
-    fn receive_packet_bytes(&mut self, frame: &[u8]) -> ReceiveStatus {
+    fn receive_packet_bytes(&mut self, frame: &[u8], from: Option<&str>) -> ReceiveStatus {
         match Packet::from_bytes(frame) {
-            Ok(packet) => self.handle_packet(packet),
+            Ok(packet) => self.handle_packet(packet, from),
             Err(_) => ReceiveStatus::Invalid,
         }
     }
@@ -4088,7 +4155,48 @@ impl MeshNode {
     // (a dead copy must not poison a later live copy of the same
     // packet), then validity, then the per-origin rate limit, and
     // only then is the packet remembered.
-    fn handle_packet(&mut self, packet: Packet) -> ReceiveStatus {
+    // Record that `from_node` spoke to us directly (SPEC section
+    // 4.2; `rmp/node.py` _note_neighbor). A neighbor that
+    // (re)appears is a chance to deliver what was stored for it.
+    // This node is never its own neighbor: a relayed copy of its
+    // own packet (or one addressed to a retired alias) coming
+    // back must not record it as a peer in range. A sender with
+    // no accepted beacon is remembered with its last-heard time,
+    // bounded and expiring like a beacon neighbor; a beacon
+    // neighbor's expiry is the beacon table's job, so it is not
+    // tracked here. Only the transport-reported sender counts —
+    // a relayed packet's origin may be several hops away and an
+    // unverified origin may be forged, so neither teaches a
+    // neighbor.
+    fn note_neighbor(&mut self, from_node: Option<&str>) {
+        let Some(from_node) = from_node.filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if from_node == self.node_id || self.old_node_ids.iter().any(|id| id == from_node) {
+            return;
+        }
+        let is_beacon_neighbor = self.neighbors.iter().any(|info| info.node_id == from_node);
+        let is_new = !is_beacon_neighbor
+            && !self.heard_neighbors.iter().any(|(id, _)| id == from_node);
+        if !is_beacon_neighbor {
+            // Refresh moves the entry to the newest place, so the
+            // cap below forgets the longest-silent sender first.
+            self.heard_neighbors.retain(|(id, _)| id != from_node);
+            let now_ms = self.now_ms();
+            self.heard_neighbors.push((from_node.to_string(), now_ms));
+            while self.heard_neighbors.len() > self.max_heard_neighbors {
+                self.heard_neighbors.remove(0);
+            }
+        }
+        if is_new {
+            // Stored packets for this neighbor, plus broadcasts/SOS
+            // stored when nobody was in range (the reference
+            // retries exactly those two destinations).
+            self.retry_pending_for(Some(from_node));
+        }
+    }
+
+    fn handle_packet(&mut self, packet: Packet, from: Option<&str>) -> ReceiveStatus {
         // Packets from a revoked origin are dropped before
         // anything else (SPEC section 4.6): not delivered, not
         // relayed, not stored, and not remembered — the check
@@ -4098,6 +4206,10 @@ impl MeshNode {
         if self.key_registry.is_revoked(&packet.origin) {
             return ReceiveStatus::Revoked;
         }
+        // The sender is recorded as a neighbor only past the
+        // revoked check, so nothing stored for a revoked sender
+        // is retried either (as in Python).
+        self.note_neighbor(from);
         let key = (packet.origin.clone(), packet.packet_id.clone());
         let already_seen = self.seen.contains_key(&key);
         let best_ttl = self.seen.get(&key).copied().flatten();
@@ -4338,6 +4450,13 @@ impl MeshNode {
     /// packet_ids that reached at least one neighbor; the rest
     /// stay queued.
     pub fn retry_pending(&mut self) -> Vec<String> {
+        self.retry_pending_for(None)
+    }
+
+    // `only_for` narrows the retry to packets destined to that
+    // neighbor plus broadcasts — the packet-heard new-neighbor
+    // trigger (`note_neighbor`); `None` retries everything.
+    fn retry_pending_for(&mut self, only_for: Option<&str>) -> Vec<String> {
         if self.retrying {
             return Vec::new();
         }
@@ -4345,6 +4464,13 @@ impl MeshNode {
         let mut sent = Vec::new();
         let now_seconds = self.now_ms() as f64 / 1000.0;
         for packet in self.store.snapshot_at(now_seconds) {
+            if let Some(destination) = only_for {
+                if packet.destination != destination
+                    && packet.destination != BROADCAST_DESTINATION
+                {
+                    continue;
+                }
+            }
             let relay =
                 packet.origin != self.node_id && !self.old_node_ids.contains(&packet.origin);
             if relay && packet.ttl <= 0 {
@@ -4458,6 +4584,119 @@ mod tests {
         assert_eq!(b.inbox().len(), 1);
         assert_eq!(b.inbox()[0].text.as_deref(), Some("hello B"));
         assert_eq!(b.inbox()[0].packet.origin, a.node_id);
+    }
+
+
+    #[test]
+    fn packet_heard_neighbors_expire_cap_and_retry() {
+        // SPEC section 4.2, mirroring tests/test_presence.py and
+        // the JavaScript check of the same name: a sender learned
+        // from a packet alone (no beacon) is a neighbor until the
+        // silence horizon, capped longest-silent first, and its
+        // first arrival retries what was stored for it.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, b_clock) = capturing_node("B", 2);
+        let c = plain_node("C", 3);
+
+        // Stored while nobody was in range: for A, a broadcast, C.
+        b.transmit = None;
+        b.send_text(&a.node_id.clone(), "queued for A", Encryption::Plain)
+            .unwrap();
+        b.send_sos("queued SOS").unwrap();
+        b.send_text(&c.node_id.clone(), "queued for C", Encryption::Plain)
+            .unwrap();
+        assert_eq!(b.pending().len(), 3);
+
+        let captured = b_frames.clone();
+        b.transmit = Some(Box::new(move |frame| {
+            captured.borrow_mut().push(frame.to_vec());
+            1
+        }));
+        a.send_text(&b.node_id.clone(), "hi, no beacon", Encryption::Plain)
+            .unwrap();
+        let frame = a_frames.borrow().last().unwrap().clone();
+        assert_eq!(
+            b.receive_from(&frame, Some(&a.node_id.clone())),
+            ReceiveStatus::Delivered
+        );
+        assert_eq!(b.heard_neighbors(), vec![a.node_id.clone()]);
+        assert!(b.neighbors().is_empty()); // heard-only, no beacon
+        // The new neighbor retried exactly its own packet + SOS.
+        assert_eq!(b_frames.borrow().len(), 2);
+        let pending = b.pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].packet.destination, c.node_id);
+
+        // Speaking again is not new: no second retry.
+        a.send_text(&b.node_id.clone(), "again", Encryption::Plain)
+            .unwrap();
+        let frame = a_frames.borrow().last().unwrap().clone();
+        b.receive_from(&frame, Some(&a.node_id.clone()));
+        assert_eq!(b_frames.borrow().len(), 2);
+
+        // Expiry on the beacon silence horizon; speaking re-teaches.
+        b_clock.set(T0 + NEIGHBOR_EXPIRY_MS);
+        assert!(b.prune_neighbors().is_empty());
+        b_clock.set(T0 + NEIGHBOR_EXPIRY_MS + 1);
+        assert_eq!(b.prune_neighbors(), vec![a.node_id.clone()]);
+        assert!(b.heard_neighbors().is_empty());
+        a.send_text(&b.node_id.clone(), "back", Encryption::Plain)
+            .unwrap();
+        let frame = a_frames.borrow().last().unwrap().clone();
+        b.receive_from(&frame, Some(&a.node_id.clone()));
+        assert_eq!(b.heard_neighbors(), vec![a.node_id.clone()]);
+
+        // An accepted beacon takes over expiry and is not "new"
+        // again: a packet queued for A meanwhile is not retried.
+        b.transmit = None;
+        b.send_text(&a.node_id.clone(), "queued again", Encryption::Plain)
+            .unwrap();
+        let before = b_frames.borrow().len();
+        let captured = b_frames.clone();
+        b.transmit = Some(Box::new(move |frame| {
+            captured.borrow_mut().push(frame.to_vec());
+            1
+        }));
+        a.send_beacon().unwrap();
+        let beacon = a_frames.borrow().last().unwrap().clone();
+        assert_eq!(b.receive(&beacon), ReceiveStatus::Beacon);
+        assert!(b.heard_neighbors().is_empty());
+        assert_eq!(b.neighbors().len(), 1);
+        assert_eq!(b_frames.borrow().len(), before);
+        assert_eq!(b.pending().len(), 2); // for C and for A
+
+        // This node is never its own neighbor, and an unknown
+        // sender (no transport report) teaches nothing.
+        let (mut d, _, _) = capturing_node("D", 4);
+        a.send_text(&d.node_id.clone(), "hi D", Encryption::Plain)
+            .unwrap();
+        let frame = a_frames.borrow().last().unwrap().clone();
+        d.receive_from(&frame, Some(&d.node_id.clone()));
+        assert!(d.heard_neighbors().is_empty());
+        d.receive(&frame);
+        assert!(d.heard_neighbors().is_empty());
+
+        // Cap: longest-silent forgotten first, speaking refreshes.
+        let mut options = NodeOptions::named("E");
+        options.max_heard_neighbors = 3;
+        let (mut capped, _, _) = capturing_node_with(options, 5);
+        let senders: Vec<String> = (0..5).map(|i| format!("{i:064x}")).collect();
+        for sender in &senders {
+            capped.receive_from(&frame, Some(sender));
+        }
+        let mut expected = senders[2..].to_vec();
+        expected.sort();
+        assert_eq!(capped.heard_neighbors(), expected);
+        capped.receive_from(&frame, Some(&senders[2]));
+        let extra = format!("{:064x}", 99);
+        capped.receive_from(&frame, Some(&extra));
+        let mut expected = vec![senders[2].clone(), senders[4].clone(), extra];
+        expected.sort();
+        assert_eq!(capped.heard_neighbors(), expected);
+
+        let mut options = NodeOptions::named("F");
+        options.max_heard_neighbors = 0;
+        assert!(MeshNode::from_seeds(options, seed(6), seed(106)).is_err());
     }
 
     #[test]

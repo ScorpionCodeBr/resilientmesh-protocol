@@ -157,6 +157,11 @@ export { Identity, PacketStore };
 export const DEFAULT_TTL = 5;
 export const BROADCAST_DESTINATION = "*";
 export const MAX_NEIGHBORS = 256;
+// Neighbors learned from packets alone (no accepted beacon yet):
+// at most this many are remembered, longest-silent forgotten
+// first, expiring on the beacon silence horizon (SPEC section
+// 4.2; rmp/node.py MAX_HEARD_NEIGHBORS).
+export const MAX_HEARD_NEIGHBORS = 256;
 export const NEIGHBOR_EXPIRY_MS = 90_000; // 3 missed 30 s beacon rounds
 export const MAX_FUTURE_SKEW_MS = 300_000;
 export const MAX_INBOX_MESSAGES = 1_000;
@@ -290,6 +295,7 @@ export class MeshNode {
       transmitTo = null,
       onMessage = null,
       maxNeighbors = MAX_NEIGHBORS,
+      maxHeardNeighbors = MAX_HEARD_NEIGHBORS,
       maxInbox = MAX_INBOX_MESSAGES,
       maxPending = null,
       maxFrameBytes = null,
@@ -302,6 +308,7 @@ export class MeshNode {
     } = options;
     for (const [what, cap] of [
       ["maxNeighbors", maxNeighbors],
+      ["maxHeardNeighbors", maxHeardNeighbors],
       ["maxInbox", maxInbox],
     ]) {
       if (!Number.isInteger(cap) || cap < 1)
@@ -344,6 +351,7 @@ export class MeshNode {
     this.transmitTo = transmitTo;
     this.onMessage = onMessage;
     this.maxNeighbors = maxNeighbors;
+    this.maxHeardNeighbors = maxHeardNeighbors;
     this.maxInbox = maxInbox;
     // Largest frame the caller's transport carries (200 for LoRa);
     // null means frames are unbounded and packets go out whole.
@@ -399,6 +407,12 @@ export class MeshNode {
     // elsewhere. Counted so the drop is visible, never silent.
     this.paymentDropped = 0;
     this.neighbors = new Map(); // nodeId -> neighbor record (see _handleBeacon)
+    // Neighbors learned from packets alone (no accepted beacon
+    // yet), nodeId -> last-heard ms, longest-silent first. Bounded
+    // and expiring (see MAX_HEARD_NEIGHBORS); an accepted beacon
+    // moves the neighbor under the beacon table's own expiry and
+    // drops it here (rmp/node.py _heard_neighbors).
+    this._heardNeighbors = new Map();
     // Set when a neighbor's beacon is rejected as future-dated (its
     // clock far ahead of this one's): discovery then looks one-way
     // with no radio cause, so the rejection names the skew and the
@@ -606,6 +620,7 @@ export class MeshNode {
     if (this.isRevoked(nodeId)) return false;
     this._localBlocks.add(nodeId);
     this.neighbors.delete(nodeId);
+    this._heardNeighbors.delete(nodeId);
     this._contactKeys.delete(nodeId);
     // Routes via the blocked node are dropped silently (a local
     // decision: no retraction is advertised).
@@ -665,6 +680,7 @@ export class MeshNode {
       throw new Error("own rotation was rejected by the registry");
     this._aliases.add(oldNodeId);
     this.neighbors.delete(oldNodeId);
+    this._heardNeighbors.delete(oldNodeId);
     this._contactKeys.delete(oldNodeId);
     // The route table moves to the new address too: updates about
     // the old address are still ignored as self-routes.
@@ -745,6 +761,7 @@ export class MeshNode {
       throw new Error("own revocation was rejected by the registry");
     if (result === "applied") {
       this.neighbors.delete(revocation.node_id);
+      this._heardNeighbors.delete(revocation.node_id);
       this._contactKeys.delete(revocation.node_id);
       // Routes via the revoked node are dropped silently, as when
       // a revocation arrives from the mesh.
@@ -828,6 +845,7 @@ export class MeshNode {
     this._rememberSeen(this._seenRevocations, revocation.node_id, MAX_SEEN_REVOCATIONS);
     if (result !== "applied") return "revocation";
     this.neighbors.delete(revocation.node_id);
+    this._heardNeighbors.delete(revocation.node_id);
     this._contactKeys.delete(revocation.node_id);
     // Routes via the revoked node are dropped (silently: the
     // revocation itself already floods, and it says nothing about
@@ -1096,6 +1114,20 @@ export class MeshNode {
         removed.push(nodeId);
       }
     }
+    // Packet-heard neighbors expire on the same silence horizon:
+    // without this they stayed "current" forever, so the
+    // queued-send retry kept treating a long-gone peer as in
+    // range (rmp/node.py prune_neighbors). Their learned keys and
+    // routes go with them, as a beacon neighbor's do.
+    for (const [nodeId, lastHeardMs] of this._heardNeighbors) {
+      if (nowMs - lastHeardMs > NEIGHBOR_EXPIRY_MS) {
+        this._heardNeighbors.delete(nodeId);
+        if (!removed.includes(nodeId)) {
+          this._contactKeys.delete(nodeId);
+          removed.push(nodeId);
+        }
+      }
+    }
     const retracted = [];
     for (const nodeId of removed)
       for (const route of this.routes.removeVia(nodeId))
@@ -1136,6 +1168,16 @@ export class MeshNode {
         encryptionPubkey: Buffer.from(info.encryptionPubkey),
         reception: [...info.reception],
       }));
+  }
+
+  // Node ids heard from directly by packet alone (no accepted
+  // beacon yet), sorted. Expired entries are pruned first, as in
+  // neighborInfos, so a sender silent past the horizon is never
+  // listed as current. Beacon neighbors are not listed here;
+  // they are in neighborInfos. A snapshot.
+  get heardNeighbors() {
+    this.pruneNeighbors();
+    return [...this._heardNeighbors.keys()].sort();
   }
 
   linkQuality(nodeId) {
@@ -1260,10 +1302,15 @@ export class MeshNode {
       this.lastBeaconWarning = "";
     }
     this._rememberContactKey(beacon.node_id, beacon.encryption_pubkey);
+    // The beacon table governs this neighbor's expiry now. A
+    // sender already known by packet alone is not new: its
+    // arrival already triggered the retry below (rmp/node.py
+    // _handle_beacon).
+    const wasHeard = this._heardNeighbors.delete(beacon.node_id);
     // A new neighbor is the first chance to hand over whatever was
     // stored while nobody was in range (flooding: any neighbor can
     // carry it onward).
-    if (!existing) this.retryPending();
+    if (!existing && !wasHeard) this.retryPending();
     return "beacon";
   }
 
@@ -1749,7 +1796,7 @@ export class MeshNode {
     frame = Buffer.from(frame);
     const sender =
       typeof fromNode === "string" && fromNode !== "" ? fromNode : null;
-    if (frame[0] === 0x7b) return this._receivePacketBytes(frame); // "{": JSON
+    if (frame[0] === 0x7b) return this._receivePacketBytes(frame, sender); // "{": JSON
     let marker;
     try {
       const decoded = decodeCbor(frame);
@@ -1769,7 +1816,7 @@ export class MeshNode {
     if (marker === "RMP-ROUTE") return this._handleRouteUpdate(frame);
     if (typeof marker === "string" && marker.startsWith("RMP-"))
       return "dropped"; // a frame type this node does not handle
-    return this._receivePacketBytes(frame);
+    return this._receivePacketBytes(frame, sender);
   }
 
   // -- fragment ACKs (SPEC section 6.6) ------------------------------
@@ -2048,7 +2095,7 @@ export class MeshNode {
       packet.destination === this.nodeId ||
       this._aliases.has(packet.destination);
     if (addressedHere && packet.ttl > 0) {
-      const result = this._handlePacket(packet);
+      const result = this._handlePacket(packet, fromNode);
       if (result === "delivered" || result === "duplicate") {
         const key = `${packet.packet_id}:${fragment.total}`;
         this._completedFragments.delete(key);
@@ -2073,17 +2120,53 @@ export class MeshNode {
       }
       return result;
     }
-    return this._handlePacket(packet);
+    return this._handlePacket(packet, fromNode);
   }
 
-  _receivePacketBytes(frame) {
+  _receivePacketBytes(frame, fromNode = null) {
     let packet;
     try {
       packet = Packet.fromBytes(frame);
     } catch {
       return "invalid";
     }
-    return this._handlePacket(packet);
+    return this._handlePacket(packet, fromNode);
+  }
+
+  // Record that fromNode spoke to us directly (SPEC section 4.2;
+  // rmp/node.py _note_neighbor). A neighbor that (re)appears is a
+  // chance to deliver what was stored for it. This node is never
+  // its own neighbor: a relayed copy of its own packet (or one
+  // addressed to a retired alias) coming back must not record it
+  // as a peer in range. A sender with no accepted beacon is
+  // remembered with its last-heard time, bounded and expiring
+  // like a beacon neighbor; a beacon neighbor's expiry is the
+  // beacon table's job, so it is not tracked here. Only the
+  // transport-reported sender counts — a relayed packet's origin
+  // may be several hops away and an unverified origin may be
+  // forged, so neither teaches a neighbor.
+  _noteNeighbor(fromNode) {
+    if (!fromNode || fromNode === this.nodeId) return;
+    if (this._aliases.has(fromNode)) return;
+    const isNew =
+      !this.neighbors.has(fromNode) && !this._heardNeighbors.has(fromNode);
+    if (!this.neighbors.has(fromNode)) {
+      // Refresh moves the entry to the newest place, so the cap
+      // below forgets the longest-silent sender first.
+      this._heardNeighbors.delete(fromNode);
+      this._heardNeighbors.set(fromNode, this._now());
+      while (this._heardNeighbors.size > this.maxHeardNeighbors)
+        this._heardNeighbors.delete(this._heardNeighbors.keys().next().value);
+    }
+    if (isNew)
+      // Stored packets for this neighbor, plus broadcasts/SOS
+      // stored when nobody was in range (the reference retries
+      // exactly those two destinations).
+      this._retryPending(
+        (packet) =>
+          packet.destination === fromNode ||
+          packet.destination === BROADCAST_DESTINATION,
+      );
   }
 
   // Controlled flooding, mirroring rmp/router.py Router.handle —
@@ -2092,10 +2175,13 @@ export class MeshNode {
   // dead copy must not poison a later live copy of the same packet),
   // then validity, then the per-origin rate limit, and only then is
   // the packet remembered.
-  _handlePacket(packet) {
+  _handlePacket(packet, fromNode = null) {
     // Packets from a revoked origin are dropped before anything
-    // else: not delivered, not relayed, not stored (SPEC 4.6).
+    // else: not delivered, not relayed, not stored (SPEC 4.6) —
+    // and the sender is not recorded as a neighbor, so nothing
+    // stored for it is retried either.
     if (this.isRevoked(packet.origin)) return "revoked";
+    this._noteNeighbor(fromNode);
     const key = `${packet.origin}:${packet.packet_id}`;
     const alreadySeen = this._seen.has(key);
     const bestTtl = this._seen.get(key);
@@ -2416,13 +2502,20 @@ export class MeshNode {
   // route whose next hop is a current neighbor — so a packet for
   // an absent destination is not re-flooded every round.
   _retryQueuedForKnownNeighbors() {
-    if (this.store.size === 0 || this.neighbors.size === 0) return [];
+    // Current neighbors are the beacon table plus the
+    // packet-heard set, as in the reference's plain neighbors
+    // set: a destination heard from by packet alone has a
+    // plausible path too.
+    const known = new Set([
+      ...this.neighbors.keys(),
+      ...this._heardNeighbors.keys(),
+    ]);
+    if (this.store.size === 0 || known.size === 0) return [];
     return this._retryPending((packet) => {
       if (packet.destination === BROADCAST_DESTINATION) return true;
-      if (this.neighbors.has(this.resolve(packet.destination)))
-        return true;
+      if (known.has(this.resolve(packet.destination))) return true;
       const route = this._routeTo(packet.destination);
-      return route !== null && this.neighbors.has(route.nextHop);
+      return route !== null && known.has(route.nextHop);
     });
   }
 }

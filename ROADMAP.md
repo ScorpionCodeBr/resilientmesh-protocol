@@ -1975,6 +1975,26 @@ limiting against DoS; no PKI/automatic key exchange.
   key still survives; the id is still not resolved through the
   rotation chain, as in Rust), and Kotlin hands out a copy instead
   of the live array. Simulation only — no radio claim.
+* **Packet-heard neighbor parity (Dec/2026):** SPEC section 4.2
+  says a node learns a neighbor two ways — a signed beacon, or a
+  packet handed over directly — with the packet-heard neighbor
+  expiring on the beacon silence horizon, capped at 256
+  longest-silent first, and its first arrival retrying what was
+  stored for it. The Python reference and the Kotlin port did
+  this; the JavaScript and Rust nodes ignored the
+  transport-reported sender for packets entirely, so a peer that
+  spoke before beaconing (or whose beacons never arrive) never
+  triggered the store-and-forward retry there and a queued packet
+  for it waited for a beacon that might not come. Both now mirror
+  the reference: `heardNeighbors`/`heard_neighbors()` query
+  (packet-heard only, sorted, pruned by the query), expiry and
+  cap with key/route cleanup, retry of exactly the new neighbor's
+  packets plus broadcasts, an accepted beacon taking over expiry
+  without counting as new again, and revocation/local-block/
+  rotation forgetting the heard entry. Only the
+  transport-reported sender teaches — never a relayed or forged
+  origin. Simulation only — no radio claim (60 JS node checks,
+  87 Rust library tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

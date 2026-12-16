@@ -2035,4 +2035,97 @@ check("identity state queries mirror the Rust node", () => {
   assert.equal(a.revocationFor(b.nodeId).reason, "compromised");
 });
 
+check("packet-heard neighbors: expiry, cap, retry, beacon takeover", () => {
+  // SPEC section 4.2, mirroring tests/test_presence.py: a sender
+  // learned from a packet alone (no beacon) is a neighbor until
+  // the silence horizon, capped longest-silent first, and its
+  // first arrival retries what was stored for it.
+  let t = 1_700_000_000_000;
+  const now = () => t;
+  const { node: a, frames: aFrames } = capturingNode({ name: "A", now });
+  const b = new MeshNode({ name: "B", now });
+  const c = new MeshNode({ name: "C", now });
+
+  // Stored while nobody was in range: for A, a broadcast, and C.
+  b.sendText(a.nodeId, "queued for A");
+  b.sendSos("queued SOS");
+  b.sendText(c.nodeId, "queued for C");
+  assert.equal(b.pending.length, 3);
+
+  const bFrames = [];
+  b.transmit = (frame) => {
+    bFrames.push(Buffer.from(frame));
+    return 1;
+  };
+  a.sendText(b.nodeId, "hi, no beacon");
+  assert.equal(b.receive(aFrames.at(-1), a.nodeId), "delivered");
+  assert.deepEqual(b.heardNeighbors, [a.nodeId]);
+  assert.deepEqual(b.neighborInfos(), []); // heard-only, no beacon
+  // The new neighbor retried exactly its own packet + broadcast.
+  assert.equal(bFrames.length, 2);
+  assert.deepEqual(
+    b.pending.map((entry) => entry.packet.destination),
+    [c.nodeId],
+  );
+
+  // Speaking again is not new: no second retry.
+  a.sendText(b.nodeId, "again");
+  b.receive(aFrames.at(-1), a.nodeId);
+  assert.equal(bFrames.length, 2);
+
+  // Expiry on the beacon silence horizon; speaking re-teaches.
+  t += 90_000;
+  assert.deepEqual(b.pruneNeighbors(), []);
+  t += 1;
+  assert.deepEqual(b.pruneNeighbors(), [a.nodeId]);
+  assert.deepEqual(b.heardNeighbors, []);
+  a.sendText(b.nodeId, "back");
+  b.receive(aFrames.at(-1), a.nodeId);
+  assert.deepEqual(b.heardNeighbors, [a.nodeId]);
+
+  // An accepted beacon takes over expiry and is not "new" again:
+  // a packet queued for A in the meantime is not retried by it.
+  b.transmit = null;
+  b.sendText(a.nodeId, "queued again");
+  const before = bFrames.length;
+  b.transmit = (frame) => {
+    bFrames.push(Buffer.from(frame));
+    return 1;
+  };
+  a.sendBeacon();
+  assert.equal(b.receive(aFrames.at(-1)), "beacon");
+  assert.deepEqual(b.heardNeighbors, []);
+  assert.equal(b.neighborInfos().length, 1);
+  assert.equal(bFrames.length, before);
+  assert.equal(b.pending.length, 2); // for C and for A
+
+  // This node is never its own neighbor, and an unknown sender
+  // (no transport report) teaches nothing.
+  const d = new MeshNode({ name: "D", now });
+  a.sendText(d.nodeId, "hi D");
+  d.receive(aFrames.at(-1), d.nodeId);
+  assert.deepEqual(d.heardNeighbors, []);
+  d.receive(aFrames.at(-1));
+  assert.deepEqual(d.heardNeighbors, []);
+
+  // Cap: longest-silent forgotten first, speaking refreshes.
+  const capped = new MeshNode({ name: "E", now, maxHeardNeighbors: 3 });
+  const senders = [0, 1, 2, 3, 4].map((i) =>
+    i.toString(16).padStart(64, "0"),
+  );
+  for (const sender of senders) capped.receive(aFrames.at(-1), sender);
+  assert.deepEqual(capped.heardNeighbors, senders.slice(2).sort());
+  capped.receive(aFrames.at(-1), senders[2]);
+  const extra = (99).toString(16).padStart(64, "0");
+  capped.receive(aFrames.at(-1), extra);
+  assert.deepEqual(
+    capped.heardNeighbors,
+    [senders[2], senders[4], extra].sort(),
+  );
+  assert.throws(
+    () => new MeshNode({ maxHeardNeighbors: 0 }),
+    /maxHeardNeighbors must be a positive integer/,
+  );
+});
+
 console.log(`\n${checks} checks passed`);
