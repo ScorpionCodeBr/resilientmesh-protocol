@@ -1106,6 +1106,30 @@ limiting against DoS; no PKI/automatic key exchange.
   any other packet. Still never run on a phone — inference from
   the code, not a phone measurement.
 
+* **Store-and-forward queue persistence on Android (Dec/2026):**
+  the Kotlin `PacketStore` was in-memory only and `MeshService`
+  built the node without one, so every queued packet — the ones
+  the screen had honestly promised were queued for retry — was
+  erased by STOP/START or process death, while the identity
+  already persisted; the Python, JavaScript and Rust stores all
+  persist the queue. The Kotlin store now takes an optional path
+  and mirrors `rmp/store.py` exactly: the same JSON file keyed
+  `origin:packet_id` with `stored_at` in epoch seconds (a file
+  written by either implementation loads in the other), rekeying
+  legacy bare-id keys from the stored packet, dropping malformed
+  entries, starting empty on a corrupt file instead of crashing,
+  atomic temp-file-plus-rename saves on every change, and a save
+  failure recorded in `lastSaveError` instead of thrown into the
+  radio callbacks (the Rust store's approach). `MeshService`
+  passes `store.json` in the private files dir beside
+  `identity.pem`, so queued packets now survive STOP/START and
+  process death; the inbox, seen ids and neighbor state remain
+  in-memory. 11 new Kotlin `:core` tests (298 total) cover the
+  round trip, replacement, corruption, legacy keys, expiry, cap
+  eviction, a hand-written Python-format file and save failure.
+  Still never run on a phone — inference from the code, not a
+  phone measurement.
+
 ## v0.7 — LoRa and scale
 
 * **Routing at scale:** ✅ evaluated in the Python reference

@@ -1309,14 +1309,20 @@
 > the same packet re-encoded differently depending on the encoding
 > it arrived in; all frames now encode canonical CBOR, decoders
 > still accept the older spelling, and the conformance vectors are
-> pinned in both test suites — see `docs/INTEROP.md`) —
-> 7,571,916 bytes,
-> md5 `631f7fa96251511fb458edcd018a2377`,
-> sha256 `d3d163815983edfa7a8d35494019290c573fffaa5575246a10a08519607b2dc6`.
-> Verified before the rebuild: 326 Python tests and 287 Kotlin
+> pinned in both test suites — see `docs/INTEROP.md`), and the
+> store-and-forward queue persistence (the Kotlin `PacketStore` was
+> in-memory only, so STOP/START or process death erased every queued
+> packet; it now persists to `store.json` in the private files dir
+> in the Python reference's JSON format, atomic saves, corrupt file
+> starts empty — inference from the code, not a phone measurement) —
+> 7,574,840 bytes,
+> md5 `588ca4e9201313462843fec0083bdd68`,
+> sha256 `4732a1458d665fa6cabda41ec094bee71835d73bcb38eaf186bb5b1e0c1e3e60`.
+> Verified before the rebuild: 354 Python tests and 298 Kotlin
 > `:core` tests pass, `:core:test :app:assembleDebug` BUILD
-> SUCCESSFUL, apksigner verify OK.
-> Do not use an older APK copy (the 2026-12-15 10:08 build predates
+> SUCCESSFUL.
+> Do not use an older APK copy (the previous 2026-12-15 build
+> predates the queue-persistence fix; the 2026-12-15 10:08 build predates
 > the peer-handle directed-send change; the 2026-12-15 08:57 build predates
 > the destination-aware reassembly fix; the 2026-12-15 07:57 build predates
 > the destination-aware ACK/fragment tables fix; the 2026-12-15
@@ -1766,8 +1772,11 @@ path intact.
   names") — do not expect a name field anywhere in the app.
 - **Debug build**: slower than release, logging on, no Play Store
   signature. Fine for a field test.
-- **`PacketStore` is in-memory only** on Android: restarting the app
-  forgets seen packets (the Python reference persists them).
+- **Queued packets persist** on Android: the store-and-forward
+  queue lives in `store.json` in the private files dir (the Python
+  reference's JSON format), so restarting the app keeps queued
+  packets for retry; the inbox, seen ids and neighbor state are
+  still in-memory only and are forgotten on restart.
 
 ## What to record for every test
 

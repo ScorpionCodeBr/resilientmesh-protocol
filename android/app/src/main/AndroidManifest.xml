@@ -85,8 +85,9 @@
         android:required="false" />
 
     <!-- allowBackup=false + dataExtractionRules + fullBackupContent:
-         the only app state is identity.pem (the node's private
-         keys) in the private files dir. With backup on, Android
+         the app state is identity.pem (the node's private keys)
+         and store.json (the queued store-and-forward packets) in
+         the private files dir. With backup on, Android
          Auto Backup copies it to the cloud backup and a restore —
          or a device-to-device transfer, which on Android 12+ is
          governed by data_extraction_rules.xml, not allowBackup —

@@ -42,6 +42,11 @@
 // - Identity is loaded from the app's private files dir, or generated
 //   and saved there (same PEM format as the Python reference, so an
 //   identity file can move between the Python node and the phone).
+// - The store-and-forward queue persists to a JSON file in the same
+//   private files dir (the Python reference's store format), so
+//   queued packets survive STOP/START and process death instead of
+//   being erased with the in-memory queue. Still never run on a
+//   phone — inference from the code, not a phone measurement.
 // - Inbox/neighbor state is polled by MainActivity (every 2 s). The
 //   service also exposes a listener list for delivered messages so a
 //   future UI can react immediately instead of polling.
@@ -63,6 +68,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import br.dev.scorpioncode.rmp.Identity
 import br.dev.scorpioncode.rmp.MeshNode
+import br.dev.scorpioncode.rmp.PacketStore
 import br.dev.scorpioncode.rmp.RmpPacket
 import br.dev.scorpioncode.rmp.transport.TransportManager
 import java.nio.file.Paths
@@ -349,6 +355,12 @@ class MeshService : Service() {
             val identity = loadOrCreateIdentity()
             val meshNode = MeshNode(
                 identity = identity,
+                // Queued packets survive STOP/START and process
+                // death (see the header); a corrupt store file
+                // starts empty instead of failing the start.
+                store = PacketStore(
+                    path = Paths.get(filesDir.absolutePath, STORE_FILE),
+                ),
                 // MeshNode starts each transport in its init; the
                 // manager is the owner, not the starter (see header).
                 transports = listOf(manager.ble, manager.wifiDirect),
@@ -598,6 +610,7 @@ class MeshService : Service() {
         private const val CHANNEL_ID = "rmp_mesh"
         private const val NOTIFICATION_ID = 1
         private const val IDENTITY_FILE = "identity.pem"
+        private const val STORE_FILE = "store.json"
 
         /**
          * The live service, or null when it is not created. After a

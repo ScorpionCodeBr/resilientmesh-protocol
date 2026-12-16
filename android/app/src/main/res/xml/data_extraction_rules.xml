@@ -2,9 +2,10 @@
 <!--
   ResilientMesh Protocol (RMP) — no backup, no device transfer.
 
-  The only state this app keeps is identity.pem in the private files
-  dir: the node's Ed25519 + X25519 private keys. Whoever holds that
-  file can impersonate the node, and a copy restored onto a second
+  The state this app keeps is identity.pem (the node's Ed25519 +
+  X25519 private keys) and store.json (the queued store-and-forward
+  packets) in the private files dir. Whoever holds
+  identity.pem can impersonate the node, and a copy restored onto a second
   phone makes two phones share one node_id (their beacons then fight
   the replay protection and neither is reliably reachable). So no
   app data leaves the phone through Android backup or device-to-

@@ -207,11 +207,11 @@ def kotlin_check() -> Check:
     script = os.environ.get("RMP_BUILD_SCRIPT") or str(
         Path.home() / "workspace/.toolchain/build-rmp.sh")
     if not Path(script).exists():
-        return Check("Kotlin :core suite (287 tests, VectorsTest)",
+        return Check("Kotlin :core suite (298 tests, VectorsTest)",
                      "SKIP",
                      "no local Android build script; set "
                      "RMP_BUILD_SCRIPT to a `gradle :core:test` runner")
-    return run_suite("Kotlin :core suite (287 tests, VectorsTest)",
+    return run_suite("Kotlin :core suite (298 tests, VectorsTest)",
                      [script, ":core:test"], timeout=1800)
 
 

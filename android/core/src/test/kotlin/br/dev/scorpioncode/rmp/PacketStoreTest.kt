@@ -1,0 +1,320 @@
+package br.dev.scorpioncode.rmp
+
+import java.nio.file.Files
+import java.nio.file.Path
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+// ---------------------------------------------------------------------------
+// Store-and-forward queue persistence (SPEC, section 4.3): the Kotlin
+// PacketStore mirrors rmp/store.py, including the JSON file format
+// (keyed "origin:packet_id", stored_at in epoch seconds), so a queue
+// written by either implementation loads in the other and queued
+// packets survive a restart. In memory only when no path is given.
+// ---------------------------------------------------------------------------
+
+class PacketStoreTest {
+
+    private val alice = Identity.generate("alice")
+    private val bob = Identity.generate("bob")
+
+    // Fixed wall clock (epoch milliseconds) the tests advance by hand.
+    private var nowMs = 1_760_000_000_123L
+
+    private fun packet(
+        text: String = "hello",
+        ttl: Int = DEFAULT_TTL,
+        destination: String = bob.nodeId,
+    ): RmpPacket = RmpPacket(
+        PacketType.TEXT, alice.nodeId, alice.publicKeyBytes, destination,
+        linkedMapOf("text" to text),
+        ttl = ttl,
+    ).sign { alice.sign(it) }
+
+    private fun storeAt(path: Path, maxAgeSeconds: Int = DEFAULT_MAX_AGE_SECONDS, maxPackets: Int = DEFAULT_MAX_PACKETS) =
+        PacketStore(
+            maxAgeSeconds = maxAgeSeconds,
+            maxPackets = maxPackets,
+            clockMs = { nowMs },
+            path = path,
+        )
+
+    /** The store file parsed back: "origin:packet_id" -> entry fields. */
+    @Suppress("UNCHECKED_CAST")
+    private fun fileEntries(path: Path): Map<String, Map<String, JsonValue>> =
+        JsonParser.parse(Files.readString(path)) as Map<String, Map<String, JsonValue>>
+
+    @Test
+    fun `round trip reload preserves packet destination attempts and stored_at`() {
+        val dir = Files.createTempDirectory("rmp-store-roundtrip")
+        // A nested path: the save creates the parent directories,
+        // like the reference.
+        val path = dir.resolve("nested/store.json")
+        val store = storeAt(path)
+        val packet = packet()
+        assertTrue(store.add(packet))
+        store.markAttempt(packet.packetId, packet.origin)
+        store.markAttempt(packet.packetId, packet.origin)
+
+        // On disk: the reference format, stored_at in epoch seconds.
+        val entries = fileEntries(path)
+        assertEquals(setOf("${packet.origin}:${packet.packetId}"), entries.keys)
+        val entry = entries.values.single()
+        assertEquals(bob.nodeId, entry["destination"])
+        assertEquals(1_760_000_000.123, entry["stored_at"])
+        assertEquals(2L, entry["attempts"])
+        // Canonical-JSON equality: the parsed dict holds Long where
+        // toDict holds Int, so the maps are not directly equal.
+        assertEquals(CanonicalJson.dumps(packet.toDict()), CanonicalJson.dumps(entry["packet"]))
+        // The atomic save leaves no temp file behind.
+        Files.list(path.parent).use { listing ->
+            assertEquals(listOf("store.json"), listing.map { it.fileName.toString() }.toList())
+        }
+
+        val reloaded = storeAt(path)
+        assertEquals(1, reloaded.size())
+        assertEquals(listOf(packet), reloaded.pendingFor(bob.nodeId))
+        assertEquals(listOf(packet), reloaded.allPending())
+        assertTrue(reloaded.contains(packet.packetId, packet.origin))
+        assertEquals(setOf(bob.nodeId), reloaded.destinations())
+        assertNull(reloaded.lastSaveError)
+    }
+
+    @Test
+    fun `higher ttl replacement keeps stored_at and attempts after reload`() {
+        val dir = Files.createTempDirectory("rmp-store-replace")
+        val path = dir.resolve("store.json")
+        val store = storeAt(path)
+        val stale = packet(ttl = 2)
+        assertTrue(store.add(stale))
+        store.markAttempt(stale.packetId, stale.origin)
+
+        nowMs += 10_000 // the better copy arrives 10 s later
+        assertTrue(store.add(stale.copy(ttl = 5)))
+        // An equal or worse copy changes nothing.
+        assertFalse(store.add(stale.copy(ttl = 5)))
+        assertFalse(store.add(stale.copy(ttl = 1)))
+
+        val entry = fileEntries(path).values.single()
+        // Expiry still runs from the first store; retries still count.
+        assertEquals(1_760_000_000.123, entry["stored_at"])
+        assertEquals(1L, entry["attempts"])
+
+        val reloaded = storeAt(path)
+        assertEquals(5, reloaded.allPending().single().ttl)
+    }
+
+    @Test
+    fun `corrupt file starts empty and the next save rewrites it`() {
+        val dir = Files.createTempDirectory("rmp-store-corrupt")
+        val path = dir.resolve("store.json")
+        Files.writeString(path, "{not json at all")
+        val store = storeAt(path)
+        assertEquals(0, store.size())
+
+        val packet = packet()
+        assertTrue(store.add(packet))
+        assertEquals(listOf(packet), storeAt(path).allPending())
+
+        // A JSON value that is not a store object is empty too.
+        val other = dir.resolve("other.json")
+        Files.writeString(other, "[1, 2, 3]")
+        assertEquals(0, storeAt(other).size())
+    }
+
+    @Test
+    fun `malformed entries are dropped while the valid one is kept`() {
+        val dir = Files.createTempDirectory("rmp-store-malformed")
+        val path = dir.resolve("store.json")
+        val good = packet()
+        fun entry(
+            packetDict: JsonValue,
+            storedAt: JsonValue = nowMs / 1000.0,
+            attempts: JsonValue = 0L,
+        ): Map<String, JsonValue> = linkedMapOf(
+            "destination" to bob.nodeId,
+            "packet" to packetDict,
+            "stored_at" to storedAt,
+            "attempts" to attempts,
+        )
+        Files.writeString(
+            path,
+            CanonicalJson.dumps(
+                linkedMapOf<String, JsonValue>(
+                    "junk" to "not an entry",
+                    "bad-packet" to entry(linkedMapOf("origin" to "x")),
+                    "no-stored-at" to entry(good.toDict(), storedAt = "soon"),
+                    "negative-attempts" to entry(good.toDict(), attempts = -1L),
+                    "${good.origin}:${good.packetId}" to entry(good.toDict(), attempts = 3L),
+                ),
+            ),
+        )
+        val store = storeAt(path)
+        assertEquals(1, store.size())
+        assertEquals(listOf(good), store.allPending())
+        // The surviving entry kept its attempt count: a save (here
+        // via markAttempt) writes it back incremented, alone.
+        store.markAttempt(good.packetId, good.origin)
+        val entries = fileEntries(path)
+        assertEquals(setOf("${good.origin}:${good.packetId}"), entries.keys)
+        assertEquals(4L, entries.values.single()["attempts"])
+    }
+
+    @Test
+    fun `legacy bare packet_id key is rekeyed from the stored packet`() {
+        val dir = Files.createTempDirectory("rmp-store-legacy")
+        val path = dir.resolve("store.json")
+        val packet = packet()
+        // Files written before the key carried the origin used the
+        // bare packet_id; the packet dict names its origin.
+        Files.writeString(
+            path,
+            CanonicalJson.dumps(
+                linkedMapOf<String, JsonValue>(
+                    packet.packetId to linkedMapOf<String, JsonValue>(
+                        "destination" to bob.nodeId,
+                        "packet" to packet.toDict(),
+                        "stored_at" to nowMs / 1000.0,
+                        "attempts" to 1L,
+                    ),
+                ),
+            ),
+        )
+        val store = storeAt(path)
+        assertEquals(listOf(packet), store.allPending())
+        assertTrue(store.contains(packet.packetId, packet.origin))
+        // The next save writes the origin-carrying key.
+        store.markAttempt(packet.packetId, packet.origin)
+        assertEquals(
+            setOf("${packet.origin}:${packet.packetId}"),
+            fileEntries(path).keys,
+        )
+    }
+
+    @Test
+    fun `expired entry is pruned on access and the file is rewritten`() {
+        val dir = Files.createTempDirectory("rmp-store-expiry")
+        val path = dir.resolve("store.json")
+        val packet = packet()
+        assertTrue(storeAt(path, maxAgeSeconds = 60).add(packet))
+
+        nowMs += 61_000 // past the 60 s storage TTL
+        val reloaded = storeAt(path, maxAgeSeconds = 60)
+        // Expiry is lazy, as in the reference: load does not prune,
+        // the first access does — and rewrites the file.
+        assertTrue(reloaded.contains(packet.packetId, packet.origin))
+        assertEquals(0, reloaded.size())
+        assertEquals(emptyMap<String, Map<String, JsonValue>>(), fileEntries(path))
+        assertEquals(0, storeAt(path, maxAgeSeconds = 60).size())
+    }
+
+    @Test
+    fun `cap eviction of the oldest is persisted`() {
+        val dir = Files.createTempDirectory("rmp-store-cap")
+        val path = dir.resolve("store.json")
+        val store = storeAt(path, maxPackets = 2)
+        val first = packet("first")
+        val second = packet("second")
+        val third = packet("third")
+        assertTrue(store.add(first))
+        nowMs += 1_000
+        assertTrue(store.add(second))
+        nowMs += 1_000
+        assertTrue(store.add(third)) // full: the oldest is evicted
+
+        val reloaded = storeAt(path, maxPackets = 2)
+        assertEquals(2, reloaded.size())
+        assertFalse(reloaded.contains(first.packetId, first.origin))
+        assertTrue(reloaded.contains(second.packetId, second.origin))
+        assertTrue(reloaded.contains(third.packetId, third.origin))
+    }
+
+    @Test
+    fun `remove and markAttempt are persisted`() {
+        val dir = Files.createTempDirectory("rmp-store-remove")
+        val path = dir.resolve("store.json")
+        val store = storeAt(path)
+        val delivered = packet("delivered")
+        val kept = packet("kept")
+        assertTrue(store.add(delivered))
+        assertTrue(store.add(kept))
+        store.markAttempt(kept.packetId, kept.origin)
+        assertTrue(store.remove(delivered.packetId, delivered.origin))
+        assertFalse(store.remove(delivered.packetId, delivered.origin))
+
+        val reloaded = storeAt(path)
+        assertEquals(listOf(kept), reloaded.allPending())
+        assertEquals(1L, fileEntries(path).values.single()["attempts"])
+    }
+
+    @Test
+    fun `in-memory default writes no file`() {
+        val dir = Files.createTempDirectory("rmp-store-memory")
+        val store = PacketStore(clockMs = { nowMs })
+        assertNull(store.path)
+        val packet = packet()
+        assertTrue(store.add(packet))
+        store.markAttempt(packet.packetId, packet.origin)
+        assertEquals(listOf(packet), store.allPending())
+        assertTrue(store.remove(packet.packetId, packet.origin))
+        assertNull(store.lastSaveError)
+        Files.list(dir).use { listing ->
+            assertEquals(emptyList<String>(), listing.map { it.fileName.toString() }.toList())
+        }
+    }
+
+    @Test
+    fun `a python-format store file loads`() {
+        // Hand-written in the shape rmp/store.py writes it:
+        // json.dumps default separators (", " and ": "), insertion
+        // order, stored_at a float of epoch seconds (time.time()).
+        val dir = Files.createTempDirectory("rmp-store-python")
+        val path = dir.resolve("store.json")
+        val packet = packet("from python")
+        val signature = packet.signature!!.toBase64()
+        Files.writeString(
+            path,
+            """{"${packet.origin}:${packet.packetId}": {"destination": "${bob.nodeId}", """ +
+                """"packet": {"type": "TEXT", "packet_id": "${packet.packetId}", """ +
+                """"origin": "${packet.origin}", "origin_pubkey": "${alice.publicKeyBytes.toBase64()}", """ +
+                """"destination": "${bob.nodeId}", "timestamp": "${packet.timestamp}", """ +
+                """"payload": {"text": "from python"}, "version": 1, "ttl": 5, """ +
+                """"signature": "$signature"}, "stored_at": 1760000000.123, "attempts": 2}}""",
+        )
+        val store = storeAt(path)
+        assertEquals(listOf(packet), store.pendingFor(bob.nodeId))
+        // The attempt count and stored_at survive a rewrite.
+        store.markAttempt(packet.packetId, packet.origin)
+        val entry = fileEntries(path).values.single()
+        assertEquals(3L, entry["attempts"])
+        assertEquals(1_760_000_000.123, entry["stored_at"])
+    }
+
+    @Test
+    fun `a save failure is recorded, never crashes the store, and clears`() {
+        val dir = Files.createTempDirectory("rmp-store-save-failure")
+        // The store's parent is a regular file: no save can succeed.
+        val blocker = dir.resolve("blocker")
+        Files.writeString(blocker, "not a directory")
+        val path = blocker.resolve("store.json")
+        val store = storeAt(path)
+        val packet = packet()
+        // The packet is still queued in memory; only a restart
+        // would lose it, and the failure is surfaced, not thrown
+        // into the node's receive/send paths.
+        assertTrue(store.add(packet))
+        assertEquals(listOf(packet), store.allPending())
+        assertNotNull(store.lastSaveError)
+
+        // Once the path is writable, the next save lands and the
+        // recorded error clears.
+        Files.delete(blocker)
+        store.markAttempt(packet.packetId, packet.origin)
+        assertNull(store.lastSaveError)
+        assertEquals(listOf(packet), storeAt(path).allPending())
+    }
+}

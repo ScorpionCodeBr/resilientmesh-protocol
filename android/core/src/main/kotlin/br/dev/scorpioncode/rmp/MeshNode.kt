@@ -1,5 +1,13 @@
 package br.dev.scorpioncode.rmp
 
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+
 // ---------------------------------------------------------------------------
 // RMP node: a participant in the mesh network (SPEC, section 7).
 //
@@ -2400,8 +2408,43 @@ class Router(
 
 // ---------------------------------------------------------------------------
 // Store-and-forward: keep packets to deliver later (SPEC, section 4.3).
-// In-memory only in this port (the Python reference also persists to a
-// JSON file; file persistence is future work for the Android app).
+//
+// Mirrors `rmp/store.py` `PacketStore`, including the on-disk format
+// when a path is given: one JSON object keyed by "origin:packet_id"
+// (a packet_id is only unique per origin), each value
+// {destination, packet, stored_at, attempts} with `packet` the
+// packet's JSON dict ([RmpPacket.toDict]) and `stored_at` in epoch
+// seconds (a JSON number, as Python's `time.time()` writes it; the
+// entry keeps milliseconds internally, so a file written here loads
+// in Python and one written by Python — or by the JavaScript/Rust
+// stores — loads here). Loading rekeys from the stored packet
+// itself, so a file written before the key carried the origin (bare
+// packet_id keys) still loads. With no path the queue is in memory
+// only, exactly as the reference's `PacketStore()`.
+//
+// Semantics, as in the reference: entries expire after
+// [PacketStore.maxAgeSeconds] (24 h default) and the queue holds at
+// most [PacketStore.maxPackets] (500 default), oldest evicted
+// first; expiry is lazy (pruned on add/pendingFor/allPending/
+// destinations/size, not on load or contains). A copy of a stored
+// packet with more TTL left replaces the stored one, keeping the
+// original stored_at and attempt count; a copy with as much or less
+// changes nothing. A corrupt or unreadable file starts empty
+// instead of crashing the node (and the next save rewrites it); an
+// entry that is not a well-formed stored packet is dropped on load
+// rather than crashing a later retry — the one place this is
+// stricter than the reference, which keeps such an entry until it
+// is touched (the JavaScript and Rust stores do the same). The
+// stored destination is likewise taken from the packet itself on
+// load and on a higher-TTL replacement, where the reference keeps
+// the entry's original field. Saves are atomic (a fresh temp file
+// in the same directory, fsynced, then renamed over the target —
+// the [Identity.save] pattern), rewritten on every change: simple
+// and robust at this scale.
+//
+// This is NOT a guaranteed mailbox: stored packets expire and the
+// oldest are discarded when full. "Try again later" beats "lose
+// the message"; nobody should count on delivery without an ACK.
 // ---------------------------------------------------------------------------
 
 /** How long a stored packet stays valid (24h) and how many packets fit in storage. */
@@ -2412,6 +2455,10 @@ class PacketStore(
     val maxAgeSeconds: Int = DEFAULT_MAX_AGE_SECONDS,
     val maxPackets: Int = DEFAULT_MAX_PACKETS,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    // The JSON file the queue persists to, or null for in memory
+    // only (the default). Last, so existing positional callers keep
+    // their meaning; new callers pass it by name.
+    val path: Path? = null,
 ) {
     private data class Entry(
         val destination: String,
@@ -2426,6 +2473,140 @@ class PacketStore(
     // one — the retry then sent the wrong packet, or never sent the
     // genuine one.
     private val entries = LinkedHashMap<Pair<String, String>, Entry>()
+
+    /**
+     * The last save failure, if the file could not be written (the
+     * in-memory queue still holds the packets; only a restart would
+     * lose them). The reference raises a save failure from the
+     * mutating call, but the node's receive/send paths return
+     * statuses, not errors, and run on radio callback threads — an
+     * exception escaping `add` there would kill the callback that
+     * was delivering a packet. So the failure is recorded here for
+     * the caller to surface instead of vanishing (the Rust store's
+     * `last_save_error` approach), and cleared by the next
+     * successful save.
+     */
+    @Volatile
+    var lastSaveError: String? = null
+        private set
+
+    init {
+        if (path != null) load()
+    }
+
+    // -- persistence ----------------------------------------------------
+
+    private fun load() {
+        val file = path ?: return
+        val data = try {
+            // readAllBytes + String, not Files.readString: the same
+            // one-code-path rule as Identity.load (readString is a
+            // Java 11 API Android only provides from API 33).
+            JsonParser.parse(String(Files.readAllBytes(file), Charsets.UTF_8))
+        } catch (e: Exception) {
+            // Missing, corrupted or unreadable file: start empty
+            // instead of crashing the node (the next save rewrites
+            // the file).
+            return
+        }
+        if (data !is Map<*, *>) return // not a store file: empty
+        for (rawEntry in data.values) {
+            // Rekey from the stored packet itself: files written
+            // before the key carried the origin used the bare
+            // packet_id, and the packet dict names its origin. The
+            // packet is validated with the wire layer's exact-type
+            // rules; an entry that is not a stored packet (bad
+            // packet, no stored_at, negative attempts) is dropped
+            // here, not left to crash a retry.
+            val entry = rawEntry as? Map<*, *> ?: continue
+            val storedAtSeconds = when (val raw = entry["stored_at"]) {
+                is Long -> raw.toDouble()
+                is Int -> raw.toDouble()
+                is Double -> raw
+                else -> continue
+            }
+            if (!storedAtSeconds.isFinite()) continue
+            val attempts = when (val raw = entry["attempts"]) {
+                is Long -> if (raw in 0..Int.MAX_VALUE.toLong()) raw.toInt() else continue
+                is Int -> if (raw >= 0) raw else continue
+                else -> continue
+            }
+            @Suppress("UNCHECKED_CAST")
+            val packetDict = entry["packet"] as? Map<String, JsonValue> ?: continue
+            val packet = try {
+                RmpPacket.fromDict(packetDict)
+            } catch (e: Exception) {
+                continue
+            }
+            // A repeated rekeyed entry overwrites in place, keeping
+            // the first insertion position (the reference's dict).
+            entries[packet.origin to packet.packetId] = Entry(
+                destination = packet.destination,
+                packet = packet,
+                storedAtMs = Math.round(storedAtSeconds * 1000.0),
+                attempts = attempts,
+            )
+        }
+    }
+
+    /**
+     * Rewrite the file from the in-memory queue. Never throws: a
+     * failure lands in [lastSaveError] (see there for why).
+     * Callers hold this store's lock (every public method is
+     * synchronized; [load] runs in init, before the store is
+     * shared).
+     */
+    private fun save() {
+        val file = path ?: return
+        try {
+            val byKey = LinkedHashMap<String, JsonValue>()
+            for ((key, entry) in entries) {
+                byKey["${key.first}:${key.second}"] = linkedMapOf<String, JsonValue>(
+                    "destination" to entry.destination,
+                    "packet" to entry.packet.toDict(),
+                    // Epoch seconds as a JSON number, as Python
+                    // writes it; milliseconds internally.
+                    "stored_at" to entry.storedAtMs / 1000.0,
+                    "attempts" to entry.attempts,
+                )
+            }
+            // CanonicalJson spells the same JSON object Python's
+            // json.dumps writes (sorted keys here; Python preserves
+            // insertion order — both load either).
+            val bytes = CanonicalJson.dumps(byKey).toByteArray(Charsets.UTF_8)
+            val dir = file.toAbsolutePath().parent
+            Files.createDirectories(dir)
+            val tmp = Files.createTempFile(dir, file.fileName.toString() + ".", ".tmp")
+            try {
+                FileChannel.open(tmp, StandardOpenOption.WRITE).use { channel ->
+                    val buffer = ByteBuffer.wrap(bytes)
+                    while (buffer.hasRemaining()) {
+                        channel.write(buffer)
+                    }
+                    channel.force(true)
+                }
+                try {
+                    Files.move(
+                        tmp, file,
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                } catch (e: AtomicMoveNotSupportedException) {
+                    Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING)
+                }
+            } finally {
+                // No-op after a successful move (the temp name is
+                // gone); removes the partial temp file after a
+                // failed save.
+                runCatching { Files.deleteIfExists(tmp) }
+            }
+            lastSaveError = null
+        } catch (e: Exception) {
+            lastSaveError = e.message ?: e.toString()
+        }
+    }
+
+    // -- operations -------------------------------------------------------
 
     /**
      * Store a packet to try delivering later. Returns true when the
@@ -2454,7 +2635,11 @@ class PacketStore(
         val existing = entries[key]
         if (existing != null) {
             if (packet.ttl <= existing.packet.ttl) return false
-            entries[key] = existing.copy(packet = packet)
+            entries[key] = existing.copy(
+                destination = packet.destination,
+                packet = packet,
+            )
+            save()
             return true
         }
         if (entries.size >= maxPackets) {
@@ -2462,6 +2647,7 @@ class PacketStore(
             entries.remove(oldest)
         }
         entries[key] = Entry(packet.destination, packet, clockMs())
+        save()
         return true
     }
 
@@ -2495,9 +2681,11 @@ class PacketStore(
      */
     @Synchronized
     fun markAttempt(packetId: String, origin: String? = null) {
-        for (key in keysFor(packetId, origin)) {
+        val keys = keysFor(packetId, origin)
+        for (key in keys) {
             entries[key]?.let { it.attempts += 1 }
         }
+        if (keys.isNotEmpty()) save()
     }
 
     /**
@@ -2510,7 +2698,11 @@ class PacketStore(
     fun remove(packetId: String, origin: String? = null): Boolean {
         val keys = keysFor(packetId, origin)
         for (key in keys) entries.remove(key)
-        return keys.isNotEmpty()
+        if (keys.isNotEmpty()) {
+            save()
+            return true
+        }
+        return false
     }
 
     @Synchronized
@@ -2540,5 +2732,6 @@ class PacketStore(
         val now = clockMs()
         val expired = entries.filter { now - it.value.storedAtMs > maxAgeSeconds * 1000L }.keys.toList()
         for (key in expired) entries.remove(key)
+        if (expired.isNotEmpty()) save()
     }
 }
