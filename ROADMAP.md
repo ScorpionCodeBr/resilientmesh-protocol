@@ -2384,14 +2384,31 @@ limiting against DoS; no PKI/automatic key exchange.
   the `:core` jar or the app; beacons, encrypted relay,
   rotation/revocation, routes, payment, Python-written
   identity/store files loading in Kotlin). Kotlin<->JavaScript
-  and Kotlin<->Rust remain covered by vectors + matrix + their
-  Python live exchange, not yet live against each other; the
+  and Kotlin<->Rust then remained covered by vectors + matrix +
+  their Python live exchange, not yet live against each other
+  (closed by the next bullet); the
   rejected-beacon status string diverges (`"beacon"` in
   Python/Kotlin, `"invalid"`/`"dropped"` in JavaScript/Rust)
   with identical learning behavior, recorded in
   `docs/INTEROP.md`. Simulation only — no radio claim (406
   Python tests, 71 JS node checks, 327 Kotlin `:core` tests,
   140 Rust tests).
+* **All six live interop pairs (Dec/2026):** the last two pairs
+  now exchange real frames live, closing the 4x4 matrix:
+  Kotlin<->JavaScript and Kotlin<->Rust
+  (`tests/test_kt_js_rs_interop.py`, reusing the Kotlin, JS and
+  Rust harness drivers — for each pair: beacons learned both
+  ways with encryption keys proven by auto-encrypted sends
+  carrying no explicit key, encrypted text each way decrypted
+  only at the destination with the plaintext absent from the
+  frame, SOS delivered each way, duplicate copies dropped, and
+  distance-vector route advertisements converging through the
+  Kotlin relay so unicast goes directed to the next hop instead
+  of flooding, unread by the relay). All six pairs of the four
+  implementations are now proven live in simulation, on top of
+  the shared vectors and the behavioral matrix. Simulation only
+  — no radio claim (410 Python tests, 71 JS node checks, 327
+  Kotlin `:core` tests, 140 Rust tests).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

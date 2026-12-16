@@ -169,9 +169,13 @@ def _build_harness() -> None:
         )
 
 
-@pytest.fixture(scope="session")
-def kt_launch() -> list[str]:
-    """The harness launch command, building it first when stale."""
+def kt_launch_command() -> list[str]:
+    """The harness launch command, building it first when stale.
+
+    A plain function (not only a fixture) so other suites that
+    drive the Kotlin node — tests/test_kt_js_rs_interop.py — can
+    define their own session fixture around the same launch and
+    skip logic instead of duplicating it."""
     java = _find_java()
     if java is None:
         pytest.skip(
@@ -190,6 +194,11 @@ def kt_launch() -> list[str]:
     )
     return [java, "-cp", classpath,
             "br.dev.scorpioncode.rmp.InteropHarnessKt"]
+
+
+@pytest.fixture(scope="session")
+def kt_launch() -> list[str]:
+    return kt_launch_command()
 
 
 class KtNode:

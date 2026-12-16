@@ -238,23 +238,26 @@ by `tests/test_behavioral_matrix.py`, so deleting or renaming a
 proving test turns the suite red instead of silently shrinking the
 parity claim.
 
-Live exchange covers the pairs, each node driven through a
-JSON-lines/hex-frames harness in simulation (frames handed between
-processes by the test; no radio): Python<->JavaScript
-(`tests/test_js_interop.py`), Python<->Rust
-(`tests/test_rs_interop.py`), JavaScript<->Rust
+Live exchange covers all six pairs of the four implementations,
+each node driven through a JSON-lines/hex-frames harness in
+simulation (frames handed between processes by the test; no
+radio): Python<->JavaScript (`tests/test_js_interop.py`),
+Python<->Rust (`tests/test_rs_interop.py`), JavaScript<->Rust
 (`tests/test_js_rs_interop.py`: beacons and keys both ways,
 encrypted relay unread by the relay, SOS, duplicates, route
-convergence and directed unicast), and Python<->Kotlin
+convergence and directed unicast), Python<->Kotlin
 (`tests/test_kt_interop.py`, harness in
 `android/core/src/interop/`, a separate source set that does not
 ship in the `:core` jar or the Android app: beacons, encrypted
 relay, rotation/revocation, route convergence, payment intents,
-and Python-written identity/store files loading in Kotlin). The
-remaining pairs (Kotlin<->JavaScript, Kotlin<->Rust) are not yet
-exchanged live; they are covered by the shared vectors, the
-behavioral matrix, and their live exchange with the Python
-reference. One known vocabulary divergence, behavior identical:
+and Python-written identity/store files loading in Kotlin), and
+Kotlin<->JavaScript plus Kotlin<->Rust
+(`tests/test_kt_js_rs_interop.py`: for each pair, beacons and
+keys both ways, encrypted text each way decrypted only at the
+destination, SOS each way, duplicates dropped, and route
+convergence through the Kotlin relay with directed unicast the
+relay cannot read). One known vocabulary divergence, behavior
+identical:
 a rejected beacon's receive status is `"beacon"` in Python/Kotlin
 and `"invalid"`/`"dropped"` in JavaScript/Rust — what is learned
 (or not) is the same.
