@@ -24,7 +24,7 @@
 > custo medido igual ao caminho mais curto). Desde a v0.6 há também um **app Android** (Kotlin)
 > com transportes reais de BLE e Wi-Fi Direct e uma tela única — o APK
 > agora **compila aqui**, mas **nunca foi instalado nem rodado num
-> celular**: o núcleo Kotlin está verificado (328 testes,
+> celular**: o núcleo Kotlin está verificado (334 testes,
 > formato de fio idêntico ao Python). Ver
 > [`android/BUILD.md`](android/BUILD.md) e
 > [`docs/FIELD_TEST.md`](docs/FIELD_TEST.md). Os transportes de rádio
@@ -45,7 +45,7 @@ Este é um projeto **Open-Source** focado na especificação, arquitetura e impl
 
 ---
 
-## 🚀 Como rodar (3 comandos)
+## 🚀 Como rodar
 
 Você precisa de Python 3.11+ e internet no primeiro `pip install`
 (no Windows, troque `.venv/bin/` por `.venv\Scripts\`):
@@ -55,10 +55,17 @@ git clone https://github.com/ScorpionCodeBr/resilientmesh-protocol.git
 cd resilientmesh-protocol
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python scripts/demo_mesh.py   # demo primeiro: ~3 s, 11 cenários
-.venv/bin/python -m pytest -q           # suíte completa (minutos; os testes
-                                        # de interop Kotlin são pulados sem
-                                        # JDK 17 / rota Gradle)
+.venv/bin/python -m pytest -q -rs       # suíte completa: espere vários
+                                        # minutos (mais na primeira vez,
+                                        # enquanto os harnesses de interop
+                                        # Rust/Kotlin compilam)
 ```
+
+Skips no resumo do pytest são esperados quando faltam toolchains
+opcionais (Node.js, Cargo, ou JDK 17 / rota Gradle para os testes
+de interop Kotlin); `-rs` mostra o motivo de cada skip. Uma suíte
+de interop pulada significa que aquele par de linguagens **não**
+foi verificado na sua máquina — não é um passe.
 
 A demo mostra 3 nós em linha (A — B — C), em que **A não alcança C
 diretamente**: a mensagem chega a C passando por B (multi-hop), o SOS
@@ -75,22 +82,58 @@ Dois nós **reais** conversando por TCP (dois terminais):
 .venv/bin/python -m rmp.cli node --identity bia.pem --name Bia --port 9002 --peer 127.0.0.1:9001
 ```
 
-Depois, no terminal da Ana (beacons imediatos ao iniciar, depois a
-cada 30 s; a Bia aparece em `/peers` em segundos):
+A descoberta é assimétrica no início: cada nó emite beacon
+imediatamente ao iniciar, depois a cada 30 s. A Ana iniciou
+primeiro, então o primeiro beacon dela foi para o nada (a Bia
+ainda não estava escutando); o primeiro beacon da Bia chega à Ana
+na hora, então a Ana vê a Bia em segundos — mas a Bia pode não ver
+a Ana em `/peers` por até 30 s, até o próximo beacon da Ana. Isso
+é o temporizador, não uma falha.
+
+No terminal da Ana:
 
 ```
 rmp> /peers
+  <node_id completo da Bia> Bia link 100%
 rmp> /msg Bia olá da Ana
+(message to <8 primeiros caracteres do id da Bia>... sent to 1 known neighbor(s) — delivery not confirmed yet; also queued for retry)
 rmp> /sos preciso de ajuda no abrigo
+(SOS sent to 1 known neighbor(s) — delivery not confirmed yet; also queued for retry)
 rmp> /help
 rmp> /quit
 ```
 
-`/msg` também aceita prefixo único do `node_id`. "Queued for retry —
-delivery not confirmed yet" significa exatamente isso: guardado e
-retentado, não falhou. `keygen` recusa sobrescrever identidade
-existente (`--force` só para substituir de verdade).
+No terminal da Bia as mensagens chegam sozinhas (o texto é
+decifrado para exibição — ele viajou cifrado de ponta a ponta,
+porque a Ana aprendeu a chave da Bia pelo beacon dela):
 
+```
+[TEXT from <8 primeiros caracteres do id da Ana>] olá da Ana
+rmp>
+[SOS from <8 primeiros caracteres do id da Ana>] preciso de ajuda no abrigo
+rmp> /inbox
+  [TEXT] from <8 primeiros caracteres do id da Ana>: olá da Ana
+  [SOS] from <8 primeiros caracteres do id da Ana>: preciso de ajuda no abrigo
+rmp> /quit
+```
+
+"Sent to N known neighbor(s) — delivery not confirmed yet"
+significa que o pacote saiu para os vizinhos que este nó conhece;
+esses envios não têm ACK, então a entrega não está provada. "Also
+queued for retry" na primeira mensagem é normal via TCP: um
+beacon sozinho não prova que o destino é alcançável (SPEC seção
+6.4), então o pacote é transmitido **e** mantido em
+store-and-forward até o destino ser provado alcançável. "Queued
+for retry" sem "sent to" significa que nenhum vizinho conhecido
+foi alcançado e o pacote está só guardado, retentado quando um
+vizinho aparecer. `/msg` também aceita prefixo único do
+`node_id`. `keygen` recusa sobrescrever identidade existente
+(`--force` só para substituir de verdade).
+
+As outras implementações têm quickstarts próprios:
+[JavaScript](impl-js/README.md#quickstart-two-nodes-in-memory),
+[Rust](impl-rs/README.md#quickstart) e
+[Kotlin (`:core`)](android/core/README.md#quickstart).
 ---
 
 ## 🏛️ Arquitetura
@@ -119,10 +162,15 @@ android/        app Android (1.0.0-rc.1) — Kotlin, rádios reais; o APK
                 compila aqui (ver android/BUILD.md), mas nunca foi
                 instalado nem rodado num celular
   core/          porte em Kotlin puro de rmp/ (formato de fio idêntico,
-                 328 testes) — MeshNode, Packet, Cbor, Crypto, Fragment,
+                 334 testes) — MeshNode, Packet, Cbor, Crypto, Fragment,
                  Ack, Presence, Rotation, Routing, Transport (interface)
   app/           transportes BLE + Wi-Fi Direct, MeshService em primeiro
                  plano, tela única (vizinhos, inbox, envio, SOS)
+impl-js/         camada de fio + nó em JavaScript (vetores + interop vivo em simulação)
+                 quickstart: impl-js/README.md
+impl-rs/         camada de fio + nó completo em Rust (roteamento, ACKs, rotação, meio emulado, TCP loopback real, persistência de identidade + fila)
+                 quickstart: impl-rs/README.md
+android/core/    quickstart Kotlin: android/core/README.md
 ```
 
 **Especificação completa:** [`docs/SPEC.md`](docs/SPEC.md) — formato do

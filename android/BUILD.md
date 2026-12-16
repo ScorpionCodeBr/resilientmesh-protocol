@@ -1,24 +1,23 @@
-# RMP v0.6 — Building the Android app
+# Building the Android app
 
-> **Honest status (updated 2026-12-16): the app COMPILES here now —
+> **Honest status (updated 2026-12-16): the app COMPILES —
 > `:app:assembleDebug` succeeded and produced a signed debug APK
-> (see below). It has still never run on a phone.** An Android SDK
-> was installed on this machine (platform 34, build-tools 34.0.0,
-> platform-tools, cmdline-tools under `~/workspace/.toolchain/android-sdk/`;
-> Gradle 8.5 under `~/workspace/.toolchain/gradle-8.5/`). What *was* compiled
-> and tested here is the `:core` module (pure Kotlin/JVM, 328 tests
-> — see below) plus the full `:app` module (BLE + Wi-Fi Direct + UI).
-> The `:app` module is written against the Android SDK 34 APIs and
-> still carries `VERIFY IN ANDROID STUDIO` markers where a signature
-> was uncertain — those are runtime behaviors, not compile errors.
+> (see below). It has still never run on a phone.** What was
+> compiled and tested is the `:core` module (pure Kotlin/JVM,
+> 334 tests — counted from the `@Test` annotations and the Gradle
+> test reports on 2026-12-16) plus the full `:app` module
+> (BLE + Wi-Fi Direct + UI). The `:app` module is written against
+> the Android SDK 34 APIs and still carries
+> `VERIFY IN ANDROID STUDIO` markers where a signature was
+> uncertain — those are runtime behaviors, not compile errors.
 > Build it in Android Studio and resolve those items, then run the
 > field test, before claiming anything works on a real phone.
 >
-> Rebuild on this machine with one command (it works around this
-> VM's sandbox proxy/loopback quirks — see the script's comments):
+> To rebuild, open `android/` in Android Studio, or install
+> Gradle 8.5 yourself and run from `android/`:
 >
 > ```bash
-> ~/workspace/.toolchain/build-rmp.sh :core:test :app:assembleDebug
+> gradle :core:test :app:assembleDebug
 > # APK: android/app/build/outputs/apk/debug/app-debug.apk
 > # Verified 2026-12-16: BUILD SUCCESSFUL, 7,878,020 bytes,
 > # sha256 6896294ab9b3e88cb1c5d49a727d8a8205105c5ef3c33ed9058e3e0100af2f02,
@@ -47,8 +46,8 @@
 
 ## Build the core only (no Android SDK needed)
 
-The `:core` module is pure Kotlin/JVM. It was built and tested here
-with `kotlinc` directly (same versions as the Gradle files: Kotlin
+The `:core` module is pure Kotlin/JVM. It can also be built and
+tested with `kotlinc` directly (same versions as the Gradle files: Kotlin
 1.9.22, JUnit 5.10.2):
 
 ```bash
@@ -62,49 +61,19 @@ kotlinc -jvm-target 17 \
 java -jar junit-platform-console-standalone-1.10.2.jar \
   --class-path "/tmp/rmp-build/main:/tmp/rmp-build/test:core/src/test/resources:/path/to/kotlin-stdlib.jar" \
   --scan-class-path /tmp/rmp-build/test
-# Verified Dec/2026: 126 tests found, 126 successful, 0 failed.
 # (kotlin-stdlib.jar is required on the runtime classpath — without
 # it every test fails with NoClassDefFoundError: kotlin/jvm/internal/Intrinsics.)
 ```
 
-In Android Studio the same tests run as the `:core` unit tests
-(`./gradlew :core:test`). They also run here via the Gradle build
-(see the one-command rebuild above): verified 2026-12-15, 306 tests,
-0 failures — 302 plus 4 payment-intent tests (SPEC section 8:
-sendPaymentIntent double-signs the intent, and a forged, inflated
-or expired intent is counted in `paymentDropped` and never
-delivered locally, relaying continues); before that, 302 — 300 plus
-1 official-announcement delivery-gate test and 1 broadcast-send
-test
-(SPEC section 9: an official claim from an untrusted key is
-counted and never delivered locally, relaying continues); before
-that, 300 — 298 plus 2 rotation-persistence tests (a rotation
-re-saves `identity.pem` before announcing, so STOP/START cannot
-resurrect the retired key); before that, 298 — 287 plus 11
-store-and-forward persistence tests (the
-Kotlin `PacketStore` now persists the queue in the Python
-reference's JSON format, and `MeshService` passes `store.json` in
-the private files dir, so queued packets survive STOP/START and
-process death); before that, 287 — 281 plus 6 peer-handle binding
-tests (directed sends on the real radios: binding only from a
-verified beacon, routed unicast and breadcrumb ACK directed to
-the bound peer, flood fallback, rebind/expiry/cap); before that,
-up from 221 on 2026-12-09 (field-test hardening:
-table caps, neighbor/contact-key expiry, relay-client cap);
-before that, 221 tests, 0 failures — 220 with the v0.8 store-staleness
-fix (PacketStore keeps the best-TTL copy) and 221 with the v0.8
-gap fix (flood fallback restarts the TTL; the new test waits
-for Bob's route via Vic and Dave's via Eve to settle — reachability
-alone is not enough, a better path rides the next periodic
-advertisement), and from 197 with the v0.7 routed-ACKs
-tests (ACK unicast along the return path, no-breadcrumb flood
-fallback, origin stops best-effort ACKs) and from 190 with the
-v0.7 routed-fragments tests (fragment unicast per hop, flood
-fallback, no-route flood, reliable send) and from 164 with the
-v0.7 distance-vector routing tests (route table, route-update
-frame, node wiring, cross-language vectors) and from 128 with
-the v0.7 key-rotation and revocation tests (frames, registry, node
-wiring, cross-language vectors) and the v0.7 router TTL fix tests.
+In Android Studio the same tests run as the `:core` unit tests.
+From `android/` with Gradle 8.5 installed yourself, the same
+suite runs as `gradle :core:test` (there is no `gradlew` script in
+the repo yet — see "What you need" above). Current count:
+**334 tests**, counted from the `@Test` annotations under
+`core/src/test/` and matching the Gradle test reports
+(2026-12-16), 0 failures, 0 skipped. Older per-round counts are
+in the git history; they are not repeated here, where they only
+went stale.
 
 ## Build the app (Android Studio, SDK 34)
 
@@ -116,7 +85,10 @@ wiring, cross-language vectors) and the v0.7 router TTL fix tests.
    `notifyCharacteristicChanged` / `writeCharacteristic` signatures,
    Wi-Fi Direct `EXTRA_WIFI_P2P_INFO` and `WifiP2pConfig` on API 34,
    and whether the foreground service also needs `dataSync`).
-4. `./gradlew :app:assembleDebug`, install the APK on two phones.
+4. Build the debug APK (`gradle :app:assembleDebug` from
+   `android/`, or the equivalent Android Studio action; there is
+   no `gradlew` script in the repo yet), then install it on two
+   phones.
 
 ## Regenerate the cross-language vectors
 
@@ -126,7 +98,7 @@ running it twice produces identical output). Re-run it whenever the
 Python wire format changes, then re-run the Kotlin tests:
 
 ```bash
-cd ~/workspace/mensageiro-mesh  # repo root
+# from the repo root:
 .venv/bin/python android/scripts/gen_vectors.py
 ```
 
@@ -137,7 +109,7 @@ android/
   settings.gradle.kts / build.gradle.kts / gradle.properties
   gradle/wrapper/gradle-wrapper.properties   (Gradle 8.5)
   core/            pure Kotlin/JVM port of rmp/ (packet, CBOR, crypto,
-                   fragment, ACK, presence, limits, MeshNode) + 328 tests
+                   fragment, ACK, presence, limits, MeshNode) + 334 tests
   core/README.md   wire-format contract (read before touching :core)
   app/             Android app: BLE + Wi-Fi Direct transports,
                    foreground MeshService, one-screen UI
@@ -146,9 +118,9 @@ android/
     gen_vectors.py cross-language test vectors (Python -> Kotlin)
 ```
 
-## What is NOT built here
+## What is NOT verified yet
 
-- The `:app` module compiles here now (see the status at the top),
+- The `:app` module compiles (see the status at the top),
   but the 6 `VERIFY IN ANDROID STUDIO` items are still unverified
   at runtime; there may be more.
 - Nothing has run on a phone. The field test in

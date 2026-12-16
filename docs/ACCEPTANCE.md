@@ -105,3 +105,59 @@ does not by itself close v1.0. Remaining closing gates: a final
 adversarial pass (after the packet-size cap, slowloris caps and
 store quarantine above), re-running
 these personas against the fixed tree, and the formal spec freeze.
+
+## Re-run against the fixed tree (2026-12-16, commit `8e67fc4`)
+
+The three personas were re-run from clean copies, plus a final
+adversarial pass. Grades before this round's fixes: common user
+5/10, hurried user 6/10 (understand 8, demo 9, actually use 4).
+Core cryptography held (forgery, replay, spoofed origin, tampered
+payload, TTL abuse, oversized frames all rejected); the failures
+were at the edges:
+
+- **Encrypted text was unreadable in the CLI** (both user personas,
+  high): automatic E2EE delivered `<encrypted>` and `/inbox` dumped
+  the raw envelope. Fixed: the CLI decrypts for display when the
+  packet is addressed to this node, with honest fallbacks, and an
+  end-to-end two-node test now requires readable plaintext in the
+  recipient's output. Send feedback now says when a message was
+  sent to known neighbors (delivery still unconfirmed) instead of
+  only "queued"; README shows both terminals and the up-to-30 s
+  discovery asymmetry; JS/Rust/Kotlin quickstarts are linked;
+  `android/BUILD.md` no longer instructs outsiders to run an
+  author-local toolchain path; Kotlin count corrected to 334.
+- **Payload schema / canonical fields** (adversarial F1/F2, high):
+  signed-but-malformed payloads could crash a relay's callback,
+  poison dedup, inject terminal escapes through latitude/currency/
+  beacon-name fields, or break JSON-to-CBOR transcoding. Fixed in
+  the Python reference: per-type payload schema and canonical
+  packet fields are validated before dedup/delivery/relay/store,
+  `on_message` exceptions are isolated from relaying, transcoding
+  never raises out of `receive()`, and terminal cleaning covers
+  C1/bidi controls on every peer-supplied field printed. Pinned by
+  `tests/test_payload_schema.py` (97 tests) and CLI tests.
+  **Parity debt recorded:** the same schema gate still has to land
+  in Kotlin/JavaScript/Rust with a shared behavioral-matrix case
+  before the interop sub-milestone can claim it.
+
+Remaining adversarial findings, recorded not yet fixed (next
+rounds, in order): fragment-ACK generation and rotation flooding
+without a control-frame budget, reassembler slot exhaustion;
+store entries that are valid JSON but malformed (crash on load
+paths, entry cap not applied on load, future `stored_at`, file
+mode); control frames over 200 bytes / extra keys accepted and
+repeated CBOR decode cost on junk frames; payment-intent replay
+by rewrap (`intent_id` dedup only in the external queue); TCP
+loopback drip slowloris (per-`recv` timeout, 10 MB buffer vs the
+1 MB packet cap); no timestamp freshness window for packets,
+official announcements or beacons on a fresh node; inbox bounded
+by count, not bytes; TTL is unsigned and inflatable on a captured
+copy. SPEC wording that overclaims against these (sections 2.2,
+4.4, 4.5, 5.1, 6.1) must be aligned with the decided behavior.
+
+Verdict: the gate again **found real flaws; the user-blocking and
+relay-crashing ones are fixed and tested**, the rest are recorded
+above. v1.0 is **not** closed by this round: remaining closing
+gates are the recorded adversarial fixes (with 4-implementation
+parity), a persona re-run against the then-fixed tree, and the
+formal spec freeze.

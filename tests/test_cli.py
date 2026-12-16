@@ -25,15 +25,17 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _run_cli(monkeypatch, capsys, identity_path, commands, store=None):
+def _run_cli(monkeypatch, capsys, identity_path, commands, store=None,
+             peer=None, port=None, name=""):
     lines = iter(commands + ["/quit"])
     monkeypatch.setattr("builtins.input", lambda: next(lines))
     args = argparse.Namespace(
         identity=str(identity_path),
-        port=_free_port(),
-        peer=[],
+        port=port or _free_port(),
+        peer=peer or [],
         official_key=[],
         store=str(store) if store else None,
+        name=name,
     )
     assert cmd_node(args) == 0
     return capsys.readouterr().out
@@ -105,7 +107,7 @@ def test_cli_block_and_location_and_store(tmp_path, monkeypatch, capsys):
     assert "was already blocked here)" in out
     # No neighbor: the location queues instead of vanishing, and
     # --store persists the queue across the restart.
-    assert "(location queued" in out
+    assert "queued for retry" in out
     assert "usage: /location" in out
     queued = PacketStore(store_path)
     assert queued.destinations() == {dest}
@@ -185,3 +187,292 @@ def test_cli_sanitizes_peer_text(capsys):
     cleaned = _clean(forged)
     assert "\n" not in cleaned and "\x1b" not in cleaned
     assert "[OFFICIAL ANNOUNCEMENT]" in cleaned  # visible, not a new line
+
+
+def test_cli_clean_escapes_c1_and_bidi_controls():
+    from rmp.cli import _clean
+
+    controls = (
+        "".join(chr(code) for code in range(0x80, 0xA0))
+        + "".join(chr(code) for code in range(0x202A, 0x202F))
+        + "".join(chr(code) for code in range(0x2066, 0x206A))
+    )
+    cleaned = _clean("safe" + controls + "text")
+    for char in controls:
+        assert char not in cleaned
+    assert "\\x85" in cleaned  # C1 NEL, visible escape
+    assert "\\u202e" in cleaned  # right-to-left override
+    assert "\\u2066" in cleaned  # left-to-right isolate
+    assert cleaned.startswith("safe") and cleaned.endswith("text")
+
+
+def _packet(packet_type, payload, destination="*" * 1):
+    from rmp.packet import Packet
+
+    return Packet(
+        type=packet_type,
+        origin="a" * 64,
+        origin_pubkey=b"\x00" * 32,
+        destination=destination,
+        payload=payload,
+    )
+
+
+def test_cli_incoming_sos_missing_longitude_and_peer_fields_cleaned(capsys):
+    from rmp.cli import _inbox_line, _print_incoming
+    from rmp.packet import PacketType
+
+    evil = "\u0085\u202e"
+    sos = _packet(
+        PacketType.SOS,
+        {"text": f"help{evil}", "latitude": f"1{evil}"},  # no longitude
+    )
+    _print_incoming(sos)  # must not KeyError
+    out = capsys.readouterr().out
+    assert evil not in out and "\u0085" not in out and "\u202e" not in out
+    assert "location: 1\\x85\\u202e, ?" in out
+    assert evil not in _inbox_line(None, sos)
+
+    location = _packet(
+        PacketType.LOCATION,
+        {"latitude": evil, "longitude": evil, "note": evil},
+    )
+    _print_incoming(location)
+    out = capsys.readouterr().out
+    assert evil not in out and out.count("\\x85\\u202e") == 3
+
+    payment = _packet(
+        PacketType.PAYMENT_INTENT,
+        {"intent": {"amount": f"9{evil}", "currency": f"BR{evil}",
+                    "memo": f"memo{evil}"}},
+    )
+    _print_incoming(payment)
+    out = capsys.readouterr().out
+    assert evil not in out and out.count("\\x85\\u202e") == 3
+
+    # A valid amount with a hostile unknown currency: format_amount
+    # embeds the currency, so the shown string must be cleaned too.
+    payment2 = _packet(
+        PacketType.PAYMENT_INTENT,
+        {"intent": {"amount": 1500, "currency": f"X{evil}", "memo": ""}},
+    )
+    assert evil not in _inbox_line(None, payment2)
+
+
+def test_cli_peer_and_pending_lines_clean_peer_fields():
+    from types import SimpleNamespace
+
+    from rmp.cli import _peer_line, _pending_line
+    from rmp.packet import PacketType
+
+    evil = "\u009b\u2066"
+    info = SimpleNamespace(node_id="b" * 64, name=f"Eve{evil}")
+    line = _peer_line(info, 1.0)
+    assert evil not in line and "\\x9b\\u2066" in line
+    assert "link 100%" in line
+
+    entry = SimpleNamespace(
+        relay=True,
+        packet=SimpleNamespace(
+            type=PacketType.TEXT,
+            destination=f"dest{evil}" + "c" * 32,
+            packet_id=f"id{evil}" + "d" * 32,
+        ),
+    )
+    line = _pending_line(entry)
+    assert evil not in line and "\\x9b\\u2066" in line
+
+
+def test_cli_encrypted_text_fallback_never_dumps_envelope(capsys):
+    from rmp.cli import _inbox_line, _print_incoming
+    from rmp.packet import PacketType
+
+    recipient = Node(Identity.generate("Bia"))
+    other = Identity.generate("Cid")
+    payload = {
+        "encrypted": True,
+        "ephemeral_pubkey": "EPHEMERAL-SECRET",
+        "nonce": "NONCE-SECRET",
+        "ciphertext": "CIPHERTEXT-SECRET",
+    }
+    # Addressed to somebody else: honest label, no envelope.
+    foreign = _packet(PacketType.TEXT, payload, destination=other.node_id)
+    _print_incoming(foreign, recipient)
+    out = capsys.readouterr().out
+    assert "not addressed to this node" in out
+    for secret in ("EPHEMERAL-SECRET", "NONCE-SECRET", "CIPHERTEXT-SECRET"):
+        assert secret not in out
+        assert secret not in _inbox_line(recipient, foreign)
+    # Addressed here but undecryptable: honest failure, no envelope.
+    broken = _packet(PacketType.TEXT, payload,
+                     destination=recipient.node_id)
+    _print_incoming(broken, recipient)
+    out = capsys.readouterr().out
+    assert "could not decrypt on this node" in out
+    assert "CIPHERTEXT-SECRET" not in out
+    assert "CIPHERTEXT-SECRET" not in _inbox_line(recipient, broken)
+
+
+def test_cli_pay_bad_cents_and_unknown_input_do_not_crash(
+    tmp_path, monkeypatch, capsys
+):
+    identity_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(identity_path)
+    dest = Identity.generate("Bia").node_id
+    out = _run_cli(
+        monkeypatch,
+        capsys,
+        identity_path,
+        [
+            f"/pay {dest} abc BRL",
+            f"/pay {dest} " + "9" * 5000 + " BRL huge",
+            f"/pay {dest} \u00b2 BRL superscript",
+            f"/pay {dest} 9999999999999999 BRL over-cap",
+            "hello there",
+            "/frobnicate",
+        ],
+    )
+    assert out.count("usage: /pay") == 3
+    assert "(payment intent refused:" in out  # over-cap, cleanly refused
+    assert out.count("use /msg <name> <text>") == 2
+
+
+def test_cli_send_feedback_distinguishes_reached_from_queued():
+    from types import SimpleNamespace
+
+    from rmp.cli import _send_feedback
+    from rmp.packet import PacketType
+
+    packet = _packet(PacketType.TEXT, {"encrypted": False, "text": "hi"})
+
+    def fake_node(queued, neighbors):
+        return SimpleNamespace(
+            is_queued=lambda packet_id: queued,
+            neighbor_infos=lambda: [
+                SimpleNamespace(node_id=f"{i:064d}")
+                for i in range(neighbors)
+            ],
+            heard_neighbors=lambda: [],
+        )
+
+    # Reached and not queued.
+    out = _send_feedback(fake_node(False, 2), packet,
+                         subject="message", peer_count=2)
+    assert "sent to 2 known neighbor(s)" in out
+    assert "delivery not confirmed yet" in out
+    assert "queued" not in out
+    # Transmitted to a known neighbor but still queued for retry
+    # (first TCP message after beacon discovery): both facts shown,
+    # never only "queued".
+    out = _send_feedback(fake_node(True, 1), packet,
+                         subject="message", peer_count=1)
+    assert "sent to 1 known neighbor(s)" in out
+    assert "also queued for retry" in out
+    # Nobody known: only the queue is claimed.
+    out = _send_feedback(fake_node(True, 0), packet,
+                         subject="message", peer_count=1)
+    assert "queued for retry" in out and "sent to" not in out
+    # Known neighbor but no configured peer to transmit to: no
+    # "sent" claim either.
+    out = _send_feedback(fake_node(True, 1), packet,
+                         subject="message", peer_count=0)
+    assert "queued for retry" in out and "sent to" not in out
+
+def test_cli_two_node_encrypted_text_readable_in_recipient_output(
+    tmp_path, monkeypatch, capsys
+):
+    """End to end over loopback TCP: Ana (library node) sends an
+    automatically encrypted text; Bia's CLI terminal shows the
+    plaintext live and again in /inbox — never "<encrypted>" and
+    never the ciphertext envelope."""
+    import time
+
+    bia_path = tmp_path / "bia.pem"
+    bia_identity = Identity.generate("Bia")
+    bia_identity.save(bia_path)
+    ana = Node(Identity.generate("Ana"))
+    bia_port = _free_port()
+    sent = {}
+
+    def fake_input():
+        if "packet" not in sent:
+            # Bia's CLI beacon teaches Ana Bia's encryption key.
+            deadline = time.time() + 5.0
+            while ana.known_encryption_key(bia_identity.node_id) is None:
+                assert time.time() < deadline, "beacon never arrived"
+                time.sleep(0.02)
+            packet = ana.send_text(
+                bia_identity.node_id, "meet at the shelter, bring water")
+            assert packet.payload.get("encrypted") is True
+            sent["packet"] = packet
+            time.sleep(0.5)  # let the TCP delivery + callback print
+            return "/inbox"
+        return "/quit"
+
+    try:
+        ana.start_tcp(0)
+        ana_port = ana._tcp.actual_port
+        ana.add_tcp_peer("127.0.0.1", bia_port)
+        monkeypatch.setattr("builtins.input", fake_input)
+        args = argparse.Namespace(
+            identity=str(bia_path), port=bia_port,
+            peer=[f"127.0.0.1:{ana_port}"], official_key=[],
+            store=None, name="Bia",
+        )
+        assert cmd_node(args) == 0
+    finally:
+        ana.stop_tcp()
+    out = capsys.readouterr().out
+    # Live callback and /inbox both show the decrypted plaintext.
+    assert out.count("meet at the shelter, bring water") >= 2
+    assert "<encrypted>" not in out
+    assert sent["packet"].payload["ciphertext"] not in out
+    assert "ciphertext" not in out
+
+
+def test_cli_msg_reached_neighbor_feedback(
+    tmp_path, monkeypatch, capsys
+):
+    """Ana's CLI sends to a reachable Bia: feedback says the packet
+    reached a known neighbor and delivery is unconfirmed,
+    instead of a bare "sent" or only "queued" (the first TCP
+    message after beacon discovery is transmitted and queued)."""
+    import time
+
+    ana_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(ana_path)
+    bia = Node(Identity.generate("Bia"))
+    ana_port = _free_port()
+    state = {"step": 0}
+
+    def fake_input():
+        state["step"] += 1
+        if state["step"] == 1:
+            bia.send_beacon()  # teach Ana's CLI Bia's name/key
+            time.sleep(0.5)
+            return "/peers"
+        if state["step"] == 2:
+            return f"/msg Bia hello from Ana"
+        return "/quit"
+
+    try:
+        bia.start_tcp(0)
+        bia_port = bia._tcp.actual_port
+        bia.add_tcp_peer("127.0.0.1", ana_port)
+        monkeypatch.setattr("builtins.input", fake_input)
+        args = argparse.Namespace(
+            identity=str(ana_path), port=ana_port,
+            peer=[f"127.0.0.1:{bia_port}"], official_key=[],
+            store=None, name="Ana",
+        )
+        assert cmd_node(args) == 0
+        deadline = time.time() + 5.0
+        while not bia.inbox and time.time() < deadline:
+            time.sleep(0.02)
+    finally:
+        bia.stop_tcp()
+    out = capsys.readouterr().out
+    assert "Bia" in out and "link 100%" in out
+    assert "sent to 1 known neighbor(s) — delivery not confirmed yet" in out
+    assert "also queued for retry" in out
+    assert bia.inbox and bia.decrypt_text(bia.inbox[-1]) == "hello from Ana"

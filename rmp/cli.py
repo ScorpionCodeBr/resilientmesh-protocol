@@ -68,13 +68,25 @@ def _clean(value: object) -> str:
     """Render peer-supplied text safely on a terminal.
 
     A sender must not be able to forge a local label (a fake
-    "[OFFICIAL ANNOUNCEMENT]" line) or drive the terminal with ANSI
-    escapes: control characters become visible escapes.
+    "[OFFICIAL ANNOUNCEMENT]" line), drive the terminal with ANSI
+    escapes, or visually reorder/spoof text: C0/C1 controls and
+    Unicode bidirectional controls become visible escapes.
     """
     out = []
     for char in str(value):
-        if char in "\n\r\t" or ord(char) < 0x20 or ord(char) == 0x7F:
-            out.append("\\n" if char == "\n" else f"\\x{ord(char):02x}")
+        code = ord(char)
+        if char == "\n":
+            out.append("\\n")
+        elif (
+            code < 0x20
+            or code == 0x7F
+            or 0x80 <= code <= 0x9F
+            or 0x202A <= code <= 0x202E
+            or 0x2066 <= code <= 0x2069
+        ):
+            out.append(
+                f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}"
+            )
         else:
             out.append(char)
     return "".join(out)
@@ -108,28 +120,178 @@ def _resolve_dest(node: Node, token: str) -> str | None:
     if len(matches) == 1:
         return matches.pop()
     if len(matches) > 1:
-        print(f"(ambiguous: {token!r} matches {len(matches)} neighbors; "
-              "use more characters)")
+        print(f"(ambiguous: {_clean(token)!r} matches {len(matches)} "
+              "neighbors; use more characters)")
     else:
-        print(f"(unknown neighbor {token!r}: run /peers, or paste the "
-              "full 64-character node_id)")
+        print(f"(unknown neighbor {_clean(token)!r}: run /peers, or "
+              "paste the full 64-character node_id)")
     return None
 
 
-def _print_incoming(packet: Packet) -> None:
-    """Show a message that just arrived (node callback)."""
-    payload = packet.payload
-    origin = packet.origin[:8]
+def _text_for_display(node: Node | None, packet: Packet) -> str:
+    """Readable TEXT body for this terminal, never a raw envelope.
+
+    Encrypted text is decrypted only when it is addressed to this
+    node (including an address this node rotated away from; the
+    current key may still fail, which is reported honestly). A
+    failure or a packet for somebody else yields a plain label —
+    ciphertext and envelope fields are never dumped.
+    """
+    payload = packet.payload if isinstance(packet.payload, dict) else {}
+    if not payload.get("encrypted"):
+        text = payload.get("text")
+        return text if isinstance(text, str) else "<empty or unreadable text>"
+    if node is None:
+        return "<encrypted — cannot decrypt here>"
+    addressed_here = packet.destination == node.node_id or (
+        packet.destination in getattr(node, "old_node_ids", ())
+    )
+    if not addressed_here:
+        return "<encrypted — not addressed to this node>"
+    try:
+        return node.decrypt_text(packet)
+    except Exception:
+        return "<encrypted — could not decrypt on this node>"
+
+
+def _payment_for_display(payload: dict) -> str:
+    """Clean one-line payment-intent summary (amount, currency, memo)."""
+    intent = payload.get("intent")
+    if not isinstance(intent, dict):
+        return "<unreadable payment intent>"
+    amount = intent.get("amount")
+    currency = intent.get("currency", "BRL")
+    if isinstance(amount, int) and not isinstance(amount, bool) \
+            and isinstance(currency, str):
+        shown = format_amount(amount, currency)
+    else:
+        shown = f"{_clean(amount)} {_clean(currency)}"
+    return (
+        f"{_clean(shown)} — {_clean(intent.get('memo', ''))} "
+        "(signed promise, not settled)"
+    )
+
+
+def _packet_body(node: Node | None, packet: Packet) -> str:
+    """Safe one-line body summary shared by live print and /inbox."""
+    payload = packet.payload if isinstance(packet.payload, dict) else {}
     if packet.type == PacketType.TEXT:
-        text = payload.get("text", "<encrypted>")
-        print(f"\n[TEXT from {origin}] {_clean(text)}")
+        return _clean(_text_for_display(node, packet))
+    if packet.type == PacketType.SOS:
+        body = _clean(payload.get("text", ""))
+        if "latitude" in payload or "longitude" in payload:
+            body += (
+                f" (location: {_clean(payload.get('latitude', '?'))}, "
+                f"{_clean(payload.get('longitude', '?'))})"
+            )
+        return body
+    if packet.type == PacketType.LOCATION:
+        return (
+            f"{_clean(payload.get('latitude', '?'))}, "
+            f"{_clean(payload.get('longitude', '?'))} — "
+            f"{_clean(payload.get('note', ''))}"
+        )
+    if packet.type == PacketType.BROADCAST:
+        return _clean(payload.get("text", ""))
+    if packet.type == PacketType.PAYMENT_INTENT:
+        return _payment_for_display(payload)
+    return f"<{_clean(getattr(packet.type, 'value', packet.type))} packet>"
+
+
+def _inbox_line(node: Node | None, packet: Packet) -> str:
+    kind = _clean(getattr(packet.type, "value", packet.type))
+    return (
+        f"  [{kind}] from {_clean(str(packet.origin)[:8])}: "
+        f"{_packet_body(node, packet)}"
+    )
+
+
+def _peer_line(info, quality: float | None) -> str:
+    quality_text = f" link {quality:.0%}" if quality is not None else ""
+    name_text = f" {_clean(info.name)}" if info.name else ""
+    return f"  {_clean(info.node_id)}{name_text}{quality_text}"
+
+
+def _pending_line(entry) -> str:
+    kind = "relay" if entry.relay else "own"
+    packet = entry.packet
+    packet_type = _clean(getattr(packet.type, "value", packet.type))
+    return (
+        f"  [{packet_type}] {kind} to "
+        f"{_clean(str(packet.destination)[:16])}... "
+        f"id {_clean(str(packet.packet_id)[:8])}"
+    )
+
+
+def _known_neighbor_count(node: Node) -> int:
+    try:
+        ids = {info.node_id for info in node.neighbor_infos()}
+        ids |= set(node.heard_neighbors())
+    except Exception:
+        return 0
+    return len(ids)
+
+
+def _send_feedback(node: Node, packet: Packet, *, subject: str,
+                   peer_count: int = 0, extra: str = "") -> str:
+    """Honest send outcome from the public Node API.
+
+    The send methods return only the Packet; the reached-neighbor
+    set stays inside Node._send and no exact reached count is
+    exposed. Two public facts are combined instead:
+
+    * is_queued(): a fresh packet that is not queued reached at
+      least one neighbor; a queued packet was not *proven* to
+      reach its destination (over TCP, a beacon alone does not
+      teach the node that the destination is reachable — SPEC
+      section 6.4 — so a first message to a discovered neighbor
+      is both transmitted and queued for retry).
+    * the known-neighbor count (beacon/heard neighbors), used as
+      N when this CLI has a configured TCP peer to transmit to.
+
+    So a send with known neighbors reports "sent to N known
+    neighbor(s) — delivery not confirmed yet" and still admits
+    the retry queue when the packet is in it, instead of showing
+    only "queued" for a packet that did go out. With no known
+    neighbor (or no configured peer) it reports only the queue.
+    Delivery is never claimed: these sends have no ACK.
+    """
+    queued = node.is_queued(packet.packet_id)
+    neighbors = _known_neighbor_count(node) if peer_count else 0
+    if neighbors:
+        queue_note = "; also queued for retry" if queued else ""
+        return (
+            f"({subject} sent to {neighbors} known neighbor(s) — "
+            f"delivery not confirmed yet{extra}{queue_note})"
+        )
+    if queued:
+        return (
+            f"({subject} queued for retry — delivery not "
+            f"confirmed yet{extra})"
+        )
+    return (
+        f"({subject} sent to at least 1 neighbor — delivery not "
+        f"confirmed yet{extra})"
+    )
+
+
+def _print_incoming(packet: Packet, node: Node | None = None) -> None:
+    """Show a message that just arrived (node callback).
+
+    ``node`` is bound by a closure in cmd_node so encrypted TEXT
+    addressed to this node can be decrypted for display.
+    """
+    payload = packet.payload if isinstance(packet.payload, dict) else {}
+    origin = _clean(str(packet.origin)[:8])
+    if packet.type == PacketType.TEXT:
+        print(f"\n[TEXT from {origin}] {_packet_body(node, packet)}")
     elif packet.type == PacketType.SOS:
         print(f"\n[SOS from {origin}] {_clean(payload.get('text', ''))}")
-        if "latitude" in payload:
-            print(f"  location: {payload['latitude']}, {payload['longitude']}")
+        if "latitude" in payload or "longitude" in payload:
+            print(f"  location: {_clean(payload.get('latitude', '?'))}, "
+                  f"{_clean(payload.get('longitude', '?'))}")
     elif packet.type == PacketType.LOCATION:
-        print(f"\n[LOC from {origin}] {payload.get('latitude')}, "
-              f"{payload.get('longitude')} — {_clean(payload.get('note', ''))}")
+        print(f"\n[LOC from {origin}] {_packet_body(node, packet)}")
     elif packet.type == PacketType.BROADCAST:
         # The node only delivers an official announcement signed by
         # a trusted key (SPEC section 9), so an official claim that
@@ -144,21 +306,17 @@ def _print_incoming(packet: Packet) -> None:
         # origin's commitment to this node reaches this printer
         # (SPEC section 8) — and even then it is a signed promise,
         # not money received or settled.
-        intent = payload.get("intent", {})
-        amount = intent.get("amount")
-        shown = (format_amount(amount, intent.get("currency", "BRL"))
-                 if isinstance(amount, int) else str(amount))
-        print(f"\n[PAYMENT INTENT from {origin}] {shown} — "
-              f"{_clean(intent.get('memo', ''))} "
-              f"(signed promise, not settled)")
+        print(f"\n[PAYMENT INTENT from {origin}] "
+              f"{_payment_for_display(payload)}")
     else:
-        print(f"\n[{packet.type} from {origin}] {_clean(payload)}")
+        kind = _clean(getattr(packet.type, "value", packet.type))
+        print(f"\n[{kind} from {origin}] {_packet_body(node, packet)}")
     print("rmp> ", end="", flush=True)
 
 
 def cmd_keygen(args) -> int:
     if os.path.exists(args.out) and not getattr(args, "force", False):
-        print(f"error: {args.out} already exists — refusing to "
+        print(f"error: {_clean(args.out)} already exists — refusing to "
               "overwrite an identity (whoever holds that file IS that "
               "node; replacing it destroys the old identity). "
               "Use --force only if you really mean to replace it.",
@@ -167,8 +325,8 @@ def cmd_keygen(args) -> int:
     identity = Identity.generate(name=args.name or "")
     path = identity.save(args.out)
     print(f"Identity created: {identity.node_id}")
-    print(f"  name: {identity.name or '(unnamed)'}")
-    print(f"  file: {path}  (guard it like a password — whoever holds it is you on the network)")
+    print(f"  name: {_clean(identity.name) if identity.name else '(unnamed)'}")
+    print(f"  file: {_clean(path)}  (guard it like a password — whoever holds it is you on the network)")
     return 0
 
 
@@ -186,12 +344,21 @@ def cmd_node(args) -> int:
     # current address instead of resurrecting the retired key.
     # --store: the store-and-forward queue survives a restart too;
     # without it the queue is in-memory only.
+    # The callback closes over the node being built (late binding
+    # through the holder) so _print_incoming can decrypt encrypted
+    # TEXT addressed to this node instead of printing "<encrypted>".
+    node_holder: dict[str, Node] = {}
+
+    def _on_message(packet: Packet) -> None:
+        _print_incoming(packet, node_holder.get("node"))
+
     node = Node(
         identity,
-        on_message=_print_incoming,
+        on_message=_on_message,
         identity_path=args.identity,
         store=PacketStore(args.store) if getattr(args, "store", None) else None,
     )
+    node_holder["node"] = node
     for key_hex in args.official_key or []:
         # Official-channel trust is configured out of band (SPEC
         # section 9): without a key here, no official announcement
@@ -206,11 +373,11 @@ def cmd_node(args) -> int:
     # without this the CLI node never announced itself and /peers
     # stayed empty (hidden-client gate, 2026-12-16).
     node.start_beaconing()
-    label = f" {identity.name}" if identity.name else ""
+    label = f" {_clean(identity.name)}" if identity.name else ""
     print(f"Node{label} online — node_id: {node.node_id}")
     print(f"  listening on TCP 127.0.0.1:{args.port}")
     if args.peer:
-        print(f"  TCP peers: {', '.join(args.peer)}")
+        print(f"  TCP peers: {_clean(', '.join(args.peer))}")
     print(f"Commands: {_COMMANDS}")
     print("Tip: /peers shows neighbors once their beacon arrives "
           "(first beacon is immediate, then every 30 s); /msg accepts "
@@ -240,8 +407,7 @@ def cmd_node(args) -> int:
                 if not node.inbox:
                     print("(inbox empty)")
                 for pkt in node.inbox:
-                    print(f"  [{pkt.type}] from {pkt.origin[:8]}: "
-                          f"{_clean(pkt.payload.get('text', pkt.payload))}")
+                    print(_inbox_line(node, pkt))
             elif line == "/peers":
                 infos = node.neighbor_infos()
                 heard_only = node.heard_neighbors()
@@ -250,13 +416,9 @@ def cmd_node(args) -> int:
                           "immediately at start, then every 30 s; a "
                           "peer must be running and reachable)")
                 for info in infos:
-                    quality = node.link_quality(info.node_id)
-                    quality_text = (
-                        f" link {quality:.0%}" if quality is not None else "")
-                    name_text = f" {info.name}" if info.name else ""
-                    print(f"  {info.node_id}{name_text}{quality_text}")
+                    print(_peer_line(info, node.link_quality(info.node_id)))
                 for neighbor in heard_only:
-                    print(f"  {neighbor} (heard, no beacon yet)")
+                    print(f"  {_clean(neighbor)} (heard, no beacon yet)")
             elif line == "/routes":
                 routes = node.all_routes()
                 print(f"(own seqno {node.own_seqno}, advertised at "
@@ -264,9 +426,9 @@ def cmd_node(args) -> int:
                 if not routes:
                     print("(no routes known yet — unicast floods)")
                 for route in sorted(routes, key=lambda r: r.destination):
-                    print(f"  {route.destination[:16]}... via "
-                          f"{route.next_hop[:16]}... metric {route.metric} "
-                          f"seqno {route.seqno}")
+                    print(f"  {_clean(str(route.destination)[:16])}... via "
+                          f"{_clean(str(route.next_hop)[:16])}... metric "
+                          f"{_clean(route.metric)} seqno {_clean(route.seqno)}")
             elif line == "/trust":
                 keys = node.all_trusted_official_keys()
                 if not keys:
@@ -280,52 +442,57 @@ def cmd_node(args) -> int:
                 if not pending:
                     print("(nothing queued)")
                 for entry in pending:
-                    kind = "relay" if entry.relay else "own"
-                    print(f"  [{entry.packet.type}] {kind} to "
-                          f"{entry.packet.destination[:16]}... "
-                          f"id {entry.packet.packet_id[:8]}")
+                    print(_pending_line(entry))
                 if node.pending_dropped:
                     print(f"  ({node.pending_dropped} queued packet(s) "
                           f"were evicted to make room)")
                 if node.store_error:
                     print(f"  (warning: the queue could not be saved "
-                          f"to disk — {node.store_error}; queued "
+                          f"to disk — {_clean(node.store_error)}; queued "
                           f"packets survive only until this node "
                           f"restarts)")
             elif line.startswith("/sos "):
                 try:
                     packet = node.send_sos(line[5:].strip())
                 except RuntimeError as exc:
-                    print(f"(SOS refused: {exc})")
+                    print(f"(SOS refused: {_clean(exc)})")
                 else:
-                    print("(SOS queued for retry — delivery not confirmed yet)"
-                          if node.is_queued(packet.packet_id)
-                          else "(SOS sent as broadcast)")
+                    print(_send_feedback(
+                        node, packet, subject="SOS",
+                        peer_count=len(args.peer or [])))
             elif line.startswith("/broadcast "):
                 try:
                     packet = node.send_broadcast(line[11:].strip())
                 except RuntimeError as exc:
-                    print(f"(broadcast refused: {exc})")
+                    print(f"(broadcast refused: {_clean(exc)})")
                 else:
-                    print("(broadcast queued for retry — delivery not confirmed yet)"
-                          if node.is_queued(packet.packet_id)
-                          else "(broadcast sent)")
+                    print(_send_feedback(
+                        node, packet, subject="broadcast",
+                        peer_count=len(args.peer or [])))
             elif line.startswith("/official "):
                 try:
                     packet = node.send_official_announcement(line[10:].strip())
                 except RuntimeError as exc:
-                    print(f"(official announcement refused: {exc})")
+                    print(f"(official announcement refused: {_clean(exc)})")
                 else:
-                    print("(official announcement queued for retry — delivery not "
-                          "confirmed yet; delivered as official only where "
-                          "this key is trusted)"
-                          if node.is_queued(packet.packet_id)
-                          else "(official announcement sent; delivered as "
-                               "official only where this key is trusted)")
+                    print(_send_feedback(
+                        node, packet, subject="official announcement",
+                        peer_count=len(args.peer or []),
+                        extra="; delivered as official only where this "
+                              "key is trusted"))
             elif line.startswith("/pay "):
                 parts = line[5:].split(" ", 3)
-                if len(parts) < 3 or not parts[1].isdigit():
-                    print("usage: /pay <node_id> <cents> <currency> [memo]")
+                # ASCII digits only, bounded before int(): str.isdigit
+                # accepts characters int() rejects (e.g. superscripts)
+                # and an unbounded digit string trips Python's int
+                # conversion limit — both used to crash the REPL.
+                # 16 digits covers the payment cap (10^15 cents);
+                # anything longer is refused without converting it.
+                if len(parts) < 3 or not parts[1].isascii() \
+                        or not parts[1].isdigit() or len(parts[1]) > 16:
+                    print("usage: /pay <node_id> <cents> <currency> [memo] "
+                          "(cents: a whole number, at most "
+                          "1000000000000000)")
                 else:
                     dest, cents, currency = parts[0], int(parts[1]), parts[2]
                     memo = parts[3] if len(parts) > 3 else ""
@@ -333,13 +500,13 @@ def cmd_node(args) -> int:
                         packet = node.send_payment_intent(
                             dest, cents, currency=currency, memo=memo)
                     except (ValueError, RuntimeError) as exc:
-                        print(f"(payment intent refused: {exc})")
+                        print(f"(payment intent refused: {_clean(exc)})")
                     else:
-                        print("(payment intent queued for retry — delivery not "
-                              "confirmed yet; signed promise, not money)"
-                              if node.is_queued(packet.packet_id)
-                              else "(payment intent sent — signed promise, "
-                                   "not money or settlement)")
+                        print(_send_feedback(
+                            node, packet, subject="payment intent",
+                            peer_count=len(args.peer or []),
+                            extra="; signed promise, not money or "
+                                  "settlement"))
             elif line.startswith("/revoke-other "):
                 parts = line[14:].split(" ", 1)
                 try:
@@ -355,27 +522,28 @@ def cmd_node(args) -> int:
                     try:
                         revocation = node.revoke_other(pubkey, reason)
                     except (RuntimeError, ValueError) as exc:
-                        print(f"(revocation refused: {exc})")
+                        print(f"(revocation refused: {_clean(exc)})")
                     else:
-                        print(f"(revoked {revocation.node_id[:8]}... — "
+                        print(f"(revoked {_clean(str(revocation.node_id)[:8])}... — "
                               "permanent; counts only where this key "
                               "is trusted as official)")
             elif line == "/rotate":
                 try:
                     announcement = node.rotate_identity()
                 except (RuntimeError, OSError) as exc:
-                    print(f"(rotation refused: {exc})")
+                    print(f"(rotation refused: {_clean(exc)})")
                 else:
-                    print(f"(rotated: {announcement.old_node_id[:8]}... -> "
+                    print(f"(rotated: "
+                          f"{_clean(str(announcement.old_node_id)[:8])}... -> "
                           f"{node.node_id}; new identity saved to "
-                          f"{args.identity}; peers follow the signed "
+                          f"{_clean(args.identity)}; peers follow the signed "
                           "announcement, the old address still delivers)")
             elif line == "/revoke-self" or line.startswith("/revoke-self "):
                 reason = line[len("/revoke-self"):].strip() or "compromised"
                 try:
                     node.revoke_self(reason)
                 except RuntimeError as exc:
-                    print(f"(revocation refused: {exc})")
+                    print(f"(revocation refused: {_clean(exc)})")
                 else:
                     print("(own key revoked — permanent; this node no "
                           "longer sends and peers drop its packets. "
@@ -384,9 +552,9 @@ def cmd_node(args) -> int:
                 parts = line[7:].split(" ", 1)
                 reason = parts[1] if len(parts) > 1 else "blocked"
                 blocked = node.revoke_local(parts[0], reason)
-                print(f"(blocked {parts[0][:8]}... on this node only)"
+                print(f"(blocked {_clean(parts[0][:8])}... on this node only)"
                       if blocked else
-                      f"({parts[0][:8]}... was already blocked here)")
+                      f"({_clean(parts[0][:8])}... was already blocked here)")
             elif line.startswith("/location "):
                 parts = line[10:].split(" ", 3)
                 try:
@@ -399,11 +567,12 @@ def cmd_node(args) -> int:
                     try:
                         packet = node.send_location(dest, lat, lon, note)
                     except (RuntimeError, ValueError) as exc:
-                        print(f"(location refused: {exc})")
+                        print(f"(location refused: {_clean(exc)})")
                     else:
-                        print("(location queued for retry — delivery not confirmed yet)"
-                              if node.is_queued(packet.packet_id)
-                              else f"(location sent to {dest[:8]}...)")
+                        print(_send_feedback(
+                            node, packet,
+                            subject=f"location to {_clean(dest[:8])}...",
+                            peer_count=len(args.peer or [])))
             elif line.startswith("/msg "):
                 parts = line[5:].split(" ", 1)
                 if len(parts) != 2:
@@ -417,13 +586,16 @@ def cmd_node(args) -> int:
                     try:
                         packet = node.send_text(dest, text)
                     except (RuntimeError, ValueError) as exc:
-                        print(f"(message refused: {exc})")
+                        print(f"(message refused: {_clean(exc)})")
                     else:
-                        print("(message queued for retry — delivery not confirmed yet)"
-                              if node.is_queued(packet.packet_id)
-                              else f"(sent to {dest[:8]}...)")
+                        print(_send_feedback(
+                            node, packet,
+                            subject=f"message to {_clean(dest[:8])}...",
+                            peer_count=len(args.peer or [])))
             else:
-                print(f"unknown command. Commands: {_COMMANDS}")
+                print("unknown command — to send a message, use "
+                      "/msg <name> <text> (name or node_id prefix from "
+                      f"/peers). Commands: {_COMMANDS}")
             print("rmp> ", end="", flush=True)
     except KeyboardInterrupt:
         print("\nExiting...")
@@ -473,7 +645,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except (OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {_clean(exc)}", file=sys.stderr)
         return 1
 
 

@@ -18,9 +18,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
+import re
 import threading
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Callable, Iterable
 
 from rmp import crypto
@@ -236,8 +239,11 @@ MAX_CONTACT_KEYS = 1_024
 MAX_TCP_KNOWN_IDS = 1_024
 
 
-def _encode_for_profile(packet: Packet, profile, json_raw: bytes) -> bytes:
-    """The wire bytes for `packet` on one transport profile.
+def _encode_for_profile(
+    packet: Packet, profile, json_raw: bytes | None
+) -> bytes | None:
+    """The wire bytes for `packet` on one transport profile, or
+    None when the packet cannot be encoded for it.
 
     LoRa always gets CBOR (its 200-byte frame is what CBOR exists
     for). Other transports keep JSON when it fits their cap, and
@@ -246,12 +252,176 @@ def _encode_for_profile(packet: Packet, profile, json_raw: bytes) -> bytes:
     cap) and ~245 as CBOR, so without the fallback it could never
     ride BLE. When neither fits, CBOR is returned anyway: it is the
     smaller refusal, and on LoRa it is what fragmentation splits.
+
+    Encoding a received packet can fail even when its signature
+    verifies: transcoding JSON to CBOR base64-decodes an encrypted
+    TEXT envelope (junk there raises), converts the timestamp, and
+    re-encodes payload values the CBOR encoder may refuse. That is
+    a property of the packet, not a crash for the transport
+    callback that delivered it — the caller skips this profile,
+    tries the others, and the router stores the packet when nobody
+    was reached, exactly as for an unreachable destination.
+    `json_raw` is None when the JSON form itself could not be
+    produced (a CBOR-origin payload JSON cannot spell); CBOR is
+    then tried on every profile, since receivers auto-detect the
+    encoding.
     """
-    if profile.name == LORA.name:
+    try:
+        if profile.name == LORA.name:
+            return packet.to_cbor()
+        if json_raw is not None and len(json_raw) <= profile.max_payload_bytes:
+            return json_raw
         return packet.to_cbor()
-    if len(json_raw) <= profile.max_payload_bytes:
-        return json_raw
-    return packet.to_cbor()
+    except Exception:
+        return None
+
+
+# Canonical packet fields and payload schema (adversarial findings
+# F1/F2): a valid signature proves WHO signed a packet, not that
+# its fields mean anything. Without this gate a signed packet with
+# a non-canonical id/timestamp/destination, a type/destination
+# mismatch (a unicast SOS, a broadcast TEXT), or a payload whose
+# fields have the wrong types or out-of-range values was delivered
+# to the application, relayed and stored like a genuine message —
+# and remembered by deduplication, so it could also block a later
+# genuine packet reusing its id. The check runs in
+# `_handle_packet`, before the router (dedup, rate limit,
+# delivery, relay, store), so a malformed packet is simply
+# "invalid": not delivered, not stored, not relayed, not
+# remembered. It mirrors what the send APIs create — including
+# the bare ``{"text": ...}`` TEXT payload older senders/tests use
+# alongside ``{"encrypted": False, "text": ...}`` — and the
+# payment bounds `validate_payment_fields` enforces at creation.
+_PACKET_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
+_NODE_ID_PATTERN = re.compile(r"[0-9a-f]{64}")
+# ISO 8601 UTC with a "T" separator: the spellings the four
+# implementations produce (``+00:00`` from Python/Rust/Kotlin,
+# ``Z`` from JavaScript), with or without fractional seconds.
+# A naive timestamp or a non-zero offset is not UTC, however
+# parseable; the calendar validity (February 30th) is checked by
+# parsing below.
+_TIMESTAMP_PATTERN = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|\+00:00|\+0000|\+00)"
+)
+
+_ENVELOPE_FIELDS = ("ephemeral_pubkey", "nonce", "ciphertext")
+
+
+def _coordinate_in_range(value: object, low: float, high: float) -> bool:
+    """A finite WGS84 coordinate: an int/float (never a bool, which
+    is an int subclass but not a coordinate) inside [low, high].
+    The range comparison runs before `math.isfinite` so a huge
+    JSON integer is refused by comparison, not by the
+    OverflowError converting it to float."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and low <= value <= high
+        and math.isfinite(value)
+    )
+
+
+def _payload_schema_valid(packet: Packet) -> bool:
+    """The payload shape for `packet.type` (see the block comment
+    above). Extra fields are tolerated — a newer sender may add
+    some — but the fields this version reads must have the types
+    and ranges the send APIs produce. ACK is the reserved packet
+    type (SPEC section 2): no API creates one, so only its
+    unicast destination is checked (in `_packet_schema_valid`)."""
+    payload = packet.payload
+    if not isinstance(payload, dict):
+        return False
+    if packet.type is PacketType.TEXT:
+        encrypted = payload.get("encrypted", False)
+        if type(encrypted) is not bool:
+            return False
+        if encrypted:
+            # The envelope XOR plaintext: an encrypted packet
+            # carrying readable text as well is ambiguous about
+            # which one the recipient should trust.
+            return "text" not in payload and all(
+                isinstance(payload.get(field), str)
+                for field in _ENVELOPE_FIELDS
+            )
+        return isinstance(payload.get("text"), str) and not any(
+            field in payload for field in _ENVELOPE_FIELDS
+        )
+    if packet.type is PacketType.SOS:
+        if not isinstance(payload.get("text"), str):
+            return False
+        has_latitude = "latitude" in payload
+        has_longitude = "longitude" in payload
+        if has_latitude != has_longitude:
+            return False
+        return not has_latitude or (
+            _coordinate_in_range(payload["latitude"], -90.0, 90.0)
+            and _coordinate_in_range(payload["longitude"], -180.0, 180.0)
+        )
+    if packet.type is PacketType.LOCATION:
+        return (
+            _coordinate_in_range(payload.get("latitude"), -90.0, 90.0)
+            and _coordinate_in_range(payload.get("longitude"), -180.0, 180.0)
+            and isinstance(payload.get("note", ""), str)
+        )
+    if packet.type is PacketType.BROADCAST:
+        return isinstance(payload.get("text"), str) and type(
+            payload.get("official", False)
+        ) is bool
+    if packet.type is PacketType.PAYMENT_INTENT:
+        intent = payload.get("intent")
+        if not isinstance(intent, dict):
+            return False
+        try:
+            # The creation bounds exactly: amount an int in
+            # 1..10^15, currency [A-Z0-9]{3,8}, memo at most
+            # 1000 UTF-8 bytes. The intent's own signature,
+            # payer/payee and expiry stay the delivery gate's
+            # business (`is_authentic_payment_intent`).
+            validate_payment_fields(
+                intent.get("amount"),
+                intent.get("currency"),
+                intent.get("memo", ""),
+            )
+        except ValueError:
+            return False
+        return True
+    return packet.type is PacketType.ACK
+
+
+def _packet_schema_valid(packet: Packet) -> bool:
+    """Canonical packet fields, type/destination consistency and
+    payload schema for a received packet (see the block comment
+    above)."""
+    if not isinstance(packet.packet_id, str) or not (
+        _PACKET_ID_PATTERN.fullmatch(packet.packet_id)
+    ):
+        return False
+    if not isinstance(packet.origin, str) or not (
+        _NODE_ID_PATTERN.fullmatch(packet.origin)
+    ):
+        return False
+    if packet.destination != BROADCAST_DESTINATION and not (
+        isinstance(packet.destination, str)
+        and _NODE_ID_PATTERN.fullmatch(packet.destination)
+    ):
+        return False
+    if packet.type in (PacketType.SOS, PacketType.BROADCAST):
+        if packet.destination != BROADCAST_DESTINATION:
+            return False
+    elif packet.destination == BROADCAST_DESTINATION:
+        # TEXT, LOCATION, PAYMENT_INTENT (and the reserved ACK)
+        # are unicast; a broadcast copy would be delivered to
+        # every node as if addressed to it.
+        return False
+    if not isinstance(packet.timestamp, str) or not (
+        _TIMESTAMP_PATTERN.fullmatch(packet.timestamp)
+    ):
+        return False
+    try:
+        datetime.fromisoformat(packet.timestamp)
+    except ValueError:
+        return False
+    return _payload_schema_valid(packet)
 
 
 @dataclass(frozen=True)
@@ -1988,7 +2158,17 @@ class Node:
         else (v0.7): not delivered, not relayed, not stored — and the
         sender is not recorded as a neighbor, so nothing stored for
         it is retried either.
+
+        A packet whose canonical fields or payload schema are
+        malformed is "invalid" before any of that (see
+        `_packet_schema_valid`): before the router, so it is never
+        remembered by deduplication and cannot poison a later
+        genuine packet reusing its id, never charged to the
+        origin's rate-limit budget, and the sender is not recorded
+        as a neighbor on its say-so.
         """
+        if not _packet_schema_valid(packet):
+            return "invalid"
         if self.key_registry.is_revoked(packet.origin):
             return "revoked"
         self._note_neighbor(from_node)
@@ -2918,7 +3098,16 @@ class Node:
             self.inbox.pop(0)
             self.inbox_dropped += 1
         if self.on_message:
-            self.on_message(packet)
+            # The application callback is isolated: the packet is
+            # already in the inbox, and a callback that raises
+            # must not abort the relay the router does next, nor
+            # turn this delivery into a failure the sender (or a
+            # later copy, reading as a duplicate of a packet that
+            # was in fact delivered) has to answer for.
+            try:
+                self.on_message(packet)
+            except Exception:
+                pass
 
     # -- transmission (the router calls this) ---------------------------------
 
@@ -2978,7 +3167,17 @@ class Node:
         from the origin. Broadcasts, SOS and packets with no known
         route flood exactly as before.
         """
-        raw = packet.to_bytes()
+        # A received packet may not re-encode as JSON (a CBOR-origin
+        # payload JSON cannot spell) or as CBOR (see
+        # `_encode_for_profile`): encoding failure skips that form
+        # or profile, never raises out of the receive path. When
+        # no profile could carry it, `reached` stays empty and the
+        # router stores the packet — the honest outcome, retried
+        # like any packet whose destination was not reached.
+        try:
+            raw: bytes | None = packet.to_bytes()
+        except Exception:
+            raw = None
         reached: set[str] = set()
         route = self._route_for(packet)
         if self.medium is not None:
@@ -3000,6 +3199,8 @@ class Node:
                 # each fragment fits the frame, and the receiver
                 # reassembles before routing.
                 profile_raw = _encode_for_profile(packet, profile, raw)
+                if profile_raw is None:
+                    continue  # cannot transcode for this profile
                 fragmented = profile.name == LORA.name and needs_fragmentation(
                     profile_raw, profile.max_payload_bytes
                 )
@@ -3019,25 +3220,37 @@ class Node:
                     # still in progress — and it must look like a
                     # duplicate, not a second flood.
                     restarted_packet = packet.with_ttl(DEFAULT_TTL)
+                    try:
+                        restarted_raw: bytes | None = (
+                            restarted_packet.to_bytes()
+                        )
+                    except Exception:
+                        restarted_raw = None
                     profile_raw = _encode_for_profile(
-                        restarted_packet, profile, restarted_packet.to_bytes()
+                        restarted_packet, profile, restarted_raw
                     )
+                    if profile_raw is None:
+                        continue  # cannot transcode for this profile
                     self.router.note_relayed_ttl(
                         packet.packet_id, packet.origin, DEFAULT_TTL
                     )
                 if fragmented:
-                    for frag in fragment_bytes(
-                        profile_raw,
-                        packet.packet_id,
-                        profile.max_payload_bytes,
-                        destination=packet.destination,
-                        # Fragment versioning (v0.8): this packet's
-                        # current TTL — the originator's for a new
-                        # packet, the decremented TTL for a packet a
-                        # relay forwards — so the next hop's fragments
-                        # carry the next version.
-                        ttl=packet.ttl,
-                    ):
+                    try:
+                        fragments = fragment_bytes(
+                            profile_raw,
+                            packet.packet_id,
+                            profile.max_payload_bytes,
+                            destination=packet.destination,
+                            # Fragment versioning (v0.8): this packet's
+                            # current TTL — the originator's for a new
+                            # packet, the decremented TTL for a packet a
+                            # relay forwards — so the next hop's fragments
+                            # carry the next version.
+                            ttl=packet.ttl,
+                        )
+                    except Exception:
+                        continue  # cannot fragment for this profile
+                    for frag in fragments:
                         if route is not None:
                             # Routed fragment (v0.7): unicast to the
                             # next hop; a relay reassembles and routes
@@ -3057,11 +3270,14 @@ class Node:
                             # (packet_id, TTL), so it never mixes with
                             # the directed version). Record the relayed
                             # TTL before transmitting (see above).
-                            frag = encode_fragment(
-                                replace(
-                                    decode_fragment(frag), ttl=DEFAULT_TTL
+                            try:
+                                frag = encode_fragment(
+                                    replace(
+                                        decode_fragment(frag), ttl=DEFAULT_TTL
+                                    )
                                 )
-                            )
+                            except Exception:
+                                continue  # cannot re-encode this fragment
                             self.router.note_relayed_ttl(
                                 packet.packet_id, packet.origin, DEFAULT_TTL
                             )
@@ -3072,7 +3288,7 @@ class Node:
                     reached |= self.medium.transmit(
                         self.node_id, profile, profile_raw, packet.packet_id
                     )
-        if self._tcp is not None:
+        if self._tcp is not None and raw is not None:
             # TCP: an address cannot be mapped to a node_id with certainty
             # (an incoming connection uses an ephemeral port), so we use
             # an honest heuristic: if we managed to deliver to at least

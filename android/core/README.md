@@ -1,6 +1,7 @@
 # RMP :core — pure-Kotlin port of the Python reference implementation
 
-This module ports `rmp/` (Python, v0.1–v0.5) to Kotlin with **byte-identical
+This module ports `rmp/` (Python, v1.0 freeze candidate) to Kotlin
+with **byte-identical
 wire formats**. A packet encoded by the Python node must decode on the
 Kotlin node, and vice versa — including signature verification. That is
 the whole point of this module: the Android app must speak the same
@@ -55,7 +56,9 @@ alice.stop()
 bob.stop()
 ```
 
-Run the `:core` suite from `android/` with Gradle 8.5
+Run the `:core` suite (334 tests, counted from the `@Test`
+annotations and the Gradle test reports on 2026-12-16) from
+`android/` with Gradle 8.5
 (`gradle :core:test`; there is no `gradlew` script in the repo yet
 — see `android/BUILD.md` for the toolchain). The Android app module
 (`:app`, minSdk 33) supplies the real BLE/Wi-Fi Direct transports
