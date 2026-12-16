@@ -231,6 +231,38 @@ def test_beacon_expiry_after_silence():
     assert b.known_encryption_key(a.node_id) is None
 
 
+def test_neighbor_infos_snapshot_and_query_prunes_expired():
+    """`neighbor_infos` mirrors the Rust node's `neighbors`: live
+    beacon neighbors sorted by node_id, snapshot copies, expired
+    pruned by the query itself. `known_encryption_key` prunes too,
+    as in the JavaScript and Rust nodes — a gone neighbor's key is
+    forgotten even when no beacon round pruned it yet."""
+    clock = FakeClock()
+    _medium, a, b, c = make_chain()
+    b.presence = NeighborTable(
+        beacon_interval_s=10.0, missed_intervals=3, clock=clock
+    )
+    a.send_beacon()
+    c.send_beacon()
+    infos = b.neighbor_infos()
+    assert [info.node_id for info in infos] == sorted(
+        [a.node_id, c.node_id])
+    assert {info.name for info in infos} == {a.identity.name, c.identity.name}
+    # Snapshot copies: mutating an entry does not touch the table.
+    infos[0].name = "forged"
+    infos[0].reception.clear()
+    fresh = b.neighbor_infos()
+    assert all(info.name != "forged" for info in fresh)
+    assert all(len(info.reception) == 1 for info in fresh)
+    # Past expiry, the queries themselves prune: no explicit
+    # prune_neighbors call, yet neither neighbor is listed as
+    # current and the learned key is already forgotten.
+    clock.advance(31.0)
+    assert b.known_encryption_key(a.node_id) is None
+    assert b.neighbor_infos() == []
+    assert a.node_id not in b.neighbors
+
+
 def test_packet_heard_neighbor_expires_by_silence():
     """A neighbor learned from a packet alone (no beacon) used to
     stay "current" forever: it was in neither the presence table

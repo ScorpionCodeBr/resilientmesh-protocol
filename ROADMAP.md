@@ -1954,6 +1954,27 @@ limiting against DoS; no PKI/automatic key exchange.
   semantics (expired routes pruned first, silently; snapshot list;
   empty means unicast floods), and the Python CLI's `/routes` now
   reads through the public query. Simulation only — no radio claim.
+* **Neighbor-detail query parity (Dec/2026):** the Rust node exposed
+  its beacon neighbors (`neighbors()` — name, keys, counter,
+  last-seen, reception), but Python, JavaScript and Kotlin only had
+  the raw presence table / neighbor map / heard-from set, so an
+  operator could not list who is in range, under what name and how
+  clean the link is without poking internals — the Python CLI's
+  `/peers` printed bare ids. All three now expose
+  `neighbor_infos`/`neighborInfos` with the same contract (live
+  beacon neighbors sorted by node_id, snapshot copies, expired
+  pruned by the query itself with the usual key/route cleanup and
+  retractions; packet-heard neighbors without a beacon stay in the
+  heard-from set only), and `/peers` shows name and link quality,
+  marking heard-only neighbors as such. The same batch closes a
+  known-key divergence: Python's and Kotlin's
+  `known_encryption_key`/`knownEncryptionKey` returned an expired
+  neighbor's key until a beacon round happened to prune it,
+  despite documenting "(or has expired)" — both now prune first,
+  like the JavaScript and Rust nodes (a rotation-learned contact
+  key still survives; the id is still not resolved through the
+  rotation chain, as in Rust), and Kotlin hands out a copy instead
+  of the live array. Simulation only — no radio claim.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

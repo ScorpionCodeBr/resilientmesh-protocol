@@ -1413,9 +1413,36 @@ class Node:
             self._advertise_entries(retracted)
         return removed
 
+    def neighbor_infos(self):
+        """Live beacon neighbors, sorted by node_id (mirrors the Rust
+        node's ``neighbors``; named ``neighbor_infos`` here because
+        ``neighbors`` is the heard-from set). Expired neighbors are
+        pruned first — with the same key/route cleanup and
+        retractions as `prune_neighbors` — so a neighbor silent past
+        the expiry horizon is never listed as current. The returned
+        list and its entries are snapshot copies: mutating them does
+        not touch the table. Neighbors heard from packets alone (no
+        accepted beacon yet) are not listed; they are in
+        ``neighbors`` only."""
+        self.prune_neighbors()
+        return [
+            replace(info, reception=type(info.reception)(
+                info.reception, maxlen=info.reception.maxlen))
+            for info in sorted(
+                self.presence.all(), key=lambda info: info.node_id)
+        ]
+
     def known_encryption_key(self, node_id: str) -> bytes | None:
         """The X25519 public key learned from `node_id`'s beacon, or
-        None when the node was never discovered (or has expired)."""
+        None when the node was never discovered (or has expired).
+        Expired neighbors are pruned first, as in the JavaScript and
+        Rust nodes, so a gone neighbor's key is forgotten here even
+        when no beacon round has pruned it yet; a rotation-learned
+        contact key survives pruning. The id is not resolved through
+        the rotation chain (as in Rust): after a rotation the old
+        address's key is gone and the new address's is the one
+        known."""
+        self.prune_neighbors()
         return self._contact_keys.get(node_id)
 
     def _handle_beacon(self, raw: bytes) -> None:

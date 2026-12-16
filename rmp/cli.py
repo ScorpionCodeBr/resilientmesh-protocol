@@ -171,10 +171,19 @@ def cmd_node(args) -> int:
                     print(f"  [{pkt.type}] from {pkt.origin[:8]}: "
                           f"{pkt.payload.get('text', pkt.payload)}")
             elif line == "/peers":
-                if not node.neighbors:
+                infos = node.neighbor_infos()
+                heard_only = sorted(
+                    node.neighbors - {info.node_id for info in infos})
+                if not infos and not heard_only:
                     print("(no known neighbors yet)")
-                for neighbor in sorted(node.neighbors):
-                    print(f"  {neighbor[:16]}...")
+                for info in infos:
+                    quality = node.link_quality(info.node_id)
+                    quality_text = (
+                        f" link {quality:.0%}" if quality is not None else "")
+                    name_text = f" {info.name}" if info.name else ""
+                    print(f"  {info.node_id[:16]}...{name_text}{quality_text}")
+                for neighbor in heard_only:
+                    print(f"  {neighbor[:16]}... (heard, no beacon yet)")
             elif line == "/routes":
                 routes = node.all_routes()
                 if not routes:

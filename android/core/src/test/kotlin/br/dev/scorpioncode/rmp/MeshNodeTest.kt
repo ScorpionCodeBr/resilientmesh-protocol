@@ -1213,6 +1213,53 @@ class MeshNodeTest {
         assertNull(bob.knownEncryptionKey(alice.nodeId))
     }
 
+    @Test
+    fun `neighborInfos snapshot sorted and queries prune expired`() {
+        // Mirrors the Rust node's `neighbors`: live beacon neighbors
+        // sorted by nodeId, snapshot copies, expired pruned by the
+        // query itself; knownEncryptionKey prunes too, as in the
+        // JavaScript and Rust nodes.
+        var nowMs = 1_000_000L
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val carol = wifiNode("carol", medium, "bob")
+        val bob = MeshNode(
+            identity = Identity.generate("bob"),
+            transports = listOf(FakeTransport("wifi-direct", 1_000_000, medium, "bob")),
+            presence = NeighborTable(
+                beaconIntervalS = 10.0, missedIntervals = 3, clock = { nowMs },
+            ),
+        )
+        medium.link("bob", "alice")
+        medium.link("bob", "carol")
+        alice.sendBeacon()
+        carol.sendBeacon()
+        val infos = bob.neighborInfos()
+        assertEquals(
+            listOf(alice.nodeId, carol.nodeId).sorted(),
+            infos.map { it.nodeId },
+        )
+        assertEquals(setOf("alice", "carol"), infos.map { it.name }.toSet())
+        // Snapshot copies: mutating a returned key does not touch
+        // the table, and knownEncryptionKey hands out a copy too.
+        infos[0].encryptionPubkey.fill(0)
+        assertTrue(
+            bob.neighborInfos().all { info ->
+                info.encryptionPubkey.any { it != 0.toByte() }
+            },
+        )
+        val key = bob.knownEncryptionKey(alice.nodeId)!!
+        key.fill(0)
+        assertTrue(bob.knownEncryptionKey(alice.nodeId)!!.any { it != 0.toByte() })
+        // Past expiry the queries themselves prune: no explicit
+        // pruneNeighbors call, yet nobody is listed as current and
+        // the learned key is already forgotten.
+        nowMs += 31_000L
+        assertNull(bob.knownEncryptionKey(alice.nodeId))
+        assertEquals(emptyList<NeighborInfo>(), bob.neighborInfos())
+        assertFalse(alice.nodeId in bob.neighbors)
+    }
+
     // -- key rotation and revocation (v0.7, SPEC section 4.6) ----------
 
     @Test

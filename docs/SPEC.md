@@ -1542,7 +1542,8 @@ node.retry_pending()                          # retries the stored packets
 node.send_beacon()                            # signed presence beacon (v0.5)
 node.start_beaconing() / node.stop_beaconing()  # periodic beacons (v0.5)
 node.prune_neighbors()                        # drop neighbors silent too long (v0.5)
-node.known_encryption_key(node_id)            # X25519 key learned from a beacon (v0.5)
+node.known_encryption_key(node_id)            # X25519 key learned from a beacon (v0.5); expired neighbors pruned first
+node.neighbor_infos()                         # live beacon neighbors, sorted snapshot (name, key, last-seen)
 node.start_tcp(porta) / node.add_tcp_peer(host, porta)
 node.inbox                                    # delivered messages
 node.neighbors                                # known neighbors

@@ -736,6 +736,24 @@ class MeshNode(
      */
     fun allRoutes(): List<Route> = routes.allRoutes()
 
+    /**
+     * Live beacon neighbors, sorted by nodeId (mirrors the Rust
+     * node's `neighbors`; named [neighborInfos] here because
+     * [neighbors] is the heard-from set). Expired neighbors are
+     * pruned first — with the same key/route cleanup and
+     * retractions as [pruneNeighbors] — so a neighbor silent past
+     * the expiry horizon is never listed as current. The returned
+     * list and its entries are snapshot copies. Neighbors heard
+     * from packets alone (no accepted beacon yet) are not listed;
+     * they are in [neighbors] only.
+     */
+    fun neighborInfos(): List<NeighborInfo> {
+        pruneNeighbors()
+        return presence.all()
+            .sortedBy { it.nodeId }
+            .map { it.copy(encryptionPubkey = it.encryptionPubkey.copyOf()) }
+    }
+
     private fun officialKeyHex(pubkey: ByteArray): String {
         // The raw 32-byte Ed25519 public key, as the Rust node's
         // [u8; 32] parameter enforces by type. Returns hex, the
@@ -1449,8 +1467,19 @@ class MeshNode(
         return removed
     }
 
-    /** The X25519 public key learned from `nodeId`'s beacon, or null when the node was never discovered (or has expired). */
-    fun knownEncryptionKey(nodeId: String): ByteArray? = synchronized(lock) { contactKeys[nodeId] }
+    /**
+     * The X25519 public key learned from `nodeId`'s beacon, or null
+     * when the node was never discovered (or has expired). Expired
+     * neighbors are pruned first, as in the JavaScript and Rust
+     * nodes, so a gone neighbor's key is forgotten here even when
+     * no beacon round has pruned it yet; a rotation-learned contact
+     * key survives pruning. The id is not resolved through the
+     * rotation chain (as in Rust). The returned array is a copy.
+     */
+    fun knownEncryptionKey(nodeId: String): ByteArray? {
+        pruneNeighbors()
+        return synchronized(lock) { contactKeys[nodeId]?.copyOf() }
+    }
 
     private fun handleBeacon(
         raw: ByteArray,

@@ -1118,6 +1118,26 @@ export class MeshNode {
   // measure it. A fresh neighbor measures 1.0 (one beacon received,
   // none missed yet): a new link is assumed good until proven
   // otherwise.
+  // Live beacon neighbors, sorted by nodeId (mirrors the Rust
+  // node's neighbors(); named neighborInfos here because
+  // `neighbors` is the live table itself). Expired neighbors are
+  // pruned first — with the same key/route cleanup and
+  // retractions as pruneNeighbors — so a neighbor silent past the
+  // expiry horizon is never listed as current. The returned array
+  // and its entries are snapshot copies: mutating them (or their
+  // keys/reception) does not touch the table.
+  neighborInfos() {
+    this.pruneNeighbors();
+    return [...this.neighbors.values()]
+      .sort((x, y) => (x.nodeId < y.nodeId ? -1 : x.nodeId > y.nodeId ? 1 : 0))
+      .map((info) => ({
+        ...info,
+        signingPubkey: Buffer.from(info.signingPubkey),
+        encryptionPubkey: Buffer.from(info.encryptionPubkey),
+        reception: [...info.reception],
+      }));
+  }
+
   linkQuality(nodeId) {
     const info = this.neighbors.get(nodeId);
     if (!info || !info.reception || info.reception.length === 0)

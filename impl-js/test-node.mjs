@@ -277,6 +277,45 @@ check("neighbors expire after 90 s of silence, key included; table is capped", (
   assert.equal(a.receive(bFrames[0]), "beacon");
 });
 
+check("neighborInfos: sorted snapshot copies, query prunes expired", () => {
+  let nowMs = 1_700_000_000_000;
+  const a = new MeshNode({ name: "A", now: () => nowMs });
+  const { node: b, frames: bFrames } = capturingNode({
+    name: "B",
+    now: () => nowMs,
+  });
+  const { node: c, frames: cFrames } = capturingNode({
+    name: "C",
+    now: () => nowMs,
+  });
+  b.sendBeacon();
+  c.sendBeacon();
+  a.receive(bFrames[0]);
+  a.receive(cFrames[0]);
+  const infos = a.neighborInfos();
+  assert.deepEqual(
+    infos.map((info) => info.nodeId),
+    [b.nodeId, c.nodeId].sort(),
+  );
+  assert.deepEqual(new Set(infos.map((info) => info.name)), new Set(["B", "C"]));
+  // Snapshot copies: mutating an entry, its key or its reception
+  // does not touch the table.
+  infos[0].name = "forged";
+  infos[0].encryptionPubkey.fill(0);
+  infos[0].reception.length = 0;
+  const fresh = a.neighborInfos();
+  assert.ok(fresh.every((info) => info.name !== "forged"));
+  assert.ok(fresh.every((info) => info.reception.length === 1));
+  assert.ok(
+    fresh.every((info) => info.encryptionPubkey.some((byte) => byte !== 0)),
+  );
+  // Past expiry the query itself prunes: no explicit
+  // pruneNeighbors call, yet nobody is listed as current.
+  nowMs += 91_000;
+  assert.deepEqual(a.neighborInfos(), []);
+  assert.equal(a.knownEncryptionKey(b.nodeId), null);
+});
+
 check("SOS broadcast is delivered and relayed, once per node", () => {
   const a = new MeshNode({ name: "A" });
   const b = new MeshNode({ name: "B" });
