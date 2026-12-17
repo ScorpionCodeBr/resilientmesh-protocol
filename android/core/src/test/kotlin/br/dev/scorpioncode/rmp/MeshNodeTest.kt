@@ -1280,6 +1280,105 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `queued at origin packet keeps its full ttl radius`() {
+        // Simulation only (in-memory medium, no radio): six nodes in a
+        // line, only adjacent nodes linked, so the last node is exactly
+        // 5 hops from the first -- the SPEC section 4 limit (TTL 5
+        // crosses at most 5 transmissions, delivery within TTL 5). A
+        // packet stored at its origin before any successful
+        // transmission must go out on retry exactly as it would have
+        // live; the retry used to spend a hop unconditionally (as a
+        // relay would), so the fifth hop got a TTL-0 copy and dropped
+        // it, and the queued SOS copy was then deleted because a
+        // neighbor had been reached. Oracle: the live control on the
+        // identical chain.
+        fun chain(): Pair<FakeMedium, List<MeshNode>> {
+            val medium = FakeMedium()
+            val nodes = (0..5).map { wifiNode("n$it", medium) }
+            for (i in 0 until 5) medium.link("n$i", "n${i + 1}")
+            nodes.forEach { it.sendBeacon() } // neighbors known, as on a phone
+            return medium to nodes
+        }
+        fun inboxTtls(node: MeshNode, packetId: String) =
+            node.inbox.filter { it.packetId == packetId }.map { it.ttl }
+
+        // Live controls.
+        val (_, liveNodes) = chain()
+        val live = liveNodes[0].sendText(liveNodes[5].nodeId, "live unicast")
+        val liveTtls = inboxTtls(liveNodes[5], live.packetId)
+        assertTrue(liveTtls.isNotEmpty()) // delivers at exactly 5 hops
+        val liveSos = liveNodes[0].sendSos("live SOS")
+        val liveReached = (0..5).filter { inboxTtls(liveNodes[it], liveSos.packetId).isNotEmpty() }
+        assertEquals(listOf(1, 2, 3, 4, 5), liveReached)
+        liveNodes.forEach { it.stop() }
+
+        // Queued unicast: the only neighbor is off the air at send time.
+        val (medium, nodes) = chain()
+        medium.setOnline("n1", false)
+        val queued = nodes[0].sendText(nodes[5].nodeId, "queued unicast")
+        assertTrue(nodes[0].isQueued(queued.packetId))
+        medium.setOnline("n1", true)
+        nodes[0].retryPending()
+        assertEquals(liveTtls, inboxTtls(nodes[5], queued.packetId))
+        nodes.forEach { it.stop() }
+
+        // Queued SOS: must reach every node the live SOS reaches, and
+        // only then leave the store.
+        val (sosMedium, sosNodes) = chain()
+        sosMedium.setOnline("n1", false)
+        val queuedSos = sosNodes[0].sendSos("queued SOS")
+        assertTrue(sosNodes[0].isQueued(queuedSos.packetId))
+        sosMedium.setOnline("n1", true)
+        sosNodes[0].retryPending()
+        val reached = (0..5).filter { inboxTtls(sosNodes[it], queuedSos.packetId).isNotEmpty() }
+        assertEquals(liveReached, reached)
+        assertFalse(sosNodes[0].isQueued(queuedSos.packetId))
+        sosNodes.forEach { it.stop() }
+    }
+
+    @Test
+    fun `retry spends a hop only for relay copies`() {
+        // The other half of the rule (SPEC section 4: each
+        // retransmission decreases the TTL by 1): a relay copy still
+        // goes out forwarded, a copy originated under a retired alias
+        // still goes out as stored, and a relay copy with no hops left
+        // -- only a hand-edited store file can hold one -- is dropped
+        // instead of retried dead until expiry. Mirrors the JavaScript
+        // and Rust nodes.
+        val me = Identity.generate("me")
+        val oldMe = Identity.generate("old me")
+        val other = Identity.generate("other")
+        val dest = Identity.generate("dest")
+        val store = PacketStore()
+        val sent = ArrayList<RmpPacket>()
+        val router = Router(
+            me.nodeId,
+            { },
+            { packet -> sent.add(packet); setOf(dest.nodeId) },
+            store = store,
+        )
+        router.addAlias(oldMe.nodeId)
+        fun packetFrom(origin: Identity) = RmpPacket(
+            PacketType.TEXT, origin.nodeId, origin.publicKeyBytes, dest.nodeId,
+            linkedMapOf("encrypted" to false, "text" to "stored"),
+        ).sign { origin.sign(it) }
+        val relay = packetFrom(other)
+        val ownAlias = packetFrom(oldMe)
+        var deadRelay = packetFrom(other)
+        while (deadRelay.ttl > 0) deadRelay = deadRelay.forwarded()
+        for (packet in listOf(relay, ownAlias, deadRelay)) {
+            assertTrue(store.add(packet))
+        }
+        val delivered = router.retryPending(dest.nodeId)
+        val byId = sent.associateBy { it.packetId }
+        assertEquals(relay.ttl - 1, byId.getValue(relay.packetId).ttl)
+        assertEquals(ownAlias.ttl, byId.getValue(ownAlias.packetId).ttl)
+        assertFalse(deadRelay.packetId in byId)
+        assertFalse(deadRelay.packetId in delivered)
+        assertEquals(0, store.size()) // delivered copies and the dead copy all leave
+    }
+
+    @Test
     fun `pending snapshot names own and relay copies and counts evictions`() {
         // pending/pendingDropped parity (JS/Rust already had them):
         // the snapshot names own vs relay copies, evictions to make

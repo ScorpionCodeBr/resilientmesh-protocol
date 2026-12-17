@@ -286,4 +286,50 @@ class RotationTest {
         assertTrue(registry.isRevoked(a.nodeId))
         assertTrue(registry.isRevoked(b.nodeId))
     }
+
+    @Test
+    fun `revocation reason cap counts characters not utf16 units`() {
+        // Same defect as the beacon name: the sender caps the reason
+        // at 32 code points, the decoder counted UTF-16 units, so a
+        // valid 32-character reason carrying one astral emoji was
+        // rejected here -- a genuine revocation silently dropped --
+        // while Python, JavaScript and Rust accepted the same bytes.
+        val ident = Identity.generate("A")
+        val emoji = "\uD83D\uDE00" // one code point, two UTF-16 units
+        val reason = "a".repeat(31) + emoji
+        val rev = Revocation.create(ident, ident.publicKeyBytes, reason = reason)
+        assertEquals(reason, rev.reason) // the sender kept all 32 characters
+        assertTrue(rev.toBytes().size <= MAX_REVOCATION_BYTES)
+        val decoded = Revocation.fromBytes(rev.toBytes())
+        assertEquals(reason, decoded.reason)
+        assertTrue(decoded.verify())
+        // Control: 32 ASCII characters still round-trip.
+        val ascii = Revocation.create(ident, ident.publicKeyBytes, reason = "a".repeat(32))
+        assertEquals("a".repeat(32), Revocation.fromBytes(ascii.toBytes()).reason)
+        // Negative: 33 characters are still over the cap, even though
+        // the frame itself fits the byte cap (crafted past the sender,
+        // which would have truncated).
+        val over = ascii.copy(reason = "a".repeat(33)).toBytes()
+        assertTrue(over.size <= MAX_REVOCATION_BYTES) { "crafted frame is ${over.size} bytes" }
+        assertThrows<IllegalArgumentException> { Revocation.fromBytes(over) }
+    }
+
+    @Test
+    fun `local block reason truncation keeps whole characters`() {
+        // revokeLocal truncated with take(), which counts UTF-16
+        // units: an emoji straddling the cap was split into a lone
+        // surrogate. 31 ASCII + emoji + more must keep the whole
+        // emoji as the 32nd character. The stored reason is private,
+        // so this proves the truncation the registry applies through
+        // the same helper the signed reason uses, plus that the block
+        // itself accepts the text.
+        val emoji = "\uD83D\uDE00"
+        val reason = "a".repeat(31) + emoji + "tail"
+        assertEquals("a".repeat(31) + emoji, reason.takeCodePoints(MAX_REASON_LEN))
+        val registry = KeyRegistry()
+        val ident = Identity.generate("A")
+        assertTrue(registry.revokeLocal(ident.nodeId, reason))
+        assertTrue(registry.isRevoked(ident.nodeId))
+    }
+
 }

@@ -408,7 +408,7 @@ data class Revocation(
                     ?: throw IllegalArgumentException("revocation signature must be bytes")
                 if (pubkey.size != 32) throw IllegalArgumentException("revocation key must be 32 raw bytes")
                 if (revokerPubkey.size != 32) throw IllegalArgumentException("revocation revoker key must be 32 raw bytes")
-                if (reason.length > MAX_REASON_LEN) throw IllegalArgumentException("revocation reason must be at most $MAX_REASON_LEN characters")
+                if (reason.codePointLength() > MAX_REASON_LEN) throw IllegalArgumentException("revocation reason must be at most $MAX_REASON_LEN characters")
                 if (timestampUs <= 0) throw IllegalArgumentException("revocation timestamp out of range: $timestampUs")
                 if (ttl < 0 || ttl > MAX_KEY_FRAME_TTL) throw IllegalArgumentException("revocation TTL out of range: $ttl")
                 if (signature.size != 64) throw IllegalArgumentException("revocation signature must be 64 raw bytes")
@@ -540,7 +540,9 @@ class KeyRegistry(
     @Synchronized
     fun revokeLocal(nodeId: String, reason: String = "blocked"): Boolean {
         if (isRevokedLocked(nodeId)) return false
-        localBlocks[nodeId] = reason.take(MAX_REASON_LEN)
+        // Whole characters, like the signed reason: take() counts
+        // UTF-16 units and can split a surrogate pair at the cap.
+        localBlocks[nodeId] = reason.takeCodePoints(MAX_REASON_LEN)
         return true
     }
 

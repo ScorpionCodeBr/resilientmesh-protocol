@@ -653,3 +653,103 @@ def test_store_save_never_destroys_a_neighbor_tmp_file(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         "queue.json", "queue.tmp",
     ]
+
+
+def _five_hop_chain():
+    """Simulation only (no radio): six nodes 60 m apart, 100 m range,
+    so only adjacent nodes hear each other and the last node is
+    exactly 5 hops from the first — the SPEC section 4 limit (TTL 5
+    crosses at most 5 transmissions, delivery within TTL 5)."""
+    from rmp.transports import SimulatedMedium
+
+    medium = SimulatedMedium(seed=1)
+    nodes = [make_node(f"N{i}", medium=medium) for i in range(6)]
+    for i, node in enumerate(nodes):
+        medium.set_position(node.node_id, i * 60, 0)
+    return medium, nodes
+
+
+def _inbox_ttls(node, packet_id):
+    return [p.ttl for p in node.inbox if p.packet_id == packet_id]
+
+
+def test_queued_at_origin_unicast_keeps_its_full_ttl_radius():
+    """A packet stored at its origin before any successful
+    transmission must go out on retry exactly as it would have live.
+    The retry used to spend a hop unconditionally (as a relay would),
+    so a destination at exactly 5 hops got a TTL-0 copy and dropped
+    it, on every retry. Oracle: the live control on the identical
+    chain, and the SPEC promise of delivery within TTL 5."""
+    _, live_nodes = _five_hop_chain()
+    live = live_nodes[0].send_text(live_nodes[5].node_id, "live unicast")
+    live_ttls = _inbox_ttls(live_nodes[5], live.packet_id)
+    assert live_ttls  # the control delivers at exactly 5 hops
+
+    medium, nodes = _five_hop_chain()
+    medium.set_position(nodes[0].node_id, -1000, 0)  # nobody in range
+    queued = nodes[0].send_text(nodes[5].node_id, "queued unicast")
+    assert nodes[0].is_queued(queued.packet_id)
+    medium.set_position(nodes[0].node_id, 0, 0)  # identical chain again
+    nodes[0].retry_pending()
+    assert _inbox_ttls(nodes[5], queued.packet_id) == live_ttls
+
+
+def test_queued_at_origin_sos_reaches_the_fifth_hop():
+    """Same defect, worse ending: the queued SOS retry spent a hop,
+    missed the node at exactly 5 hops, and the stored copy was then
+    deleted because a neighbor had been reached. The queued SOS must
+    reach every node the live SOS reaches."""
+    _, live_nodes = _five_hop_chain()
+    live = live_nodes[0].send_sos("live SOS")
+    live_reached = [
+        i for i in range(6) if _inbox_ttls(live_nodes[i], live.packet_id)
+    ]
+    assert live_reached == [1, 2, 3, 4, 5]
+
+    medium, nodes = _five_hop_chain()
+    medium.set_position(nodes[0].node_id, -1000, 0)
+    queued = nodes[0].send_sos("queued SOS")
+    assert nodes[0].is_queued(queued.packet_id)
+    medium.set_position(nodes[0].node_id, 0, 0)
+    nodes[0].retry_pending()
+    reached = [i for i in range(6) if _inbox_ttls(nodes[i], queued.packet_id)]
+    assert reached == live_reached
+    assert not nodes[0].is_queued(queued.packet_id)
+
+
+def test_retry_spends_a_hop_only_for_relay_copies():
+    """The other half of the rule (SPEC section 4: each retransmission
+    decreases the TTL by 1): a relay copy still goes out forwarded, a
+    copy originated under a retired alias still goes out as stored,
+    and a relay copy with no hops left — only a hand-edited store
+    file can hold one — is dropped instead of retried dead until
+    expiry. Mirrors the JavaScript and Rust nodes."""
+    from rmp.router import Router
+
+    me = Identity.generate("me")
+    old_me = Identity.generate("old me")
+    other = Identity.generate("other")
+    dest = Identity.generate("dest")
+    store = PacketStore()
+    sent = []
+
+    def transmit(packet):
+        sent.append(packet)
+        return {dest.node_id}
+
+    router = Router(me.node_id, lambda packet: None, transmit, store=store)
+    router.add_alias(old_me.node_id)
+
+    relay = _packet(other, dest.node_id)
+    own_alias = _packet(old_me, dest.node_id)
+    dead_relay = _copy_at_ttl(_packet(other, dest.node_id), 0)
+    for packet in (relay, own_alias, dead_relay):
+        assert store.add(packet) is True
+
+    delivered = router.retry_pending(dest.node_id)
+    by_id = {p.packet_id: p for p in sent}
+    assert by_id[relay.packet_id].ttl == relay.ttl - 1
+    assert by_id[own_alias.packet_id].ttl == own_alias.ttl
+    assert dead_relay.packet_id not in by_id
+    assert dead_relay.packet_id not in delivered
+    assert len(store) == 0  # delivered copies and the dead copy all leave

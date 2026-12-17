@@ -4049,13 +4049,34 @@ class Router(
         return "relayed"
     }
 
-    /** Retry delivering the stored packets for `destination`. Returns the packet_ids delivered. */
+    /**
+     * Retry delivering the stored packets for `destination`. Returns
+     * the packet_ids delivered.
+     *
+     * A packet this node originated (current id or a retired alias)
+     * was stored before any successful transmission, so it goes out
+     * at its stored TTL and proof, exactly as it would have live:
+     * spending a hop here shrank its radius by one, and a node at
+     * exactly the TTL limit never got it (the queued SOS was even
+     * deleted after the short retry). A relay copy goes out
+     * forwarded — one hop spent, proof advanced — as it would have
+     * when it was heard. This mirrors the JavaScript and Rust nodes.
+     */
     fun retryPending(destination: String): List<String> {
         val store = this.store ?: return emptyList()
         val delivered = ArrayList<String>()
         for (packet in store.pendingFor(destination)) {
+            val relay = packet.origin != nodeId && packet.origin !in aliases
+            if (relay && packet.ttl <= 0) {
+                // A relay copy with no hops left can never deliver
+                // (only a hand-edited store file can hold one; the
+                // router drops TTL-0 copies unstored). Drop it instead
+                // of retrying a dead packet until expiry.
+                store.remove(packet.packetId, packet.origin)
+                continue
+            }
             store.markAttempt(packet.packetId, packet.origin)
-            val reached = transmitFn(packet.forwarded())
+            val reached = transmitFn(if (relay) packet.forwarded() else packet)
             // A broadcast has no single destination to reach: reaching
             // any neighbor hands it to the mesh (which floods it on),
             // so the stored copy has done its job.

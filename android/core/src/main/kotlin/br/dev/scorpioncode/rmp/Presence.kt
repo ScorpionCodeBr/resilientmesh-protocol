@@ -110,6 +110,17 @@ internal fun String.takeCodePoints(maxCodePoints: Int): String {
 internal fun String.dropLastCodePoint(): String =
     if (isEmpty()) this else substring(0, length - Character.charCount(codePointBefore(length)))
 
+/**
+ * How many whole characters (code points) this string holds — the
+ * count the character caps are written in. `length` counts UTF-16
+ * units, so an astral character (most emoji) counts twice there:
+ * the decoders once used it and rejected a valid 32-character name
+ * or reason carrying one emoji, including frames this node's own
+ * sender had just emitted, while Python, JavaScript and Rust —
+ * which count code points — accepted the same bytes.
+ */
+internal fun String.codePointLength(): Int = codePointCount(0, length)
+
 // -- beacon frame -------------------------------------------------------------
 
 /** One signed presence announcement from a node. */
@@ -279,7 +290,7 @@ data class Beacon(
                 if (encryptionPubkey.size != 32) throw IllegalArgumentException("beacon encryption key must be 32 raw bytes")
                 if (counter < 1) throw IllegalArgumentException("beacon counter out of range: $counter")
                 if (timestampUs <= 0) throw IllegalArgumentException("beacon timestamp out of range: $timestampUs")
-                if (name.length > MAX_BEACON_NAME_LEN) throw IllegalArgumentException("beacon name must be at most $MAX_BEACON_NAME_LEN characters")
+                if (name.codePointLength() > MAX_BEACON_NAME_LEN) throw IllegalArgumentException("beacon name must be at most $MAX_BEACON_NAME_LEN characters")
                 if (signature.size != 64) throw IllegalArgumentException("beacon signature must be 64 raw bytes")
                 return Beacon(
                     nodeId = Crypto.nodeIdFromPublicKey(signingPubkey),

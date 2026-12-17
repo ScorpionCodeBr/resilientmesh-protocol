@@ -411,4 +411,34 @@ class PresenceTest {
         val mismatched = beacon.copy(nodeId = "00".repeat(32))
         assertFalse(mismatched.verify())
     }
+
+    @Test
+    fun `beacon name cap counts characters not utf16 units`() {
+        // The cap is 32 characters (SPEC 4.4), and the sender counts
+        // code points; the decoder counted UTF-16 units, so a valid
+        // 32-character name carrying one astral emoji -- including a
+        // frame this node's own sender had just emitted -- was
+        // rejected here while Python, JavaScript and Rust accepted
+        // the same bytes, and the neighbor was silently never learned.
+        val alice = Identity.generate("Ana")
+        val emoji = "\uD83D\uDE00" // one code point, two UTF-16 units
+        val name = "a".repeat(31) + emoji
+        val beacon = Beacon.create(alice, counter = 1, name = name)
+        assertEquals(name, beacon.name) // the sender kept all 32 characters
+        assertTrue(beacon.toBytes().size <= MAX_BEACON_BYTES)
+        val decoded = Beacon.fromBytes(beacon.toBytes())
+        assertEquals(name, decoded.name)
+        assertTrue(decoded.verify())
+        // Control: 32 ASCII characters still round-trip.
+        val ascii = Beacon.create(alice, counter = 2, name = "a".repeat(32))
+        assertEquals("a".repeat(32), Beacon.fromBytes(ascii.toBytes()).name)
+        // Negative: 33 characters are still over the cap, even though
+        // the frame itself fits the byte cap (crafted past the sender,
+        // which would have truncated; the decoder checks structure,
+        // the signature is verified separately).
+        val over = ascii.copy(name = "a".repeat(33)).toBytes()
+        assertTrue(over.size <= MAX_BEACON_BYTES) { "crafted frame is ${over.size} bytes" }
+        assertThrows(IllegalArgumentException::class.java) { Beacon.fromBytes(over) }
+    }
+
 }

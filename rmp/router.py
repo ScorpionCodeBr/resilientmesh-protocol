@@ -233,13 +233,35 @@ class Router:
         Called when a neighbor reappears (or periodically). Returns the
         list of packet_ids that were delivered successfully — the rest
         stay stored for the next attempt.
+
+        A packet this node originated (current id or a retired alias)
+        was stored before any successful transmission, so it goes out
+        at its stored TTL and proof, exactly as it would have live:
+        spending a hop here shrank its radius by one, and a node at
+        exactly the TTL limit never got it (the queued SOS was even
+        deleted after the short retry). A relay copy goes out
+        forwarded — one hop spent, proof advanced — as it would have
+        when it was heard. This mirrors the JavaScript and Rust nodes.
         """
         if self.store is None:
             return []
         delivered: list[str] = []
         for packet in self.store.pending_for(destination):
+            relay = (
+                packet.origin != self.node_id
+                and packet.origin not in self._aliases
+            )
+            if relay and packet.ttl <= 0:
+                # A relay copy with no hops left can never deliver
+                # (only a hand-edited store file can hold one; the
+                # router drops TTL-0 copies unstored). Drop it instead
+                # of retrying a dead packet until expiry.
+                self.store.remove(packet.packet_id, packet.origin)
+                continue
             self.store.mark_attempt(packet.packet_id, packet.origin)
-            reached = self._transmit(packet.forwarded())
+            reached = self._transmit(
+                packet.forwarded() if relay else packet
+            )
             # A broadcast has no single destination to reach: reaching
             # any neighbor hands it to the mesh (which floods it on),
             # so the stored copy has done its job.
