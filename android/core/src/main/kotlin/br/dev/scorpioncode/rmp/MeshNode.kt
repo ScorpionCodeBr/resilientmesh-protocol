@@ -123,6 +123,20 @@ const val MAX_LAST_ACK_SENT = 256
  * that persists messages loses nothing. */
 const val MAX_INBOX_MESSAGES = 1000
 
+/** How many encoded bytes of delivered messages the inbox keeps
+ * (see `deliver`). The count cap alone does not bound memory:
+ * [MAX_INBOX_MESSAGES] packets at the [MAX_PACKET_BYTES] frame cap
+ * would be 1000 x 1 MB of retained packets. This byte budget caps
+ * the total encoded size instead, so a flood of large packets
+ * cannot grow the inbox past a fixed memory bound. Past either
+ * cap the oldest message is evicted first and counted in
+ * `inboxDropped`, and `onMessage` still fires for every delivery,
+ * so an application that persists messages loses nothing. The
+ * just-delivered message is always kept, even when it alone
+ * exceeds a tiny configured budget: dropping the newest SOS to
+ * satisfy a byte cap would defeat the inbox's purpose. */
+const val MAX_INBOX_BYTES = 8_000_000
+
 /** How many delivered payment intents a node remembers for
  * replay-by-rewrap dedup (see `deliver`). Packet-id dedup cannot
  * catch the same signed intent wrapped in a NEW packet — a fresh
@@ -474,6 +488,7 @@ class MeshNode(
     // Python reference has the same parameter.
     routeTable: RouteTable? = null,
     val maxInboxMessages: Int = MAX_INBOX_MESSAGES,
+    val maxInboxBytes: Int = MAX_INBOX_BYTES,
     val maxLastAckSent: Int = MAX_LAST_ACK_SENT,
     val maxCompletedFragments: Int = MAX_COMPLETED_FRAGMENTS,
     val maxSeenRotations: Int = MAX_SEEN_ROTATIONS,
@@ -622,6 +637,9 @@ class MeshNode(
     init {
         require(maxInboxMessages >= 1) {
             "maxInboxMessages must be >= 1, got $maxInboxMessages"
+        }
+        require(maxInboxBytes >= 1) {
+            "maxInboxBytes must be >= 1, got $maxInboxBytes"
         }
         require(maxLastAckSent >= 1) {
             "maxLastAckSent must be >= 1, got $maxLastAckSent"
@@ -916,6 +934,13 @@ class MeshNode(
     // the `inbox` snapshot below, never directly.
     private val inboxBacking = mutableListOf<RmpPacket>()
 
+    // Encoded size of each inbox packet, parallel to
+    // `inboxBacking` (same index, same lock): recorded at delivery
+    // so eviction never re-encodes a packet under the node lock,
+    // and the byte accounting cannot drift if a caller mutates a
+    // delivered packet's payload map through the snapshot.
+    private val inboxByteSizes = mutableListOf<Int>()
+
     /**
      * Messages delivered to this node, oldest first — a snapshot
      * copy taken under the node lock.
@@ -933,11 +958,23 @@ class MeshNode(
         get() = synchronized(lock) { inboxBacking.toList() }
 
     /** Delivered messages dropped because the inbox was full
-     * (oldest first — see [MAX_INBOX_MESSAGES]). Written under the
+     * (oldest first — see [MAX_INBOX_MESSAGES] and
+     * [MAX_INBOX_BYTES]). Written under the
      * node lock on radio threads; volatile so the field-test screen
      * reads the current count. */
     @Volatile
     var inboxDropped: Int = 0
+        private set
+
+    /** Total encoded bytes of the messages currently in the inbox
+     * (the sum of each delivered packet's encoded length — see
+     * [MAX_INBOX_BYTES]). Written under the node lock on radio
+     * threads; volatile like [inboxDropped] so the field-test
+     * screen can read the current total. It can exceed
+     * `maxInboxBytes` only when the single newest message alone
+     * is larger than the configured budget, which is always kept. */
+    @Volatile
+    var inboxBytes: Int = 0
         private set
 
     /** Official announcements NOT delivered locally because the
@@ -3283,6 +3320,30 @@ class MeshNode(
         return handlePacket(packet, fromNode)
     }
 
+    /**
+     * The encoded size a delivered packet charges against the
+     * inbox byte budget ([MAX_INBOX_BYTES]): its CBOR length, or
+     * its JSON length when CBOR cannot spell it. Some delivered
+     * packets have no CBOR form — a canonical timestamp spelling
+     * the CBOR encoder's parser rejects (`+0000`, `+00`) still
+     * delivers over JSON — and measuring must never break a
+     * delivery the router already accepted, so a packet neither
+     * encoding can spell charges nothing (the count cap still
+     * bounds it). The size is recorded at delivery, so the same
+     * measure is subtracted when the packet is evicted and the
+     * running total stays consistent.
+     */
+    private fun encodedPacketBytes(packet: RmpPacket): Int =
+        try {
+            packet.toCbor().size
+        } catch (e: Exception) {
+            try {
+                packet.toJsonBytes().size
+            } catch (e: Exception) {
+                0
+            }
+        }
+
     private fun deliver(packet: RmpPacket) {
         // An official announcement (BROADCAST marked official) is
         // delivered only when its signing key is on this node's
@@ -3352,12 +3413,15 @@ class MeshNode(
         } else {
             null
         }
-        // The inbox is capped (MAX_INBOX_MESSAGES): past the cap
+        // The inbox is capped by count (MAX_INBOX_MESSAGES) and by
+        // total encoded bytes (MAX_INBOX_BYTES): past either cap
         // the oldest message is dropped and counted, never the new
-        // one — and onMessage fires either way. The dedup record
-        // is checked and written in the same critical section, so
-        // two radio threads carrying the same rewrapped intent
-        // cannot both deliver it.
+        // one — and onMessage fires either way. The byte size is
+        // measured before the lock so encoding a large packet does
+        // not hold it. The dedup record is checked and written in
+        // the same critical section, so two radio threads carrying
+        // the same rewrapped intent cannot both deliver it.
+        val packetBytes = encodedPacketBytes(packet)
         synchronized(lock) {
             if (paymentKey != null) {
                 if (!deliveredPaymentIntents.add(paymentKey)) {
@@ -3373,8 +3437,17 @@ class MeshNode(
                 }
             }
             inboxBacking.add(packet)
-            while (inboxBacking.size > maxInboxMessages) {
+            inboxByteSizes.add(packetBytes)
+            inboxBytes += packetBytes
+            // Evict oldest first until both caps hold. The byte
+            // cap never evicts the last remaining message: the
+            // just-delivered newest is kept even when it alone
+            // exceeds a tiny configured budget.
+            while (inboxBacking.size > maxInboxMessages ||
+                (inboxBytes > maxInboxBytes && inboxBacking.size > 1)
+            ) {
                 inboxBacking.removeAt(0)
+                inboxBytes -= inboxByteSizes.removeAt(0)
                 inboxDropped += 1
             }
         }

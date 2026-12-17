@@ -672,6 +672,25 @@ forged frame, as above), and a Sybil flood's aggregate across
 many victim nodes — each node's own emissions are bounded,
 the attacker's transmissions are not.
 
+**Inbox byte budget.** The delivered-message inbox is bounded by
+bytes as well as by count: at most **1,000 messages** and at most
+**8,000,000 encoded bytes** by default (`MAX_INBOX_MESSAGES` /
+`MAX_INBOX_BYTES` in all four implementations; node options
+`max_inbox_messages`/`max_inbox_bytes`,
+`maxInboxMessages`/`maxInboxBytes`, `maxInbox`/`maxInboxBytes`,
+`NodeOptions.max_inbox`/`max_inbox_bytes`; each >= 1). The count cap
+alone allowed 1,000 packets of up to the 1,000,000-byte receiver cap
+(section 2.2) — about a gigabyte held for the whole run. A packet
+charges its encoded length (CBOR, JSON fallback; a packet that
+encodes in neither charges 0 and is bounded by the count cap).
+Past either cap the oldest message is evicted and counted
+(`inbox_dropped`/`inboxDropped`); the just-delivered newest is
+always kept, even alone over a tiny configured byte cap, and the
+message callback still fires for every delivery, so an application
+that persists messages loses nothing. Current occupancy is exposed
+(`inbox_bytes`/`inboxBytes`/`inbox_bytes()`). Pinned by the
+behavioral conformance matrix.
+
 Implementation: `rmp/limits.py` (`RateLimiter`), `rmp/router.py`
 (the check), `rmp/node.py` (optional `rate_limiter` parameter);
 `Limits.kt` (`RateLimiter`) and the `Router` in `MeshNode.kt` in the

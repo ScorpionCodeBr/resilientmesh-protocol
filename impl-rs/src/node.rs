@@ -171,6 +171,14 @@ pub const MAX_BEACON_AGE_MS: i64 = 300_000;
 /// Minimum gap between accepted beacons from one node (SPEC 4.4).
 pub const MIN_BEACON_GAP_MS: i64 = 500;
 pub const MAX_INBOX_MESSAGES: usize = 1_000;
+/// Inbox byte budget: the count cap alone (`MAX_INBOX_MESSAGES`)
+/// would allow 1,000 packets of up to `MAX_PACKET_BYTES` each
+/// (about 1 GB) to sit in memory, so the delivered packets kept
+/// in the inbox are also bounded by their total encoded size.
+/// Past either cap the oldest entries are evicted and counted in
+/// `inbox_dropped`; the message callback still fires for every
+/// delivery, even one whose arrival evicts an older entry.
+pub const MAX_INBOX_BYTES: usize = 8_000_000;
 /// Delivered payment intents remembered for replay-by-rewrap
 /// deduplication, keyed by (payer, intent_id): packet-level
 /// dedup cannot catch the same signed intent wrapped in a fresh
@@ -837,6 +845,10 @@ pub struct NodeOptions {
     /// Packet-heard neighbors remembered (see `MAX_HEARD_NEIGHBORS`).
     pub max_heard_neighbors: usize,
     pub max_inbox: usize,
+    /// Inbox byte budget (see `MAX_INBOX_BYTES`): the total
+    /// encoded size of the delivered packets kept in the inbox.
+    /// Must be >= 1.
+    pub max_inbox_bytes: usize,
     /// Store-and-forward cap for a queue this node creates
     /// (`store_path` or in memory). With a `PacketStore` object
     /// passed as `store`, the cap belongs on the store: setting
@@ -987,6 +999,7 @@ impl Default for NodeOptions {
             min_beacon_gap_ms: MIN_BEACON_GAP_MS,
             max_heard_neighbors: MAX_HEARD_NEIGHBORS,
             max_inbox: MAX_INBOX_MESSAGES,
+            max_inbox_bytes: MAX_INBOX_BYTES,
             max_pending: MAX_PENDING_PACKETS,
             max_routes: MAX_ROUTES,
             max_seen_destinations: MAX_SEEN_DESTINATIONS,
@@ -1799,6 +1812,16 @@ fn encode_packet(packet: &Packet) -> Option<Vec<u8>> {
     packet.to_json().ok().map(String::into_bytes)
 }
 
+// The encoded size a delivered packet charges against the inbox
+// byte budget (`MAX_INBOX_BYTES`): the length of the frame
+// `encode_packet` produces for it. A packet that cannot be
+// encoded at all (neither CBOR nor JSON) charges nothing, and
+// the same measure is used when it is evicted, so the running
+// total stays consistent.
+fn encoded_packet_len(packet: &Packet) -> usize {
+    encode_packet(packet).map_or(0, |frame| frame.len())
+}
+
 // X25519 ephemeral + HKDF-SHA256 (salt empty, which is the RFC 5869
 // zero salt the Python reference's salt=None means) +
 // ChaCha20-Poly1305 with the 16-byte tag appended to the ciphertext,
@@ -2009,6 +2032,7 @@ pub struct MeshNode {
     min_beacon_gap_ms: i64,
     max_heard_neighbors: usize,
     max_inbox: usize,
+    max_inbox_bytes: usize,
     max_frame_bytes: usize,
     max_last_ack_sent: usize,
     max_completed_fragments: usize,
@@ -2033,6 +2057,10 @@ pub struct MeshNode {
     now_ms: Box<dyn FnMut() -> i64>,
 
     inbox: VecDeque<InboxEntry>,
+    // Total encoded size of the packets currently in `inbox`,
+    // charged on delivery and released on eviction, bounded by
+    // `max_inbox_bytes` (see `MAX_INBOX_BYTES`).
+    inbox_bytes: usize,
     inbox_dropped: usize,
     // Official announcements NOT delivered locally because the
     // signing key is not on this node's trust list (SPEC section
@@ -2218,6 +2246,7 @@ impl MeshNode {
             ("max_neighbors", options.max_neighbors),
             ("max_heard_neighbors", options.max_heard_neighbors),
             ("max_inbox", options.max_inbox),
+            ("max_inbox_bytes", options.max_inbox_bytes),
             ("max_pending", options.max_pending),
             ("max_routes", options.max_routes),
             ("max_seen_destinations", options.max_seen_destinations),
@@ -2354,6 +2383,7 @@ impl MeshNode {
             min_beacon_gap_ms: options.min_beacon_gap_ms,
             max_heard_neighbors: options.max_heard_neighbors,
             max_inbox: options.max_inbox,
+            max_inbox_bytes: options.max_inbox_bytes,
             max_frame_bytes: options.max_frame_bytes,
             max_last_ack_sent: options.max_last_ack_sent,
             max_completed_fragments: options.max_completed_fragments,
@@ -2382,6 +2412,7 @@ impl MeshNode {
                     .unwrap_or(0)
             }),
             inbox: VecDeque::new(),
+            inbox_bytes: 0,
             inbox_dropped: 0,
             official_dropped: 0,
             payment_dropped: 0,
@@ -2986,6 +3017,15 @@ impl MeshNode {
 
     pub fn inbox_dropped(&self) -> usize {
         self.inbox_dropped
+    }
+
+    /// Total encoded size of the packets currently kept in the
+    /// inbox, bounded by the `max_inbox_bytes` option (see
+    /// `MAX_INBOX_BYTES`). A single just-delivered packet larger
+    /// than a tiny configured cap is kept, so this can exceed
+    /// the cap while the inbox holds only that packet.
+    pub fn inbox_bytes(&self) -> usize {
+        self.inbox_bytes
     }
 
     /// Official announcements dropped at local delivery because
@@ -5356,14 +5396,31 @@ impl MeshNode {
             _ => {}
         }
         let entry = InboxEntry { packet, text };
+        let entry_bytes = encoded_packet_len(&entry.packet);
         if let Some(mut on_message) = self.on_message.take() {
             on_message(&entry);
             self.on_message = Some(on_message);
         }
         self.inbox.push_back(entry);
-        while self.inbox.len() > self.max_inbox {
-            self.inbox.pop_front();
-            self.inbox_dropped += 1;
+        self.inbox_bytes += entry_bytes;
+        // Past either inbox cap — count (`max_inbox`) or total
+        // encoded bytes (`max_inbox_bytes`, see
+        // `MAX_INBOX_BYTES`) — the oldest entries are evicted
+        // and counted in `inbox_dropped`. The just-delivered
+        // newest entry is always kept, even when it alone
+        // exceeds a tiny configured byte cap.
+        while self.inbox.len() > self.max_inbox
+            || (self.inbox_bytes > self.max_inbox_bytes && self.inbox.len() > 1)
+        {
+            match self.inbox.pop_front() {
+                Some(evicted) => {
+                    self.inbox_bytes = self
+                        .inbox_bytes
+                        .saturating_sub(encoded_packet_len(&evicted.packet));
+                    self.inbox_dropped += 1;
+                }
+                None => break,
+            }
         }
     }
 
@@ -7481,6 +7538,101 @@ mod tests {
         let texts: Vec<Option<&str>> = b.inbox().iter().map(|e| e.text.as_deref()).collect();
         assert_eq!(texts, vec![Some("msg 2"), Some("msg 3"), Some("msg 4")]);
         assert_eq!(b.inbox_dropped(), 2);
+    }
+
+    #[test]
+    fn inbox_byte_budget_evicts_oldest_past_byte_cap() {
+        // The count cap alone would keep 1,000 packets of up to
+        // MAX_PACKET_BYTES each; the byte budget bounds the total
+        // encoded size kept instead, evicting the oldest first.
+        // The cap is sized from the actual encoded frame lengths
+        // measured here: exactly the two newest packets fit.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let probe = plain_node("B", 2);
+        let texts: Vec<String> = (0..3)
+            .map(|i| format!("msg {i} {}", "x".repeat(2_000)))
+            .collect();
+        for text in &texts {
+            a.send_text(&probe.node_id, text, Encryption::Auto)
+                .unwrap();
+        }
+        let frames: Vec<Vec<u8>> = a_frames.borrow().clone();
+        let lengths: Vec<usize> = frames.iter().map(Vec::len).collect();
+        let cap = lengths[1] + lengths[2];
+        let options = NodeOptions {
+            max_inbox_bytes: cap,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, _, _) = capturing_node_with(options, 2);
+        // Same seeds as the probe, so the frames are addressed to b.
+        assert_eq!(b.node_id, probe.node_id);
+        assert_eq!(b.inbox_bytes(), 0);
+        // The message callback still fires for every delivery,
+        // including the one that evicts the oldest entry.
+        let delivered = Rc::new(Cell::new(0usize));
+        let counter = delivered.clone();
+        b.on_message = Some(Box::new(move |_| counter.set(counter.get() + 1)));
+        for frame in &frames {
+            assert_eq!(b.receive(frame), ReceiveStatus::Delivered);
+        }
+        assert_eq!(delivered.get(), 3);
+        let kept: Vec<Option<&str>> = b.inbox().iter().map(|e| e.text.as_deref()).collect();
+        assert_eq!(
+            kept,
+            vec![Some(texts[1].as_str()), Some(texts[2].as_str())]
+        );
+        assert_eq!(b.inbox_dropped(), 1);
+        assert_eq!(b.inbox_bytes(), cap);
+        assert!(b.inbox_bytes() <= cap);
+    }
+
+    #[test]
+    fn inbox_byte_budget_keeps_single_packet_over_tiny_cap() {
+        // A just-delivered packet larger than the whole byte cap
+        // is still kept — the budget evicts older entries, never
+        // the only/newest one — and is not counted as dropped.
+        let options = NodeOptions {
+            max_inbox_bytes: 1,
+            ..NodeOptions::named("B")
+        };
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, _) = capturing_node_with(options, 2);
+        a.send_text(
+            &b.node_id.clone(),
+            "larger than one byte",
+            Encryption::Auto,
+        )
+        .unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        assert!(frame.len() > 1);
+        assert_eq!(b.receive(&frame), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(
+            b.inbox()[0].text.as_deref(),
+            Some("larger than one byte")
+        );
+        assert_eq!(b.inbox_dropped(), 0);
+        assert_eq!(b.inbox_bytes(), frame.len());
+    }
+
+    #[test]
+    fn inbox_byte_budget_rejects_zero_cap() {
+        assert_eq!(NodeOptions::default().max_inbox_bytes, MAX_INBOX_BYTES);
+        assert_eq!(MAX_INBOX_BYTES, 8_000_000);
+        let error = MeshNode::from_seeds(
+            NodeOptions {
+                max_inbox_bytes: 0,
+                ..NodeOptions::named("bad")
+            },
+            seed(9),
+            seed(109),
+        )
+        .err()
+        .expect("invalid max_inbox_bytes must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "max_inbox_bytes must be a positive integer"
+        );
     }
 
     #[test]

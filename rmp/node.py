@@ -191,6 +191,18 @@ MAX_LAST_ACK_SENT = 256
 #: that persists messages loses nothing.
 MAX_INBOX_MESSAGES = 1_000
 
+#: How many encoded bytes the inbox keeps in total (see
+#: `_deliver`). The count cap alone still allows 1,000 packets of
+#: up to 1 MB each — about a gigabyte of delivered messages — so
+#: this byte cap bounds the memory the inbox can hold. Past the
+#: cap the oldest message is evicted and counted in
+#: `inbox_dropped`, exactly as for the count cap, and
+#: `on_message` still fires for every delivery, so an application
+#: that persists messages loses nothing. The just-delivered newest
+#: message is always kept, even if it alone exceeds a tiny
+#: configured byte cap.
+MAX_INBOX_BYTES = 8_000_000
+
 #: How many delivered payment intents a node remembers by
 #: (payer, intent_id) so the same signed intent rewrapped in a new
 #: packet (new packet_id, evading packet dedup) is not delivered to
@@ -505,6 +517,7 @@ class Node:
         route_table: RouteTable | None = None,
         identity_path: str | None = None,
         max_inbox_messages: int = MAX_INBOX_MESSAGES,
+        max_inbox_bytes: int = MAX_INBOX_BYTES,
         max_last_ack_sent: int = MAX_LAST_ACK_SENT,
         max_completed_fragments: int = MAX_COMPLETED_FRAGMENTS,
         max_seen_rotations: int = MAX_SEEN_ROTATIONS,
@@ -541,6 +554,10 @@ class Node:
         if max_inbox_messages < 1:
             raise ValueError(
                 f"max_inbox_messages must be >= 1, got {max_inbox_messages}"
+            )
+        if max_inbox_bytes < 1:
+            raise ValueError(
+                f"max_inbox_bytes must be >= 1, got {max_inbox_bytes}"
             )
         if max_last_ack_sent < 1:
             raise ValueError(
@@ -857,6 +874,11 @@ class Node:
         self.on_message = on_message
         self.inbox: list[Packet] = []  # messages delivered to this node
         self.max_inbox_messages = max_inbox_messages
+        self.max_inbox_bytes = max_inbox_bytes
+        # Encoded size of the packets currently in the inbox (see
+        # MAX_INBOX_BYTES), kept in step by `_deliver`, the only
+        # place the inbox changes.
+        self.inbox_bytes = 0
         self.max_last_ack_sent = max_last_ack_sent
         self.max_completed_fragments = max_completed_fragments
         self.max_seen_rotations = max_seen_rotations
@@ -3328,7 +3350,8 @@ class Node:
     def _deliver(self, packet: Packet) -> None:
         """Local delivery: store in the inbox and notify the application.
 
-        The inbox is capped (MAX_INBOX_MESSAGES): past the cap the
+        The inbox is capped by count and by encoded bytes
+        (MAX_INBOX_MESSAGES / MAX_INBOX_BYTES): past either cap the
         oldest message is dropped and counted, never the new one —
         and `on_message` fires either way.
 
@@ -3373,8 +3396,13 @@ class Node:
                     next(iter(self._delivered_payment_intents))
                 )
         self.inbox.append(packet)
-        while len(self.inbox) > self.max_inbox_messages:
-            self.inbox.pop(0)
+        self.inbox_bytes += len(packet.to_bytes())
+        while len(self.inbox) > self.max_inbox_messages or (
+            self.inbox_bytes > self.max_inbox_bytes
+            and len(self.inbox) > 1
+        ):
+            evicted = self.inbox.pop(0)
+            self.inbox_bytes -= len(evicted.to_bytes())
             self.inbox_dropped += 1
         if self.on_message:
             # The application callback is isolated: the packet is

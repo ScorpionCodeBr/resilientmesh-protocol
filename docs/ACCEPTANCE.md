@@ -142,10 +142,10 @@ were at the edges:
   (96/96 cells).
 
 Remaining adversarial findings, recorded not yet fixed (next
-rounds, in order): inbox bounded by count, not bytes; TTL is
-unsigned and inflatable on a captured copy. (Payment-intent
-rewrap replay, TCP drip slowloris and timestamp freshness were
-fixed in the following rounds below.)
+rounds, in order): TTL is unsigned and inflatable on a captured
+copy. (Payment-intent rewrap replay, TCP drip slowloris, timestamp
+freshness and the inbox byte budget were fixed in the following
+rounds below.)
 
 **Store-entry hardening (following round):** malformed entries
 inside a valid-JSON store file are dropped at load in all four
@@ -250,6 +250,16 @@ included) still deliver; replay of old packets stays bounded by
 deduplication and payment-intent expiry/deduplication — an honest
 limit recorded in SPEC section 10. Pinned by the 30th
 behavioral-matrix case (120/120 cells).
+
+**Inbox byte budget (following round):** the inbox was bounded by
+count (1,000) but not bytes, so 1,000 maximum-size packets could
+hold about a gigabyte for the whole run. All four implementations
+now also cap encoded inbox bytes at 8,000,000 by default
+(configurable, >= 1; SPEC section 4.5): oldest evicted and counted
+in `inbox_dropped`/`inboxDropped`, the just-delivered newest always
+kept even alone over a tiny configured cap, and the message
+callback still fires for every delivery. Pinned by the 31st
+behavioral-matrix case (124/124 cells).
 
 Verdict: the gate again **found real flaws; the user-blocking and
 relay-crashing ones are fixed and tested**, the rest are recorded

@@ -213,6 +213,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "future-dated packet is invalid and leaves no trace"),
         "Rust": (f"{RS}/node.rs", "future_packet_rejected_without_state_genuine_same_id_delivered"),
     },
+    "inbox byte budget evicts oldest past the byte cap, newest kept": {
+        "Python": (f"{PY}/test_node.py", "test_inbox_byte_budget_evicts_oldest"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "inbox byte budget evicts oldest past the byte cap"),
+        "JavaScript": (f"{JS}/test-node.mjs", "inbox byte budget evicts oldest past the byte cap"),
+        "Rust": (f"{RS}/node.rs", "inbox_byte_budget_evicts_oldest_past_byte_cap"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

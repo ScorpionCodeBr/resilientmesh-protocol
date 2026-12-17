@@ -3052,6 +3052,103 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `inbox byte budget evicts oldest past the byte cap`() {
+        // The count cap alone allows 1000 x 1 MB retained packets;
+        // the byte budget bounds the total encoded size. The cap
+        // here is sized from a measured encoded packet (a probe
+        // delivery of the same text length), not from a replicated
+        // size formula: two such packets fit, three do not.
+        assertEquals(8_000_000, MAX_INBOX_BYTES)
+        val text = { marker: String -> marker + "x".repeat(5000) }
+        val probeMedium = FakeMedium()
+        val probeAlice = MeshNode(
+            identity = Identity.generate("probe-alice"),
+            transports = listOf(
+                FakeTransport("wifi-direct", 1_000_000, probeMedium, "probe-alice"),
+            ),
+        )
+        val probeBob = MeshNode(
+            identity = Identity.generate("probe-bob"),
+            transports = listOf(
+                FakeTransport("wifi-direct", 1_000_000, probeMedium, "probe-bob"),
+            ),
+        )
+        probeMedium.link("probe-alice", "probe-bob")
+        probeAlice.sendText(probeBob.nodeId, text("p"))
+        val measuredBytes = probeBob.inbox.single().toCbor().size
+        probeAlice.stop()
+        probeBob.stop()
+
+        val medium = FakeMedium()
+        val delivered = mutableListOf<String>()
+        val alice = MeshNode(
+            identity = Identity.generate("alice"),
+            transports = listOf(FakeTransport("wifi-direct", 1_000_000, medium, "alice")),
+        )
+        val byteCap = measuredBytes * 2 + measuredBytes / 2
+        val bob = MeshNode(
+            identity = Identity.generate("bob"),
+            transports = listOf(FakeTransport("wifi-direct", 1_000_000, medium, "bob")),
+            onMessage = { delivered.add(it.packetId) },
+            maxInboxBytes = byteCap,
+        )
+        medium.link("alice", "bob")
+        val sent = listOf("a", "b", "c").map { alice.sendText(bob.nodeId, text(it)) }
+        assertEquals(sent.drop(1).map { it.packetId }, bob.inbox.map { it.packetId })
+        assertEquals(1, bob.inboxDropped)
+        assertTrue(bob.inboxBytes <= byteCap)
+        assertEquals(bob.inbox.sumOf { it.toCbor().size }, bob.inboxBytes)
+        assertEquals(sent.map { it.packetId }, delivered)
+        alice.stop()
+        bob.stop()
+    }
+
+    @Test
+    fun `inbox byte budget keeps a single packet larger than the cap`() {
+        // The just-delivered newest is never evicted by the byte
+        // cap: with a budget smaller than one packet, the inbox
+        // holds that one packet (over budget, not counted dropped),
+        // and the next delivery replaces it instead of emptying
+        // the inbox.
+        val medium = FakeMedium()
+        val delivered = mutableListOf<String>()
+        val alice = MeshNode(
+            identity = Identity.generate("alice"),
+            transports = listOf(FakeTransport("wifi-direct", 1_000_000, medium, "alice")),
+        )
+        val bob = MeshNode(
+            identity = Identity.generate("bob"),
+            transports = listOf(FakeTransport("wifi-direct", 1_000_000, medium, "bob")),
+            onMessage = { delivered.add(it.packetId) },
+            maxInboxBytes = 1,
+        )
+        medium.link("alice", "bob")
+        val first = alice.sendText(bob.nodeId, "a".repeat(5000))
+        assertEquals(listOf(first.packetId), bob.inbox.map { it.packetId })
+        assertEquals(0, bob.inboxDropped)
+        assertEquals(bob.inbox.single().toCbor().size, bob.inboxBytes)
+        assertTrue(bob.inboxBytes > bob.maxInboxBytes)
+        val second = alice.sendText(bob.nodeId, "b".repeat(5000))
+        assertEquals(listOf(second.packetId), bob.inbox.map { it.packetId })
+        assertEquals(1, bob.inboxDropped)
+        assertEquals(bob.inbox.single().toCbor().size, bob.inboxBytes)
+        assertEquals(listOf(first.packetId, second.packetId), delivered)
+        alice.stop()
+        bob.stop()
+    }
+
+    @Test
+    fun `inbox byte budget rejects a non-positive cap`() {
+        assertThrows<IllegalArgumentException> {
+            MeshNode(identity = Identity.generate("carol"), maxInboxBytes = 0)
+        }
+        val node = MeshNode(identity = Identity.generate("dave"))
+        assertEquals(MAX_INBOX_BYTES, node.maxInboxBytes)
+        assertEquals(0, node.inboxBytes)
+        node.stop()
+    }
+
+    @Test
     fun `last ack sent is capped and cleared on completion`() {
         // The partial-ACK bitmap table was unbounded: an entry was
         // dropped only on a reset ACK, so every fragmented packet

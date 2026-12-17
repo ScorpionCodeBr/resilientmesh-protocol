@@ -8,7 +8,12 @@ import pytest
 
 from rmp import crypto
 from rmp.identity import Identity
-from rmp.node import MAX_INBOX_MESSAGES, MAX_TCP_KNOWN_IDS, Node
+from rmp.node import (
+    MAX_INBOX_BYTES,
+    MAX_INBOX_MESSAGES,
+    MAX_TCP_KNOWN_IDS,
+    Node,
+)
 from rmp.presence import DEFAULT_MAX_NEIGHBORS, Beacon, NeighborTable
 from rmp.transports import SimulatedMedium
 from rmp.packet import BROADCAST_DESTINATION, Packet, PacketType
@@ -125,6 +130,56 @@ def test_inbox_tem_teto_e_conta_descartes():
     assert delivered == [p.packet_id for p in sent]
     with pytest.raises(ValueError):
         make_node("C", max_inbox_messages=0)
+
+
+def test_inbox_byte_budget_evicts_oldest():
+    """The count cap alone allows 1,000 large packets; the byte cap
+    bounds the memory instead. Past it the oldest are evicted and
+    counted, the newest stay within the cap, and on_message still
+    fires for every delivery."""
+    assert MAX_INBOX_BYTES == 8_000_000
+    medium = SimulatedMedium(seed=1)
+    delivered = []
+    a = make_node("A", medium=medium)
+    texts = [f"{i}" + "x" * 2_000 for i in range(3)]
+    # Measure a real encoded packet of the same shape (fixed-length
+    # ids and signature, same text length) to size a cap that holds
+    # exactly two of them, instead of assuming an encoded size.
+    probe = a.send_text("0" * 64, texts[0])
+    cap = 2 * len(probe.to_bytes())
+    b = make_node(
+        "B", medium=medium, max_inbox_bytes=cap,
+        on_message=lambda pkt: delivered.append(pkt.packet_id),
+    )
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 10, 0)
+    sent = [a.send_text(b.node_id, text) for text in texts]
+    assert [p.packet_id for p in b.inbox] == [p.packet_id for p in sent[1:]]
+    assert b.inbox_dropped == 1
+    assert b.inbox_bytes <= cap
+    assert b.inbox_bytes == sum(len(p.to_bytes()) for p in b.inbox)
+    assert delivered == [p.packet_id for p in sent]
+
+
+def test_inbox_byte_budget_keeps_single_oversized_packet():
+    """A single packet larger than a tiny configured byte cap is
+    still kept: the just-delivered newest is never evicted by the
+    byte cap, and nothing is counted as dropped for it."""
+    medium = SimulatedMedium(seed=1)
+    a = make_node("A", medium=medium)
+    b = make_node("B", medium=medium, max_inbox_bytes=1)
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 10, 0)
+    sent = a.send_text(b.node_id, "x" * 2_000)
+    assert [p.packet_id for p in b.inbox] == [sent.packet_id]
+    assert b.inbox_dropped == 0
+    assert b.inbox_bytes == len(sent.to_bytes())
+    assert b.inbox_bytes > b.max_inbox_bytes
+
+
+def test_inbox_byte_budget_rejects_invalid_cap():
+    with pytest.raises(ValueError, match="max_inbox_bytes"):
+        make_node("C", max_inbox_bytes=0)
 
 
 def _tcp_packet(ident, destination, ttl=None):

@@ -32,6 +32,7 @@ import { Identity } from "./identity.mjs";
 import {
   MAX_ACK_BREADCRUMBS,
   MAX_DELIVERED_PAYMENT_INTENTS,
+  MAX_INBOX_BYTES,
   MAX_PACKET_BYTES,
   MAX_PAYMENT_AMOUNT_CENTS,
   MAX_PAYMENT_MEMO_BYTES,
@@ -723,6 +724,62 @@ check("pending queue and inbox are capped, oldest dropped and counted", () => {
     ["msg 2", "msg 3", "msg 4"],
   );
   assert.equal(b.inboxDropped, 2);
+});
+
+check("inbox byte budget evicts oldest past the byte cap, counted, onMessage still fires", () => {
+  const { node: a, frames } = capturingNode({ name: "A" });
+  const large = (ch) => ch.repeat(2_000);
+  // Measure the actual encoded length of one large text packet;
+  // the cap below is sized from that measurement, not from a
+  // replicated size formula. Equal-length texts to any node id
+  // encode to the same length (fixed-size ids and signature).
+  const probe = new MeshNode({ name: "probe" });
+  const encodedBytes = a.sendText(probe.nodeId, large("p")).toCbor().length;
+  frames.length = 0; // the probe frame is never delivered
+  // Fits two such packets (with small slack) but never three.
+  const cap = encodedBytes * 2 + 100;
+  const seen = [];
+  const b = new MeshNode({
+    name: "B",
+    maxInboxBytes: cap,
+    onMessage: (entry) => seen.push(entry.text),
+  });
+  assert.equal(MAX_INBOX_BYTES, 8_000_000);
+  assert.equal(new MeshNode({ name: "D" }).maxInboxBytes, MAX_INBOX_BYTES);
+  for (const ch of ["a", "b", "c"]) a.sendText(b.nodeId, large(ch));
+  for (const frame of frames) assert.equal(b.receive(frame), "delivered");
+  assert.deepEqual(
+    b.inbox.map((e) => e.text),
+    [large("b"), large("c")],
+  );
+  assert.equal(b.inboxDropped, 1);
+  assert.ok(b.inboxBytes <= cap);
+  assert.ok(b.inboxBytes > encodedBytes); // two retained, not one
+  assert.deepEqual(seen, [large("a"), large("b"), large("c")]);
+});
+
+check("inbox byte budget keeps a single packet larger than a tiny byte cap", () => {
+  const { node: a, frames } = capturingNode({ name: "A" });
+  const b = new MeshNode({ name: "B", maxInboxBytes: 1 });
+  a.sendText(b.nodeId, "x".repeat(2_000));
+  assert.equal(b.receive(frames[0]), "delivered");
+  assert.deepEqual(
+    b.inbox.map((e) => e.text),
+    ["x".repeat(2_000)],
+  );
+  assert.equal(b.inboxDropped, 0);
+  assert.ok(b.inboxBytes > b.maxInboxBytes);
+});
+
+check("inbox byte budget rejects an invalid maxInboxBytes like maxInbox", () => {
+  assert.throws(
+    () => new MeshNode({ maxInboxBytes: 0 }),
+    /maxInboxBytes must be a positive integer/,
+  );
+  assert.throws(
+    () => new MeshNode({ maxInbox: 0 }),
+    /maxInbox must be a positive integer/,
+  );
 });
 
 check("fragmented packet reassembles on receive and then delivers", () => {

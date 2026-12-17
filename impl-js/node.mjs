@@ -184,6 +184,14 @@ const MAX_TRACKED_BEACON_SENDERS = 1_024;
 // after it was signed.
 export const MAX_FUTURE_SKEW_MS = 300_000;
 export const MAX_INBOX_MESSAGES = 1_000;
+// Inbox byte budget: the count cap alone would allow 1,000
+// delivered packets of up to 1 MB each (MAX_PACKET_BYTES), so
+// this byte cap bounds the memory the inbox can hold. Past
+// either cap the oldest entries are evicted first and counted
+// in inboxDropped; onMessage still fires for every delivery,
+// and the just-delivered newest entry is always kept, even
+// when it alone exceeds a tiny configured byte cap.
+export const MAX_INBOX_BYTES = 8_000_000;
 // Delivered payment intents remembered for replay-by-rewrap
 // dedup (see _deliver): packet dedup is keyed by packet_id, so
 // the same signed intent rewrapped in a fresh packet would
@@ -660,6 +668,7 @@ export class MeshNode {
       minBeaconGapMs = MIN_BEACON_GAP_MS,
       maxHeardNeighbors = MAX_HEARD_NEIGHBORS,
       maxInbox = MAX_INBOX_MESSAGES,
+      maxInboxBytes = MAX_INBOX_BYTES,
       maxLastAckSent = MAX_LAST_ACK_SENT,
       maxCompletedFragments = MAX_COMPLETED_FRAGMENTS,
       maxSeenRotations = MAX_SEEN_ROTATIONS,
@@ -697,6 +706,7 @@ export class MeshNode {
       ["maxNeighbors", maxNeighbors],
       ["maxHeardNeighbors", maxHeardNeighbors],
       ["maxInbox", maxInbox],
+      ["maxInboxBytes", maxInboxBytes],
       ["maxLastAckSent", maxLastAckSent],
       ["maxCompletedFragments", maxCompletedFragments],
       ["maxSeenRotations", maxSeenRotations],
@@ -791,6 +801,7 @@ export class MeshNode {
     this.minBeaconGapMs = minBeaconGapMs;
     this.maxHeardNeighbors = maxHeardNeighbors;
     this.maxInbox = maxInbox;
+    this.maxInboxBytes = maxInboxBytes;
     // Table caps the other nodes take as constructor options too
     // (Python max_last_ack_sent/max_contact_keys, the registry's
     // max_rotations/max_revocations, the route table's
@@ -883,6 +894,11 @@ export class MeshNode {
     this.maxPending = this.store.maxPackets;
 
     this.inbox = []; // {packet, text} — text is the readable text or null
+    // Encoded byte size of each inbox entry's packet, parallel
+    // to inbox, and their running total: the byte budget above
+    // is enforced against inboxBytes on every delivery.
+    this._inboxEntryBytes = [];
+    this.inboxBytes = 0;
     this.inboxDropped = 0;
     // Official announcements NOT delivered locally because the
     // signing key is not on this node's trust list (SPEC section
@@ -3179,9 +3195,19 @@ export class MeshNode {
       text = packet.payload.text;
     }
     const entry = { packet, text };
+    const entryBytes = encodePacket(packet).length;
     this.inbox.push(entry);
-    while (this.inbox.length > this.maxInbox) {
+    this._inboxEntryBytes.push(entryBytes);
+    this.inboxBytes += entryBytes;
+    // Evict oldest first past either cap; the byte cap never
+    // evicts the last remaining entry, so the just-delivered
+    // newest message is kept even alone over a tiny byte cap.
+    while (
+      this.inbox.length > this.maxInbox ||
+      (this.inboxBytes > this.maxInboxBytes && this.inbox.length > 1)
+    ) {
       this.inbox.shift();
+      this.inboxBytes -= this._inboxEntryBytes.shift();
       this.inboxDropped += 1;
     }
     if (this.onMessage) this.onMessage(entry);
