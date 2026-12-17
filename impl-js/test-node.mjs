@@ -2312,6 +2312,36 @@ check("persistence: identity and queued packet survive a restart", () => {
   });
 });
 
+check("persistence: identityPath and storePath on one file refused", () => {
+  withTempDir((dir) => {
+    // One file cannot be both: the store quarantined the PEM as
+    // corrupt JSON and the next start silently minted a new
+    // identity under a different node_id. Refuse before touching
+    // anything, in every spelling of the same file.
+    const same = join(dir, "same.pem");
+    assert.throws(
+      () => new MeshNode({ name: "A", identityPath: same, storePath: same }),
+      /must be different files/,
+    );
+    assert.equal(existsSync(same), false);
+    assert.equal(existsSync(`${same}.corrupt`), false);
+    const identityPath = join(dir, "identity.pem");
+    const first = new MeshNode({ name: "A", identityPath });
+    const before = readFileSync(identityPath, "utf8");
+    assert.throws(
+      () =>
+        new MeshNode({
+          name: "A",
+          identityPath,
+          storePath: join(dir, ".", "identity.pem"),
+        }),
+      /must be different files/,
+    );
+    assert.equal(readFileSync(identityPath, "utf8"), before);
+    assert.equal(new MeshNode({ name: "A", identityPath }).nodeId, first.nodeId);
+  });
+});
+
 check("persistence: corrupt store starts empty, corrupt identity throws", () => {
   withTempDir((dir) => {
     const storePath = join(dir, "store.json");

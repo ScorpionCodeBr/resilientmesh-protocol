@@ -93,7 +93,7 @@ plus a node that started with the same honest scope as
 `impl-js/node.mjs` (below) and now also routes, fragments and
 ACKs reliably, and rotates and revokes keys, depending on
 `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `hkdf`,
-`sha2` and `getrandom` — 165 tests (46 vector and negative-case
+`sha2` and `getrandom` — 168 tests (46 vector and negative-case
 checks mirroring the JavaScript suite, 119 unit tests), all passing against the
 same vectors. It is the portable reference implementation
 for the frozen v1.0 spec
@@ -141,7 +141,7 @@ cross both ways (a Python-written identity PEM and store JSON
 load in the JS node and its retry delivers the queued packet; a
 JS-written identity and store, attempt count included, load in
 Python and deliver). The JS node's own
-suites are `impl-js/test-node.mjs` (95 checks) and
+suites are `impl-js/test-node.mjs` (97 checks) and
 `impl-js/test-transport.mjs` (13 checks: emulated medium plus
 loopback TCP between JS nodes). Its limits are stated in
 `impl-js/README.md`: no radio (a broadcast-only transport

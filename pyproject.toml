@@ -1,5 +1,7 @@
 [build-system]
-requires = ["setuptools>=68"]
+# >=77: license = "MIT" below is a PEP 639 SPDX expression, which
+# setuptools only accepts from 77.0; 68-76 reject this file.
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]

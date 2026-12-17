@@ -150,6 +150,49 @@ pub use crate::{
     MAX_BEACON_BYTES, MAX_REVOCATION_BYTES, MAX_ROTATION_BYTES, MAX_ROUTE_UPDATE_BYTES,
 };
 
+/// True when two paths name the same file: identical spellings,
+/// `./x` vs `x`, symlinks and (on Unix) hardlinks. A
+/// not-yet-created path still compares by absolutized spelling,
+/// so pointing identity_path and store_path at one fresh file is
+/// caught before any write.
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    fn resolved(path: &Path) -> PathBuf {
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            return canonical;
+        }
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(path)
+        };
+        // Lexical normalization: drop `.`, resolve `..` against
+        // the components already seen.
+        let mut out = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+    resolved(a) == resolved(b)
+}
+
 pub const DEFAULT_TTL: i32 = 5;
 pub const BROADCAST_DESTINATION: &str = "*";
 pub const MAX_NEIGHBORS: usize = 256;
@@ -2320,6 +2363,26 @@ impl MeshNode {
         }
         if options.store.is_some() && options.store_path.is_some() {
             return fail("pass store or store_path, not both");
+        }
+        if let Some(identity_path) = &options.identity_path {
+            let store_path = options
+                .store_path
+                .as_deref()
+                .or_else(|| options.store.as_ref().and_then(|s| s.path()));
+            if let Some(store_path) = store_path {
+                if same_file_path(identity_path, store_path) {
+                    // One file cannot be both: the store would
+                    // quarantine the PEM as corrupt JSON (or
+                    // overwrite it on save), and the next start
+                    // would silently mint a new identity under a
+                    // different node_id.
+                    return fail(
+                        "identity_path and store_path must be different \
+                         files — pointing both at one file would destroy \
+                         the identity",
+                    );
+                }
+            }
         }
         if let Some(path) = &options.identity_path {
             if path.as_os_str().is_empty() {
@@ -10760,6 +10823,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn persistence_identity_and_store_on_one_file_refused() {
+        // One file cannot be both: the store quarantined the PEM
+        // as corrupt JSON and the next start silently minted a
+        // new identity under a different node_id. Refuse before
+        // touching anything, in every spelling of the same file.
+        let dir = persistence_temp_dir("same-file");
+        let same = dir.join("same.pem");
+        let err = MeshNode::generate(NodeOptions {
+            identity_path: Some(same.clone()),
+            store_path: Some(same.clone()),
+            ..NodeOptions::named("A")
+        })
+        .err()
+        .expect("same file for identity and store must be refused");
+        assert!(err.to_string().contains("must be different files"), "{err}");
+        assert!(!same.exists());
+        assert!(!dir.join("same.pem.corrupt").exists());
+        let identity_path = dir.join("identity.pem");
+        let first = MeshNode::generate(NodeOptions {
+            identity_path: Some(identity_path.clone()),
+            ..NodeOptions::named("A")
+        })
+        .unwrap();
+        let before = std::fs::read(&identity_path).unwrap();
+        let err = MeshNode::generate(NodeOptions {
+            identity_path: Some(identity_path.clone()),
+            store_path: Some(dir.join(".").join("identity.pem")),
+            ..NodeOptions::named("A")
+        })
+        .err()
+        .expect("same file via ./ spelling must be refused");
+        assert!(err.to_string().contains("must be different files"), "{err}");
+        assert_eq!(std::fs::read(&identity_path).unwrap(), before);
+        let restarted = MeshNode::generate(NodeOptions {
+            identity_path: Some(identity_path),
+            ..NodeOptions::named("A")
+        })
+        .unwrap();
+        assert_eq!(restarted.node_id, first.node_id);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

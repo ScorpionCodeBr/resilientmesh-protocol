@@ -66,7 +66,7 @@ from rmp.identity import Identity, identity_file_permissions_warning
 from rmp.node import Node
 from rmp.packet import Packet, PacketType
 from rmp.payment import format_amount
-from rmp.store import PacketStore
+from rmp.store import PacketStore, same_file_path
 
 
 def _clean(value: object) -> str:
@@ -552,7 +552,57 @@ def cmd_demo(_args) -> int:
     return 0 if summary["ok"] else 1
 
 
+def _queue_save_failed(exc: OSError) -> None:
+    # The packet is already in the in-memory queue when the save
+    # fails (disk full, permission lost mid-session): it can still
+    # be delivered by this node, it just will not survive a
+    # restart. Say that and keep the session alive — dying here
+    # would lose the queued SOS with the process.
+    print(f"(queued in memory only — the queue file could not be "
+          f"written: {_clean(exc)}; queued packets survive only "
+          f"until this node restarts)")
+
+
+def _store_path_problem(store: str) -> str | None:
+    """Why --store can never persist, or None when it can.
+
+    A directory, or a path under a regular file, loads as an
+    empty queue with a warning and then kills the first queued
+    send at save time; refuse it at startup instead, like a
+    directory --identity.
+    """
+    from pathlib import Path
+
+    path = Path(store)
+    if path.is_dir():
+        return (f"--store {_clean(store)} is a directory — "
+                "--store must be the queue file, e.g. "
+                "--store queue.json")
+    for ancestor in path.parents:
+        if ancestor.exists():
+            if not ancestor.is_dir():
+                return (f"--store {_clean(store)} cannot be "
+                        f"created: {_clean(ancestor)} is a file, "
+                        "not a directory — point --store at a "
+                        "queue file in an existing directory, e.g. "
+                        "--store queue.json")
+            break
+    return None
+
+
 def cmd_node(args) -> int:
+    if same_file_path(args.identity, getattr(args, "store", None)):
+        # Refuse before PacketStore can quarantine the identity
+        # PEM as a corrupt queue file (see Node's same guard).
+        raise ValueError(
+            "--identity and --store must be different files — "
+            f"both point at {_clean(args.identity)}; the queue "
+            "would destroy the identity file, so give --store its "
+            "own path, e.g. --store queue.json")
+    if getattr(args, "store", None):
+        problem = _store_path_problem(args.store)
+        if problem:
+            raise ValueError(problem)
     try:
         identity = Identity.load(
             args.identity, name=getattr(args, "name", "") or "")
@@ -775,6 +825,8 @@ def cmd_node(args) -> int:
             elif line.startswith("/sos "):
                 try:
                     packet = node.send_sos(line[5:].strip())
+                except OSError as exc:
+                    _queue_save_failed(exc)
                 except RuntimeError as exc:
                     print(f"(SOS refused: {_clean(exc)})")
                 else:
@@ -784,6 +836,8 @@ def cmd_node(args) -> int:
             elif line.startswith("/broadcast "):
                 try:
                     packet = node.send_broadcast(line[11:].strip())
+                except OSError as exc:
+                    _queue_save_failed(exc)
                 except RuntimeError as exc:
                     print(f"(broadcast refused: {_clean(exc)})")
                 else:
@@ -793,6 +847,8 @@ def cmd_node(args) -> int:
             elif line.startswith("/official "):
                 try:
                     packet = node.send_official_announcement(line[10:].strip())
+                except OSError as exc:
+                    _queue_save_failed(exc)
                 except RuntimeError as exc:
                     print(f"(official announcement refused: {_clean(exc)})")
                 else:
@@ -842,6 +898,8 @@ def cmd_node(args) -> int:
                     try:
                         packet = node.send_payment_intent(
                             dest, cents, currency=currency, memo=memo)
+                    except OSError as exc:
+                        _queue_save_failed(exc)
                     except (ValueError, RuntimeError) as exc:
                         print(f"(payment intent refused: {_clean(exc)})")
                     else:
@@ -955,6 +1013,8 @@ def cmd_node(args) -> int:
                     note = parts[3] if len(parts) > 3 else ""
                     try:
                         packet = node.send_location(dest, lat, lon, note)
+                    except OSError as exc:
+                        _queue_save_failed(exc)
                     except (RuntimeError, ValueError) as exc:
                         print(f"(location refused: {_clean(exc)})")
                     else:
@@ -987,6 +1047,8 @@ def cmd_node(args) -> int:
                     text = parts[1]
                     try:
                         packet = node.send_text(dest, text)
+                    except OSError as exc:
+                        _queue_save_failed(exc)
                     except (RuntimeError, ValueError) as exc:
                         print(f"(message refused: {_clean(exc)})")
                     else:

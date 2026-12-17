@@ -46,3 +46,16 @@ def test_sdist_manifest_ships_the_testable_source_tree():
     }
     assert {"android", "docs", "impl-js", "impl-rs", "scripts",
             "tests"} <= grafted
+
+
+def test_setuptools_floor_can_parse_the_license_field():
+    """Regression: license = "MIT" is a PEP 639 SPDX expression,
+    which setuptools accepts only from 77.0; the declared >=68
+    floor let offline/distro builds on setuptools 68-76 die with
+    a confusing pyproject validation error."""
+    import re
+
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    if re.search(r'^license = "[^"]+"$', text, re.MULTILINE):
+        floor = re.search(r'"setuptools>=(\d+)"', text)
+        assert floor and int(floor.group(1)) >= 77

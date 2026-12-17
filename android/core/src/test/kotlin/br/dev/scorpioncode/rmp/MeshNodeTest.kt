@@ -1540,6 +1540,28 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `identity and store on one file refused`() {
+        // One file cannot be both: the store would quarantine the
+        // PEM as corrupt JSON and the next start would silently
+        // mint a new identity under a different node_id.
+        val dir = Files.createTempDirectory("rmp-same-file")
+        val path = dir.resolve("identity.pem")
+        val identity = Identity.generate("Bob")
+        identity.save(path)
+        val before = Files.readAllBytes(path)
+        val error = assertThrows<IllegalArgumentException> {
+            MeshNode(
+                identity = identity,
+                identityPath = path,
+                store = PacketStore(path = dir.resolve("./identity.pem")),
+            )
+        }
+        assertTrue(error.message!!.contains("must be different files"))
+        assertTrue(Files.readAllBytes(path).contentEquals(before))
+        assertEquals(identity.nodeId, Identity.load(path).nodeId)
+    }
+
+    @Test
     fun `rotation save failure throws before announcing`() {
         // The save runs before the announcement broadcast (as in the
         // JavaScript/Rust nodes): a failure surfaces to the caller

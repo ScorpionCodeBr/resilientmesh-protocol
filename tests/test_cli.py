@@ -924,3 +924,82 @@ def test_cli_identity_file_errors_say_the_next_step(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "invalid identity file" in err
     assert "new node_id" in err
+
+
+def test_cli_identity_and_store_same_file_refused(tmp_path, capsys):
+    # --store pointing at the identity file used to quarantine the
+    # PEM as a corrupt queue, and the next start silently minted a
+    # new identity under a different node_id. Refuse up front, in
+    # every spelling of the same file, leaving the identity intact.
+    from rmp.cli import main
+
+    identity_path = tmp_path / "ana.pem"
+    identity = Identity.generate("Ana")
+    identity.save(identity_path)
+    before = identity_path.read_bytes()
+    for store in (identity_path, tmp_path / "." / "ana.pem"):
+        assert main(["node", "--identity", str(identity_path),
+                     "--store", str(store), "--port", "19001"]) == 1
+        assert "must be different files" in capsys.readouterr().err
+        assert identity_path.read_bytes() == before
+        assert not (tmp_path / "ana.pem.corrupt").exists()
+    # The library guard covers the object form too.
+    import pytest
+
+    with pytest.raises(ValueError, match="different files"):
+        Node(identity, identity_path=str(identity_path),
+             store=_store_on(identity_path))
+
+
+def _store_on(path):
+    # PacketStore(path) on a PEM would quarantine it on load; build
+    # the store first, then point it at the identity path, which is
+    # the state Node's guard must still refuse (rotation would
+    # overwrite the queue, saves would overwrite the identity).
+    store = PacketStore()
+    store.path = path
+    return store
+
+
+def test_cli_store_that_can_never_persist_refused_at_startup(
+    tmp_path, capsys
+):
+    # --store at a directory (or under a regular file) used to
+    # start "online" and then kill the session on the first queued
+    # /sos, losing it with the process. Refuse at startup instead.
+    from rmp.cli import main
+
+    identity_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(identity_path)
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory")
+    for store, needle in ((tmp_path, "is a directory"),
+                          (blocker / "queue.json", "is a file")):
+        assert main(["node", "--identity", str(identity_path),
+                     "--store", str(store), "--port", "19001"]) == 1
+        err = capsys.readouterr().err
+        assert needle in err and "--store queue.json" in err
+
+
+def test_cli_queue_save_failure_keeps_session_alive(
+    tmp_path, monkeypatch, capsys
+):
+    # Disk full / permission lost after startup: the first queued
+    # send must warn "in memory only" and keep the REPL alive, not
+    # die with a raw errno and lose the SOS.
+    identity_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(identity_path)
+    store_path = tmp_path / "queue.json"
+    real_save = PacketStore._save
+
+    def failing_save(self):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(PacketStore, "_save", failing_save)
+    try:
+        out = _run_cli(monkeypatch, capsys, identity_path,
+                       ["/sos help", "/pending"], store=store_path)
+    finally:
+        monkeypatch.setattr(PacketStore, "_save", real_save)
+    assert "queued in memory only" in out
+    assert "No space left" in out

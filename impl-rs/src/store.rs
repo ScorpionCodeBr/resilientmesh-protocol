@@ -106,6 +106,9 @@ pub struct PacketStore {
     // Why the file found on load was corrupt, if it was. `None`
     // on a clean or missing file.
     last_load_error: Option<String>,
+    // The file at `path` is a PEM identity file, not a queue:
+    // never quarantine or overwrite it (see `load`).
+    foreign_file: bool,
 }
 
 impl fmt::Debug for PacketStore {
@@ -182,6 +185,7 @@ impl PacketStore {
             last_save_error: None,
             quarantined_path: None,
             last_load_error: None,
+            foreign_file: false,
         };
         if store.path.is_some() {
             store.load();
@@ -296,6 +300,18 @@ impl PacketStore {
                 return;
             }
         };
+        if text.trim_start().starts_with("-----BEGIN ") {
+            // A PEM identity file pointed at by mistake (the same
+            // path given for identity and store): not a corrupt
+            // queue, so no quarantine — and `save` must never
+            // overwrite it either.
+            self.foreign_file = true;
+            self.last_load_error = Some(
+                "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
+                    .to_string(),
+            );
+            return;
+        }
         let data = match parse_json_strict(&text) {
             Ok(data) => data,
             Err(error) => {
@@ -383,6 +399,11 @@ impl PacketStore {
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
+        if self.foreign_file {
+            let message = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file";
+            self.last_save_error = Some(message.to_string());
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        }
         let result = self.write_file(&path);
         match &result {
             Ok(()) => self.last_save_error = None,

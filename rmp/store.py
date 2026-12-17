@@ -30,6 +30,27 @@ DEFAULT_MAX_AGE_SECONDS = 24 * 3600
 DEFAULT_MAX_PACKETS = 500
 
 
+def same_file_path(a, b) -> bool:
+    """True when two paths name the same file.
+
+    Catches identical spellings, ``./x`` vs ``x``, symlinks and
+    hardlinks. A path that does not exist yet (a fresh identity or
+    store file) still compares by its resolved absolute spelling,
+    so pointing both options at one not-yet-created file is caught
+    before anything is written.
+    """
+    if not a or not b:
+        return False
+    pa, pb = Path(a), Path(b)
+    try:
+        if pa.exists() and pb.exists() and os.path.samefile(pa, pb):
+            return True
+    except OSError:
+        pass
+    return os.path.normcase(os.path.realpath(pa)) == os.path.normcase(
+        os.path.realpath(pb))
+
+
 class PacketStore:
     """Queue of packets awaiting retransmission, with JSON persistence.
 
@@ -77,6 +98,9 @@ class PacketStore:
         # empty and the evidence could not even be moved aside".
         self.quarantined_path: Path | None = None
         self.last_load_error: str | None = None
+        # The file at `path` is a PEM identity file, not a queue:
+        # never quarantine or overwrite it (see _load).
+        self._foreign_file = False
         if self.path and self.path.exists():
             self._load()
 
@@ -99,6 +123,14 @@ class PacketStore:
             # JavaScript store; only content that was read and
             # does not parse is quarantined.
             self.last_load_error = f"could not read store file: {exc}"
+            return
+        if text.lstrip().startswith("-----BEGIN "):
+            # A PEM identity file pointed at by mistake (the same
+            # path given for identity and store): not a corrupt
+            # queue, so no quarantine — and _save must never
+            # overwrite it either.
+            self._foreign_file = True
+            self.last_load_error = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
             return
         try:
             data = json.loads(text)
@@ -203,6 +235,9 @@ class PacketStore:
     def _save(self) -> None:
         if not self.path:
             return
+        if self._foreign_file:
+            self.last_save_error = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
+            raise OSError(self.last_save_error)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             # Fresh temp file in the same directory, created 0600

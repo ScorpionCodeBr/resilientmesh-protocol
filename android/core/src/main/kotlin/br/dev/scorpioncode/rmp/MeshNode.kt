@@ -41,6 +41,27 @@ import java.util.UUID
 // arrive mid-send.
 // ---------------------------------------------------------------------------
 
+/**
+ * True when two paths name the same file (identical spellings,
+ * ./x vs x, symlinks, hardlinks); a not-yet-created path compares
+ * by normalized absolute spelling.
+ */
+internal fun sameFilePath(a: Path, b: Path): Boolean {
+    try {
+        if (Files.exists(a) && Files.exists(b) && Files.isSameFile(a, b)) {
+            return true
+        }
+    } catch (e: Exception) {
+        // Fall through to spelling comparison.
+    }
+    fun resolved(p: Path): Path = try {
+        p.toRealPath()
+    } catch (e: Exception) {
+        p.toAbsolutePath().normalize()
+    }
+    return resolved(a) == resolved(b)
+}
+
 /** How many completed fragmented packets a node remembers (to answer a late duplicate fragment with a full ACK). Each entry holds one SHA-256 per fragment chunk, so the table costs at most 256 x 128 x 32 bytes of hashes in the worst case. */
 const val MAX_COMPLETED_FRAGMENTS = 256
 
@@ -765,6 +786,21 @@ class MeshNode(
         ) {
             "maxPending/storeMaxAgeSeconds belong on the " +
                 "PacketStore passed as store"
+        }
+        // One file cannot be both identity and queue: the store
+        // would quarantine the PEM as corrupt JSON (or overwrite
+        // it on save), and the next start would silently mint a
+        // new identity under a different node_id. Same-file
+        // covers identical spellings, ./x vs x, symlinks and
+        // hardlinks; a not-yet-created path compares by
+        // normalized absolute spelling.
+        require(
+            identityPath == null || store?.path == null ||
+                !sameFilePath(identityPath, store.path),
+        ) {
+            "identityPath and the store path must be different " +
+                "files — pointing both at one file would destroy " +
+                "the identity"
         }
         for (key in trustedOfficialKeys) {
             require(key.size == 32) {
@@ -4179,6 +4215,10 @@ class PacketStore(
     var quarantinedPath: String? = null
         private set
 
+    // The file at `path` is a PEM identity file, not a queue:
+    // never quarantine or overwrite it (see load).
+    private var foreignFile: Boolean = false
+
     init {
         if (path != null) load()
     }
@@ -4203,6 +4243,15 @@ class PacketStore(
             // store; only content that was read and does not
             // parse is quarantined.
             lastLoadError = "could not read store file: ${e.message ?: e}"
+            return
+        }
+        if (text.trimStart().startsWith("-----BEGIN ")) {
+            // A PEM identity file pointed at by mistake (the same
+            // path given for identity and store): not a corrupt
+            // queue, so no quarantine — and save must never
+            // overwrite it either.
+            foreignFile = true
+            lastLoadError = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
             return
         }
         val data = try {
@@ -4343,6 +4392,10 @@ class PacketStore(
      */
     private fun save() {
         val file = path ?: return
+        if (foreignFile) {
+            lastSaveError = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
+            return
+        }
         try {
             val byKey = LinkedHashMap<String, JsonValue>()
             for ((key, entry) in entries) {

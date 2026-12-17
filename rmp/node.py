@@ -113,6 +113,7 @@ from rmp.store import (
     DEFAULT_MAX_AGE_SECONDS,
     DEFAULT_MAX_PACKETS,
     PacketStore,
+    same_file_path,
 )
 from rmp.transports import (
     LOOPBACK,
@@ -886,6 +887,15 @@ class Node:
         # would resurrect the retired key on restart.
         if identity_path is not None and not str(identity_path):
             raise ValueError("identity_path must be a non-empty path")
+        if store is not None and same_file_path(identity_path, store.path):
+            # One file cannot be both: the store would quarantine
+            # the PEM as corrupt JSON (or overwrite it on save),
+            # and the next start would silently mint a new
+            # identity under a different node_id.
+            raise ValueError(
+                "identity_path and the store path must be different "
+                "files — pointing both at one file would destroy "
+                "the identity")
         self.identity_path = identity_path
         self.medium = medium
         # Simulated transports active on this node (default: Wi-Fi Direct).

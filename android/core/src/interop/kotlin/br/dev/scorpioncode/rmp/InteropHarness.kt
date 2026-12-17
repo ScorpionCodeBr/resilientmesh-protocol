@@ -230,6 +230,16 @@ fun main(args: Array<String>) {
         args.getOrNull(index)?.takeIf { it != "-" }?.let { Paths.get(it) }
     val identityPath = pathArg(1)
     val storePath = pathArg(2)
+    // Refuse before either file is touched: the store would
+    // quarantine the identity PEM as corrupt JSON (MeshNode
+    // refuses the same combination, but only after PacketStore
+    // construction here would already have moved the file).
+    require(
+        identityPath == null || storePath == null ||
+            !sameFilePath(identityPath, storePath),
+    ) {
+        "identityPath and storePath must be different files"
+    }
 
     val identity = when {
         identityPath == null -> Identity.generate(name)

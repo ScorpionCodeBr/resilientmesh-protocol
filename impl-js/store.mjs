@@ -131,6 +131,9 @@ export class PacketStore {
     // never silently replaced by an empty one.
     this.quarantinedPath = null;
     this.lastLoadError = null;
+    // The file at `path` is a PEM identity file, not a queue:
+    // never quarantine or overwrite it (see _load).
+    this._foreignFile = false;
     if (this.path) this._load();
   }
 
@@ -149,6 +152,14 @@ export class PacketStore {
       if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR")
         this.lastLoadError =
           `could not read store file: ${error?.message ?? String(error)}`;
+      return;
+    }
+    if (text.trimStart().startsWith("-----BEGIN ")) {
+      // A PEM identity file pointed at by mistake (the same path
+      // given for identity and store): not a corrupt queue, so
+      // no quarantine — and _save must never overwrite it either.
+      this._foreignFile = true;
+      this.lastLoadError = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file";
       return;
     }
     let data;
@@ -264,6 +275,10 @@ export class PacketStore {
 
   _save() {
     if (!this.path) return;
+    if (this._foreignFile) {
+      this.lastSaveError = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file";
+      throw new Error(this.lastSaveError);
+    }
     try {
       this._saveToFile();
     } catch (error) {

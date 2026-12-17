@@ -158,8 +158,36 @@ import {
   signRouteUpdate,
 } from "./routing.mjs";
 
+import { realpathSync, statSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
+
 import { Identity, loadOrCreateIdentity } from "./identity.mjs";
 import { PacketStore } from "./store.mjs";
+
+// True when two paths name the same file: identical spellings,
+// "./x" vs "x", symlinks and hardlinks. A not-yet-created path
+// still compares by resolved spelling, so pointing identityPath
+// and storePath at one fresh file is caught before any write.
+function sameFilePath(a, b) {
+  if (!a || !b) return false;
+  try {
+    const sa = statSync(a);
+    const sb = statSync(b);
+    if (sa.dev === sb.dev && sa.ino === sb.ino) return true;
+  } catch {
+    // One side does not exist yet; fall through to spelling.
+  }
+  const norm = (p) => {
+    let resolved;
+    try {
+      resolved = realpathSync(p);
+    } catch {
+      resolved = resolvePath(p);
+    }
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  return norm(a) === norm(b);
+}
 
 // Re-exported so a caller wiring persistence needs one import:
 // new MeshNode({ identity: Identity.load(path), store: new
@@ -793,6 +821,18 @@ export class MeshNode {
       (typeof storePath !== "string" || storePath.length === 0)
     )
       throw new TypeError("storePath must be a non-empty string or null");
+    if (
+      sameFilePath(identityPath, storePath) ||
+      (store !== null && sameFilePath(identityPath, store.path))
+    )
+      // One file cannot be both: the store would quarantine the
+      // PEM as corrupt JSON (or overwrite it on save), and the
+      // next start would silently mint a new identity under a
+      // different node_id.
+      throw new TypeError(
+        "identityPath and storePath must be different files — " +
+          "pointing both at one file would destroy the identity",
+      );
     if (
       storeMaxAgeSeconds !== null &&
       !(typeof storeMaxAgeSeconds === "number" && storeMaxAgeSeconds > 0)
