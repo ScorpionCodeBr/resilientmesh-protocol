@@ -877,3 +877,37 @@ def test_cli_commands_aimed_at_self_are_refused(
     # peers), and it is the only thing in the queue.
     assert "broadcast queued for retry" in out
     assert out.count("[BROADCAST] own") == 1
+
+
+def test_cli_identity_file_errors_say_the_next_step(tmp_path, capsys):
+    # First run: keygen skipped or --identity typo'd used to fail
+    # with a bare "[Errno 2] No such file or directory" and no hint
+    # how to create the file; a directory and a junk file were just
+    # as cryptic. Each must name the next step, and keygen --out a
+    # directory must not advise --force (which cannot replace it).
+    from rmp.cli import main
+
+    missing = tmp_path / "ana.pem"
+    assert main(["node", "--identity", str(missing),
+                 "--name", "Ana", "--port", "19001"]) == 1
+    err = capsys.readouterr().err
+    assert "does not exist" in err
+    assert f"keygen --out {missing} --name Ana" in err
+
+    directory = tmp_path / "keys"
+    directory.mkdir()
+    assert main(["node", "--identity", str(directory),
+                 "--port", "19001"]) == 1
+    assert "is a directory" in capsys.readouterr().err
+    assert main(["keygen", "--out", str(directory),
+                 "--name", "Ana", "--force"]) == 1
+    err = capsys.readouterr().err
+    assert "is a directory" in err and "--force" not in err
+
+    junk = tmp_path / "junk.pem"
+    junk.write_text("not an identity\n")
+    assert main(["node", "--identity", str(junk),
+                 "--port", "19001"]) == 1
+    err = capsys.readouterr().err
+    assert "invalid identity file" in err
+    assert "new node_id" in err

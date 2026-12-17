@@ -54,6 +54,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import sys
 import threading
 import time
@@ -497,6 +498,14 @@ def _parse_peer(peer: str) -> tuple[str, int]:
 
 
 def cmd_keygen(args) -> int:
+    if os.path.isdir(args.out):
+        # --force cannot replace a directory with an identity file;
+        # saying "already exists, use --force" sent the user to a
+        # second, rawer failure.
+        print(f"error: {_clean(args.out)} is a directory — choose a "
+              "file path for the identity, e.g. --out ana.pem",
+              file=sys.stderr)
+        return 1
     if os.path.exists(args.out) and not getattr(args, "force", False):
         print(f"error: {_clean(args.out)} already exists — refusing to "
               "overwrite an identity (whoever holds that file IS that "
@@ -520,7 +529,41 @@ def cmd_demo(_args) -> int:
 
 
 def cmd_node(args) -> int:
-    identity = Identity.load(args.identity, name=getattr(args, "name", "") or "")
+    try:
+        identity = Identity.load(
+            args.identity, name=getattr(args, "name", "") or "")
+    except FileNotFoundError:
+        # The most common first-run failure (keygen skipped, or a
+        # typo in --identity) used to be a bare "[Errno 2] No such
+        # file" with no next step. Name the exact command that
+        # creates the file the user asked for.
+        name = getattr(args, "name", "") or "Your name"
+        raise ValueError(
+            f"identity file {_clean(args.identity)} does not exist "
+            "— create it first: python -m rmp.cli keygen "
+            f"--out {shlex.quote(str(args.identity))} "
+            f"--name {shlex.quote(name)} "
+            "(or check the --identity path for a typo)"
+        ) from None
+    except IsADirectoryError:
+        raise ValueError(
+            f"identity path {_clean(args.identity)} is a directory "
+            "— --identity must be the identity file created by "
+            "keygen, e.g. --identity ana.pem"
+        ) from None
+    except PermissionError:
+        raise ValueError(
+            f"identity file {_clean(args.identity)} cannot be read "
+            "(permission denied) — check that it belongs to you and "
+            "is readable only by you"
+        ) from None
+    except ValueError as exc:
+        raise ValueError(
+            f"{_clean(exc)} — check that --identity points to a "
+            "file created by keygen; if the file is damaged, "
+            "restore it from a backup (a fresh keygen creates a "
+            "new node_id, it does not recover the old identity)"
+        ) from None
     permissions_warning = identity_file_permissions_warning(args.identity)
     if permissions_warning:
         # keygen writes the identity 0600, but a hand-made copy often
