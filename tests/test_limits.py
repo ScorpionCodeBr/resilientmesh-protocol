@@ -691,6 +691,218 @@ def test_different_genuine_revocation_does_not_block_the_recorded_retry():
     assert c.key_registry.is_revoked(victim.node_id)
 
 
+def test_spent_ttl_rotation_copy_does_not_block_the_healthy_flood():
+    """A copy whose TTL is spent (<= 1) applies locally but is NOT
+    remembered as seen (SPEC section 4.6). The TTL is unsigned --
+    forwarders decrease it in transit -- so anyone who hears the
+    genuine announcement can re-emit the exact signed fields at
+    TTL 1, and a long path delivers such a copy honestly too.
+    Remembering it used to poison the seen set with a frame this
+    node never emitted: the later healthy-TTL exact copy read as
+    a duplicate and never flooded, so downstream kept encrypting
+    to the retired key. Both orders are pinned here: a spent copy
+    arriving after a budget-suppressed forwarding, and a spent
+    copy as the very first arrival. A frame actually forwarded
+    is still seen, so the flood stays exactly once. The price of
+    forgetting is small: a repeated spent copy reads as a registry
+    duplicate and is matched against the recorded signed fields,
+    with no emission and no budget charge. Oracles are this
+    relay's actual emissions and the downstream node's registry.
+    Simulation only."""
+    from dataclasses import replace
+
+    from rmp.presence import NeighborTable
+    from rmp.rotation import RotationAnnouncement, is_rotation
+    from rmp.transports import SimulatedMedium
+
+    class CountingMedium(SimulatedMedium):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.emissions = []
+
+        def transmit(self, sender_id, profile, data, packet_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit(sender_id, profile, data, packet_id)
+
+        def transmit_to(self, sender_id, profile, data, packet_id, target_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit_to(
+                sender_id, profile, data, packet_id, target_id
+            )
+
+    clock = FakeClock()
+    medium = CountingMedium(seed=11)
+    a = make_node("A", medium=medium)
+    b = make_node(
+        "B",
+        medium=medium,
+        presence=NeighborTable(clock=clock),
+        control_frame_budget=1,
+        control_frame_window_s=60.0,
+    )
+    c = make_node("C", medium=medium)
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 120, 0)
+
+    def rotations_by_b():
+        return sum(
+            1
+            for sender, raw in medium.emissions
+            if sender == b.node_id and is_rotation(raw)
+        )
+
+    # Spend the single budget unit forwarding an unrelated rotation.
+    spent = RotationAnnouncement.create(
+        Identity.generate("X"), Identity.generate("X2")
+    )
+    assert b.receive(spent.to_bytes(), from_node=a.node_id) == "rotation"
+    assert rotations_by_b() == 1
+    old = Identity.generate("D")
+    new = Identity.generate("D")
+    genuine = RotationAnnouncement.create(old, new)
+    assert b.receive(genuine.to_bytes(), from_node=a.node_id) == "rotation"
+    assert rotations_by_b() == 1  # budget-suppressed, applied only
+
+    clock.advance(61)
+    # The exact signed fields at a spent TTL: nothing to flood, and
+    # it must not stand in for the forwarding that never happened.
+    assert (
+        b.receive(replace(genuine, ttl=1).to_bytes(), from_node=a.node_id)
+        == "rotation"
+    )
+    assert rotations_by_b() == 1
+    assert c.rotation_for(old.node_id) is None
+    # The healthy-TTL exact copy still floods, exactly once.
+    assert b.receive(genuine.to_bytes(), from_node=a.node_id) == "rotation"
+    assert rotations_by_b() == 2
+    assert c.rotation_for(old.node_id) == new.node_id
+    assert c.known_encryption_key(new.node_id) == new.encryption_public_key_bytes
+
+    # First arrival spent: the rotation applies here, and a later
+    # healthy copy still carries it downstream.
+    clock.advance(61)
+    old2 = Identity.generate("E")
+    new2 = Identity.generate("E")
+    genuine2 = RotationAnnouncement.create(old2, new2)
+    assert (
+        b.receive(replace(genuine2, ttl=1).to_bytes(), from_node=a.node_id)
+        == "rotation"
+    )
+    assert b.rotation_for(old2.node_id) == new2.node_id
+    assert rotations_by_b() == 2
+    assert c.rotation_for(old2.node_id) is None
+    assert b.receive(genuine2.to_bytes(), from_node=a.node_id) == "rotation"
+    assert rotations_by_b() == 3
+    assert c.rotation_for(old2.node_id) == new2.node_id
+
+    # Actually forwarded is still seen: with a fresh budget, another
+    # healthy copy draws no second flood.
+    clock.advance(61)
+    assert b.receive(genuine2.to_bytes(), from_node=a.node_id) == "rotation"
+    assert rotations_by_b() == 3
+
+
+def test_spent_ttl_revocation_copy_does_not_block_the_healthy_flood():
+    """The revocation mirror of the spent-TTL rotation rule (SPEC
+    section 4.6), and the sharper one: the TTL is unsigned, so the
+    thief who stole a key can re-emit its genuine revocation at
+    TTL 1 ahead of the healthy flood. Remembering that copy used
+    to make the healthy exact copy read as seen, so no revocation
+    ever flooded from this relay and downstream kept accepting
+    the stolen key -- a one-frame suppression of the very defense
+    the rotation race relies on. Both orders are pinned: spent
+    after a budget-suppressed forwarding, and spent as the first
+    arrival; a frame actually forwarded stays seen. Oracles are
+    this relay's actual emissions and the downstream registry.
+    Simulation only."""
+    from dataclasses import replace
+
+    from rmp.presence import NeighborTable
+    from rmp.rotation import Revocation, RotationAnnouncement, is_revocation
+    from rmp.transports import SimulatedMedium
+
+    class CountingMedium(SimulatedMedium):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.emissions = []
+
+        def transmit(self, sender_id, profile, data, packet_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit(sender_id, profile, data, packet_id)
+
+        def transmit_to(self, sender_id, profile, data, packet_id, target_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit_to(
+                sender_id, profile, data, packet_id, target_id
+            )
+
+    clock = FakeClock()
+    medium = CountingMedium(seed=13)
+    a = make_node("A", medium=medium)
+    b = make_node(
+        "B",
+        medium=medium,
+        presence=NeighborTable(clock=clock),
+        control_frame_budget=1,
+        control_frame_window_s=60.0,
+    )
+    c = make_node("C", medium=medium)
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 120, 0)
+
+    def revocations_by_b():
+        return sum(
+            1
+            for sender, raw in medium.emissions
+            if sender == b.node_id and is_revocation(raw)
+        )
+
+    # Spend the single budget unit forwarding an unrelated rotation.
+    spent = RotationAnnouncement.create(
+        Identity.generate("X"), Identity.generate("X2")
+    )
+    assert b.receive(spent.to_bytes(), from_node=a.node_id) == "rotation"
+    victim = Identity.generate("V")
+    genuine = Revocation.create(victim, victim.public_key_bytes, "compromised")
+    assert b.receive(genuine.to_bytes(), from_node=a.node_id) == "revocation"
+    assert b.key_registry.is_revoked(victim.node_id)
+    assert revocations_by_b() == 0  # budget-suppressed
+
+    clock.advance(61)
+    assert (
+        b.receive(replace(genuine, ttl=1).to_bytes(), from_node=a.node_id)
+        == "revocation"
+    )
+    assert revocations_by_b() == 0
+    assert not c.key_registry.is_revoked(victim.node_id)
+    assert b.receive(genuine.to_bytes(), from_node=a.node_id) == "revocation"
+    assert revocations_by_b() == 1
+    assert c.key_registry.is_revoked(victim.node_id)
+
+    # First arrival spent: applied here, still carried downstream
+    # by a later healthy copy.
+    clock.advance(61)
+    victim2 = Identity.generate("W")
+    genuine2 = Revocation.create(victim2, victim2.public_key_bytes, "lost")
+    assert (
+        b.receive(replace(genuine2, ttl=1).to_bytes(), from_node=a.node_id)
+        == "revocation"
+    )
+    assert b.key_registry.is_revoked(victim2.node_id)
+    assert revocations_by_b() == 1
+    assert not c.key_registry.is_revoked(victim2.node_id)
+    assert b.receive(genuine2.to_bytes(), from_node=a.node_id) == "revocation"
+    assert revocations_by_b() == 2
+    assert c.key_registry.is_revoked(victim2.node_id)
+
+    # Actually forwarded is still seen, fresh budget or not.
+    clock.advance(61)
+    assert b.receive(genuine2.to_bytes(), from_node=a.node_id) == "revocation"
+    assert revocations_by_b() == 2
+
+
 def test_control_frames_over_200_bytes_or_extra_keys_rejected():
     """SPEC 6.3: every control frame fits one 200-byte LoRa frame
     and carries exactly the encoder's keys — no extra fields, even

@@ -1513,7 +1513,13 @@ export class MeshNode {
         this.trustedOfficialKeys.add(announcement.new_pubkey.toString("hex"));
     }
     if (announcement.ttl <= 1) {
-      this._rememberSeen(this._seenRotations, key, this.maxSeenRotations);
+      // Spent TTL: applied locally, NOT remembered as seen. The
+      // TTL is unsigned, so anyone who heard the genuine
+      // announcement can re-emit the exact signed fields at TTL 1
+      // (a long honest path delivers such a copy too);
+      // remembering it made the healthy-TTL exact copy read as a
+      // duplicate of a frame never emitted here, and downstream
+      // kept encrypting to the retired key (SPEC section 4.6).
       return "rotation";
     }
     // Forwarding is a covered control emission. When the budget
@@ -1570,7 +1576,11 @@ export class MeshNode {
       if (revocation.node_id === this.nodeId) this._revokedSelf = true;
     }
     if (revocation.ttl <= 1) {
-      this._rememberSeen(this._seenRevocations, revocation.node_id, this.maxSeenRevocations);
+      // Spent TTL: applied locally, NOT remembered, like
+      // rotations above -- sharper here, since the unsigned TTL
+      // let the thief re-emit a stolen key's genuine revocation
+      // at TTL 1 and suppress its flood at this relay with one
+      // frame (SPEC section 4.6).
       return "revocation";
     }
     // Forwarding is a covered control emission. When the budget

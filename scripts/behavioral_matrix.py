@@ -261,6 +261,18 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "different genuine revocation does not block the recorded retry"),
         "Rust": (f"{RS}/node.rs", "different_genuine_revocation_does_not_block_the_recorded_retry"),
     },
+    "spent-TTL rotation copy does not block the healthy flood": {
+        "Python": (f"{PY}/test_limits.py", "test_spent_ttl_rotation_copy_does_not_block_the_healthy_flood"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "spent-TTL rotation copy does not block the healthy flood"),
+        "JavaScript": (f"{JS}/test-node.mjs", "spent-TTL rotation copy does not block the healthy flood"),
+        "Rust": (f"{RS}/node.rs", "spent_ttl_rotation_copy_does_not_block_the_healthy_flood"),
+    },
+    "spent-TTL revocation copy does not block the healthy flood": {
+        "Python": (f"{PY}/test_limits.py", "test_spent_ttl_revocation_copy_does_not_block_the_healthy_flood"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "spent-TTL revocation copy does not block the healthy flood"),
+        "JavaScript": (f"{JS}/test-node.mjs", "spent-TTL revocation copy does not block the healthy flood"),
+        "Rust": (f"{RS}/node.rs", "spent_ttl_revocation_copy_does_not_block_the_healthy_flood"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

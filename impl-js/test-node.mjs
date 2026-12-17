@@ -1610,6 +1610,159 @@ check("different genuine revocation does not block the recorded retry", () => {
   assert.equal(bOut.length, 2); // recorded copy still retries
 });
 
+check("spent-TTL rotation copy does not block the healthy flood", () => {
+  // The TTL is unsigned, so anyone who hears the genuine
+  // announcement can re-emit the exact signed fields at TTL 1,
+  // and a long path delivers such a copy honestly too.
+  // Remembering it used to poison the seen set with a frame this
+  // node never emitted: the healthy-TTL exact copy read as a
+  // duplicate and downstream kept encrypting to the retired key
+  // (SPEC section 4.6). Both orders: spent after a
+  // budget-suppressed forwarding, and spent as the first arrival.
+  // Actually forwarded stays seen. Oracles are the relay's actual
+  // emissions and a downstream node's registry.
+  let nowMs = 1_700_000_000_000;
+  const tsUs = nowMs * 1000;
+  const { node: b, frames: bOut } = capturingNode({
+    name: "B",
+    now: () => nowMs,
+    controlFrameBudget: 1,
+    controlFrameWindowMs: 10_000,
+  });
+  const { node: c } = capturingNode({ name: "C", now: () => nowMs });
+  const rotationFrame = (oldId, fresh, ttl = 5) => {
+    const fields = {
+      old_pubkey: oldId.signingPubkey,
+      new_pubkey: fresh.signingPubkey,
+      new_enc_pubkey: fresh.encryptionPubkey,
+      timestamp_us: tsUs,
+      ttl,
+    };
+    const signingBytes = encodeCbor(
+      new Map([
+        [1, "RMP-ROTATE"],
+        [2, fields.old_pubkey],
+        [3, fields.new_pubkey],
+        [4, fields.new_enc_pubkey],
+        [5, fields.timestamp_us],
+      ]),
+    );
+    return encodeRotation({ ...fields, signature: oldId.sign(signingBytes) });
+  };
+  b.receive(rotationFrame(Identity.generate("X"), Identity.generate("X2")));
+  assert.equal(bOut.length, 1); // budget spent
+  const old = Identity.generate("D");
+  const fresh = Identity.generate("D");
+  assert.equal(b.receive(rotationFrame(old, fresh)), "rotation");
+  assert.equal(bOut.length, 1); // suppressed, applied only
+  nowMs += 10_001;
+  assert.equal(b.receive(rotationFrame(old, fresh, 1)), "rotation");
+  assert.equal(bOut.length, 1); // spent copy floods nothing
+  assert.equal(c.rotationFor(old.nodeId), null);
+  assert.equal(b.receive(rotationFrame(old, fresh)), "rotation");
+  assert.equal(bOut.length, 2); // healthy copy still floods
+  c.receive(bOut[1]);
+  assert.equal(c.rotationFor(old.nodeId), fresh.nodeId);
+  // First arrival spent.
+  nowMs += 10_001;
+  const old2 = Identity.generate("E");
+  const fresh2 = Identity.generate("E");
+  assert.equal(b.receive(rotationFrame(old2, fresh2, 1)), "rotation");
+  assert.equal(b.rotationFor(old2.nodeId), fresh2.nodeId);
+  assert.equal(bOut.length, 2);
+  assert.equal(b.receive(rotationFrame(old2, fresh2)), "rotation");
+  assert.equal(bOut.length, 3);
+  c.receive(bOut[2]);
+  assert.equal(c.rotationFor(old2.nodeId), fresh2.nodeId);
+  // Actually forwarded is still seen, fresh budget or not.
+  nowMs += 10_001;
+  assert.equal(b.receive(rotationFrame(old2, fresh2)), "rotation");
+  assert.equal(bOut.length, 3);
+});
+
+check("spent-TTL revocation copy does not block the healthy flood", () => {
+  // The sharper mirror: the TTL is unsigned, so the thief can
+  // re-emit a stolen key's genuine revocation at TTL 1 ahead of
+  // the healthy flood. Remembering it suppressed the revocation
+  // at this relay with one frame, and downstream kept accepting
+  // the stolen key (SPEC section 4.6). Both orders pinned;
+  // actually forwarded stays seen.
+  let nowMs = 1_700_000_000_000;
+  const tsUs = nowMs * 1000;
+  const { node: b, frames: bOut } = capturingNode({
+    name: "B",
+    now: () => nowMs,
+    controlFrameBudget: 1,
+    controlFrameWindowMs: 10_000,
+  });
+  const { node: c } = capturingNode({ name: "C", now: () => nowMs });
+  const signed = (marker, fields, signer) =>
+    signer.sign(encodeCbor(new Map([[1, marker], ...fields])));
+  const other = Identity.generate("X");
+  const otherNew = Identity.generate("X2");
+  const rot = {
+    old_pubkey: other.signingPubkey,
+    new_pubkey: otherNew.signingPubkey,
+    new_enc_pubkey: otherNew.encryptionPubkey,
+    timestamp_us: tsUs,
+    ttl: 5,
+  };
+  b.receive(
+    encodeRotation({
+      ...rot,
+      signature: signed(
+        "RMP-ROTATE",
+        [[2, rot.old_pubkey], [3, rot.new_pubkey],
+         [4, rot.new_enc_pubkey], [5, rot.timestamp_us]],
+        other,
+      ),
+    }),
+  );
+  assert.equal(bOut.length, 1); // budget spent
+  const revocation = (victim, ttl = 5) => {
+    const fields = {
+      pubkey: victim.signingPubkey,
+      revoker_pubkey: victim.signingPubkey,
+      reason: "compromised",
+      timestamp_us: tsUs,
+      ttl,
+    };
+    return encodeRevocation({
+      ...fields,
+      signature: signed(
+        "RMP-REVOKE",
+        [[2, fields.pubkey], [3, fields.revoker_pubkey],
+         [4, fields.reason], [5, fields.timestamp_us]],
+        victim,
+      ),
+    });
+  };
+  const victim = Identity.generate("V");
+  assert.equal(b.receive(revocation(victim)), "revocation");
+  assert.equal(bOut.length, 1); // suppressed
+  nowMs += 10_001;
+  assert.equal(b.receive(revocation(victim, 1)), "revocation");
+  assert.equal(bOut.length, 1);
+  assert.equal(c.isRevoked(victim.nodeId), false);
+  assert.equal(b.receive(revocation(victim)), "revocation");
+  assert.equal(bOut.length, 2);
+  c.receive(bOut[1]);
+  assert.equal(c.isRevoked(victim.nodeId), true);
+  // First arrival spent.
+  nowMs += 10_001;
+  const victim2 = Identity.generate("W");
+  assert.equal(b.receive(revocation(victim2, 1)), "revocation");
+  assert.equal(b.isRevoked(victim2.nodeId), true);
+  assert.equal(bOut.length, 2);
+  assert.equal(b.receive(revocation(victim2)), "revocation");
+  assert.equal(bOut.length, 3);
+  c.receive(bOut[2]);
+  assert.equal(c.isRevoked(victim2.nodeId), true);
+  nowMs += 10_001;
+  assert.equal(b.receive(revocation(victim2)), "revocation");
+  assert.equal(bOut.length, 3);
+});
+
 // -- routed ACKs (SPEC section 6.6): breadcrumbs carry ACKs back
 // along the fragments' return path instead of flooding them,
 // mirroring tests/test_ack.py. Simulation only: frames cross

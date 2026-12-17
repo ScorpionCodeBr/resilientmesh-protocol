@@ -4731,6 +4731,17 @@ impl MeshNode {
         // is exhausted the frame is NOT marked seen, so the
         // next copy retries again instead of reading as a
         // duplicate of a frame this node never emitted.
+        if announcement.ttl <= 1 {
+            // Spent TTL: applied locally, NOT remembered as seen.
+            // The TTL is unsigned, so anyone who heard the genuine
+            // announcement can re-emit the exact signed fields at
+            // TTL 1 (a long honest path delivers such a copy too);
+            // remembering it made the healthy-TTL exact copy read
+            // as a duplicate of a frame never emitted here, and
+            // downstream kept encrypting to the retired key (SPEC
+            // section 4.6).
+            return ReceiveStatus::Rotation;
+        }
         if announcement.ttl > 1 {
             if let Ok(raw) = encode_rotation(&announcement.forwarded()) {
                 if raw.len() <= self.max_frame_bytes {
@@ -4834,6 +4845,14 @@ impl MeshNode {
         // never marked seen) is the retry, and a suppressed
         // forwarding is not marked seen, so the next copy
         // retries once the budget allows.
+        if revocation.ttl <= 1 {
+            // Spent TTL: applied locally, NOT remembered, like
+            // rotations above -- sharper here, since the unsigned
+            // TTL let the thief re-emit a stolen key's genuine
+            // revocation at TTL 1 and suppress its flood at this
+            // relay with one frame (SPEC section 4.6).
+            return ReceiveStatus::Revocation;
+        }
         if revocation.ttl > 1 {
             if let Ok(raw) = encode_revocation(&revocation.forwarded()) {
                 if raw.len() <= self.max_frame_bytes {
@@ -8927,6 +8946,134 @@ mod tests {
         assert_eq!(b_frames.borrow().len(), 1); // never flooded
         assert_eq!(b.receive(&genuine_frame), ReceiveStatus::Revocation);
         assert_eq!(b_frames.borrow().len(), 2); // retry floods once
+    }
+
+    #[test]
+    fn spent_ttl_rotation_copy_does_not_block_the_healthy_flood() {
+        // The TTL is unsigned, so anyone who hears the genuine
+        // announcement can re-emit the exact signed fields at
+        // TTL 1, and a long path delivers such a copy honestly
+        // too. Remembering it used to poison the seen set with a
+        // frame this node never emitted: the healthy-TTL exact
+        // copy read as a duplicate and downstream kept encrypting
+        // to the retired key (SPEC section 4.6). Both orders:
+        // spent after a budget-suppressed forwarding, and spent
+        // as the first arrival. Actually forwarded stays seen.
+        // Oracles are the relay's captured emissions and a
+        // downstream node's registry.
+        let options = NodeOptions {
+            control_frame_budget: 1,
+            control_frame_window_ms: 10_000,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, b_frames, b_clock) = capturing_node_with(options, 2);
+        let (mut c, _c_frames, _) = capturing_node("C", 3);
+        let spent = encode_rotation(&make_rotation(
+            &plain_node("X", 11),
+            &plain_node("X2", 12),
+        ))
+        .unwrap();
+        assert_eq!(b.receive(&spent), ReceiveStatus::Rotation);
+        assert_eq!(b_frames.borrow().len(), 1); // budget spent
+        let old = plain_node("old", 7);
+        let new = plain_node("new", 8);
+        let genuine = make_rotation(&old, &new);
+        let mut spent_copy = genuine.clone();
+        spent_copy.ttl = 1;
+        assert_eq!(
+            b.receive(&encode_rotation(&genuine).unwrap()),
+            ReceiveStatus::Rotation
+        );
+        assert_eq!(b_frames.borrow().len(), 1); // suppressed
+        b_clock.set(T0 + 10_001);
+        assert_eq!(
+            b.receive(&encode_rotation(&spent_copy).unwrap()),
+            ReceiveStatus::Rotation
+        );
+        assert_eq!(b_frames.borrow().len(), 1); // spent floods nothing
+        assert_eq!(c.rotation_for(&old.node_id), None);
+        assert_eq!(
+            b.receive(&encode_rotation(&genuine).unwrap()),
+            ReceiveStatus::Rotation
+        );
+        assert_eq!(b_frames.borrow().len(), 2); // healthy still floods
+        c.receive(&b_frames.borrow()[1].clone());
+        assert_eq!(c.rotation_for(&old.node_id), Some(new.node_id.as_str()));
+        // First arrival spent.
+        b_clock.set(T0 + 20_002);
+        let old2 = plain_node("old2", 15);
+        let new2 = plain_node("new2", 16);
+        let genuine2 = make_rotation(&old2, &new2);
+        let mut spent2 = genuine2.clone();
+        spent2.ttl = 1;
+        b.receive(&encode_rotation(&spent2).unwrap());
+        assert_eq!(b.rotation_for(&old2.node_id), Some(new2.node_id.as_str()));
+        assert_eq!(b_frames.borrow().len(), 2);
+        b.receive(&encode_rotation(&genuine2).unwrap());
+        assert_eq!(b_frames.borrow().len(), 3);
+        c.receive(&b_frames.borrow()[2].clone());
+        assert_eq!(c.rotation_for(&old2.node_id), Some(new2.node_id.as_str()));
+        // Actually forwarded is still seen, fresh budget or not.
+        b_clock.set(T0 + 30_003);
+        b.receive(&encode_rotation(&genuine2).unwrap());
+        assert_eq!(b_frames.borrow().len(), 3);
+    }
+
+    #[test]
+    fn spent_ttl_revocation_copy_does_not_block_the_healthy_flood() {
+        // The sharper mirror: the TTL is unsigned, so the thief
+        // can re-emit a stolen key's genuine revocation at TTL 1
+        // ahead of the healthy flood. Remembering it suppressed
+        // the revocation at this relay with one frame, and
+        // downstream kept accepting the stolen key (SPEC section
+        // 4.6). Both orders pinned; actually forwarded stays seen.
+        let options = NodeOptions {
+            control_frame_budget: 1,
+            control_frame_window_ms: 10_000,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, b_frames, b_clock) = capturing_node_with(options, 2);
+        let (mut c, _c_frames, _) = capturing_node("C", 3);
+        let spent = encode_rotation(&make_rotation(
+            &plain_node("X", 11),
+            &plain_node("X2", 12),
+        ))
+        .unwrap();
+        assert_eq!(b.receive(&spent), ReceiveStatus::Rotation);
+        assert_eq!(b_frames.borrow().len(), 1);
+        let victim = plain_node("V", 14);
+        let genuine = make_revocation(&victim, &victim);
+        let mut spent_copy = genuine.clone();
+        spent_copy.ttl = 1;
+        assert_eq!(
+            b.receive(&encode_revocation(&genuine).unwrap()),
+            ReceiveStatus::Revocation
+        );
+        assert_eq!(b_frames.borrow().len(), 1); // suppressed
+        b_clock.set(T0 + 10_001);
+        b.receive(&encode_revocation(&spent_copy).unwrap());
+        assert_eq!(b_frames.borrow().len(), 1);
+        assert!(!c.is_revoked(&victim.node_id));
+        b.receive(&encode_revocation(&genuine).unwrap());
+        assert_eq!(b_frames.borrow().len(), 2);
+        c.receive(&b_frames.borrow()[1].clone());
+        assert!(c.is_revoked(&victim.node_id));
+        // First arrival spent.
+        b_clock.set(T0 + 20_002);
+        let victim2 = plain_node("W", 17);
+        let genuine2 = make_revocation(&victim2, &victim2);
+        let mut spent2 = genuine2.clone();
+        spent2.ttl = 1;
+        b.receive(&encode_revocation(&spent2).unwrap());
+        assert!(b.is_revoked(&victim2.node_id));
+        assert_eq!(b_frames.borrow().len(), 2);
+        b.receive(&encode_revocation(&genuine2).unwrap());
+        assert_eq!(b_frames.borrow().len(), 3);
+        c.receive(&b_frames.borrow()[2].clone());
+        assert!(c.is_revoked(&victim2.node_id));
+        b_clock.set(T0 + 30_003);
+        b.receive(&encode_revocation(&genuine2).unwrap());
+        assert_eq!(b_frames.borrow().len(), 3);
     }
 
     #[test]

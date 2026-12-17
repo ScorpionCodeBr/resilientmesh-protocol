@@ -2824,7 +2824,14 @@ class MeshNode(
         // it attempts forwarding again, exactly like the first
         // copy did.
         if (announcement.ttl <= 1) {
-            rememberRotation(key)
+            // Spent TTL: applied locally, NOT remembered as seen.
+            // The TTL is unsigned, so anyone who heard the genuine
+            // announcement can re-emit the exact signed fields at
+            // TTL 1 (a long honest path delivers such a copy too);
+            // remembering it made the healthy-TTL exact copy read
+            // as a duplicate of a frame never emitted here, and
+            // downstream kept encrypting to the retired key (SPEC
+            // section 4.6).
             return
         }
         if (!tryConsumeControlFrameBudget()) {
@@ -2903,7 +2910,11 @@ class MeshNode(
         // it attempts forwarding again, exactly like the first
         // copy did.
         if (revocation.ttl <= 1) {
-            rememberRevocation(revocation.nodeId)
+            // Spent TTL: applied locally, NOT remembered, like
+            // rotations above -- sharper here, since the unsigned
+            // TTL let the thief re-emit a stolen key's genuine
+            // revocation at TTL 1 and suppress its flood at this
+            // relay with one frame (SPEC section 4.6).
             return
         }
         if (!tryConsumeControlFrameBudget()) {

@@ -56,7 +56,7 @@ alice.stop()
 bob.stop()
 ```
 
-Run the `:core` suite (388 tests, counted from the `@Test`
+Run the `:core` suite (390 tests, counted from the `@Test`
 annotations and the Gradle test reports on 2026-12-17) from
 `android/` with Gradle 8.5
 (`gradle :core:test`; there is no `gradlew` script in the repo yet

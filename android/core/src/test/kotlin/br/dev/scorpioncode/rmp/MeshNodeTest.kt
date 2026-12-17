@@ -4984,6 +4984,136 @@ class MeshNodeTest {
         node.stop()
     }
     @Test
+    fun `spent-TTL rotation copy does not block the healthy flood`() {
+        // The TTL is unsigned, so anyone who hears the genuine
+        // announcement can re-emit the exact signed fields at
+        // TTL 1, and a long path delivers such a copy honestly
+        // too. Remembering it used to poison the seen set with a
+        // frame this node never emitted: the healthy-TTL exact
+        // copy read as a duplicate and downstream kept encrypting
+        // to the retired key (SPEC section 4.6). Both orders:
+        // spent after a budget-suppressed forwarding, and spent
+        // as the first arrival. Actually forwarded stays seen.
+        // Oracles are the relay's broadcast calls and the
+        // downstream node's registry. Simulation only.
+        var nowMs = 1_000_000L
+        val medium = FakeMedium()
+        val node = MeshNode(
+            identity = Identity.generate("node"),
+            transports = listOf(
+                FakeTransport("wifi-direct", 1_000_000, medium, "node"),
+            ),
+            presence = NeighborTable(clock = { nowMs }),
+            controlFrameBudget = 1,
+            controlFrameWindowMs = 60_000,
+        )
+        val down = MeshNode(
+            identity = Identity.generate("down"),
+            transports = listOf(
+                FakeTransport("wifi-direct", 1_000_000, medium, "down"),
+            ),
+        )
+        medium.link("node", "down")
+        val transport = node.transports[0] as FakeTransport
+        node.receive(
+            RotationAnnouncement.create(
+                Identity.generate("x"), Identity.generate("x2"),
+            ).toBytes(),
+        )
+        assertEquals(1, transport.broadcastCalls)
+        val old = Identity.generate("old")
+        val new = Identity.generate("new")
+        val genuine = RotationAnnouncement.create(old, new)
+        node.receive(genuine.toBytes())
+        assertEquals(1, transport.broadcastCalls) // suppressed
+        nowMs += 60_001
+        node.receive(genuine.copy(ttl = 1).toBytes())
+        assertEquals(1, transport.broadcastCalls) // spent floods nothing
+        assertEquals(null, down.rotationFor(old.nodeId))
+        node.receive(genuine.toBytes())
+        assertEquals(2, transport.broadcastCalls) // healthy still floods
+        assertEquals(new.nodeId, down.rotationFor(old.nodeId))
+        // First arrival spent.
+        nowMs += 60_001
+        val old2 = Identity.generate("old2")
+        val new2 = Identity.generate("new2")
+        val genuine2 = RotationAnnouncement.create(old2, new2)
+        node.receive(genuine2.copy(ttl = 1).toBytes())
+        assertEquals(new2.nodeId, node.rotationFor(old2.nodeId))
+        assertEquals(2, transport.broadcastCalls)
+        assertEquals(null, down.rotationFor(old2.nodeId))
+        node.receive(genuine2.toBytes())
+        assertEquals(3, transport.broadcastCalls)
+        assertEquals(new2.nodeId, down.rotationFor(old2.nodeId))
+        // Actually forwarded is still seen, fresh budget or not.
+        nowMs += 60_001
+        node.receive(genuine2.toBytes())
+        assertEquals(3, transport.broadcastCalls)
+        node.stop()
+        down.stop()
+    }
+    @Test
+    fun `spent-TTL revocation copy does not block the healthy flood`() {
+        // The sharper mirror: the TTL is unsigned, so the thief
+        // can re-emit a stolen key's genuine revocation at TTL 1
+        // ahead of the healthy flood. Remembering it suppressed
+        // the revocation at this relay with one frame, and
+        // downstream kept accepting the stolen key (SPEC section
+        // 4.6). Both orders pinned; actually forwarded stays seen.
+        var nowMs = 1_000_000L
+        val medium = FakeMedium()
+        val node = MeshNode(
+            identity = Identity.generate("node"),
+            transports = listOf(
+                FakeTransport("wifi-direct", 1_000_000, medium, "node"),
+            ),
+            presence = NeighborTable(clock = { nowMs }),
+            controlFrameBudget = 1,
+            controlFrameWindowMs = 60_000,
+        )
+        val down = MeshNode(
+            identity = Identity.generate("down"),
+            transports = listOf(
+                FakeTransport("wifi-direct", 1_000_000, medium, "down"),
+            ),
+        )
+        medium.link("node", "down")
+        val transport = node.transports[0] as FakeTransport
+        node.receive(
+            RotationAnnouncement.create(
+                Identity.generate("x"), Identity.generate("x2"),
+            ).toBytes(),
+        )
+        assertEquals(1, transport.broadcastCalls)
+        val victim = Identity.generate("victim")
+        val genuine = Revocation.create(victim, victim.publicKeyBytes, "compromised")
+        node.receive(genuine.toBytes())
+        assertEquals(1, transport.broadcastCalls) // suppressed
+        nowMs += 60_001
+        node.receive(genuine.copy(ttl = 1).toBytes())
+        assertEquals(1, transport.broadcastCalls)
+        assertEquals(false, down.isRevoked(victim.nodeId))
+        node.receive(genuine.toBytes())
+        assertEquals(2, transport.broadcastCalls)
+        assertEquals(true, down.isRevoked(victim.nodeId))
+        // First arrival spent.
+        nowMs += 60_001
+        val victim2 = Identity.generate("victim2")
+        val genuine2 = Revocation.create(victim2, victim2.publicKeyBytes, "lost")
+        node.receive(genuine2.copy(ttl = 1).toBytes())
+        assertEquals(true, node.isRevoked(victim2.nodeId))
+        assertEquals(2, transport.broadcastCalls)
+        assertEquals(false, down.isRevoked(victim2.nodeId))
+        node.receive(genuine2.toBytes())
+        assertEquals(3, transport.broadcastCalls)
+        assertEquals(true, down.isRevoked(victim2.nodeId))
+        nowMs += 60_001
+        node.receive(genuine2.toBytes())
+        assertEquals(3, transport.broadcastCalls)
+        node.stop()
+        down.stop()
+    }
+    @Test
     fun `control frames over 200 bytes or with extra keys are rejected`() {
         // SPEC 6.3: a control frame is at most 200 bytes and its
         // map keys are exactly the keys the encoder writes. The

@@ -2876,7 +2876,16 @@ class Node:
                 self.trusted_official_keys.discard(announcement.old_pubkey)
                 self.trusted_official_keys.add(announcement.new_pubkey)
         if announcement.ttl <= 1:
-            self._remember_rotation(key)
+            # Spent TTL: applied locally, but NOT remembered as
+            # seen. The TTL is unsigned, so anyone who heard the
+            # genuine announcement can re-emit the exact signed
+            # fields at TTL 1 (a long honest path delivers such a
+            # copy too); remembering it made the later healthy-TTL
+            # exact copy read as a duplicate of a frame this node
+            # never emitted, and downstream kept encrypting to the
+            # retired key (SPEC section 4.6). A repeated spent
+            # copy costs one registry-duplicate match against the
+            # recorded fields -- no emission, no budget charge.
             return
         if not self._reserve_control_frame():
             return  # applied locally, not forwarded, not seen
@@ -2967,7 +2976,12 @@ class Node:
             if revocation.node_id == self.node_id:
                 self._revoked_self = True
         if revocation.ttl <= 1:
-            self._remember_revocation(revocation.node_id)
+            # Spent TTL: applied locally, NOT remembered, like
+            # rotations above -- and sharper here: the TTL is
+            # unsigned, so the thief could re-emit a stolen key's
+            # genuine revocation at TTL 1 and suppress its flood
+            # at this relay with one frame, leaving downstream
+            # accepting the stolen key (SPEC section 4.6).
             return
         if not self._reserve_control_frame():
             return  # applied locally, not forwarded, not seen
