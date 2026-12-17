@@ -151,6 +151,46 @@ def test_store_replaces_with_better_ttl_copy():
     assert store.pending_for(b.node_id)[0].ttl == 5
 
 
+def test_store_better_copy_moves_the_destination_index(tmp_path):
+    """A better copy must be listed under ITS destination, not the old one.
+
+    Copies of one honest packet share a destination, but the store key
+    is only (origin, packet_id): an origin that reuses an id (a buggy
+    or hostile signer can sign two packets under one hash-chain
+    commitment) reaches the replacement path with a different
+    destination. JavaScript, Rust and Kotlin all move the entry's
+    destination with the packet; Python replaced the packet and kept
+    the stale index, so the packet was retried only when the OLD
+    destination reappeared and never when its real one did — and the
+    stale index reached the file, though load derives the destination
+    from the packet and quietly healed it on restart.
+    """
+    path = tmp_path / "store.json"
+    store = PacketStore(path)
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    c = Identity.generate("C")
+    first = _packet_with_ttl(a, b.node_id, ttl=5)
+    assert store.add(_copy_at_ttl(first, 1)) is True
+    reused = Packet(
+        type=PacketType.TEXT,
+        origin=a.node_id,
+        origin_pubkey=a.public_key_bytes,
+        destination=c.node_id,
+        payload={"text": "stored"},
+        ttl=5,
+        packet_id=first.packet_id,
+        ttl_proof=first.ttl_proof,
+    )
+    reused.sign(a.sign)
+    assert store.add(reused) is True
+    assert [p.destination for p in store.pending_for(c.node_id)] == [c.node_id]
+    assert store.pending_for(b.node_id) == []
+    # The file carries the same destination the packet does.
+    entries = json.loads(path.read_text(encoding="utf-8"))
+    assert [e["destination"] for e in entries.values()] == [c.node_id]
+
+
 def test_store_ignores_worse_ttl_copy():
     """A later copy with fewer hops left does not replace the good one."""
     store = PacketStore()

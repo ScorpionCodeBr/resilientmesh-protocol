@@ -323,7 +323,13 @@ class PacketStore:
         when the packet was first stored, and retries already made
         still count. Copies of one packet differ only in TTL (the
         packet_id, origin, payload and signature are the same), so
-        replacing the payload is safe. A packet from a DIFFERENT
+        replacing the payload is safe; the destination index moves
+        with the packet all the same (as in the other three
+        implementations), because the key is only (origin,
+        packet_id) and an origin reusing an id can reach this path
+        with a different destination — keeping the stale index
+        retried the packet only when the old destination
+        reappeared. A packet from a DIFFERENT
         origin reusing the same packet_id is a different packet: it
         gets its own entry and can neither replace nor block this
         one (the id travels in cleartext, so anyone can reuse it).
@@ -336,6 +342,7 @@ class PacketStore:
             if packet.ttl <= stored_ttl:
                 return False
             existing["packet"] = packet.to_dict()
+            existing["destination"] = packet.destination
             self._save()
             return True
         if len(self._entries) >= self.max_packets:
