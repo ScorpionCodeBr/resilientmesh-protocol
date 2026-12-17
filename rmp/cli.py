@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import threading
 import time
@@ -171,6 +172,58 @@ def _resolve_dest(node: Node, token: str) -> str | None:
         print(f"(unknown neighbor {_clean(token)!r}: run /peers, or "
               "paste the full 64-character node_id)")
     return None
+
+
+def _split_named_dest(node: Node, rest: str, tail_ok):
+    """Split a multi-word neighbor name off the front of ``rest``.
+
+    A neighbor named "Ana Maria" must be reachable by that name:
+    taking only the first token made her unreachable — and worse,
+    with an "Ana" also nearby, /msg Ana Maria hello silently went
+    to Ana with the text "Maria hello". The longest known name
+    (exact, then case-folded, then accent-folded, as in
+    _resolve_dest) whose remaining tail still parses as the
+    command's arguments wins. Returns (node_id, remainder, True)
+    on a match, (None, remainder, True) when the longest matching
+    name is ambiguous (refused, never guessed), and
+    (None, rest, False) when no multi-word name matches, leaving
+    the single-token parsing to the caller.
+    """
+    tokens = list(re.finditer(r"\S+", rest))
+    if len(tokens) < 2:
+        return None, rest, False
+    infos = node.neighbor_infos()
+    for count in range(len(tokens), 1, -1):
+        candidate = " ".join(t.group() for t in tokens[:count])
+        remainder = rest[tokens[count - 1].end():].strip()
+        if not tail_ok(remainder):
+            continue
+        matches = {
+            info.node_id for info in infos
+            if " ".join((info.name or "").split()) == candidate
+        }
+        if not matches:
+            matches = {
+                info.node_id for info in infos
+                if " ".join((info.name or "").split()).casefold()
+                == candidate.casefold()
+            }
+        if not matches:
+            matches = {
+                info.node_id for info in infos
+                if info.name
+                and _fold_name(" ".join(info.name.split()))
+                == _fold_name(candidate)
+            }
+        if not matches:
+            continue
+        if len(matches) > 1:
+            print(f"(ambiguous: {_clean(candidate)!r} matches "
+                  f"{len(matches)} neighbors; use the node_id "
+                  "prefix from /peers)")
+            return None, remainder, True
+        return matches.pop(), remainder, True
+    return None, rest, False
 
 
 def _text_for_display(node: Node | None, packet: Packet) -> str:
@@ -370,6 +423,30 @@ def _parse_coordinate(token: str) -> float:
     if "," in text and "." in text:
         raise ValueError(f"ambiguous coordinate {token!r}")
     return float(text.replace(",", "."))
+
+
+def _pay_tail_ok(remainder: str) -> bool:
+    """True when what follows a multi-word name parses as /pay args."""
+    tokens = remainder.split()
+    return (
+        len(tokens) >= 2
+        and tokens[0].isascii()
+        and tokens[0].isdigit()
+        and len(tokens[0]) <= 16
+    )
+
+
+def _location_tail_ok(remainder: str) -> bool:
+    """True when what follows a multi-word name parses as /location args."""
+    tokens = remainder.split()
+    if len(tokens) < 2:
+        return False
+    try:
+        _parse_coordinate(tokens[0])
+        _parse_coordinate(tokens[1])
+    except ValueError:
+        return False
+    return True
 
 
 def _parse_peer(peer: str) -> tuple[str, int]:
@@ -629,7 +706,15 @@ def cmd_node(args) -> int:
                         extra="; delivered as official only where this "
                               "key is trusted"))
             elif line.startswith("/pay "):
-                parts = line[5:].split(None, 3)
+                named_dest, named_rest, named = _split_named_dest(
+                    node, line[5:], _pay_tail_ok)
+                if named and named_dest is None:
+                    print("rmp> ", end="", flush=True)
+                    continue
+                parts = (
+                    [named_dest] + named_rest.split(None, 2)
+                    if named else line[5:].split(None, 3)
+                )
                 # ASCII digits only, bounded before int(): str.isdigit
                 # accepts characters int() rejects (e.g. superscripts)
                 # and an unbounded digit string trips Python's int
@@ -645,7 +730,8 @@ def cmd_node(args) -> int:
                     # Same destination forms as /msg (name/prefix):
                     # a hurried /pay Bia ... must not fail where
                     # /msg Bia ... works.
-                    dest = _resolve_dest(node, parts[0])
+                    dest = parts[0] if named else _resolve_dest(
+                        node, parts[0])
                     if dest is None:
                         print("rmp> ", end="", flush=True)
                         continue
@@ -706,12 +792,22 @@ def cmd_node(args) -> int:
                           "longer sends and peers drop its packets. "
                           "Generate a fresh identity to rejoin.)")
             elif line.startswith("/block "):
-                parts = line[7:].split(None, 1)
-                reason = parts[1] if len(parts) > 1 else "blocked"
+                named_dest, named_rest, named = _split_named_dest(
+                    node, line[7:], lambda remainder: True)
+                if named and named_dest is None:
+                    print("rmp> ", end="", flush=True)
+                    continue
+                parts = (
+                    [named_dest, named_rest] if named
+                    else line[7:].split(None, 1)
+                )
+                reason = parts[1] if len(parts) > 1 and parts[1] \
+                    else "blocked"
                 # Resolve like /msg: blocking the literal string
                 # "Bia" would claim success while the neighbor
                 # stays unblocked.
-                dest = _resolve_dest(node, parts[0])
+                dest = parts[0] if named else _resolve_dest(
+                    node, parts[0])
                 if dest is None:
                     print("rmp> ", end="", flush=True)
                     continue
@@ -720,14 +816,23 @@ def cmd_node(args) -> int:
                       if blocked else
                       f"({_clean(dest[:8])}... was already blocked here)")
             elif line.startswith("/location "):
-                parts = line[10:].split(None, 3)
+                named_dest, named_rest, named = _split_named_dest(
+                    node, line[10:], _location_tail_ok)
+                if named and named_dest is None:
+                    print("rmp> ", end="", flush=True)
+                    continue
+                parts = (
+                    [named_dest] + named_rest.split(None, 2)
+                    if named else line[10:].split(None, 3)
+                )
                 try:
                     lat = _parse_coordinate(parts[1])
                     lon = _parse_coordinate(parts[2])
                 except (IndexError, ValueError):
                     print("usage: /location <node_id|prefix|name> <lat> <lon> [note]")
                 else:
-                    dest = _resolve_dest(node, parts[0])
+                    dest = parts[0] if named else _resolve_dest(
+                        node, parts[0])
                     if dest is None:
                         print("rmp> ", end="", flush=True)
                         continue
@@ -742,11 +847,20 @@ def cmd_node(args) -> int:
                             subject=f"location to {_clean(dest[:8])}...",
                             peer_count=len(args.peer or [])))
             elif line.startswith("/msg "):
-                parts = line[5:].split(None, 1)
+                named_dest, named_rest, named = _split_named_dest(
+                    node, line[5:], lambda remainder: bool(remainder))
+                if named and named_dest is None:
+                    print("rmp> ", end="", flush=True)
+                    continue
+                parts = (
+                    [named_dest, named_rest] if named
+                    else line[5:].split(None, 1)
+                )
                 if len(parts) != 2:
                     print("usage: /msg <node_id|prefix|name> <text>")
                 else:
-                    dest = _resolve_dest(node, parts[0])
+                    dest = parts[0] if named else _resolve_dest(
+                        node, parts[0])
                     if dest is None:
                         print("rmp> ", end="", flush=True)
                         continue

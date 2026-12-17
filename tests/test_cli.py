@@ -741,3 +741,99 @@ def test_cli_pay_location_block_unknown_name_not_false_success(
     assert "on this node only" not in out
     assert "payment intent" not in out
     assert "location to" not in out
+
+
+def test_multiword_neighbor_name_resolves_longest(capsys):
+    # A neighbor named "Ana Maria" was unreachable by name: only
+    # the first token was taken, so /msg Ana Maria hello went to
+    # a nearby "Ana" with text "Maria hello" (or "unknown
+    # neighbor 'Ana'" when no Ana existed). The longest known
+    # name whose tail still parses must win; a duplicated
+    # multi-word name is ambiguous and refused, never guessed.
+    from types import SimpleNamespace
+
+    from rmp.cli import _pay_tail_ok, _split_named_dest
+
+    def fake_node(*neighbors):
+        infos = [
+            SimpleNamespace(node_id=nid, name=name)
+            for nid, name in neighbors
+        ]
+        return SimpleNamespace(neighbor_infos=lambda: infos)
+
+    ana, ana_maria = "a" * 64, "b" * 64
+    node = fake_node((ana, "Ana"), (ana_maria, "Ana Maria"))
+    dest, rest, named = _split_named_dest(
+        node, "Ana Maria hello shelter", lambda r: bool(r))
+    assert (dest, rest, named) == (ana_maria, "hello shelter", True)
+    # Case/accent folding applies to the whole name too.
+    joao_silva = "c" * 64
+    node = fake_node((joao_silva, "João Silva"))
+    dest, rest, named = _split_named_dest(
+        node, "joao silva oi", lambda r: bool(r))
+    assert (dest, rest, named) == (joao_silva, "oi", True)
+    # /pay tail must parse: a non-numeric amount does not let the
+    # name swallow the arguments.
+    node = fake_node((ana, "Ana"), (ana_maria, "Ana Maria"))
+    assert _split_named_dest(
+        node, "Ana Maria 1500 BRL lunch", _pay_tail_ok
+    ) == (ana_maria, "1500 BRL lunch", True)
+    assert _split_named_dest(
+        node, "Ana Maria lunch BRL", _pay_tail_ok
+    ) == (None, "Ana Maria lunch BRL", False)
+    # Two neighbors with the same multi-word name: refused.
+    twins = fake_node(("d" * 64, "Ana Maria"), ("e" * 64, "Ana Maria"))
+    dest, _rest, named = _split_named_dest(
+        twins, "Ana Maria hello", lambda r: bool(r))
+    assert dest is None and named is True
+    assert "ambiguous" in capsys.readouterr().out
+
+
+def test_cli_msg_to_multiword_neighbor_name_end_to_end(
+    tmp_path, monkeypatch, capsys
+):
+    # Loopback TCP: Ana's CLI messages "Bia Maria" by her full
+    # (lowercase-typed) name while a plain "Bia" is also nearby;
+    # the text must arrive whole at Bia Maria and not at Bia.
+    import time
+
+    ana_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(ana_path)
+    bia = Node(Identity.generate("Bia"))
+    bia_maria = Node(Identity.generate("Bia Maria"))
+    ana_port = _free_port()
+    state = {"step": 0}
+
+    def fake_input():
+        state["step"] += 1
+        if state["step"] == 1:
+            bia.send_beacon()
+            bia_maria.send_beacon()
+            time.sleep(0.5)
+            return "/msg bia maria hello shelter"
+        return "/quit"
+
+    try:
+        bia.start_tcp(0)
+        bia_maria.start_tcp(0)
+        bia.add_tcp_peer("127.0.0.1", ana_port)
+        bia_maria.add_tcp_peer("127.0.0.1", ana_port)
+        monkeypatch.setattr("builtins.input", fake_input)
+        args = argparse.Namespace(
+            identity=str(ana_path), port=ana_port,
+            peer=[f"127.0.0.1:{bia._tcp.actual_port}",
+                  f"127.0.0.1:{bia_maria._tcp.actual_port}"],
+            official_key=[], store=None, name="Ana",
+        )
+        assert cmd_node(args) == 0
+        deadline = time.time() + 5.0
+        while not bia_maria.inbox and time.time() < deadline:
+            time.sleep(0.02)
+    finally:
+        bia.stop_tcp()
+        bia_maria.stop_tcp()
+    out = capsys.readouterr().out
+    assert "unknown neighbor" not in out
+    assert bia_maria.inbox
+    assert bia_maria.decrypt_text(bia_maria.inbox[-1]) == "hello shelter"
+    assert not bia.inbox
