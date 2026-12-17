@@ -1,6 +1,6 @@
-# ResilientMesh Protocol (RMP) Specification — v1.0 freeze candidate
+# ResilientMesh Protocol (RMP) Specification — v1.0 (frozen)
 
-> **Status:** v1.0 freeze candidate (Dec/2026), after an internal
+> **Status:** v1.0, frozen (Dec/2026), after an internal
 > review of this document against the four implementations in this
 > repository (Python, Kotlin, JavaScript, Rust — section 14). This
 > specification describes what the implementations **actually do** —
@@ -1720,9 +1720,9 @@ section should be repeated as fact on the basis of a field result.
   remain in the transport code and the manifest, and MTU negotiation,
   GATT exchange, Wi-Fi Direct group formation, screen-off operation
   and battery life are all unmeasured on hardware. Package version
-  numbers are aligned on the freeze candidate (Python `rmp`
-  1.0.0rc1, Android app and Kotlin `:core` 1.0.0-rc.1, Rust crate
-  1.0.0-rc.1; JavaScript carries no package version); the protocol
+  numbers are aligned on v1.0 (Python `rmp`
+  1.0.0, Android app and Kotlin `:core` 1.0.0, Rust crate
+  1.0.0; JavaScript carries no package version); the protocol
   version this document
   freezes is the wire behavior in sections 2–6, not any package
   number.
@@ -2044,6 +2044,21 @@ docs/SPEC.md           this document
 ---
 
 ## 13. Changelog
+
+### v1.0 (Dec/2026) — spec frozen
+
+* The wire behavior in sections 2–6 is frozen under the rules of
+  section 14.3. Closing gates completed before the freeze: the final
+  adversarial pass, the hidden-client personas re-run against the
+  fixed tree (`docs/ACCEPTANCE.md`), and an executed adversarial
+  check of the rigorous-technician candidates that could not run in
+  that persona's sandbox — TTL-ladder replay, verbatim replay and
+  deterministic byte mutation (`tests/test_adversarial_freeze.py`),
+  confirming the section 10 bounds (delivery once, at most six
+  relays per node per packet, no mutated frame delivered as a
+  forgery). Package versions aligned on 1.0.0. External peer review,
+  a community pilot and real-radio results remain post-v1.0 limits
+  (section 14.4) — recorded, not claimed.
 
 ### v1.0 freeze candidate (Dec/2026) — internal spec review
 

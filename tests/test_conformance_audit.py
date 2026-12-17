@@ -38,7 +38,7 @@ def _mini_tree(tmp_path):
     (tmp_path / "android/core/src/test/resources/vectors.json").write_text(
         json.dumps(vectors), encoding="utf-8")
     (tmp_path / "docs/SPEC.md").write_text(
-        "v1.0 freeze candidate\n"
+        "v1.0, frozen\n"
         "## 14. Conformance, freeze and adoption (v1.0)\n"
         "14.1 Implementation matrix\n14.2 What conformance means\n"
         "14.3 Freeze rules\n14.4 Post-v1.0 limits\n14.5 Adoption notes\n"

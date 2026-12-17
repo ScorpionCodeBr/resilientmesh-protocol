@@ -1,6 +1,6 @@
 # RMP :core — pure-Kotlin port of the Python reference implementation
 
-This module ports `rmp/` (Python, v1.0 freeze candidate) to Kotlin
+This module ports `rmp/` (Python, v1.0 frozen spec) to Kotlin
 with **byte-identical
 wire formats**. A packet encoded by the Python node must decode on the
 Kotlin node, and vice versa — including signature verification. That is

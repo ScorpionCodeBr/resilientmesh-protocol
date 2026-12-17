@@ -96,7 +96,7 @@ ACKs reliably, and rotates and revokes keys, depending on
 `sha2` and `getrandom` — 165 tests (46 vector and negative-case
 checks mirroring the JavaScript suite, 119 unit tests), all passing against the
 same vectors. It is the portable reference implementation
-for the v1.0 freeze candidate
+for the frozen v1.0 spec
 (SPEC section 14): external peer review of the spec is a
 post-v1.0 limit, recorded there, not a claim made here.
 

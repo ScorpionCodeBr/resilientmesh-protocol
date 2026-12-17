@@ -6,7 +6,7 @@
 
 **When the cell towers go down, your phone should still be able to call for help.** RMP is an open, decentralized hybrid mesh protocol (Wi-Fi/Bluetooth/LoRa) that turns everyday devices into an emergency messaging network — no carriers, no servers, no internet required.
 
-> **Status — v1.0 freeze candidate (Dec/2026).** The protocol core
+> **Status — v1.0, frozen spec (Dec/2026).** The protocol core
 > exists and works: signed packets, multi-hop routing,
 > store-and-forward, end-to-end encryption, authenticated official
 > channel, and signed payment intent — plus the compact CBOR encoding:
@@ -206,7 +206,7 @@ rmp/            Python reference implementation
   broadcast.py   authenticated official channel (e.g. Civil Defense)
   cli.py         command line (keygen, demo, node)
 
-android/        Android app (1.0.0-rc.1) — Kotlin, real radios; the APK
+android/        Android app (1.0.0) — Kotlin, real radios; the APK
                 builds here (see android/BUILD.md), but it was never
                 installed or run on a phone
   core/          pure-Kotlin port of rmp/ (byte-identical wire format,

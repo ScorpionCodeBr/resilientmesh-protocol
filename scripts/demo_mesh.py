@@ -114,7 +114,7 @@ def run_demo(real_time: bool = True, seed: int = 7) -> dict:
 
     ok = True
     print("=" * 64)
-    print("ResilientMesh Protocol (RMP) — mesh demo (v1.0 freeze candidate)")
+    print("ResilientMesh Protocol (RMP) — mesh demo (v1.0, frozen spec)")
     print("=" * 64)
     print("Topology: A (0 m) --- B (60 m) --- C (120 m) | Wi-Fi range: 100 m")
     print("A does NOT reach C directly. The message must go through B.\n")

@@ -1,4 +1,4 @@
-# Conformance audit — v1.0 freeze candidate
+# Conformance audit — frozen v1.0 spec
 
 SPEC section 14 defines what conformance means; this page records
 dated audit runs of the four implementations against that
@@ -39,6 +39,17 @@ Verdict: every implementation conforms for the scope it claims in
 the SPEC 14.1 matrix — Python and Rust as full nodes, Kotlin as the
 full core node behind the Android transports, JavaScript as the
 honestly narrower wire layer plus flooding node.
+
+## Run of 2026-12-17 (freeze run)
+
+All checks PASS on the frozen tree: 10 vector sections, SPEC
+section 14 frozen v1.0 headings present, vectors regeneration a
+byte-identical no-op (sha256 `fb8d1f55010a209a…`), Python vectors +
+spec + live JS/Rust interop 43 passed, JavaScript 75 wire + 95 node
++ 13 transport checks, Rust 165 tests, Kotlin `:core` BUILD
+SUCCESSFUL (374 tests). Executed adversarial freeze checks
+(TTL-ladder/verbatim replay, 2,000 mutated frames) are in
+`tests/test_adversarial_freeze.py`; see `docs/ACCEPTANCE.md`.
 
 ## Findings fixed by the audit
 

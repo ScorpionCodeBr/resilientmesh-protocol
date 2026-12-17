@@ -1,4 +1,4 @@
-# RMP — Field test script (Android app, 1.0.0-rc.1) (2–3 phones)
+# RMP — Field test script (Android app, 1.0.0) (2–3 phones)
 
 > **Status: not run yet.** No real phone has run this app. Everything
 > so far is simulation in Python/Kotlin. This script is the first real
@@ -7,7 +7,7 @@
 > in the table at the end (or in a GitHub issue).
 >
 > **Build under test:** `android/app/build/outputs/apk/debug/app-debug.apk`
-> (debug build, package `br.dev.scorpioncode.rmp`, version 1.0.0-rc.1,
+> (debug build, package `br.dev.scorpioncode.rmp`, version 1.0.0,
 > minSdk 33 / targetSdk 34). Rebuilt 2026-12-15 10:38 -03 from the
 > current source, including the peer-handle directed-send change
 > (the BLE and Wi-Fi Direct transports now report the immediate
@@ -1522,7 +1522,7 @@ phones.
 ### Before you start
 
 - [ ] Same APK installed on A and B (check: Settings > Apps >
-      ResilientMesh > version 1.0.0-rc.1 on both).
+      ResilientMesh > version 1.0.0 on both).
 - [ ] Each phone runs Android 13 or newer (Settings > About phone >
       Android version) — the APK does not install on older Android
       (see step 0); record both versions in the log.

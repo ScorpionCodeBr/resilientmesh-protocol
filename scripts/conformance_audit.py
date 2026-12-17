@@ -96,8 +96,8 @@ def static_checks(root: Path = ROOT) -> list[Check]:
                 "14.5 Adoption notes"]
     absent = [h for h in headings if h not in spec]
     checks.append(Check(
-        "SPEC section 14 freeze candidate",
-        "PASS" if not absent and "v1.0 freeze candidate" in spec else "FAIL",
+        "SPEC section 14 frozen v1.0",
+        "PASS" if not absent and "v1.0, frozen" in spec else "FAIL",
         "all headings present" if not absent else f"missing {absent}"))
 
     absent = [m for m in MARKERS if m not in spec]

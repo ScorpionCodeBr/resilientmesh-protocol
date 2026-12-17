@@ -397,5 +397,5 @@ suite, the node unit tests, and the simulated live exchange with
 Python. The full-featured implementations remain the Python
 reference (`rmp/`) and the Kotlin port (`android/core/`); this
 crate is the portable Rust reference implementation (wire layer,
-node, transports and persistence) for the v1.0 freeze candidate — external peer review
+node, transports and persistence) for the frozen v1.0 spec — external peer review
 of the spec is a post-v1.0 limit (SPEC section 14.4).

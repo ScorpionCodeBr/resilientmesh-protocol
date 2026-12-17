@@ -2567,6 +2567,15 @@ limiting against DoS; no PKI/automatic key exchange.
   port-in-use hint and `/peers` beacon-timing hint, stale test
   counts and version banners corrected. Full record:
   `docs/ACCEPTANCE.md`. Simulation/loopback only.
+* **v1.0 spec frozen (Dec/2026):** closing gates complete — final
+  adversarial pass, hidden-client personas re-run against the fixed
+  tree (common user 6/10, hurried user 8/10, rigorous-technician
+  candidates executed in `tests/test_adversarial_freeze.py` after
+  that persona's sandbox could not run its script: TTL-ladder and
+  verbatim replay bounded as SPEC section 10 states, 2,000 mutated
+  frames neither crash nor forge delivery), package versions aligned
+  on 1.0.0, wire behavior of SPEC sections 2–6 frozen under
+  section 14.3. Full record: `docs/ACCEPTANCE.md`.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

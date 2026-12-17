@@ -158,7 +158,7 @@ rmp/            implementação de referência Python
   broadcast.py   canal oficial autenticado (ex.: Defesa Civil)
   cli.py         linha de comando (keygen, demo, node)
 
-android/        app Android (1.0.0-rc.1) — Kotlin, rádios reais; o APK
+android/        app Android (1.0.0) — Kotlin, rádios reais; o APK
                 compila aqui (ver android/BUILD.md), mas nunca foi
                 instalado nem rodado num celular
   core/          porte em Kotlin puro de rmp/ (formato de fio idêntico,

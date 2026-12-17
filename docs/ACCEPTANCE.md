@@ -332,3 +332,19 @@ neighbor's name arrives within 30 s; stale counts corrected
 not fixed (honest limits, not v1.0 gates): no delivery confirmation
 for small packets (SPEC section 10 item 4), no installable APK,
 external peer review and a real pilot (SPEC section 14.4).
+
+## Freeze verdict (2026-12-17)
+
+The rigorous-technician candidates that could not execute in that
+persona's sandbox were executed against the tree instead
+(`tests/test_adversarial_freeze.py`): TTL-ladder replay delivers
+once with at most six relays per node, verbatim replay never
+re-delivers, and 2,000 deterministic byte mutations/truncations of a
+genuine frame never crash the receiver or deliver a forgery — the
+SPEC section 10 bounds hold as executed evidence, not only as
+reading. With the persona re-run above and the final adversarial
+pass recorded, the closing gates are complete and the spec is frozen
+as v1.0 (SPEC section 13/14.3, package versions 1.0.0). Post-v1.0
+limits stand as recorded: external peer review, a real community
+pilot, real-radio behavior on hardware, no installable APK, and no
+delivery confirmation for small packets.

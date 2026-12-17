@@ -1,4 +1,4 @@
-"""Pin the v1.0 freeze-candidate claims in docs/SPEC.md (section 14).
+"""Pin the frozen v1.0 claims in docs/SPEC.md (section 14).
 
 The internal spec review corrected stale status claims that had rotted
 silently (an app that "never compiled" long after it built, v0.1 limits
@@ -32,8 +32,8 @@ STALE = [
 ]
 
 
-def test_spec_is_the_v1_freeze_candidate_with_section_14():
-    assert "v1.0 freeze candidate" in SPEC
+def test_spec_is_frozen_v1_with_section_14():
+    assert "v1.0, frozen" in SPEC
     assert "## 14. Conformance, freeze and adoption (v1.0)" in SPEC
     for heading in ("14.1 Implementation matrix", "14.2 What conformance means",
                     "14.3 Freeze rules", "14.4 Post-v1.0 limits",
