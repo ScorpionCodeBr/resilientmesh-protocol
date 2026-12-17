@@ -1,0 +1,20 @@
+# The source distribution must be testable on its own: the Python
+# suite reads tests/conftest.py, the shared vectors under android/,
+# docs/SPEC.md + docs/INTEROP.md and scripts/ from the tree, and the
+# interop tests drive the JavaScript, Rust and Kotlin sources.
+# Ship the whole source tree; prune build outputs.
+include README.pt-BR.md ROADMAP.md SECURITY.md CONTRIBUTING.md
+include CODE_OF_CONDUCT.md GOOD_FIRST_ISSUES.md requirements.txt
+include ADVERSARIAL_REVIEW_2026-12-09.md
+graft android
+graft docs
+graft impl-js
+graft impl-rs
+graft scripts
+graft tests
+prune impl-rs/target
+prune android/.gradle
+prune android/build
+prune android/app/build
+prune android/core/build
+global-exclude *.pyc

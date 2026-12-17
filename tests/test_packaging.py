@@ -31,3 +31,18 @@ def test_demo_module_ships_inside_package():
     from rmp.demo import run_demo
 
     assert callable(run_demo)
+
+
+def test_sdist_manifest_ships_the_testable_source_tree():
+    """Regression: the sdist shipped tests/test_*.py without
+    tests/conftest.py, the shared vectors, docs/ or scripts/, so
+    pytest from an unpacked sdist died at collection. MANIFEST.in
+    must graft every tree the suite reads from."""
+    manifest = (ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+    grafted = {
+        line.split()[1]
+        for line in manifest.splitlines()
+        if line.startswith("graft ")
+    }
+    assert {"android", "docs", "impl-js", "impl-rs", "scripts",
+            "tests"} <= grafted
