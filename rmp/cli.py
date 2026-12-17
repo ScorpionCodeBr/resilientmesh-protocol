@@ -1,4 +1,4 @@
-"""Command-line interface for RMP (v1.0 freeze candidate).
+"""Command-line interface for RMP (v1.0).
 
 Usage:
     python -m rmp.cli keygen --out identity.pem --name "Ana"
@@ -331,7 +331,7 @@ def cmd_keygen(args) -> int:
 
 
 def cmd_demo(_args) -> int:
-    from scripts.demo_mesh import run_demo
+    from rmp.demo import run_demo
 
     summary = run_demo(real_time=True)
     return 0 if summary["ok"] else 1
@@ -609,7 +609,7 @@ def cmd_node(args) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="rmp", description="ResilientMesh Protocol (RMP) — v1.0 freeze candidate"
+        prog="rmp", description="ResilientMesh Protocol (RMP) — v1.0"
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
