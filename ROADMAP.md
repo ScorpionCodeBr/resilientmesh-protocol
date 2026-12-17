@@ -2539,6 +2539,18 @@ limiting against DoS; no PKI/automatic key exchange.
   13 transport checks, 360 Kotlin `:core` tests unchanged, 157
   Rust tests incl. conformance vectors, demo ALL SCENARIOS
   PASSED).
+* **Timestamp freshness (Dec/2026):** a packet dated more than
+  300 s in the future is invalid in all four implementations
+  (before deduplication/neighbor/storage/relay, official
+  announcements included) and a beacon more than 300 s old is
+  `stale-timestamp` (a replayed captured beacon no longer invents
+  a neighbor on a fresh node); old packets still deliver —
+  store-and-forward is legitimate, and old-packet replay remains
+  bounded by deduplication (honest limit, SPEC section 10).
+  30th behavioral-matrix case, 120/120 cells (548 Python tests,
+  67 JS wire checks + 88 node checks + 13 transport checks, 367
+  Kotlin `:core` tests, 160 Rust tests incl. conformance vectors,
+  demo ALL SCENARIOS PASSED).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

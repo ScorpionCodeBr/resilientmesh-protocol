@@ -65,6 +65,14 @@ const val DEFAULT_MIN_BEACON_GAP_S = 0.5
 /** How far in the future a beacon's timestamp may be (clock-skew guard). */
 const val MAX_FUTURE_SKEW_S = 300.0
 
+/**
+ * How old a beacon's timestamp may be (freshness guard): a beacon
+ * proves its sender is in direct radio range NOW, so a replayed
+ * beacon older than this is not credible presence, however valid
+ * its signature. Exactly this old is still accepted.
+ */
+const val MAX_PAST_SKEW_S = 300.0
+
 /** How many distinct senders the rate limiter tracks. */
 const val MAX_TRACKED_SENDERS = 1024
 
@@ -350,7 +358,7 @@ data class NeighborInfo(
  * directly instead of factoring it into an interval and a miss
  * count). The clock is the monotonic clock in millis (injectable, so
  * tests can control time without sleeping); the wall clock (also
- * injectable) is used only for the future-timestamp guard.
+ * injectable) is used only for the future/stale timestamp guards.
  */
 class NeighborTable(
     val beaconIntervalS: Double = DEFAULT_BEACON_INTERVAL_S,
@@ -387,7 +395,7 @@ class NeighborTable(
     private val neighbors = LinkedHashMap<String, NeighborInfo>()
     // Arrival time of the last ACCEPTED beacon per sender (for the
     // rate limiter). Only an accepted beacon writes here: a forged,
-    // replayed, future-dated or table-full frame must not renew the
+    // replayed, future-dated, stale or table-full frame must not renew the
     // claimed sender's rate-limit window, or a flood of forgeries
     // naming a victim would suppress its genuine beacons (the
     // node_id in a frame is unauthenticated until the signature
@@ -414,9 +422,19 @@ class NeighborTable(
             return "rate-limited"
         }
         if (!beacon.verify()) return "bad-signature"
-        // Clock-skew guard: a beacon from the far future is not credible.
-        if (beacon.timestampUs > (wallClockMs() + (MAX_FUTURE_SKEW_S * 1000).toLong()) * 1000L) {
+        // Clock-skew guards, checked only after the signature
+        // verifies: a beacon from the far future is not credible,
+        // and neither is a stale one — presence is a claim about
+        // NOW, so a replayed beacon older than MAX_PAST_SKEW_S
+        // must not resurrect its sender as a neighbor (nor advance
+        // the rate-limiter clock: only an accepted beacon does).
+        // Exactly at either bound is still accepted.
+        val wallNowMs = wallClockMs()
+        if (beacon.timestampUs > (wallNowMs + (MAX_FUTURE_SKEW_S * 1000).toLong()) * 1000L) {
             return "future-timestamp"
+        }
+        if (beacon.timestampUs < (wallNowMs - (MAX_PAST_SKEW_S * 1000).toLong()) * 1000L) {
+            return "stale-timestamp"
         }
         val existing = neighbors[beacon.nodeId]
         // A restarted node resets its counter to 1 (the counter is

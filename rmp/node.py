@@ -23,7 +23,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable
 
 from rmp import crypto
@@ -448,6 +448,30 @@ def _packet_schema_valid(packet: Packet) -> bool:
     except ValueError:
         return False
     return _payload_schema_valid(packet)
+
+
+#: How far in the future a received packet's signed timestamp may
+#: be (the same 300 s clock-skew bound as the beacon and rotation
+#: guards). A packet dated further ahead than this is "invalid".
+#: There is deliberately no lower bound: store-and-forward is
+#: legitimate, so a packet signed days ago and carried here since
+#: is still delivered — only a timestamp that cannot have happened
+#: yet is refused.
+MAX_PACKET_FUTURE_SKEW_S = 300.0
+
+
+def _packet_timestamp_too_far_future(packet: Packet) -> bool:
+    """True when `packet`'s signed timestamp is strictly more than
+    ``MAX_PACKET_FUTURE_SKEW_S`` ahead of this node's clock (exactly
+    at the bound is accepted, mirroring the beacon/rotation guard).
+    The caller runs `_packet_schema_valid` first, so the timestamp
+    is a parseable ISO 8601 UTC string. Datetimes are compared
+    directly, never via epoch seconds, so a year-9999 timestamp is
+    simply far in the future instead of an overflow."""
+    signed_at = datetime.fromisoformat(packet.timestamp)
+    return signed_at > datetime.now(timezone.utc) + timedelta(
+        seconds=MAX_PACKET_FUTURE_SKEW_S
+    )
 
 
 @dataclass(frozen=True)
@@ -2237,8 +2261,21 @@ class Node:
         genuine packet reusing its id, never charged to the
         origin's rate-limit budget, and the sender is not recorded
         as a neighbor on its say-so.
+
+        A packet signed more than 300 s in the future is likewise
+        "invalid" on the same terms (see
+        `_packet_timestamp_too_far_future`), for every packet type,
+        official BROADCAST included: a timestamp that cannot have
+        happened yet is not credible, and refusing it here — before
+        the revoked check, neighbor noting and the router — means
+        no dedup poisoning, no store, no relay, no inbox entry and
+        no neighbor recorded. Old packets are the opposite case
+        and are still delivered: store-and-forward may legitimately
+        carry a packet for days.
         """
         if not _packet_schema_valid(packet):
+            return "invalid"
+        if _packet_timestamp_too_far_future(packet):
             return "invalid"
         if self.key_registry.is_revoked(packet.origin):
             return "revoked"
@@ -2410,11 +2447,16 @@ class Node:
         """A beacon frame arrived: validate it (signature, counter,
         rate limit — see `NeighborTable.update`) and, when accepted,
         record the neighbor and its X25519 key for automatic E2EE. A
-        forged, replayed, or rate-limited beacon is dropped silently;
-        a future-dated one (the sender's clock far ahead of this
-        phone's) sets `last_beacon_warning` instead, because the
-        operator can fix a clock. Beacons are never relayed: presence
-        means direct radio range."""
+        forged, replayed, stale, or rate-limited beacon is dropped
+        silently — a stale one especially gets no clock warning,
+        because an old frame is exactly what a replay looks like,
+        and warning on it would let a replayed frame accuse a
+        neighbor whose clock is fine. A future-dated one (the
+        sender's clock far ahead of this phone's) sets
+        `last_beacon_warning` instead, because the operator can fix
+        a clock and a future frame cannot be a replay from the
+        past. Beacons are never relayed: presence means direct
+        radio range."""
         try:
             beacon = Beacon.from_bytes(raw)
         except ValueError:
@@ -2445,6 +2487,9 @@ class Node:
                 "wait for the next beacon round."
             )
             return
+        # Every other rejection ("stale-timestamp", "replay",
+        # "bad-signature", "rate-limited", "table-full") is a
+        # silent drop: no neighbor, no key, no warning change.
         if result != "accepted":
             return
         if self._beacon_warning_node == beacon.node_id:

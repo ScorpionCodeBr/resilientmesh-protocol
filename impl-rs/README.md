@@ -103,7 +103,8 @@ reliably, rotates and revokes keys, and persists:
   `node.receive(frame)`, which returns the Python router's status
   vocabulary (`ReceiveStatus`: delivered, relayed, stored,
   duplicate, invalid, dropped, rate-limited, plus
-  beacon/fragment/route-update/ack/rotation/revocation/revoked). Feed frames with
+  beacon/fragment/route-update/ack/rotation/revocation/revoked/
+  stale-timestamp). Feed frames with
   `node.receive_from(frame, Some(sender_id))` when the immediate
   sender is known: ACK breadcrumbs and directed ACK replies use
   it, exactly as the Python node's `from_node`.
@@ -111,7 +112,9 @@ reliably, rotates and revokes keys, and persists:
   Rust's ownership rules make its synchronous re-entrant delivery a
   poor fit — so simulation wiring lives in the tests and harness.
 - Signed presence beacons: replayed, forged or far-future beacons
-  are rejected, neighbors (with their X25519 keys) expire after
+  are rejected, as is a beacon signed more than 300 s ago
+  (`stale-timestamp`, changing no state), neighbors (with their
+  X25519 keys) expire after
   90 s of silence, the table is capped at 256, and beacons are
   never relayed. A restarted node's beacon (lower counter, newer
   signed timestamp) is accepted, and a beacon arriving less than
@@ -126,7 +129,9 @@ reliably, rotates and revokes keys, and persists:
   from its beacon or passed explicitly, and sends readable signed
   text otherwise; `send_sos` broadcasts (`send_sos_at` adds
   coordinates); `send_location` sends coordinates to one node. Received packets are
-  signature-checked, deduplicated by (origin, packet_id) with the
+  signature-checked, rejected as invalid when dated more than
+  300 s in the future (old packets are still delivered:
+  store-and-forward), deduplicated by (origin, packet_id) with the
   better-TTL re-relay rule — the table holds 10,000 pairs by
   default, past which the oldest is forgotten;
   `NodeOptions.max_seen_packets` raises or shrinks it —

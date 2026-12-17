@@ -74,11 +74,15 @@ in simulation, mirroring the reference node's core behavior
   returns the Python router's status
   vocabulary (`delivered`, `relayed`, `stored`, `duplicate`,
   `invalid`, `dropped`, `rate_limited`, plus
-  `beacon`/`fragment`/`route-update`). `linkNodes(a, b)` wires
+  `beacon`/`stale-timestamp`/`fragment`/`route-update`).
+  `linkNodes(a, b)` wires
   nodes together in-memory for tests.
 - Signed presence beacons with strictly increasing counters:
-  replayed, forged or far-future beacons are rejected, neighbors
-  (with their X25519 keys) expire after 90 s of silence, the table
+  replayed, forged, far-future (over 300 s ahead) or stale
+  (over 300 s old, `stale-timestamp`) beacons are rejected,
+  changing nothing — no neighbor entry, no rate-limiter clock
+  advance — and neighbors (with their X25519 keys) expire after
+  90 s of silence, the table
   is capped at 256, and beacons are never relayed. A restarted
   node's beacon (lower counter, newer signed timestamp) is
   accepted with a fresh reception window, and a beacon arriving
@@ -91,7 +95,10 @@ in simulation, mirroring the reference node's core behavior
   is known from its beacon or passed explicitly, and sends readable
   signed text otherwise; `sendSos` broadcasts (optional
   latitude/longitude ride along); `sendLocation` sends coordinates
-  to one node. Received packets are
+  to one node. Received packets signed more than 300 s in the
+  future are `invalid` before deduplication, neighbor noting,
+  store, relay or inbox (exactly +300 s is accepted; old packets
+  still deliver — store-and-forward), and are otherwise
   signature-checked, deduplicated by (origin, packet_id) with the
   better-TTL re-relay rule — the table holds 10,000 pairs by
   default, past which the oldest is forgotten; the

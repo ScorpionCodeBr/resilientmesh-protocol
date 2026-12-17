@@ -207,6 +207,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "payment intent replay by rewrap is delivered only once"),
         "Rust": (f"{RS}/node.rs", "payment_intent_rewrap_replay_delivered_once_forged_copy_does_not_block_genuine"),
     },
+    "timestamp freshness: future packet invalid, stale beacon rejected, old packet delivered": {
+        "Python": (f"{PY}/test_node.py", "test_future_packet_invalid_and_genuine_same_id_still_delivered"),
+        "Kotlin": (f"{KT}/TimestampFreshnessTest.kt", "future packet is invalid and does not poison dedup"),
+        "JavaScript": (f"{JS}/test-node.mjs", "future-dated packet is invalid and leaves no trace"),
+        "Rust": (f"{RS}/node.rs", "future_packet_rejected_without_state_genuine_same_id_delivered"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

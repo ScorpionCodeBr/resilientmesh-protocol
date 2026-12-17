@@ -1376,7 +1376,13 @@ await checkAsync("reliable short text is best-effort and says so", async () => {
 
 check("stale partial reassembly expires; a full resend still delivers", () => {
   let nowMs = 1_000_000;
-  const { node: a, frames } = capturingNode({ name: "A" });
+  // Sender on B's fake clock too: a real-clock packet would be
+  // signed decades in B's future and rejected as such, which is
+  // not what this reassembly-expiry check is about.
+  const { node: a, frames } = capturingNode({
+    name: "A",
+    now: () => nowMs,
+  });
   const b = new MeshNode({ name: "B", now: () => nowMs });
   const packet = a.sendText(b.nodeId, "first half now, rest a minute later");
   const whole = frames[0];
@@ -2999,8 +3005,18 @@ check("reassembly DoS limits are constructor options, as in the other nodes", ()
     now: () => nowMs,
     reassemblyTimeoutMs: 5_000,
   });
-  const packetC = a.sendText(timed.nodeId, "half now, rest after expiry");
-  const fragC = halves(timed, packetC, frames[2]);
+  // Sender on the timed node's fake clock, as in the
+  // stale-partial check: a real-clock packet is decades in its
+  // future and would be rejected before reassembly matters.
+  const { node: timedSender, frames: timedFrames } = capturingNode({
+    name: "timed sender",
+    now: () => nowMs,
+  });
+  const packetC = timedSender.sendText(
+    timed.nodeId,
+    "half now, rest after expiry",
+  );
+  const fragC = halves(timed, packetC, timedFrames[0]);
   assert.equal(timed.receive(fragC[0]), "fragment");
   nowMs += 6_000; // past the 5 s reassembly timeout
   assert.equal(timed.receive(fragC[1]), "fragment");
@@ -3484,7 +3500,11 @@ check("non-canonical packet fields and destinations are invalid", () => {
     "2026-12-07T12:00:00.123Z", // JavaScript's spelling
     "2026-12-07T12:00:00+0000",
     "2026-12-07T12:00:00+00",
-    "2028-02-29T23:59:59.123456789Z", // leap day, long fraction
+    // Leap day, long fraction. A past leap day: the 2028 spelling
+    // this used is now signed in the future and rejected by the
+    // freshness guard, which is not what this canonical-spelling
+    // check is about.
+    "2024-02-29T23:59:59.123456789Z",
   ];
   for (const timestamp of canonicalTimestamps) {
     const receiver = new MeshNode();
@@ -3604,6 +3624,175 @@ check("malformed packets are not relayed/stored and do not poison dedup", () => 
   });
   assert.equal(receiver2.receive(goodTime.frame), "delivered");
   assert.equal(receiver2.inbox.length, 1);
+});
+
+// Timestamp freshness: a packet signed more than 300 s in the
+// future is "invalid" (the schema gate's result) before dedup,
+// neighbor noting, store, relay and inbox; a beacon signed more
+// than 300 s ago is "stale-timestamp". Offsets are literal from
+// Date.now() as the other implementations' checks spell them.
+const isoAt = (ms) => new Date(ms).toISOString();
+
+check("future-dated packet is invalid and leaves no trace; genuine same id delivers", () => {
+  const { node: receiver, frames: out } = capturingNode();
+  const future = signedSchemaPacket(
+    "TEXT",
+    receiver.nodeId,
+    { text: "from the future" },
+    { timestamp: isoAt(Date.now() + 3_600_000) },
+  );
+  assert.equal(future.packet.verify(), true); // signed; freshness rejects it
+  assert.equal(
+    receiver.receive(future.frame, schemaSender.nodeId),
+    "invalid",
+  );
+  assert.equal(receiver.inbox.length, 0);
+  assert.equal(receiver.pending.length, 0); // not stored
+  assert.equal(receiver._seen.size, 0); // not remembered by dedup
+  assert.equal(receiver._rate.size, 0); // not charged to the origin
+  assert.equal(receiver._heardNeighbors.size, 0); // sender not noted
+  assert.equal(receiver.neighbors.size, 0);
+  assert.equal(out.length, 0); // not relayed
+  // The genuine packet reusing the same id is delivered after it:
+  // the future copy did not poison deduplication.
+  const genuine = signedSchemaPacket(
+    "TEXT",
+    receiver.nodeId,
+    { text: "genuine" },
+    { timestamp: isoAt(Date.now()) },
+  );
+  assert.equal(genuine.packet.packet_id, future.packet.packet_id);
+  assert.equal(receiver.receive(genuine.frame), "delivered");
+  assert.deepEqual(
+    receiver.inbox.map((entry) => entry.text),
+    ["genuine"],
+  );
+});
+
+check("packet freshness edge: +299 s and exactly +300 s accepted, +301 s invalid; old packet delivered", () => {
+  const soon = new MeshNode();
+  const at299 = signedSchemaPacket(
+    "TEXT",
+    soon.nodeId,
+    { text: "299 s ahead" },
+    { timestamp: isoAt(Date.now() + 299_000) },
+  );
+  assert.equal(soon.receive(at299.frame), "delivered");
+  assert.equal(soon.inbox[0].text, "299 s ahead");
+
+  const tooFar = new MeshNode();
+  const at301 = signedSchemaPacket(
+    "TEXT",
+    tooFar.nodeId,
+    { text: "301 s ahead" },
+    { timestamp: isoAt(Date.now() + 301_000) },
+  );
+  assert.equal(tooFar.receive(at301.frame), "invalid");
+  assert.equal(tooFar.inbox.length, 0);
+
+  // Exactly +300 s is accepted (the guard is strictly greater),
+  // and 1 ms past it is not: pinned on a fixed receiver clock so
+  // the edge itself, not test timing, decides.
+  const base = Date.now();
+  const edge = new MeshNode({ now: () => base });
+  const at300 = signedSchemaPacket(
+    "TEXT",
+    edge.nodeId,
+    { text: "exactly 300 s ahead" },
+    { timestamp: isoAt(base + 300_000) },
+  );
+  assert.equal(edge.receive(at300.frame), "delivered");
+  const pastEdge = new MeshNode({ now: () => base });
+  const at300001 = signedSchemaPacket(
+    "TEXT",
+    pastEdge.nodeId,
+    { text: "300.001 s ahead" },
+    { timestamp: isoAt(base + 300_001) },
+  );
+  assert.equal(pastEdge.receive(at300001.frame), "invalid");
+  assert.equal(pastEdge.inbox.length, 0);
+
+  // No age limit: store-and-forward delivers a packet signed
+  // 7 days ago.
+  const patient = new MeshNode();
+  const old = signedSchemaPacket(
+    "TEXT",
+    patient.nodeId,
+    { text: "a week in transit" },
+    { timestamp: isoAt(Date.now() - 7 * 86_400_000) },
+  );
+  assert.equal(patient.receive(old.frame), "delivered");
+  assert.equal(patient.inbox[0].text, "a week in transit");
+
+  // Official BROADCAST is covered too, trust notwithstanding:
+  // rejected before delivery/relay, not even counted as an
+  // untrusted-official drop, and the genuine same-id
+  // announcement after it is delivered and relayed.
+  const { node: trusting, frames: trustingOut } = capturingNode({
+    trustedOfficialKeys: [schemaSender.signingPubkey],
+  });
+  const futureOfficial = signedSchemaPacket(
+    "BROADCAST",
+    "*",
+    { text: "future alert", official: true },
+    { timestamp: isoAt(Date.now() + 301_000) },
+  );
+  assert.equal(futureOfficial.packet.verify(), true);
+  assert.equal(trusting.receive(futureOfficial.frame), "invalid");
+  assert.equal(trusting.inbox.length, 0);
+  assert.equal(trusting.officialDropped, 0);
+  assert.equal(trusting._seen.size, 0);
+  assert.equal(trustingOut.length, 0);
+  const genuineOfficial = signedSchemaPacket(
+    "BROADCAST",
+    "*",
+    { text: "present alert", official: true },
+    { timestamp: isoAt(Date.now()) },
+  );
+  assert.equal(
+    genuineOfficial.packet.packet_id,
+    futureOfficial.packet.packet_id,
+  );
+  assert.equal(trusting.receive(genuineOfficial.frame), "relayed");
+  assert.deepEqual(
+    trusting.inbox.map((entry) => entry.text),
+    ["present alert"],
+  );
+});
+
+check("stale beacon is stale-timestamp and changes nothing; fresh beacon after accepted", () => {
+  const base = Date.now();
+  let senderNowMs = base - 301_000;
+  const { node: sender, frames: senderFrames } = capturingNode({
+    name: "stale sender",
+    now: () => senderNowMs,
+  });
+  const receiver = new MeshNode({ name: "receiver", now: () => base });
+  sender.sendBeacon(); // signed 301 s ago
+  assert.equal(receiver.receive(senderFrames[0]), "stale-timestamp");
+  assert.equal(receiver.neighbors.size, 0); // no neighbor entry
+  assert.equal(receiver._lastAcceptedBeacon.size, 0); // clock not advanced
+  assert.equal(receiver.lastBeaconWarning, "");
+  // The sender's next, fresh beacon is accepted at once: had the
+  // stale one advanced the rate-limiter clock, this arrival at
+  // the same receiver instant would fall inside the 500 ms gap.
+  senderNowMs = base;
+  sender.sendBeacon();
+  assert.equal(receiver.receive(senderFrames[1]), "beacon");
+  assert.deepEqual([...receiver.neighbors.keys()], [sender.nodeId]);
+
+  // -299 s is accepted, and exactly -300 s too (the guard is
+  // strictly older than the edge).
+  for (const offsetMs of [-299_000, -300_000]) {
+    const { node: peer, frames: peerFrames } = capturingNode({
+      name: "peer",
+      now: () => base + offsetMs,
+    });
+    const fresh = new MeshNode({ now: () => base });
+    peer.sendBeacon();
+    assert.equal(fresh.receive(peerFrames[0]), "beacon");
+    assert.deepEqual([...fresh.neighbors.keys()], [peer.nodeId]);
+  }
 });
 
 check("schema-valid but untranscodable packet relays as JSON, else stored", () => {

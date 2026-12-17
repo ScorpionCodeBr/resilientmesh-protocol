@@ -2,6 +2,7 @@
 
 import time
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import pytest
 
@@ -10,7 +11,7 @@ from rmp.identity import Identity
 from rmp.node import MAX_INBOX_MESSAGES, MAX_TCP_KNOWN_IDS, Node
 from rmp.presence import DEFAULT_MAX_NEIGHBORS, Beacon, NeighborTable
 from rmp.transports import SimulatedMedium
-from rmp.packet import Packet, PacketType
+from rmp.packet import BROADCAST_DESTINATION, Packet, PacketType
 from scripts.demo_mesh import run_demo
 from tests.conftest import make_chain, make_node
 
@@ -887,3 +888,119 @@ def test_oversized_packet_frame_rejected_at_receiver_cap():
     assert len(large_frame) <= 1_000_000
     assert receiver.receive(large_frame, from_node=sender.node_id) == "delivered"
     assert [p.packet_id for p in receiver.inbox] == [large.packet_id]
+
+
+# ---------------------------------------------------------------------------
+# Timestamp freshness on receive: future packets are invalid, old
+# packets still deliver (store-and-forward). Timestamps below are
+# hand-computed literal offsets from time.time(); the only spec
+# constant they encode is the 300 s bound itself.
+# ---------------------------------------------------------------------------
+
+def _signed_text_at(sender, destination_id, offset_s, packet_id=None):
+    """A properly signed TEXT packet whose timestamp is `offset_s`
+    seconds from now (negative = in the past)."""
+    overrides = {"packet_id": packet_id} if packet_id is not None else {}
+    packet = Packet(
+        type=PacketType.TEXT,
+        origin=sender.node_id,
+        origin_pubkey=sender.public_key_bytes,
+        destination=destination_id,
+        payload={"encrypted": False, "text": "freshness probe"},
+        timestamp=datetime.fromtimestamp(
+            time.time() + offset_s, tz=timezone.utc
+        ).isoformat(),
+        **overrides,
+    )
+    return packet.sign(sender.sign)
+
+
+def test_future_packet_invalid_and_genuine_same_id_still_delivered():
+    # Signed an hour from now: that timestamp cannot have happened
+    # yet, so the packet is invalid — not delivered, not stored,
+    # not remembered by dedup, sender not noted as a neighbor.
+    sender = Identity.generate("future-sender")
+    receiver = make_node("Receiver")
+    future = _signed_text_at(sender, receiver.node_id, 3600)
+    assert (
+        receiver.receive(future.to_bytes(), from_node=sender.node_id)
+        == "invalid"
+    )
+    assert receiver.inbox == []
+    assert len(receiver.store) == 0
+    assert receiver.router.seen_count() == 0
+    assert sender.node_id not in receiver.neighbors
+    # No dedup poisoning: the genuine packet reusing the same id,
+    # signed now, is still delivered.
+    genuine = _signed_text_at(
+        sender, receiver.node_id, 0, packet_id=future.packet_id
+    )
+    assert (
+        receiver.receive(genuine.to_bytes(), from_node=sender.node_id)
+        == "delivered"
+    )
+    assert [p.packet_id for p in receiver.inbox] == [future.packet_id]
+
+
+def test_packet_future_bound_299s_accepted_301s_rejected():
+    # The bound is 300 s: 299 s ahead is inside the clock-skew
+    # allowance and delivers; 301 s ahead is beyond it and is
+    # invalid. (Exact-boundary timing would race the wall clock,
+    # so the test brackets the bound by one second on each side.)
+    sender = Identity.generate("skewed-sender")
+    receiver = make_node("Receiver")
+    inside = _signed_text_at(sender, receiver.node_id, 299)
+    assert (
+        receiver.receive(inside.to_bytes(), from_node=sender.node_id)
+        == "delivered"
+    )
+    assert [p.packet_id for p in receiver.inbox] == [inside.packet_id]
+    beyond = _signed_text_at(sender, receiver.node_id, 301)
+    assert (
+        receiver.receive(beyond.to_bytes(), from_node=sender.node_id)
+        == "invalid"
+    )
+    assert [p.packet_id for p in receiver.inbox] == [inside.packet_id]
+
+
+def test_old_packet_still_delivered_store_and_forward():
+    # Seven days old (7 * 24 * 3600 = 604800 s): store-and-forward
+    # may legitimately carry a packet that long, so there is no
+    # lower bound — the packet delivers like a fresh one.
+    sender = Identity.generate("patient-sender")
+    receiver = make_node("Receiver")
+    old = _signed_text_at(sender, receiver.node_id, -604800)
+    assert (
+        receiver.receive(old.to_bytes(), from_node=sender.node_id)
+        == "delivered"
+    )
+    assert [p.packet_id for p in receiver.inbox] == [old.packet_id]
+
+
+def test_future_official_broadcast_invalid_like_any_packet():
+    # The future bound has no official-channel exemption: even a
+    # broadcast from a trusted official key, signed an hour from
+    # now, is invalid before delivery — and is not counted as an
+    # untrusted-official drop either, since it never reaches the
+    # delivery gate.
+    official = Identity.generate("official")
+    receiver = make_node("Receiver")
+    receiver.trusted_official_keys.add(official.public_key_bytes)
+    packet = Packet(
+        type=PacketType.BROADCAST,
+        origin=official.node_id,
+        origin_pubkey=official.public_key_bytes,
+        destination=BROADCAST_DESTINATION,
+        payload={"text": "announcement from tomorrow", "official": True},
+        timestamp=datetime.fromtimestamp(
+            time.time() + 3600, tz=timezone.utc
+        ).isoformat(),
+    ).sign(official.sign)
+    assert (
+        receiver.receive(packet.to_bytes(), from_node=official.node_id)
+        == "invalid"
+    )
+    assert receiver.inbox == []
+    assert receiver.official_dropped == 0
+    assert receiver.router.seen_count() == 0
+    assert official.node_id not in receiver.neighbors

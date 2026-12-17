@@ -160,6 +160,14 @@ pub const MAX_NEIGHBORS: usize = 256;
 pub const MAX_HEARD_NEIGHBORS: usize = 256;
 pub const NEIGHBOR_EXPIRY_MS: i64 = 90_000; // 3 missed 30 s beacon rounds
 pub const MAX_FUTURE_SKEW_MS: i64 = 300_000;
+/// Oldest a presence beacon may be when received: a beacon
+/// signed more than this long ago is stale presence, not a
+/// neighbor in range now, and is rejected as
+/// `ReceiveStatus::StaleTimestamp`. (Packets have no such age
+/// limit — store-and-forward delivery of old packets is the
+/// point of the mesh; only their future skew is bounded, by
+/// `MAX_FUTURE_SKEW_MS`.)
+pub const MAX_BEACON_AGE_MS: i64 = 300_000;
 /// Minimum gap between accepted beacons from one node (SPEC 4.4).
 pub const MIN_BEACON_GAP_MS: i64 = 500;
 pub const MAX_INBOX_MESSAGES: usize = 1_000;
@@ -396,6 +404,43 @@ fn timestamp_schema_valid(timestamp: &str) -> bool {
     iso_to_micros(&format!("{}Z", &timestamp[..normalized_end])).is_ok()
 }
 
+/// Whether a schema-valid packet timestamp is dated more than
+/// `MAX_FUTURE_SKEW_MS` ahead of `now_ms` (strictly more:
+/// exactly at the bound is accepted). The accepted spellings
+/// `iso_to_micros` alone cannot read (`+0000`/`+00`, a fraction
+/// longer than six digits) are normalized exactly as
+/// `timestamp_schema_valid` normalizes them, and a non-zero
+/// sub-microsecond fraction still counts, so a timestamp a
+/// hair past the bound is future-dated, not rounded into
+/// acceptance. There is deliberately no matching age check:
+/// an old packet is store-and-forward traffic and is
+/// delivered however old it is.
+fn packet_timestamp_future(timestamp: &str, now_ms: i64) -> bool {
+    if timestamp.len() < 20 {
+        return true; // unreachable past the schema gate; fail closed
+    }
+    let bytes = timestamp.as_bytes();
+    let mut pos = 19;
+    let mut normalized_end = 19;
+    let mut sub_micro_nonzero = false;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        normalized_end = start + (pos - start).min(6);
+        if pos - start > 6 {
+            sub_micro_nonzero = timestamp[start + 6..pos].bytes().any(|b| b != b'0');
+        }
+    }
+    let Ok(timestamp_us) = iso_to_micros(&format!("{}Z", &timestamp[..normalized_end])) else {
+        return true; // unreachable past the schema gate; fail closed
+    };
+    let limit_us = now_ms.saturating_add(MAX_FUTURE_SKEW_MS) as i128 * 1000;
+    timestamp_us > limit_us || (timestamp_us == limit_us && sub_micro_nonzero)
+}
+
 /// A finite WGS84 coordinate inside `[low, high]`: an integer or
 /// a float (a bool is its own `Value` variant here, never a
 /// coordinate). NaN and the infinities fail the finite check,
@@ -586,6 +631,11 @@ pub enum ReceiveStatus {
     /// A packet from a revoked origin, dropped before routing:
     /// not delivered, not relayed, not stored.
     Revoked,
+    /// A presence beacon signed more than `MAX_BEACON_AGE_MS`
+    /// ago: stale presence, rejected after signature
+    /// verification with no state changed — no neighbor entry
+    /// and no advance of the accepted-beacon rate-limit clock.
+    StaleTimestamp,
 }
 
 impl ReceiveStatus {
@@ -605,6 +655,7 @@ impl ReceiveStatus {
             ReceiveStatus::Rotation => "rotation",
             ReceiveStatus::Revocation => "revocation",
             ReceiveStatus::Revoked => "revoked",
+            ReceiveStatus::StaleTimestamp => "stale-timestamp",
         }
     }
 }
@@ -3473,7 +3524,7 @@ impl MeshNode {
         // credible. The signature already verified, so this is a
         // real neighbor with a wrong clock, not a forgery: name the
         // skew (`last_beacon_warning`) instead of rejecting silently.
-        if beacon.timestamp_us > (now_ms + MAX_FUTURE_SKEW_MS) as i128 * 1000 {
+        if beacon.timestamp_us > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) as i128 * 1000 {
             let skew_minutes =
                 ((beacon.timestamp_us as f64 / 1_000_000.0 - now_ms as f64 / 1000.0) / 60.0)
                     .round() as i64;
@@ -3486,6 +3537,19 @@ impl MeshNode {
                  wait for the next beacon round."
             );
             return ReceiveStatus::Invalid;
+        }
+        // Freshness guard, the mirror image: a beacon signed
+        // more than MAX_BEACON_AGE_MS ago (strictly more;
+        // exactly at the bound is accepted) is stale presence —
+        // a replayed or long-delayed frame proves the sender
+        // was in range then, not that it is now. Checked after
+        // signature verification, alongside the future guard
+        // above, and it changes nothing: no neighbor entry, no
+        // clock-skew warning, and no advance of the
+        // accepted-beacon rate-limit clock, so the sender's
+        // next fresh beacon is accepted at once.
+        if beacon.timestamp_us < now_ms.saturating_sub(MAX_BEACON_AGE_MS) as i128 * 1000 {
+            return ReceiveStatus::StaleTimestamp;
         }
         self.prune_neighbors_at(now_ms);
         let existing = self
@@ -5103,6 +5167,20 @@ impl MeshNode {
         if !packet_schema_valid(&packet) {
             return ReceiveStatus::Invalid;
         }
+        // Timestamp freshness, with the schema gate's result
+        // and place: a packet dated more than
+        // MAX_FUTURE_SKEW_MS ahead of this node's clock
+        // (strictly more; exactly at the bound is accepted)
+        // is simply invalid, for every packet type — an
+        // official BROADCAST included — before neighbor
+        // recording, deduplication, rate limiting, delivery,
+        // relay and store, so it cannot poison a later genuine
+        // packet reusing its id. An old packet is not rejected
+        // for its age: store-and-forward traffic may
+        // legitimately arrive days after it was signed.
+        if packet_timestamp_future(&packet.timestamp, self.now_ms()) {
+            return ReceiveStatus::Invalid;
+        }
         // Packets from a revoked origin are dropped before
         // routing (SPEC section 4.6): not delivered, not
         // relayed, not stored, and not remembered — the check
@@ -6319,7 +6397,12 @@ mod tests {
             assert_schema_invalid(&mut receiver, &frames, &packet);
         }
         // The canonical UTC spellings are delivered, leap day
-        // and a nine-digit fraction included.
+        // and a nine-digit fraction included. The receiver's
+        // clock sits at the spellings' date: at the tests'
+        // default T0 (2023) the 2026 spellings would now be
+        // future-dated past the freshness bound and rejected
+        // for that, not for their spelling; the 2024 leap day
+        // is simply an old packet, which is delivered.
         for timestamp in [
             "2026-12-07T12:00:00+00:00",
             "2026-12-07T12:00:00.123456+00:00",
@@ -6330,7 +6413,8 @@ mod tests {
             "2026-12-07T12:00:00.123456789Z",
             "2024-02-29T12:00:00Z",
         ] {
-            let (mut receiver, _, _) = capturing_node("receiver", 2);
+            let (mut receiver, _, receiver_clock) = capturing_node("receiver", 2);
+            receiver_clock.set((iso_to_micros("2026-12-07T12:00:00Z").unwrap() / 1000) as i64);
             let mut packet =
                 signed_schema_packet(&sender, "TEXT", &receiver.node_id.clone(), text(), 1);
             packet.timestamp = timestamp.to_string();
@@ -6488,6 +6572,128 @@ mod tests {
     }
 
     #[test]
+    fn future_packet_rejected_without_state_genuine_same_id_delivered() {
+        // A properly signed packet dated 301 s ahead of the
+        // receiver's clock (T0) is invalid — the schema gate's
+        // result — and leaves no trace: not in the inbox, not
+        // relayed, not stored, not remembered by deduplication,
+        // and its sender is not recorded as a neighbor. The
+        // genuine packet reusing its id is then delivered.
+        let sender = plain_node("sender", 1);
+        let (mut receiver, frames, _) = capturing_node("receiver", 2);
+        let mut future = signed_schema_packet(
+            &sender,
+            "TEXT",
+            &receiver.node_id.clone(),
+            text_map(vec![("text", Value::Text("hi".to_string()))]),
+            1,
+        );
+        future.timestamp = micros_to_iso((T0 + 301_000) as i128 * 1000);
+        resign_schema_packet(&sender, &mut future);
+        assert!(future.verify());
+        assert_eq!(
+            receiver.receive_from(future.to_json().unwrap().as_bytes(), Some(&sender.node_id)),
+            ReceiveStatus::Invalid
+        );
+        assert!(receiver.inbox().is_empty(), "future packet delivered");
+        assert!(frames.borrow().is_empty(), "future packet relayed");
+        assert!(receiver.pending().is_empty(), "future packet stored");
+        assert!(receiver.seen.is_empty(), "future packet remembered");
+        assert!(
+            receiver.heard_neighbors().is_empty(),
+            "future packet recorded its sender as a neighbor"
+        );
+        let genuine = signed_schema_packet(
+            &sender,
+            "TEXT",
+            &receiver.node_id.clone(),
+            text_map(vec![("text", Value::Text("hi".to_string()))]),
+            1,
+        );
+        assert_eq!(
+            receiver.receive(genuine.to_json().unwrap().as_bytes()),
+            ReceiveStatus::Delivered
+        );
+        assert_eq!(receiver.inbox().len(), 1);
+        assert_eq!(receiver.inbox()[0].text.as_deref(), Some("hi"));
+
+        // Every packet type, an official BROADCAST from a
+        // trusted official key included: future-dated, it is
+        // neither delivered nor relayed, and not even counted
+        // as a dropped official claim.
+        let (mut receiver, frames, _) = capturing_node("receiver", 2);
+        receiver.trust_official_key(sender.signing_pubkey());
+        let mut official = signed_schema_packet(
+            &sender,
+            "BROADCAST",
+            BROADCAST_DESTINATION,
+            text_map(vec![
+                ("text", Value::Text("alert".to_string())),
+                ("official", Value::Bool(true)),
+            ]),
+            2,
+        );
+        official.timestamp = micros_to_iso((T0 + 301_000) as i128 * 1000);
+        resign_schema_packet(&sender, &mut official);
+        assert_eq!(
+            receiver.receive_from(official.to_json().unwrap().as_bytes(), Some(&sender.node_id)),
+            ReceiveStatus::Invalid
+        );
+        assert!(receiver.inbox().is_empty());
+        assert!(frames.borrow().is_empty(), "future broadcast relayed");
+        assert!(receiver.seen.is_empty());
+        assert_eq!(receiver.official_dropped(), 0);
+    }
+
+    #[test]
+    fn packet_future_boundary_and_old_packet_delivered() {
+        // The bound is strict: +299 s and exactly +300 s are
+        // accepted, +301 s is rejected. Offsets are literal
+        // from the receiver's clock (T0).
+        let sender = plain_node("sender", 1);
+        for (offset_ms, expected, inbox_len) in [
+            (299_000, ReceiveStatus::Delivered, 1),
+            (300_000, ReceiveStatus::Delivered, 1),
+            (301_000, ReceiveStatus::Invalid, 0),
+        ] {
+            let (mut receiver, _, _) = capturing_node("receiver", 2);
+            let mut packet = signed_schema_packet(
+                &sender,
+                "TEXT",
+                &receiver.node_id.clone(),
+                text_map(vec![("text", Value::Text("hi".to_string()))]),
+                1,
+            );
+            packet.timestamp = micros_to_iso((T0 + offset_ms) as i128 * 1000);
+            resign_schema_packet(&sender, &mut packet);
+            assert_eq!(
+                receiver.receive(packet.to_json().unwrap().as_bytes()),
+                expected,
+                "offset {offset_ms} ms"
+            );
+            assert_eq!(receiver.inbox().len(), inbox_len, "offset {offset_ms} ms");
+        }
+        // No age limit: a packet signed 7 days ago is
+        // store-and-forward traffic and is still delivered.
+        let (mut receiver, _, _) = capturing_node("receiver", 2);
+        let mut old = signed_schema_packet(
+            &sender,
+            "TEXT",
+            &receiver.node_id.clone(),
+            text_map(vec![("text", Value::Text("hi".to_string()))]),
+            1,
+        );
+        old.timestamp = micros_to_iso((T0 - 604_800_000) as i128 * 1000); // 7 days
+        resign_schema_packet(&sender, &mut old);
+        assert_eq!(
+            receiver.receive(old.to_json().unwrap().as_bytes()),
+            ReceiveStatus::Delivered
+        );
+        assert_eq!(receiver.inbox().len(), 1);
+        assert_eq!(receiver.inbox()[0].text.as_deref(), Some("hi"));
+    }
+
+    #[test]
     fn oversized_packet_frame_rejected_at_receiver_cap() {
         assert_eq!(MAX_PACKET_BYTES, 1_000_000);
         let (mut a, a_frames, _) = capturing_node("A", 1);
@@ -6588,6 +6794,61 @@ mod tests {
         assert_eq!(a.receive(&fixed), ReceiveStatus::Beacon);
         assert!(a.neighbors().iter().any(|n| n.node_id == ahead.node_id));
         assert_eq!(a.last_beacon_warning(), "");
+    }
+
+    #[test]
+    fn stale_beacon_rejected_without_state_fresh_beacon_after_accepted() {
+        // A properly signed beacon dated 301 s before the
+        // receiver's clock (T0) is stale-timestamp, and changes
+        // nothing on a fresh node: no neighbor entry, no
+        // clock-skew warning, and no advance of the
+        // accepted-beacon rate-limit clock — the sender's fresh
+        // beacon, arriving at the same receiver instant, is
+        // accepted instead of falling inside the 0.5 s gap a
+        // recorded acceptance would have opened.
+        let (mut receiver, _, _) = capturing_node("receiver", 1);
+        let (mut sender, sender_frames, sender_clock) = capturing_node("sender", 2);
+        sender_clock.set(T0 - 301_000);
+        sender.send_beacon().unwrap();
+        let stale = sender_frames.borrow()[0].clone();
+        assert_eq!(receiver.receive(&stale), ReceiveStatus::StaleTimestamp);
+        assert_eq!(ReceiveStatus::StaleTimestamp.as_str(), "stale-timestamp");
+        assert!(
+            receiver.neighbors().is_empty(),
+            "stale beacon taught a neighbor"
+        );
+        assert!(
+            receiver.last_accepted_beacon.is_empty(),
+            "stale beacon advanced the rate-limit clock"
+        );
+        assert_eq!(receiver.last_beacon_warning(), "");
+        sender_clock.set(T0);
+        sender.send_beacon().unwrap();
+        let fresh = sender_frames.borrow()[1].clone();
+        assert_eq!(receiver.receive(&fresh), ReceiveStatus::Beacon);
+        assert_eq!(receiver.neighbors().len(), 1);
+        assert_eq!(receiver.neighbors()[0].node_id, sender.node_id);
+
+        // The bound is strict: -299 s and exactly -300 s are
+        // accepted, -301 s is stale. Offsets are literal from
+        // the receiver's clock (T0), each on a fresh node.
+        for (offset_ms, expected, neighbor_len) in [
+            (-299_000, ReceiveStatus::Beacon, 1),
+            (-300_000, ReceiveStatus::Beacon, 1),
+            (-301_000, ReceiveStatus::StaleTimestamp, 0),
+        ] {
+            let (mut receiver, _, _) = capturing_node("receiver", 1);
+            let (mut sender, sender_frames, sender_clock) = capturing_node("sender", 2);
+            sender_clock.set(T0 + offset_ms);
+            sender.send_beacon().unwrap();
+            let frame = sender_frames.borrow()[0].clone();
+            assert_eq!(receiver.receive(&frame), expected, "offset {offset_ms} ms");
+            assert_eq!(
+                receiver.neighbors().len(),
+                neighbor_len,
+                "offset {offset_ms} ms"
+            );
+        }
     }
 
     #[test]
@@ -10268,7 +10529,7 @@ mod tests {
         let dir = persistence_temp_dir("restart");
         let identity_path = dir.join("identity.pem");
         let store_path = dir.join("store.json");
-        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (mut b, b_frames, b_clock) = capturing_node("B", 2);
         let mut first = MeshNode::generate(NodeOptions {
             identity_path: Some(identity_path.clone()),
             store_path: Some(store_path.clone()),
@@ -10325,6 +10586,17 @@ mod tests {
             .unwrap();
         assert_eq!(entry.get_text_key("attempts"), Some(&Value::Int(1)));
         // The neighbor appears: its beacon triggers the retry.
+        // B's test clock moves from the fixed T0 to the real
+        // clock the restarted node runs on: at T0 its beacon
+        // would be stale at the restarted node, and the queued
+        // (real-clock) packet future-dated at B, under the
+        // timestamp-freshness guards.
+        b_clock.set(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64,
+        );
         let frames: Frames = Rc::new(RefCell::new(Vec::new()));
         let captured = frames.clone();
         second.transmit = Some(Box::new(move |frame| {

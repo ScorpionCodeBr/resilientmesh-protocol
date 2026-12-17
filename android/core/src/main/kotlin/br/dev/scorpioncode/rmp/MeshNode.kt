@@ -411,6 +411,38 @@ private fun packetSchemaValid(packet: RmpPacket): Boolean {
 }
 
 /**
+ * True when [packet]'s signed timestamp is more than
+ * [MAX_FUTURE_SKEW_S] seconds ahead of this node's clock (exactly
+ * that far ahead is still accepted). Such a packet is "invalid"
+ * in `handlePacket`, before dedup, neighbor recording, store,
+ * relay and inbox — the same verdict as a schema-malformed
+ * packet, for every packet type including an official BROADCAST:
+ * a sender whose clock runs far ahead (or who future-dates on
+ * purpose) must not plant a packet that every node remembers,
+ * relays and shows. There is deliberately NO lower bound: an old
+ * packet is exactly what store-and-forward exists to deliver, so
+ * a packet signed days ago still arrives. Call only after
+ * [packetSchemaValid]: the canonical spelling it guarantees is
+ * what lets the fields be read at fixed positions here (the
+ * fractional part is normalized to microseconds, the precision
+ * every implementation signs).
+ */
+private fun packetTimestampTooFarFuture(packet: RmpPacket): Boolean {
+    val timestamp = packet.timestamp
+    val fraction = if (timestamp[19] == '.') {
+        timestamp.substring(20).takeWhile { it.isDigit() }
+    } else {
+        ""
+    }
+    val normalized = timestamp.substring(0, 19) +
+        "." + fraction.padEnd(6, '0').take(6) + "+00:00"
+    val packetMicros = timestampToMicros(normalized)
+    val limitMicros =
+        (System.currentTimeMillis() + (MAX_FUTURE_SKEW_S * 1000).toLong()) * 1000L
+    return packetMicros > limitMicros
+}
+
+/**
  * One store-and-forward queue entry, as [MeshNode.pending]
  * snapshots it. [relay] distinguishes a packet this node
  * originated (retried at its stored TTL) from one it was
@@ -2134,6 +2166,15 @@ class MeshNode(
         // origin's rate-limit budget, and the sender is not recorded
         // as a neighbor on its say-so.
         if (!packetSchemaValid(packet)) return "invalid"
+        // A packet signed more than MAX_FUTURE_SKEW_S ahead of
+        // this clock is "invalid" too (see
+        // `packetTimestampTooFarFuture`), at the same point and
+        // with the same no-trace guarantee as the schema gate:
+        // not remembered by deduplication, so a genuine packet
+        // reusing its id still delivers, and its sender is not
+        // recorded as a neighbor. Old packets have no lower
+        // bound — store-and-forward delivers them however old.
+        if (packetTimestampTooFarFuture(packet)) return "invalid"
         // Packets from a revoked origin are dropped before anything
         // else (v0.7): not delivered, not relayed, not stored — and
         // the sender is not recorded as a neighbor, so nothing stored
@@ -2369,7 +2410,7 @@ class MeshNode(
             // signature-verified, non-replayed) beacon, and before
             // the new-neighbor retries below, so a queued packet
             // retried by this beacon can already go directed. A
-            // forged, replayed, rate-limited or future-dated beacon
+            // forged, replayed, rate-limited, future-dated or stale beacon
             // returned above and binds nothing; no other frame type
             // binds either, so an unverified frame cannot plant a
             // binding and divert directed traffic to its sender.
@@ -3167,9 +3208,12 @@ class MeshNode(
         // the tracker. A schema-malformed packet records nothing
         // either (see `packetSchemaValid`): it is invalid and not
         // remembered, so its id cannot plant the return path a
-        // later genuine packet reusing that id would inherit.
+        // later genuine packet reusing that id would inherit. A
+        // future-dated packet records nothing either, for the
+        // same reason (see `packetTimestampTooFarFuture`).
         if (fromNode != null && fromNode != nodeId &&
             packetSchemaValid(packet) &&
+            !packetTimestampTooFarFuture(packet) &&
             synchronized(lock) { fromNode !in oldNodeIdsBacking } &&
             packet.destination != nodeId &&
             packet.destination != BROADCAST_DESTINATION &&

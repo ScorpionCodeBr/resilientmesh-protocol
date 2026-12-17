@@ -478,7 +478,10 @@ class PayloadSchemaTest {
             "2026-12-07T12:00:00+00",
             "2024-02-29T23:59:59Z", // a real leap day
             "0001-01-01T00:00:00Z",
-            "9999-12-31T23:59:59.999999+00:00",
+            // No year-9999 entry: that spelling is canonical, but
+            // a packet signed that far in the future is now
+            // rejected by the timestamp-freshness guard (see
+            // TimestampFreshnessTest), not delivered.
         )
         for (timestamp in timestamps) {
             val receiver = receiver()

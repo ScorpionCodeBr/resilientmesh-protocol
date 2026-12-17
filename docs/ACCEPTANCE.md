@@ -142,15 +142,10 @@ were at the edges:
   (96/96 cells).
 
 Remaining adversarial findings, recorded not yet fixed (next
-rounds, in order):
-payment-intent replay
-by rewrap (`intent_id` dedup only in the external queue); TCP
-loopback drip slowloris (per-`recv` timeout, 10 MB buffer vs the
-1 MB packet cap); no timestamp freshness window for packets,
-official announcements or beacons on a fresh node; inbox bounded
-by count, not bytes; TTL is unsigned and inflatable on a captured
-copy. SPEC wording that overclaims against these (sections 2.2,
-4.4, 4.5, 5.1, 6.1) must be aligned with the decided behavior.
+rounds, in order): inbox bounded by count, not bytes; TTL is
+unsigned and inflatable on a captured copy. (Payment-intent
+rewrap replay, TCP drip slowloris and timestamp freshness were
+fixed in the following rounds below.)
 
 **Store-entry hardening (following round):** malformed entries
 inside a valid-JSON store file are dropped at load in all four
@@ -237,6 +232,24 @@ several per connection; its chunk-list buffering also removes the
 quadratic concat a 1-byte drip forced). Pinned by drip, oversized
 and exactly-at-cap tests in each of the three suites (SPEC section
 6.1).
+
+**Timestamp freshness (following round):** packets had no
+freshness guard and beacons only a future guard, so a
+future-dated packet delivered and poisoned deduplication, and a
+captured old beacon replayed at a fresh node (no counter history)
+invented a neighbor and taught its encryption key. Now in all
+four implementations: a packet dated more than 300 s in the
+future is invalid before deduplication, neighbor recording,
+storage and relay — every type, official announcements included,
+so a future-dated copy cannot block a genuine packet reusing its
+id — and a beacon dated more than 300 s in the past is
+`stale-timestamp`, changing nothing and advancing no rate-limit
+clock. Deliberately no packet age limit: store-and-forward days
+later is legitimate, so old packets (old official announcements
+included) still deliver; replay of old packets stays bounded by
+deduplication and payment-intent expiry/deduplication — an honest
+limit recorded in SPEC section 10. Pinned by the 30th
+behavioral-matrix case (120/120 cells).
 
 Verdict: the gate again **found real flaws; the user-blocking and
 relay-crashing ones are fixed and tested**, the rest are recorded

@@ -763,3 +763,70 @@ def test_beacon_rejects_trailing_bytes_and_indefinite_lengths():
     entries = b"".join(cbor2.dumps(k) + cbor2.dumps(v) for k, v in data.items())
     with pytest.raises(ValueError):
         Beacon.from_bytes(b"\xbf" + entries + b"\xff")
+
+
+def test_stale_timestamp_rejected_and_changes_nothing():
+    # Presence means now: a beacon signed an hour ago proves
+    # nothing about who is in range now, so it is rejected as
+    # stale — no neighbor entry, and the rate-limiter clock does
+    # not advance either (the fresh beacon right after, inside the
+    # minimum gap, is accepted instead of rate-limited).
+    clock = FakeClock()
+    table = _small_table(clock)
+    alice = Identity.generate("Ana")
+    stale = Beacon.create(
+        alice, counter=1,
+        timestamp_us=int((time.time() - 3600) * 1_000_000),
+    )
+    assert table.update(stale) == "stale-timestamp"
+    assert alice.node_id not in table
+    assert len(table) == 0
+    fresh = Beacon.create(alice, counter=2)
+    assert table.update(fresh) == "accepted"
+    assert table.get(alice.node_id).counter == 2
+
+
+def test_beacon_past_bound_299s_accepted_301s_stale():
+    # The bound is 300 s: 299 s old is inside the clock-skew
+    # allowance and accepted; 301 s old is beyond it and stale.
+    # Offsets are literal microseconds from one captured now.
+    alice = Identity.generate("Ana")
+    now_us = int(time.time() * 1_000_000)
+    inside_table = _small_table(FakeClock())
+    inside = Beacon.create(
+        alice, counter=1, timestamp_us=now_us - 299_000_000
+    )
+    assert inside_table.update(inside) == "accepted"
+    assert alice.node_id in inside_table
+    beyond_table = _small_table(FakeClock())
+    beyond = Beacon.create(
+        alice, counter=1, timestamp_us=now_us - 301_000_000
+    )
+    assert beyond_table.update(beyond) == "stale-timestamp"
+    assert alice.node_id not in beyond_table
+
+
+def test_stale_beacon_at_node_level_silent_no_neighbor_no_warning():
+    # At the node, a stale beacon is a silent drop like a replay:
+    # no neighbor, no learned key, and no clock warning (an old
+    # frame is exactly what a replay looks like, so it must not
+    # accuse the neighbor's clock). A fresh beacon after it is
+    # accepted normally.
+    node = Node(
+        Identity.generate("here"),
+        presence=NeighborTable(min_beacon_gap_s=0),
+    )
+    behind = Identity.generate("behind")
+    stale = Beacon.create(
+        behind, counter=1,
+        timestamp_us=int((time.time() - 3600) * 1_000_000),
+    )
+    assert node.receive(stale.to_bytes()) == "beacon"
+    assert behind.node_id not in node.presence
+    assert behind.node_id not in node.neighbors
+    assert node.known_encryption_key(behind.node_id) is None
+    assert node.last_beacon_warning == ""
+    fresh = Beacon.create(behind, counter=2)
+    assert node.receive(fresh.to_bytes()) == "beacon"
+    assert behind.node_id in node.presence
+    assert node.last_beacon_warning == ""

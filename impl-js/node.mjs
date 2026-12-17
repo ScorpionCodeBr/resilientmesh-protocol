@@ -175,6 +175,13 @@ export const NEIGHBOR_EXPIRY_MS = 90_000; // 3 missed 30 s beacon rounds
 // Minimum gap between accepted beacons from one node (SPEC 4.4).
 export const MIN_BEACON_GAP_MS = 500;
 const MAX_TRACKED_BEACON_SENDERS = 1_024;
+// Timestamp freshness window (300 s): a packet signed more than
+// this far in the future is not credible and is "invalid" (see
+// _handlePacket), and a presence beacon older than this is
+// "stale-timestamp" (see _handleBeacon). Exactly at the edge is
+// accepted in both directions. Old packets are NOT rejected:
+// store-and-forward means a packet may legitimately arrive days
+// after it was signed.
 export const MAX_FUTURE_SKEW_MS = 300_000;
 export const MAX_INBOX_MESSAGES = 1_000;
 // Delivered payment intents remembered for replay-by-rewrap
@@ -377,6 +384,44 @@ function timestampValid(timestamp) {
     31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,
   ];
   return day >= 1 && day <= daysInMonth[month - 1];
+}
+
+// Nanoseconds since the epoch for a schema-valid timestamp, as a
+// BigInt so the fractional seconds compare exactly at the
+// freshness edge (exactly +300 s accepted, anything past it
+// rejected). Parsed from the fields directly: Date.parse cannot
+// read every spelling TIMESTAMP_RE accepts (the "+00" offset is
+// NaN there) and truncates the fraction to milliseconds, which
+// would blur that edge. Call only after timestampValid passes.
+function timestampNs(timestamp) {
+  const match = TIMESTAMP_RE.exec(timestamp);
+  const date = new Date(0);
+  date.setUTCFullYear(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+  );
+  date.setUTCHours(Number(match[4]), Number(match[5]), Number(match[6]), 0);
+  const digits = match[7] ? match[7].slice(1) : "";
+  const fraction = digits.padEnd(9, "0").slice(0, 9);
+  // A nonzero digit past nanosecond precision still puts the
+  // instant past a whole-nanosecond edge; rounding it up by
+  // 1 ns keeps that comparison exact instead of truncating
+  // the packet onto the edge.
+  const beyondNs = /[1-9]/.test(digits.slice(9)) ? 1n : 0n;
+  return BigInt(date.getTime()) * 1_000_000n + BigInt(fraction) + beyondNs;
+}
+
+// A _now() reading (milliseconds) as BigInt nanoseconds, split
+// so the whole milliseconds convert exactly: nowMs * 1_000_000
+// as a float would round at this magnitude and blur the
+// exactly-+300 s edge timestampNs preserves.
+function nowNs(nowMs) {
+  const wholeMs = Math.floor(nowMs);
+  return (
+    BigInt(wholeMs) * 1_000_000n +
+    BigInt(Math.round((nowMs - wholeMs) * 1_000_000))
+  );
 }
 
 // A finite WGS84 coordinate inside [low, high]. Coordinates
@@ -869,7 +914,7 @@ export class MeshNode {
     // Arrival time of the last ACCEPTED beacon per sender (the
     // SPEC 4.4 rate limiter), longest-silent first, capped at
     // MAX_TRACKED_BEACON_SENDERS. Only an accepted beacon writes
-    // here: a forged, replayed, future-dated or table-full frame
+    // here: a forged, replayed, future-dated, stale or table-full frame
     // must not renew the claimed sender's window, or a flood of
     // forgeries naming a victim would suppress its genuine
     // beacons (the node_id is unauthenticated until the signature
@@ -1874,6 +1919,17 @@ export class MeshNode {
     if (lastAccepted !== undefined && nowMs - lastAccepted < this.minBeaconGapMs)
       return "invalid";
     if (!beacon.verify()) return "invalid";
+    // Freshness guard: a beacon signed more than 300 s ago
+    // (strictly before now - MAX_FUTURE_SKEW_MS; exactly at the
+    // edge is accepted) is stale presence, not a neighbor in
+    // range now — a replayed old frame must not resurrect one.
+    // Rejected here, after signature verification and alongside
+    // the future guard below, changing nothing: no neighbor
+    // entry and no advance of the rate-limiter clock (only an
+    // accepted beacon writes _lastAcceptedBeacon), so the
+    // sender's next fresh beacon is accepted at once.
+    if (beacon.timestamp_us < (nowMs - MAX_FUTURE_SKEW_MS) * 1000)
+      return "stale-timestamp";
     // Clock-skew guard: a beacon from the far future is not credible.
     // The signature already verified, so this is a real neighbor with
     // a wrong clock, not a forgery: name the skew (lastBeaconWarning)
@@ -2465,9 +2521,10 @@ export class MeshNode {
   // for an accepted presence beacon, "rotation"/"revocation" for
   // accepted key announcements, "ack" for a fragment ACK recorded
   // or relayed, "route-update" for a route advertisement (applied
-  // or silently ignored), and "fragment" for a fragment whose
-  // packet is not complete yet. A raw frame longer than
-  // MAX_PACKET_BYTES is "invalid" before any parsing or
+  // or silently ignored), "stale-timestamp" for a presence
+  // beacon signed more than 300 s ago, and "fragment" for a
+  // fragment whose packet is not complete yet. A raw frame
+  // longer than MAX_PACKET_BYTES is "invalid" before any parsing or
   // verification. Malformed or forged frames are dropped silently
   // — no reply, so as not to inform an attacker.
   receive(frame, fromNode = null) {
@@ -2903,6 +2960,22 @@ export class MeshNode {
     // the origin's rate-limit budget, and the sender is not
     // recorded as a neighbor on its say-so.
     if (!packetSchemaValid(packet)) return "invalid";
+    // Timestamp freshness: a packet signed more than 300 s in
+    // the future (strictly past now + MAX_FUTURE_SKEW_MS;
+    // exactly at the edge is accepted) is "invalid", the same
+    // result as a schema-invalid packet, and rejected here —
+    // before revocation, neighbor noting, deduplication, the
+    // rate limit, delivery, relay and store — so it leaves no
+    // trace and cannot poison a later genuine packet reusing
+    // its id. Every packet type is covered, official BROADCAST
+    // included. There is no matching age limit: an old packet
+    // is exactly what store-and-forward delivers, so a packet
+    // signed days ago still arrives.
+    if (
+      timestampNs(packet.timestamp) >
+      nowNs(this._now()) + BigInt(MAX_FUTURE_SKEW_MS) * 1_000_000n
+    )
+      return "invalid";
     // Packets from a revoked origin are dropped before anything
     // else: not delivered, not relayed, not stored (SPEC 4.6) —
     // and the sender is not recorded as a neighbor, so nothing

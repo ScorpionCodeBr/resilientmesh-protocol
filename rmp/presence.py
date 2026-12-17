@@ -42,8 +42,10 @@ Design decisions (read before changing this file):
   ``beacon_interval_s * missed_intervals`` (default 30 s * 3 = 90 s)
   of silence it is removed — and its learned X25519 key is removed
   with it, so automatic encryption stops. Wall-clock time is only
-  used to reject beacons dated far in the future (clock-skew guard);
-  expiry itself never depends on the wall clock jumping.
+  used to reject beacons dated far in the future or far in the past
+  (clock-skew / stale-presence guard: presence means *now*, so an
+  old beacon proves nothing about who is in range now); expiry
+  itself never depends on the wall clock jumping.
 * **The counter restarts at 1 when the node restarts.** The signed
   timestamp tells that apart from a replay: a beacon whose counter
   went backwards but whose timestamp is newer than the last accepted
@@ -127,6 +129,12 @@ DEFAULT_MIN_BEACON_GAP_S = 0.5
 #: How far in the future a beacon's timestamp may be (clock-skew
 #: guard). A beacon dated further ahead than this is rejected.
 MAX_FUTURE_SKEW_S = 300.0
+
+#: How old a beacon's timestamp may be. A beacon dated further in
+#: the past than this is rejected as stale: presence means *now*,
+#: so an old frame (a replay, or a sender whose clock is far
+#: behind) proves nothing about who is in range now.
+MAX_PAST_SKEW_S = 300.0
 
 #: How many distinct senders the rate limiter tracks. Bounded so a
 #: flood of beacons from many fake identities cannot grow memory
@@ -402,9 +410,10 @@ class NeighborTable:
         self._neighbors: dict[str, NeighborInfo] = {}
         # Arrival time of the last ACCEPTED beacon per sender (for
         # the rate limiter). Only an accepted beacon writes here: a
-        # forged, replayed, future-dated or table-full frame must not
-        # renew the claimed sender's rate-limit window, or a flood of
-        # forgeries naming a victim would suppress its genuine
+        # forged, replayed, future-dated, stale or table-full frame
+        # must not renew the claimed sender's rate-limit window, or
+        # a flood of forgeries naming a victim would suppress its
+        # genuine
         # beacons (the node_id in a frame is unauthenticated until
         # the signature verifies).
         self._last_accepted_at: dict[str, float] = {}
@@ -436,6 +445,9 @@ class NeighborTable:
           frame from this node (dropped before verification);
         * ``"bad-signature"`` — forged or tampered beacon;
         * ``"future-timestamp"`` — dated too far in the future;
+        * ``"stale-timestamp"`` — dated too far in the past
+          (presence means now; an old frame proves nothing about
+          who is in range now);
         * ``"replay"`` — counter not larger than the last accepted
           one, and not a restart either (a lower counter with a
           newer signed timestamp is a restarted node, accepted);
@@ -465,11 +477,22 @@ class NeighborTable:
             if not beacon.verify():
                 return "bad-signature"
             # Clock-skew guard: a beacon from the far future is not
-            # credible (and would poison the timestamp ordering).
+            # credible (and would poison the timestamp ordering),
+            # and one from the far past proves nothing about who is
+            # in range now — presence means now, so a stale frame
+            # (a replay, or a sender whose clock is far behind)
+            # must not create or refresh a neighbor. Exactly at
+            # either 300 s bound is accepted; strictly beyond is
+            # rejected. One wall-clock reading judges both bounds.
+            wall_now = time.time()
             if beacon.timestamp_us > int(
-                (time.time() + MAX_FUTURE_SKEW_S) * 1_000_000
+                (wall_now + MAX_FUTURE_SKEW_S) * 1_000_000
             ):
                 return "future-timestamp"
+            if beacon.timestamp_us < int(
+                (wall_now - MAX_PAST_SKEW_S) * 1_000_000
+            ):
+                return "stale-timestamp"
             existing = self._neighbors.get(beacon.node_id)
             # A restarted node resets its counter to 1 (the counter is
             # in memory; the identity persists). Its first beacons

@@ -495,7 +495,13 @@ frame (`rmp/presence.py`).
   that node — with one exception, the restart below. Replaying an
   old beacon — or the newest one twice — is rejected. A beacon
   dated more than 5 minutes in the future is also rejected
-  (clock-skew guard). Because that rejection happens after the
+  (clock-skew guard), and so is one dated more than 5 minutes in
+  the past (`stale-timestamp`): a beacon proves presence *now*, so
+  replaying an old captured beacon at a fresh node — which has no
+  counter history to reject it by — must not invent a neighbor or
+  teach its encryption key. A stale rejection changes nothing and
+  records no clock warning (an old frame is what a replay looks
+  like; it does not accuse a neighbor's clock). Because that rejection happens after the
   signature verifies, it is a real neighbor with a wrong clock,
   not a forgery — and discovery then looks one-way with no radio
   cause — so every implementation records it in
@@ -1861,12 +1867,21 @@ Honest list — each item is a real limitation, not a detail:
    until the frame reaches it, and a thief who holds a stolen key can
    rotate it before the owner revokes it — the race is decided by
    arrival order.
-9. **Clocks not synchronized.** The `timestamp` is informational; there is
-   no strong protection against replay of old packets (deduplication
-   covers recent replays — 10,000 ids). Beacons add a counter and a
-   future-timestamp guard (section 4.4), but a node whose clock is
-   wrong can still have its beacons rejected, and a replayed beacon
-   with a fresh counter is only possible with the private key.
+9. **Clocks not synchronized.** A packet dated more than 5 minutes
+   in the future is invalid in every implementation — rejected
+   before deduplication, neighbor recording, storage and relay, for
+   every type including official announcements, so a future-dated
+   copy cannot poison a genuine packet reusing its id. There is
+   deliberately no symmetric age limit on packets: store-and-forward
+   delivery days later is legitimate in a disaster mesh, so an old
+   packet (including an old official announcement) still delivers,
+   and replay of old packets is bounded only by deduplication
+   (10,000 ids) and, for payment intents, by intent deduplication
+   and expiry. Beacons are stricter because they prove presence
+   now: counter plus a ±5-minute freshness window (section 4.4).
+   A node whose clock is wrong by more than 5 minutes can still
+   have its packets and beacons rejected by correctly clocked
+   peers.
 10. **No metadata privacy** (section 5.2).
 11. **Beacons do not prove proximity or identity** (section 4.4): a
     beacon can be re-broadcast by a third node, the readable name is
