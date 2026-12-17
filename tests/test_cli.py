@@ -161,6 +161,45 @@ def test_cli_hurried_typing_still_runs_commands(
     assert "unknown command" not in out
 
 
+def test_resolve_dest_forgives_name_case_and_accents(capsys):
+    # /msg bia (or BIA, or joao for João) must reach the known
+    # neighbor, not "unknown neighbor" — the name in /peers is
+    # "Bia", but nobody types it with exact case/accent in a hurry.
+    # An exact name still wins over a folded one, and a folded
+    # form matching several neighbors is refused, never guessed.
+    from types import SimpleNamespace
+
+    from rmp.cli import _resolve_dest
+
+    def fake_node(*neighbors):
+        infos = [
+            SimpleNamespace(node_id=nid, name=name)
+            for nid, name in neighbors
+        ]
+        return SimpleNamespace(
+            neighbor_infos=lambda: infos,
+            heard_neighbors=lambda: [],
+        )
+
+    bia, joao = "a" * 64, "b" * 64
+    node = fake_node((bia, "Bia"), (joao, "João"))
+    assert _resolve_dest(node, "Bia") == bia
+    assert _resolve_dest(node, "bia") == bia
+    assert _resolve_dest(node, "BIA") == bia
+    assert _resolve_dest(node, "joao") == joao
+    assert _resolve_dest(node, "JOÃO") == joao
+    assert _resolve_dest(node, "nobody") is None
+
+    # Names differing only in case: exact form distinguishes them,
+    # a third casing matches both and is refused as ambiguous.
+    upper, lower = "c" * 64, "d" * 64
+    twins = fake_node((upper, "Bia"), (lower, "bia"))
+    assert _resolve_dest(twins, "Bia") == upper
+    assert _resolve_dest(twins, "bia") == lower
+    assert _resolve_dest(twins, "BIA") is None
+    assert "ambiguous" in capsys.readouterr().out
+
+
 def test_cli_location_and_pay_accept_natural_typing(
     tmp_path, monkeypatch, capsys
 ):

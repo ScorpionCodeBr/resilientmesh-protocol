@@ -56,6 +56,7 @@ import os
 import sys
 import threading
 import time
+import unicodedata
 
 from rmp import __version__
 from rmp.identity import Identity, identity_file_permissions_warning
@@ -117,15 +118,46 @@ _BARE_USAGE = {
 }
 
 
+def _fold_name(name: str) -> str:
+    """Case- and accent-folded name, for hurried typing ("joao")."""
+    decomposed = unicodedata.normalize("NFKD", name.casefold())
+    return "".join(
+        char for char in decomposed
+        if not unicodedata.combining(char)
+    )
+
+
 def _resolve_dest(node: Node, token: str) -> str | None:
-    """Expand a full node_id, a unique id prefix, or a neighbor name."""
+    """Expand a full node_id, a unique id prefix, or a neighbor name.
+
+    A name typed in a hurry still resolves: case ("bia", "BIA")
+    and missing accents ("joao" for "João") are forgiven. An
+    exact name wins over a merely folded one, so neighbors whose
+    names differ only in case/accents stay distinguishable by
+    typing the exact form; a folded form matching several
+    neighbors is ambiguous and refused, never guessed.
+    """
     if len(token) == 64 and all(c in "0123456789abcdef" for c in token.lower()):
         return token.lower()
+    infos = node.neighbor_infos()
+    name_matches = {
+        info.node_id for info in infos if (info.name or "") == token
+    }
+    if not name_matches:
+        name_matches = {
+            info.node_id for info in infos
+            if (info.name or "").casefold() == token.casefold()
+        }
+    if not name_matches:
+        name_matches = {
+            info.node_id for info in infos
+            if info.name and _fold_name(info.name) == _fold_name(token)
+        }
     matches = {
         info.node_id
-        for info in node.neighbor_infos()
-        if info.node_id.startswith(token.lower()) or info.name == token
-    }
+        for info in infos
+        if info.node_id.startswith(token.lower())
+    } | name_matches
     matches |= {
         nid for nid in node.heard_neighbors()
         if nid.startswith(token.lower())
