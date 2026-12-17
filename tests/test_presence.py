@@ -421,7 +421,7 @@ def test_counter_restart_with_newer_timestamp_accepted_immediately():
     clock.advance(1.0)
     assert (
         table.update(Beacon.create(alice, counter=41, timestamp_us=t0))
-        == "accepted"  # counter larger: the normal rule, unchanged
+        == "replay"  # signed before the last accepted beacon
     )
     clock.advance(1.0)
     assert (
@@ -511,6 +511,69 @@ def test_replay_rejected():
     clock.advance(1.0)
     # And the old one, after a newer one: still a replay.
     assert table.update(first) == "replay"
+    assert table.get(alice.node_id).counter == 2
+
+
+def test_captured_frames_from_two_incarnations_cannot_ping_pong():
+    # Two captured signed frames of the same node: the old
+    # incarnation's counter 100 signed 120 s ago, and the restarted
+    # incarnation's counter 1 signed 60 s ago. Alternating them used
+    # to keep a ghost neighbor alive far beyond the 90 s expiry: the
+    # old frame won on its larger counter (its older timestamp was
+    # ignored), then the new frame won back as a "restart" (lower
+    # counter, newer timestamp), each refreshing last-seen. A beacon
+    # signed before the last accepted one is now a replay whatever
+    # its counter says. Times and counters here are literal: the
+    # oracle is the scenario, not the code's own formula.
+    clock = FakeClock()  # monotonic 1000.0
+    table = NeighborTable(clock=clock)  # default expiry: 90 s
+    alice = Identity.generate("Ana")
+    now_us = int(time.time() * 1_000_000)
+    old = Beacon.create(alice, counter=100, timestamp_us=now_us - 120_000_000)
+    new = Beacon.create(alice, counter=1, timestamp_us=now_us - 60_000_000)
+    assert table.update(new) == "accepted"
+    clock.advance(30.0)
+    assert table.update(old) == "replay"  # larger counter, older signature
+    assert table.get(alice.node_id).counter == 1
+    assert table.get(alice.node_id).last_seen == 1000.0  # not refreshed
+    clock.advance(30.0)
+    assert table.update(new) == "replay"  # no ping-pong back either
+    assert table.get(alice.node_id).last_seen == 1000.0
+    # 91 s of real silence since the only accepted beacon: gone,
+    # although captured frames kept arriving in between.
+    clock.advance(31.0)
+    assert table.prune() == [alice.node_id]
+    assert alice.node_id not in table
+
+    # Control: an equal timestamp is not an older one — a growing
+    # counter signed in the same microsecond is still accepted.
+    clock = FakeClock()
+    table = NeighborTable(clock=clock)
+    assert (
+        table.update(Beacon.create(alice, counter=1, timestamp_us=now_us - 60_000_000))
+        == "accepted"
+    )
+    clock.advance(1.0)
+    assert (
+        table.update(Beacon.create(alice, counter=2, timestamp_us=now_us - 60_000_000))
+        == "accepted"
+    )
+    assert table.get(alice.node_id).counter == 2
+
+    # Control: a genuine restart (lower counter, newer timestamp)
+    # is still accepted once, a later genuine beacon still counts
+    # up from it, and the rejected old frame in between advanced
+    # neither last-seen nor the rate limiter — the genuine beacon
+    # arriving right after the replay is accepted, not rate-limited.
+    clock = FakeClock()
+    table = NeighborTable(clock=clock)
+    assert table.update(old) == "accepted"
+    clock.advance(1.0)
+    assert table.update(new) == "accepted"  # the restart itself
+    clock.advance(1.0)
+    assert table.update(old) == "replay"
+    later = Beacon.create(alice, counter=2, timestamp_us=now_us - 30_000_000)
+    assert table.update(later) == "accepted"
     assert table.get(alice.node_id).counter == 2
 
 

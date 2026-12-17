@@ -3631,6 +3631,23 @@ impl MeshNode {
             .iter()
             .find(|info| info.node_id == beacon.node_id)
             .map(|info| (info.counter, info.timestamp_us, info.reception.clone()));
+        // A beacon signed BEFORE the last accepted one is a
+        // replay, whatever its counter: without this, a captured
+        // pre-restart frame (high counter, old timestamp) and the
+        // post-restart frame (counter 1, newer timestamp)
+        // ping-pong — each re-accepted in turn inside the 300 s
+        // window — and a ghost neighbor outlives the 90 s expiry.
+        // An equal timestamp stays allowed (two beacons can share
+        // a millisecond), and the refusal changes nothing: no
+        // last_seen refresh, no rate-limiter advance. Honest
+        // limits: a genuine clock set backwards waits for the
+        // entry to expire, and a withheld frame delivered once,
+        // inside the window, still counts.
+        if let Some((_, timestamp_us, _)) = &existing {
+            if beacon.timestamp_us < *timestamp_us {
+                return ReceiveStatus::Invalid;
+            }
+        }
         // The counter is strictly increasing per node; anything else
         // is a replay of an old frame — with the restart exception
         // (SPEC 4.4): a lower counter with a NEWER signed timestamp
@@ -7213,10 +7230,93 @@ mod tests {
         assert_eq!(a.neighbors()[0].counter, 1);
         // An equal counter is never a restart: the same restarted
         // frame again is a replay. (A pre-restart frame with a
-        // higher counter would still be accepted — a larger counter
-        // always wins, in the Python reference too.)
+        // higher counter is refused too — it was signed before
+        // the last accepted beacon; see the ping-pong test next.)
         a_clock.set(T0 + 61_000);
         assert_eq!(a.receive(&restarted), ReceiveStatus::Invalid);
+    }
+
+    #[test]
+    fn captured_pre_restart_beacon_cannot_ping_pong_presence() {
+        // SPEC 4.4 replay resistance across incarnations, fixed
+        // times and counters: a captured pre-restart frame
+        // (counter 100, signed at T0-120 s) and the post-restart
+        // frame (counter 1, signed at T0-60 s) are both validly
+        // signed and inside the 300 s freshness window. Judging
+        // by counter alone accepted the old frame again
+        // (100 > 1), then the new one again as a "restart"
+        // (lower counter, newer timestamp), so alternating the
+        // two captures kept a ghost neighbor alive far past the
+        // 90 s expiry. A beacon signed before the last accepted
+        // one is a replay, whatever its counter.
+        let (mut b, b_frames, b_clock) = capturing_node("B", 2);
+        b_clock.set(T0 - 120_000);
+        for _ in 0..100 {
+            b.send_beacon().unwrap();
+        }
+        let old_frame = b_frames.borrow()[99].clone(); // counter 100
+        let (mut b2, b2_frames, b2_clock) = capturing_node("B", 2);
+        b2_clock.set(T0 - 60_000);
+        b2.send_beacon().unwrap(); // counter 1, T0-60 s
+        b2.send_beacon().unwrap(); // counter 2, same signed timestamp
+        b2_clock.set(T0);
+        b2.send_beacon().unwrap(); // counter 3, genuinely later
+        let new_frames: Vec<Vec<u8>> = b2_frames.borrow().clone();
+        let (new_frame, equal_ts_frame, later_frame) =
+            (&new_frames[0], &new_frames[1], &new_frames[2]);
+        // The fixed oracle: exactly these counters and signed times.
+        for (frame, counter, signed_ms) in [
+            (&old_frame, 100, T0 - 120_000),
+            (new_frame, 1, T0 - 60_000),
+            (equal_ts_frame, 2, T0 - 60_000),
+            (later_frame, 3, T0),
+        ] {
+            let beacon = decode_beacon(frame).unwrap();
+            assert_eq!(beacon.counter, counter);
+            assert_eq!(beacon.timestamp_us, signed_ms as i128 * 1000);
+        }
+        // The ping-pong itself: new accepted, old capture refused
+        // despite its higher counter, new again refused too, and
+        // neither refusal refreshes last_seen — silence still
+        // expires the entry 90 s after the one accepted beacon.
+        let (mut main, _, main_clock) = capturing_node("main", 1);
+        assert_eq!(main.receive(new_frame), ReceiveStatus::Beacon);
+        main_clock.set(T0 + 600); // past the 0.5 s accepted-beacon gap
+        assert_eq!(main.receive(&old_frame), ReceiveStatus::Invalid);
+        main_clock.set(T0 + 1_200);
+        assert_eq!(main.receive(new_frame), ReceiveStatus::Invalid);
+        assert_eq!(main.neighbors()[0].counter, 1);
+        assert_eq!(main.neighbors()[0].last_seen_ms, T0);
+        main_clock.set(T0 + 90_001);
+        assert_eq!(main.prune_neighbors(), vec![b.node_id.clone()]);
+        assert!(main.neighbors().is_empty());
+        // Control: an EQUAL signed timestamp is not a replay — a
+        // rising counter signed in the same millisecond passes.
+        let (mut equal, _, equal_clock) = capturing_node("equal", 1);
+        assert_eq!(equal.receive(new_frame), ReceiveStatus::Beacon);
+        equal_clock.set(T0 + 600);
+        assert_eq!(equal.receive(equal_ts_frame), ReceiveStatus::Beacon);
+        assert_eq!(equal.neighbors()[0].counter, 2);
+        // Control: a genuine restart is still accepted, once.
+        let (mut restart, _, restart_clock) = capturing_node("restart", 1);
+        assert_eq!(restart.receive(&old_frame), ReceiveStatus::Beacon);
+        restart_clock.set(T0 + 600);
+        assert_eq!(restart.receive(new_frame), ReceiveStatus::Beacon);
+        restart_clock.set(T0 + 1_200);
+        assert_eq!(restart.receive(new_frame), ReceiveStatus::Invalid);
+        assert_eq!(restart.neighbors()[0].counter, 1);
+        // Control: a genuinely later beacon passes, and the
+        // refused capture did not advance the rate-limiter clock
+        // — 700 ms after the accepted beacon (100 ms after the
+        // refusal) is already past the 0.5 s gap measured from
+        // acceptance.
+        let (mut later, _, later_clock) = capturing_node("later", 1);
+        assert_eq!(later.receive(new_frame), ReceiveStatus::Beacon);
+        later_clock.set(T0 + 600);
+        assert_eq!(later.receive(&old_frame), ReceiveStatus::Invalid);
+        later_clock.set(T0 + 700);
+        assert_eq!(later.receive(later_frame), ReceiveStatus::Beacon);
+        assert_eq!(later.neighbors()[0].counter, 3);
     }
 
     #[test]

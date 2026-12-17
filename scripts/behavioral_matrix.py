@@ -243,6 +243,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "future stored_at clamp persisted at load, expiry survives restart"),
         "Rust": (f"{RS}/store.rs", "future_stored_at_clamp_persisted_at_load_expiry_survives_restart"),
     },
+    "captured frames from two incarnations cannot ping-pong presence": {
+        "Python": (f"{PY}/test_presence.py", "test_captured_frames_from_two_incarnations_cannot_ping_pong"),
+        "Kotlin": (f"{KT}/PresenceTest.kt", "captured frames from two incarnations cannot ping pong a ghost neighbor"),
+        "JavaScript": (f"{JS}/test-node.mjs", "captured pre-restart beacon cannot ping-pong presence"),
+        "Rust": (f"{RS}/node.rs", "captured_pre_restart_beacon_cannot_ping_pong_presence"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

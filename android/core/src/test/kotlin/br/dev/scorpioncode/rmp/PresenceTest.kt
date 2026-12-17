@@ -223,6 +223,81 @@ class PresenceTest {
         assertEquals("accepted", table.update(oldClock))
     }
 
+    @Test
+    fun `captured frames from two incarnations cannot ping pong a ghost neighbor`() {
+        // Two captured, validly signed frames from one node: the old
+        // incarnation's counter 100 (signed at T-120 s) and the
+        // post-restart counter 1 (signed at T-60 s). The restart
+        // exception checked the timestamp, but a HIGHER counter was
+        // accepted however old its signed timestamp was — so after
+        // the new frame, the old one came back in on counter 100 > 1,
+        // and then the new one read as another "restart" (lower
+        // counter, newer timestamp). Alternating the two inside the
+        // 300 s skew window kept a ghost neighbor alive far past the
+        // 90 s expiry, against the replay-proof promise of SPEC 4.4.
+        // A signed timestamp older than the last accepted beacon's is
+        // a replay whatever the counter says; an equal one is allowed.
+        val clock = FakeClock()
+        var wallMs = 1_796_000_000_000L
+        val table = NeighborTable(
+            beaconIntervalS = 30.0,
+            missedIntervals = 3, // 90 s expiry
+            clock = { clock() },
+            wallClockMs = { wallMs },
+        )
+        fun advance(millis: Long) {
+            clock.advance(millis)
+            wallMs += millis
+        }
+        val alice = Identity.generate("Ana")
+        val t = 1_796_000_000_000_000L
+        val oldFrame = Beacon.create(alice, counter = 100, timestampUs = t - 120_000_000L)
+        val newFrame = Beacon.create(alice, counter = 1, timestampUs = t - 60_000_000L)
+        assertEquals("accepted", table.update(newFrame))
+        // 60 s on, the old frame is 180 s old — still inside the 300 s
+        // skew window — but its signed timestamp is older than the
+        // accepted beacon's, so its higher counter buys it nothing.
+        advance(60_000L)
+        assertEquals("replay", table.update(oldFrame))
+        assertEquals(1, table.get(alice.nodeId)!!.counter)
+        assertEquals(t - 60_000_000L, table.get(alice.nodeId)!!.timestampUs)
+        // The new frame again is a replay too, not a second restart.
+        advance(20_000L)
+        assertEquals("replay", table.update(newFrame))
+        // Neither rejection refreshed lastSeen: 91 s after the one
+        // accepted beacon, the silent neighbor expires on schedule.
+        advance(11_000L)
+        assertEquals(listOf(alice.nodeId), table.prune())
+        assertEquals(0, table.size())
+
+        // Control: an equal signed timestamp is allowed — a rising
+        // counter stamped in the same instant is genuine traffic,
+        // not a replay (a coarse wall clock can repeat a stamp).
+        val equalClock = FakeClock()
+        val equalTable = smallTable(equalClock)
+        val bob = Identity.generate("Bob")
+        assertEquals("accepted", equalTable.update(Beacon.create(bob, counter = 1, timestampUs = t - 60_000_000L)))
+        equalClock.advance(1_000L)
+        assertEquals("accepted", equalTable.update(Beacon.create(bob, counter = 2, timestampUs = t - 60_000_000L)))
+
+        // Controls: a genuine restart is still accepted once, a
+        // genuine later beacon still lands, and the replay in
+        // between did not renew the rate-limiter window (the later
+        // beacon arrives at the same instant as the replay, 1 s
+        // after the last accepted one).
+        val restartClock = FakeClock()
+        val restartTable = smallTable(restartClock)
+        val carol = Identity.generate("Carol")
+        val beforeRestart = Beacon.create(carol, counter = 100, timestampUs = t - 120_000_000L)
+        assertEquals("accepted", restartTable.update(beforeRestart))
+        restartClock.advance(1_000L)
+        assertEquals("accepted", restartTable.update(Beacon.create(carol, counter = 1, timestampUs = t - 60_000_000L)))
+        restartClock.advance(1_000L)
+        assertEquals("replay", restartTable.update(beforeRestart))
+        assertEquals("accepted", restartTable.update(Beacon.create(carol, counter = 2, timestampUs = t - 30_000_000L)))
+        assertEquals(2, restartTable.get(carol.nodeId)!!.counter)
+    }
+
     // -- link quality: beacon reception measures the link (v0.7, ETX-like) --
 
     @Test

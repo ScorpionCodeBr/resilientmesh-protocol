@@ -1996,6 +1996,19 @@ export class MeshNode {
     }
     this.pruneNeighbors(nowMs);
     const existing = this.neighbors.get(beacon.node_id);
+    // A beacon signed BEFORE the last accepted one is a replay,
+    // whatever its counter: without this, a captured pre-restart
+    // frame (high counter, old timestamp) and the post-restart
+    // frame (counter 1, newer timestamp) ping-pong — each
+    // re-accepted in turn inside the 300 s window — and a ghost
+    // neighbor outlives the 90 s expiry. An equal timestamp
+    // stays allowed (two beacons can share a millisecond), and
+    // the refusal changes nothing: no lastSeen refresh, no
+    // rate-limiter advance. Honest limits: a genuine clock set
+    // backwards waits for the entry to expire, and a withheld
+    // frame delivered once, inside the window, still counts.
+    if (existing && beacon.timestamp_us < existing.timestampUs)
+      return "invalid";
     // The counter is strictly increasing per node; anything else
     // is a replay of an old frame — with the restart exception
     // (SPEC 4.4): a lower counter with a NEWER signed timestamp

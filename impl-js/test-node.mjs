@@ -3491,6 +3491,95 @@ check("restarted node beacon is accepted; replay is not", () => {
   assert.equal(a.neighbors.get(b.nodeId).counter, 2);
 });
 
+check("captured pre-restart beacon cannot ping-pong presence", () => {
+  // SPEC 4.4 replay resistance across incarnations, fixed times
+  // and counters: a captured pre-restart frame (counter 100,
+  // signed at T-120 s) and the post-restart frame (counter 1,
+  // signed at T-60 s) are both validly signed and inside the
+  // 300 s freshness window. Judging by counter alone accepted
+  // the old frame again (100 > 1), then the new one again as a
+  // "restart" (lower counter, newer timestamp), so alternating
+  // the two captures kept a ghost neighbor alive far past the
+  // 90 s expiry. A beacon signed before the last accepted one
+  // is a replay, whatever its counter.
+  const T = 1_700_000_000_000;
+  const identity = Identity.generate("B");
+  const oldClock = T - 120_000;
+  const { node: b, frames: oldFrames } = capturingNode({
+    name: "B",
+    identity,
+    now: () => oldClock,
+  });
+  for (let i = 0; i < 100; i++) b.sendBeacon();
+  const oldFrame = oldFrames[99]; // counter 100, T-120 s
+  let newClock = T - 60_000;
+  const b2 = capturingNode({ name: "B", identity, now: () => newClock });
+  b2.node.sendBeacon(); // counter 1, T-60 s
+  b2.node.sendBeacon(); // counter 2, same signed timestamp
+  newClock = T;
+  b2.node.sendBeacon(); // counter 3, genuinely later
+  const [newFrame, equalTsFrame, laterFrame] = b2.frames;
+  // The fixed oracle: exactly these counters and signed times.
+  assert.equal(decodeBeacon(oldFrame).counter, 100);
+  assert.equal(decodeBeacon(oldFrame).timestamp_us, (T - 120_000) * 1000);
+  assert.equal(decodeBeacon(newFrame).counter, 1);
+  assert.equal(decodeBeacon(newFrame).timestamp_us, (T - 60_000) * 1000);
+  assert.equal(decodeBeacon(equalTsFrame).counter, 2);
+  assert.equal(decodeBeacon(equalTsFrame).timestamp_us, (T - 60_000) * 1000);
+  assert.equal(decodeBeacon(laterFrame).counter, 3);
+  assert.equal(decodeBeacon(laterFrame).timestamp_us, T * 1000);
+  const receiver = (name) => {
+    let clock = T;
+    return {
+      node: new MeshNode({ name, now: () => clock }),
+      set: (value) => {
+        clock = value;
+      },
+    };
+  };
+  // The ping-pong itself: new accepted, old capture refused
+  // despite its higher counter, new again refused too, and
+  // neither refusal refreshes lastSeen — silence still expires
+  // the entry 90 s after the one accepted beacon.
+  const main = receiver("main");
+  assert.equal(main.node.receive(newFrame), "beacon");
+  main.set(T + 600); // past the 0.5 s accepted-beacon gap
+  assert.equal(main.node.receive(oldFrame), "invalid");
+  main.set(T + 1_200);
+  assert.equal(main.node.receive(newFrame), "invalid");
+  assert.equal(main.node.neighbors.get(b.nodeId).counter, 1);
+  assert.equal(main.node.neighbors.get(b.nodeId).lastSeenMs, T);
+  main.set(T + 90_001);
+  assert.deepEqual(main.node.pruneNeighbors(), [b.nodeId]);
+  assert.equal(main.node.neighbors.size, 0);
+  // Control: an EQUAL signed timestamp is not a replay — a
+  // rising counter signed in the same millisecond passes.
+  const equal = receiver("equal");
+  assert.equal(equal.node.receive(newFrame), "beacon");
+  equal.set(T + 600);
+  assert.equal(equal.node.receive(equalTsFrame), "beacon");
+  assert.equal(equal.node.neighbors.get(b.nodeId).counter, 2);
+  // Control: a genuine restart is still accepted, once.
+  const restart = receiver("restart");
+  assert.equal(restart.node.receive(oldFrame), "beacon");
+  restart.set(T + 600);
+  assert.equal(restart.node.receive(newFrame), "beacon");
+  restart.set(T + 1_200);
+  assert.equal(restart.node.receive(newFrame), "invalid");
+  assert.equal(restart.node.neighbors.get(b.nodeId).counter, 1);
+  // Control: a genuinely later beacon passes, and the refused
+  // capture did not advance the rate-limiter clock — 700 ms
+  // after the accepted beacon (100 ms after the refusal) is
+  // already past the 0.5 s gap measured from acceptance.
+  const later = receiver("later");
+  assert.equal(later.node.receive(newFrame), "beacon");
+  later.set(T + 600);
+  assert.equal(later.node.receive(oldFrame), "invalid");
+  later.set(T + 700);
+  assert.equal(later.node.receive(laterFrame), "beacon");
+  assert.equal(later.node.neighbors.get(b.nodeId).counter, 3);
+});
+
 check("dedup/remember caps are constructor options, as in the other nodes", () => {
   const dflt = new MeshNode({ name: "defaults" });
   assert.equal(dflt.maxCompletedFragments, 256);

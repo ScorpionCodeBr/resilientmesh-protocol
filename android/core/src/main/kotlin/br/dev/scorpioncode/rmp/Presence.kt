@@ -448,6 +448,26 @@ class NeighborTable(
             return "stale-timestamp"
         }
         val existing = neighbors[beacon.nodeId]
+        // The signed timestamp never moves backwards for a known
+        // neighbor, whatever the counter says. Checking it only on
+        // the restart path below left a ping-pong: captured frames
+        // from two incarnations — the old counter 100, the
+        // post-restart counter 1 signed a minute later — alternated
+        // back in, the old one on its higher counter (its older
+        // timestamp ignored), the new one as another "restart", and
+        // a ghost neighbor lived far past its expiry inside the
+        // 300 s skew window. An older signed timestamp than the last
+        // accepted beacon's is therefore a replay outright; an equal
+        // one is allowed (a coarse wall clock can repeat a stamp on
+        // a rising counter). The rejection refreshes nothing — not
+        // lastSeen, not the rate-limiter clock. Honest limits: a node
+        // whose genuine clock steps backwards waits for its old entry
+        // to expire, and a withheld frame delivered once, inside the
+        // skew window, to a table that never saw the node is still
+        // possible — what ends is keeping the ghost alive.
+        if (existing != null && beacon.timestampUs < existing.timestampUs) {
+            return "replay"
+        }
         // A restarted node resets its counter to 1 (the counter is
         // in memory; the identity persists). Its first beacons
         // would read as replays until the old entry expires — up

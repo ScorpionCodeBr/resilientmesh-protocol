@@ -591,10 +591,34 @@ frame (`rmp/presence.py`).
   once, not 30 s later.
 * **Signed.** A beacon whose signature does not verify, or whose
   `node_id` does not match its signing key, is discarded.
-* **Replay-proof by counter.** A beacon is accepted only when its
-  counter is strictly larger than the last accepted counter from
-  that node — with one exception, the restart below. Replaying an
-  old beacon — or the newest one twice — is rejected. A beacon
+* **Replay-bounded by counter and signed timestamp.** A beacon is
+  accepted only when its counter is strictly larger than the last
+  accepted counter from that node — with one exception, the restart
+  below — and, while an entry for that node exists, only when its
+  signed timestamp is not older than the last accepted beacon's,
+  whatever its counter says (an equal timestamp stays allowed: a
+  coarse wall clock can stamp a rising counter twice with the same
+  time). Replaying an old beacon — or the newest one twice — is
+  rejected, and the rejection refreshes nothing: not last-seen, not
+  the rate-limiter clock. Fixed (Dec/2026, all four implementations,
+  behavioral-matrix case "captured frames from two incarnations
+  cannot ping-pong presence"): the timestamp used to be checked
+  only on the restart path, so two captured frames from two
+  incarnations ping-ponged a ghost neighbor alive — the old frame
+  (counter 100, signed 120 s earlier) won back on its larger
+  counter, then the post-restart frame (counter 1, signed 60 s
+  earlier) won again as another "restart", each refreshing
+  last-seen; alternating them was accepted 5 times out of 5,
+  pushing the ghost's horizon to +330 s against a 90 s expiry.
+  Honest limits, so this is replay resistance, not an absolute
+  replay proof: once the entry has expired and been pruned, the
+  same captured frame, still inside the 300 s skew window, can
+  create the entry again — with a gap of absence in between, never
+  continuous presence, and only until it is more than 300 s stale;
+  a withheld frame delivered once inside the window to a table
+  that never saw the node likewise still counts, because nothing
+  here proves a first delivery was sent now; and a genuine clock
+  that stepped backwards waits for the old entry to expire. A beacon
   dated more than 5 minutes in the future is also rejected
   (clock-skew guard), and so is one dated more than 5 minutes in
   the past (`stale-timestamp`): a beacon proves presence *now*, so
@@ -685,9 +709,10 @@ triggers a retry of the packets stored for it.
   link-quality window starts fresh; an equal counter is never a
   restart). A replayed frame carries its original, older timestamp
   and is still rejected, and the 5-minute future guard bounds how
-  far ahead a signed timestamp can be. Only a restart whose clock
-  also went backwards waits for the old entry to expire — at most
-  one expiry period (90 s) later.
+  far ahead a signed timestamp can be. A restart whose clock also
+  went backwards — like any genuine clock that stepped backwards
+  past the last accepted timestamp — waits for the old entry to
+  expire, at most one expiry period (90 s) later.
 
 Implementation: `rmp/presence.py`, `rmp/node.py` (beacon handling and
 automatic encryption).

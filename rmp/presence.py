@@ -448,9 +448,11 @@ class NeighborTable:
         * ``"stale-timestamp"`` — dated too far in the past
           (presence means now; an old frame proves nothing about
           who is in range now);
-        * ``"replay"`` — counter not larger than the last accepted
-          one, and not a restart either (a lower counter with a
-          newer signed timestamp is a restarted node, accepted);
+        * ``"replay"`` — signed before the last accepted beacon
+          (whatever its counter), or counter not larger than the
+          last accepted one and not a restart either (a lower
+          counter with a newer signed timestamp is a restarted
+          node, accepted);
         * ``"table-full"`` — unknown node and the table is full.
 
         A rejected beacon changes nothing: it does not refresh the
@@ -494,6 +496,28 @@ class NeighborTable:
             ):
                 return "stale-timestamp"
             existing = self._neighbors.get(beacon.node_id)
+            # The signed timestamp never goes backwards for a known
+            # neighbor, whatever the counter says. Without this,
+            # two captured frames from two incarnations ping-ponged
+            # a ghost neighbor alive far beyond expiry inside the
+            # skew window: the old frame (counter 100, older
+            # timestamp) won on its larger counter, then the
+            # post-restart frame (counter 1, newer timestamp) won
+            # back as a "restart", each refreshing last-seen. An
+            # EQUAL timestamp stays allowed, so a growing counter
+            # signed in the same microsecond still counts. Honest
+            # limits: a genuine clock that moved backwards waits
+            # for the entry to expire, exactly like a restart whose
+            # clock went backwards; and a frame held and delivered
+            # once inside the 300 s skew window, when no entry for
+            # the node exists, is still accepted — this rule stops
+            # replays against a known entry, it does not prove a
+            # first delivery was sent now.
+            if (
+                existing is not None
+                and beacon.timestamp_us < existing.timestamp_us
+            ):
+                return "replay"
             # A restarted node resets its counter to 1 (the counter is
             # in memory; the identity persists). Its first beacons
             # would read as replays until the old entry expires —
