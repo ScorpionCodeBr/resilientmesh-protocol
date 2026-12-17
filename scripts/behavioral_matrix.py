@@ -201,6 +201,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "control frames over 200 bytes or with extra keys are rejected"),
         "Rust": (f"{RS}/node.rs", "control_frames_over_200_bytes_or_extra_keys_are_rejected"),
     },
+    "payment intent replay by rewrap delivered once": {
+        "Python": (f"{PY}/test_payment.py", "test_payment_intent_rewrap_replay_delivered_once"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "payment intent replay by rewrap delivered only once"),
+        "JavaScript": (f"{JS}/test-node.mjs", "payment intent replay by rewrap is delivered only once"),
+        "Rust": (f"{RS}/node.rs", "payment_intent_rewrap_replay_delivered_once_forged_copy_does_not_block_genuine"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

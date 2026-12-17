@@ -1831,6 +1831,78 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `payment intent replay by rewrap delivered only once`() {
+        // Packet-id dedup cannot catch the same signed intent
+        // wrapped in a NEW packet (fresh packet id, packet
+        // re-signed by the payer): delivery dedups on
+        // (payer, intent_id) instead, so one promise never lands
+        // in the inbox twice. A forged copy arriving first must
+        // not block the genuine intent — only verified intents
+        // are recorded — and a different genuine intent still
+        // delivers.
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+
+        val genuine = alice.sendPaymentIntent(bob.nodeId, 1500)
+        assertEquals(1, bob.inbox.size)
+        assertEquals(0, bob.paymentDuplicates)
+        assertEquals(0, bob.paymentDropped)
+
+        // Same intent, new packet: genuine, but not a second
+        // promise — counted as a duplicate, not as dropped.
+        val rewrapped = genuine.copy(
+            packetId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ).sign { alice.identity.sign(it) }
+        bob.receive(rewrapped.toCbor())
+        assertEquals(1, bob.inbox.size)
+        assertEquals(1, bob.paymentDuplicates)
+        assertEquals(0, bob.paymentDropped)
+
+        // A forged copy carrying a fresh intent_id arrives first:
+        // dropped by the authenticity gate and NOT recorded, so
+        // it cannot block the genuine intent with that id.
+        @Suppress("UNCHECKED_CAST")
+        val genuineIntent = genuine.payload["intent"] as Map<String, JsonValue>
+        val freshId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val forgedIntent = LinkedHashMap(genuineIntent)
+        forgedIntent["intent_id"] = freshId
+        val forged = genuine.copy(
+            payload = linkedMapOf<String, JsonValue>("intent" to forgedIntent),
+            packetId = "cccccccccccccccccccccccccccccccc",
+        ).sign { alice.identity.sign(it) }
+        bob.receive(forged.toCbor())
+        assertEquals(1, bob.inbox.size)
+        assertEquals(1, bob.paymentDropped)
+        assertEquals(1, bob.paymentDuplicates)
+
+        // The genuine intent with that same id (properly signed
+        // over the fresh id) still delivers.
+        val fields = LinkedHashMap<String, JsonValue>(genuineIntent)
+        fields.remove("signature")
+        fields["intent_id"] = freshId
+        val signedIntent = LinkedHashMap<String, JsonValue>(fields)
+        signedIntent["signature"] = alice.identity.sign(
+            CanonicalJson.dumps(fields).toByteArray(Charsets.UTF_8),
+        ).toBase64()
+        val laterGenuine = RmpPacket(
+            PacketType.PAYMENT_INTENT, alice.nodeId,
+            alice.identity.publicKeyBytes, bob.nodeId,
+            linkedMapOf<String, JsonValue>("intent" to signedIntent),
+        ).sign { alice.identity.sign(it) }
+        bob.receive(laterGenuine.toCbor())
+        assertEquals(2, bob.inbox.size)
+        assertEquals(1, bob.paymentDuplicates)
+        assertEquals(1, bob.paymentDropped)
+
+        // A different genuine intent is a different promise.
+        alice.sendPaymentIntent(bob.nodeId, 2000)
+        assertEquals(3, bob.inbox.size)
+        assertEquals(1, bob.paymentDuplicates)
+        assertEquals(1, bob.paymentDropped)
+    }
+
+    @Test
     fun `payment intent rejects invalid amount and terms`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "bob")

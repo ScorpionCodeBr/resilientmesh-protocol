@@ -204,6 +204,22 @@ frame fits, and a route chunk with wide metric/seqno encodings
 splits into single-entry frames. Pinned by the 28th
 behavioral-matrix case (112/112 cells).
 
+**Payment-intent replay by rewrap (following round):** the same
+signed intent rewrapped in a new packet (new `packet_id`, evading
+packet deduplication) was delivered to the inbox/application
+again in all four implementations; `intent_id` deduplication
+existed only in the external settlement queue. Delivery is now
+deduplicated by (`payer`, `intent_id`) in all four
+(`MAX_DELIVERED_PAYMENT_INTENTS` = 10,000 remembered, oldest
+forgotten first, counted in `payment_duplicates` /
+`paymentDuplicates`; only a genuine intent is remembered, so a
+forged first copy cannot block the genuine one; relaying
+unchanged). Honest limit: the remembered set is in-memory and
+bounded, so after a restart or past the cap a rewrap can deliver
+again — the settlement queue's `intent_id` deduplication remains
+the authority against settling twice (SPEC section 8). Pinned by
+the 29th behavioral-matrix case (116/116 cells).
+
 Verdict: the gate again **found real flaws; the user-blocking and
 relay-crashing ones are fixed and tested**, the rest are recorded
 above. v1.0 is **not** closed by this round: remaining closing

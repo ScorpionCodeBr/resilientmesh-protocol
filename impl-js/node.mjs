@@ -177,6 +177,12 @@ export const MIN_BEACON_GAP_MS = 500;
 const MAX_TRACKED_BEACON_SENDERS = 1_024;
 export const MAX_FUTURE_SKEW_MS = 300_000;
 export const MAX_INBOX_MESSAGES = 1_000;
+// Delivered payment intents remembered for replay-by-rewrap
+// dedup (see _deliver): packet dedup is keyed by packet_id, so
+// the same signed intent rewrapped in a fresh packet would
+// otherwise be delivered again. At most this many delivered
+// (payer, intent_id) keys are kept, oldest forgotten first.
+export const MAX_DELIVERED_PAYMENT_INTENTS = 10_000;
 // Receiver packet-size cap: a raw frame longer than this is
 // rejected as "invalid" at the receive() entry, before any
 // parsing or signature verification, so an oversized frame costs
@@ -847,6 +853,18 @@ export class MeshNode {
     // and a relay must not silently eat a packet addressed
     // elsewhere. Counted so the drop is visible, never silent.
     this.paymentDropped = 0;
+    // Authentic payment intents NOT delivered again because the
+    // same (payer, intent_id) was already delivered here — the
+    // replay-by-rewrap case, where a fresh packet_id slips past
+    // packet dedup carrying an intent this node already handed
+    // to the application. Counted so the suppression is visible,
+    // never silent. The keys themselves, insertion-ordered and
+    // capped at MAX_DELIVERED_PAYMENT_INTENTS (oldest forgotten
+    // first), live in _deliveredPaymentIntents; only an intent
+    // that passed verification is recorded there, so a forged
+    // first copy cannot block the genuine one.
+    this.paymentDuplicates = 0;
+    this._deliveredPaymentIntents = new Set();
     this.neighbors = new Map(); // nodeId -> neighbor record (see _handleBeacon)
     // Arrival time of the last ACCEPTED beacon per sender (the
     // SPEC 4.4 rate limiter), longest-silent first, capped at
@@ -3035,12 +3053,37 @@ export class MeshNode {
     // Even a valid intent is only a signed promise — not money,
     // settlement, proof of balance or double-spend protection
     // (see sendPaymentIntent).
-    if (
-      packet.type === "PAYMENT_INTENT" &&
-      !this._paymentIntentValid(packet)
-    ) {
-      this.paymentDropped += 1;
-      return;
+    if (packet.type === "PAYMENT_INTENT") {
+      if (!this._paymentIntentValid(packet)) {
+        this.paymentDropped += 1;
+        return;
+      }
+      // Replay-by-rewrap dedup: packet dedup is keyed by
+      // packet_id, so the same signed intent rewrapped in a
+      // fresh packet (new packet_id, validly signed by the
+      // payer) reaches delivery again. The application must
+      // still see each intent only once, so an authentic intent
+      // whose (payer, intent_id) was already delivered here is
+      // counted and not delivered again; relaying is the
+      // router's separate decision and continues unchanged. The
+      // key is recorded only AFTER authenticity passes — a
+      // forged first copy must not block the genuine one — and
+      // payer is the packet origin at this point, because
+      // _paymentIntentValid requires the two to match. The
+      // remembered set is capped, oldest forgotten first, so a
+      // flood of distinct intents cannot grow it without bound.
+      const intentKey = `${packet.origin}\0${packet.payload.intent.intent_id}`;
+      if (this._deliveredPaymentIntents.has(intentKey)) {
+        this.paymentDuplicates += 1;
+        return;
+      }
+      this._deliveredPaymentIntents.add(intentKey);
+      while (
+        this._deliveredPaymentIntents.size > MAX_DELIVERED_PAYMENT_INTENTS
+      )
+        this._deliveredPaymentIntents.delete(
+          this._deliveredPaymentIntents.values().next().value,
+        );
     }
     let text = null;
     if (packet.type === "TEXT") {

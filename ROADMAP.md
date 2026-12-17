@@ -2509,6 +2509,23 @@ limiting against DoS; no PKI/automatic key exchange.
   radio claim (500 Python tests without interop suites, 66 JS wire
   checks + 82 node checks + 8 transport checks, 356 Kotlin `:core`
   tests, 151 Rust tests, demo ALL SCENARIOS PASSED).
+* **Payment-intent replay by rewrap (Dec/2026):** the same signed
+  intent rewrapped in a new packet (new `packet_id`, evading packet
+  deduplication) is no longer delivered to the inbox/application a
+  second time in any of the four implementations — delivery is
+  deduplicated by (`payer`, `intent_id`), 10,000 remembered
+  (`MAX_DELIVERED_PAYMENT_INTENTS`, oldest forgotten first, counted
+  in `payment_duplicates`/`paymentDuplicates`), only a genuine
+  intent is remembered so a forged first copy cannot block the
+  genuine one, and relaying is unchanged. Honest limit: in-memory
+  and bounded, so a restart or the cap can let a rewrap deliver
+  again; the external settlement queue's `intent_id` deduplication
+  remains the authority against settling twice. Pinned by the 29th
+  behavioral-matrix case (116/116 cells). Simulation only — no
+  radio claim (505 Python tests without interop suites, 67 JS wire
+  checks + 85 node checks + 8 transport checks, 360 Kotlin `:core`
+  tests, 155 Rust tests incl. conformance vectors, demo ALL
+  SCENARIOS PASSED).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

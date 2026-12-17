@@ -31,6 +31,7 @@ import { join } from "node:path";
 import { Identity } from "./identity.mjs";
 import {
   MAX_ACK_BREADCRUMBS,
+  MAX_DELIVERED_PAYMENT_INTENTS,
   MAX_PACKET_BYTES,
   MAX_PAYMENT_AMOUNT_CENTS,
   MAX_PAYMENT_MEMO_BYTES,
@@ -498,6 +499,75 @@ check("forged payment intents are dropped at the payee, relayed unchanged", () =
   assert.equal(c.inbox.length, 0);
   assert.equal(c.paymentDropped, 1);
   assert.equal(b.paymentDropped, 2); // B relayed it, did not count it
+});
+
+check("payment intent replay by rewrap is delivered only once", () => {
+  assert.equal(MAX_DELIVERED_PAYMENT_INTENTS, 10_000);
+  const nowMs = 1_700_000_000_123;
+  const a = new MeshNode({ name: "A", now: () => nowMs });
+  const b = new MeshNode({ name: "B", now: () => nowMs });
+  linkNodes(a, b);
+  let delivered = 0;
+  b.onMessage = () => {
+    delivered += 1;
+  };
+  const genuine = a.sendPaymentIntent(b.nodeId, 1500, "BRL", "rent");
+  assert.equal(b.inbox.length, 1);
+  assert.equal(delivered, 1);
+  // The same signed intent rewrapped in a NEW packet (fresh
+  // packet_id, signed by the payer) slips past packet dedup,
+  // but the application must not see the intent twice.
+  const rewrapped = a._createPacket("PAYMENT_INTENT", b.nodeId, {
+    intent: genuine.payload.intent,
+  });
+  assert.notEqual(rewrapped.packet_id, genuine.packet_id);
+  a._send(rewrapped);
+  assert.equal(b.inbox.length, 1); // not delivered again
+  assert.equal(delivered, 1); // onMessage not called again
+  assert.equal(b.paymentDuplicates, 1);
+  assert.equal(b.paymentDropped, 0); // authentic, just a duplicate
+  // A forged copy carrying a fresh intent_id first (tampered
+  // amount, so the intent signature fails) is dropped and must
+  // NOT block the genuine intent with that same intent_id.
+  const fields = {
+    intent_id: "e".repeat(32),
+    payer: a.nodeId,
+    payee: b.nodeId,
+    amount: 700,
+    currency: "BRL",
+    memo: "later genuine",
+    created_at: nowMs / 1000,
+    expires_at: nowMs / 1000 + 7 * 86400,
+  };
+  const laterGenuine = {
+    ...fields,
+    signature: cryptoSign(
+      null,
+      Buffer.from(canonicalJson(fields), "utf8"),
+      a._signingPrivateKey,
+    ).toString("base64"),
+  };
+  a._send(
+    a._createPacket("PAYMENT_INTENT", b.nodeId, {
+      intent: { ...laterGenuine, amount: 999_999 },
+    }),
+  );
+  assert.equal(b.inbox.length, 1);
+  assert.equal(b.paymentDropped, 1);
+  assert.equal(b.paymentDuplicates, 1);
+  a._send(
+    a._createPacket("PAYMENT_INTENT", b.nodeId, { intent: laterGenuine }),
+  );
+  assert.equal(b.inbox.length, 2); // genuine copy still delivers
+  assert.equal(b.inbox[1].packet.payload.intent.intent_id, fields.intent_id);
+  assert.equal(delivered, 2);
+  assert.equal(b.paymentDuplicates, 1);
+  // A different genuine intent still delivers normally.
+  a.sendPaymentIntent(b.nodeId, 200, "BRL", "coffee");
+  assert.equal(b.inbox.length, 3);
+  assert.equal(delivered, 3);
+  assert.equal(b.paymentDuplicates, 1);
+  assert.equal(b.paymentDropped, 1);
 });
 
 check("expired payment intent is dropped; invalid arguments throw", () => {

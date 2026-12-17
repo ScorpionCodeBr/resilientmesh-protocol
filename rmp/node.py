@@ -191,6 +191,15 @@ MAX_LAST_ACK_SENT = 256
 #: that persists messages loses nothing.
 MAX_INBOX_MESSAGES = 1_000
 
+#: How many delivered payment intents a node remembers by
+#: (payer, intent_id) so the same signed intent rewrapped in a new
+#: packet (new packet_id, evading packet dedup) is not delivered to
+#: the inbox/application twice (SPEC section 8). Past the cap the
+#: oldest key is forgotten (FIFO); a restart also forgets — the
+#: external settlement queue's intent_id dedup remains the authority
+#: against settling twice.
+MAX_DELIVERED_PAYMENT_INTENTS = 10_000
+
 #: How many neighbors learned from packets alone a node remembers
 #: (see `_note_neighbor`). A beacon neighbor is bounded by the
 #: presence table (256) and expires after 90 s of silence, but a
@@ -875,6 +884,12 @@ class Node:
         # dropping it would censor a genuine intent downstream.
         # Counted so the drop is visible, never silent.
         self.payment_dropped = 0
+        # Genuine payment intents NOT delivered again because this
+        # node already delivered the same (payer, intent_id) — the
+        # rewrap replay: a new packet_id around the same signed
+        # intent. Counted, never silent; relaying is unchanged.
+        self.payment_duplicates = 0
+        self._delivered_payment_intents: dict[tuple[str, str], None] = {}
         self.neighbors: set[str] = set()  # nodes we have heard something from
         # Neighbors discovered by signed presence beacon (v0.5, see
         # presence.py): direct radio range, with expiry. `neighbors`
@@ -3291,11 +3306,27 @@ class Node:
         ):
             self.official_dropped += 1
             return
-        if packet.type == PacketType.PAYMENT_INTENT and (
-            not is_authentic_payment_intent(packet)
-        ):
-            self.payment_dropped += 1
-            return
+        if packet.type == PacketType.PAYMENT_INTENT:
+            if not is_authentic_payment_intent(packet):
+                self.payment_dropped += 1
+                return
+            # Only a genuine intent is remembered: a forged first
+            # copy must not block the genuine one with the same id.
+            intent_key = (
+                packet.origin,
+                packet.payload["intent"]["intent_id"],
+            )
+            if intent_key in self._delivered_payment_intents:
+                self.payment_duplicates += 1
+                return
+            self._delivered_payment_intents[intent_key] = None
+            while (
+                len(self._delivered_payment_intents)
+                > MAX_DELIVERED_PAYMENT_INTENTS
+            ):
+                self._delivered_payment_intents.pop(
+                    next(iter(self._delivered_payment_intents))
+                )
         self.inbox.append(packet)
         while len(self.inbox) > self.max_inbox_messages:
             self.inbox.pop(0)

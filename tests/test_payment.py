@@ -270,3 +270,50 @@ def test_local_destination_and_payment_validation_bounds():
     # The lower boundary works too, through the direct API.
     smallest = create_intent(sender.identity, other.node_id, 1, currency="ABC")
     assert smallest.amount == 1
+
+
+def test_payment_intent_rewrap_replay_delivered_once():
+    """The same signed intent rewrapped in a new packet (new
+    packet_id, evading packet dedup) must not reach the inbox twice;
+    a forged first copy must not block the genuine intent, and a
+    different genuine intent still delivers (SPEC section 8)."""
+    from rmp.packet import Packet, PacketType
+    from tests.conftest import make_chain
+
+    _m, a, b, c = make_chain()
+    intent = create_intent(a.identity, b.node_id, 1500, "BRL", "bread")
+    a._send(intent.to_packet(a.identity))
+    assert len(b.inbox) == 1
+    # Rewrap: identical intent dict, brand-new packet signed by payer.
+    rewrapped = Packet(
+        type=PacketType.PAYMENT_INTENT,
+        origin=a.identity.node_id,
+        origin_pubkey=a.identity.public_key_bytes,
+        destination=b.node_id,
+        payload={"intent": intent.to_dict()},
+    )
+    assert rewrapped.packet_id != b.inbox[0].packet_id
+    rewrapped.sign(a.identity.sign)
+    a._send(rewrapped)
+    assert len(b.inbox) == 1
+    assert b.payment_duplicates == 1
+    assert b.payment_dropped == 0
+    # A forged copy carrying a fresh intent_id is dropped and NOT
+    # remembered: the genuine intent with that id still delivers.
+    second = create_intent(a.identity, b.node_id, 2000, "BRL", "milk")
+    forged = second.to_dict()
+    forged["amount"] = 999999
+    forged_pkt = Packet(
+        type=PacketType.PAYMENT_INTENT,
+        origin=c.identity.node_id,
+        origin_pubkey=c.identity.public_key_bytes,
+        destination=b.node_id,
+        payload={"intent": forged},
+    )
+    forged_pkt.sign(c.identity.sign)
+    c._send(forged_pkt)
+    assert len(b.inbox) == 1
+    assert b.payment_dropped == 1
+    a._send(second.to_packet(a.identity))
+    assert len(b.inbox) == 2
+    assert b.payment_duplicates == 1

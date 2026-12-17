@@ -1733,7 +1733,18 @@ delivers a `PAYMENT_INTENT` to its inbox/application only when the
 intent's signature verifies against the packet's origin key with
 `payer` equal to the packet origin, `payee` equal to the packet
 destination, a positive integer amount, and an expiry still in the
-future. The packet signature alone proves who sent the packet, not
+future. Delivery is also deduplicated by (`payer`, `intent_id`):
+the same signed intent rewrapped in a new packet (a new
+`packet_id`, evading packet deduplication) is not delivered to the
+inbox/application a second time, and is counted in
+`payment_duplicates` / `paymentDuplicates`. Only a genuine intent
+is remembered — a forged first copy never blocks the genuine one.
+The remembered set is bounded (`MAX_DELIVERED_PAYMENT_INTENTS`,
+10,000, oldest forgotten first) and in-memory: after a restart, or
+past the cap, a rewrap can be delivered again, so the external
+settlement queue's `intent_id` deduplication remains the authority
+against settling twice. Relaying is unchanged. The packet
+signature alone proves who sent the packet, not
 who promised to pay — anyone can wrap an intent claiming someone else
 promised, or inflating a genuine amount, and showing that as a payment
 is the fake-payment attack. A failed intent is counted in

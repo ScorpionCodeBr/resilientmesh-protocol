@@ -123,6 +123,18 @@ const val MAX_LAST_ACK_SENT = 256
  * that persists messages loses nothing. */
 const val MAX_INBOX_MESSAGES = 1000
 
+/** How many delivered payment intents a node remembers for
+ * replay-by-rewrap dedup (see `deliver`). Packet-id dedup cannot
+ * catch the same signed intent wrapped in a NEW packet — a fresh
+ * packet id, re-signed by the payer — so delivery also remembers
+ * each verified intent's (payer, intent_id) and refuses to deliver
+ * it twice: the payee must never see one promise as two. Past the
+ * cap the oldest remembered intent is evicted (FIFO); the honest
+ * limit is that an intent replayed after eviction would deliver
+ * again, which is why the cap is far larger than the inbox cap —
+ * a promise record is two short strings, not a whole packet. */
+const val MAX_DELIVERED_PAYMENT_INTENTS = 10000
+
 /** How many neighbors learned from packets alone a node remembers
  * (see `noteNeighbor`). A beacon neighbor is bounded by the
  * presence table (256) and expires after 90 s of silence, but a
@@ -916,6 +928,26 @@ class MeshNode(
      * field-test screen can read it. */
     @Volatile
     var paymentDropped: Int = 0
+        private set
+
+    // (payer, intent_id) of every payment intent already delivered
+    // here, oldest first — the replay-by-rewrap dedup record (see
+    // MAX_DELIVERED_PAYMENT_INTENTS). Only intents that passed
+    // verification are recorded, so a forged copy arriving first
+    // cannot block the genuine intent. Written by `deliver` under
+    // the node lock, like `inboxBacking`; never read directly.
+    private val deliveredPaymentIntents =
+        LinkedHashSet<Pair<String, String>>()
+
+    /** Verified payment intents NOT delivered again because the
+     * same (payer, intent_id) was already delivered here — the
+     * same signed promise rewrapped in a new packet. Counted
+     * apart from [paymentDropped]: the intent is genuine, it is
+     * just not a second promise. Still relayed, like every
+     * delivery-gate refusal. Volatile like [paymentDropped] so
+     * the field-test screen can read it. */
+    @Volatile
+    var paymentDuplicates: Int = 0
         private set
 
     /** Nodes we have heard something from (kept in sync with [presence]). */
@@ -3255,10 +3287,47 @@ class MeshNode(
             paymentDropped += 1
             return
         }
+        // Replay-by-rewrap dedup: a verified intent is delivered
+        // only the first time its (payer, intent_id) is seen here.
+        // Packet-id dedup upstream cannot catch the same signed
+        // intent wrapped in a new packet (fresh packet id, packet
+        // re-signed by the payer), and without this the payee
+        // would see one promise as two. Only verified intents are
+        // recorded — the check above already returned for a forged
+        // or expired copy, so a forgery arriving first cannot
+        // block the genuine intent. A duplicate is counted apart
+        // from paymentDropped and not delivered (no inbox entry,
+        // no onMessage); relaying is the router's separate
+        // decision and continues. Verification guarantees payer ==
+        // packet.origin and a non-empty string intent_id, so the
+        // key extraction below cannot miss on a verified intent.
+        val paymentKey = if (packet.type == PacketType.PAYMENT_INTENT) {
+            val intentId = (packet.payload["intent"] as? Map<*, *>)
+                ?.get("intent_id") as? String
+            intentId?.let { packet.origin to it }
+        } else {
+            null
+        }
         // The inbox is capped (MAX_INBOX_MESSAGES): past the cap
         // the oldest message is dropped and counted, never the new
-        // one — and onMessage fires either way.
+        // one — and onMessage fires either way. The dedup record
+        // is checked and written in the same critical section, so
+        // two radio threads carrying the same rewrapped intent
+        // cannot both deliver it.
         synchronized(lock) {
+            if (paymentKey != null) {
+                if (!deliveredPaymentIntents.add(paymentKey)) {
+                    paymentDuplicates += 1
+                    return
+                }
+                while (deliveredPaymentIntents.size >
+                    MAX_DELIVERED_PAYMENT_INTENTS
+                ) {
+                    val oldest = deliveredPaymentIntents.iterator()
+                    oldest.next()
+                    oldest.remove()
+                }
+            }
             inboxBacking.add(packet)
             while (inboxBacking.size > maxInboxMessages) {
                 inboxBacking.removeAt(0)

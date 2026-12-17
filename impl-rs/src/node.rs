@@ -124,7 +124,7 @@
 //! neighbor can blackhole routed traffic (packets stay end-to-end
 //! signed, so it cannot forge or read them).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -163,6 +163,12 @@ pub const MAX_FUTURE_SKEW_MS: i64 = 300_000;
 /// Minimum gap between accepted beacons from one node (SPEC 4.4).
 pub const MIN_BEACON_GAP_MS: i64 = 500;
 pub const MAX_INBOX_MESSAGES: usize = 1_000;
+/// Delivered payment intents remembered for replay-by-rewrap
+/// deduplication, keyed by (payer, intent_id): packet-level
+/// dedup cannot catch the same signed intent wrapped in a fresh
+/// packet, so delivery remembers the intent itself. Oldest
+/// delivered intents are forgotten first (FIFO) past this cap.
+pub const MAX_DELIVERED_PAYMENT_INTENTS: usize = 10_000;
 /// Receiver packet-size cap: a frame longer than this many bytes
 /// is rejected as malformed (`ReceiveStatus::Invalid`) at the
 /// receive entry, before any parsing or signature verification,
@@ -1990,6 +1996,19 @@ pub struct MeshNode {
     // promise. A delivered intent is still only a signed promise,
     // not money or settlement.
     payment_dropped: usize,
+    // Authentic payment intents NOT delivered again because the
+    // same (payer, intent_id) was already delivered here — the
+    // replay-by-rewrap case packet dedup cannot see. Counted
+    // apart from `payment_dropped`: the intent is genuine, it is
+    // just not a second promise. Relay is unaffected.
+    payment_duplicates: usize,
+    // (payer, intent_id) of every payment intent delivered here,
+    // recorded only after the intent passes authenticity, so a
+    // forged copy can never block the genuine intent. The queue
+    // is the FIFO eviction order past
+    // MAX_DELIVERED_PAYMENT_INTENTS; the set is membership.
+    delivered_payment_intents: HashSet<(String, String)>,
+    delivered_payment_intent_order: VecDeque<(String, String)>,
     // Oldest first; refreshing a neighbor moves it to the newest
     // place, so the cap and expiry judge the longest-silent first.
     neighbors: Vec<Neighbor>,
@@ -2315,6 +2334,9 @@ impl MeshNode {
             inbox_dropped: 0,
             official_dropped: 0,
             payment_dropped: 0,
+            payment_duplicates: 0,
+            delivered_payment_intents: HashSet::new(),
+            delivered_payment_intent_order: VecDeque::new(),
             neighbors: Vec::new(),
             heard_neighbors: Vec::new(),
             last_beacon_warning: String::new(),
@@ -2927,6 +2949,14 @@ impl MeshNode {
     /// promise only — not money, settlement, or proof of balance.
     pub fn payment_dropped(&self) -> usize {
         self.payment_dropped
+    }
+
+    /// Authentic payment intents not delivered again because the
+    /// same (payer, intent_id) was already delivered here — a
+    /// replay of the same signed promise, possibly rewrapped in
+    /// a fresh packet, is not a second promise.
+    pub fn payment_duplicates(&self) -> usize {
+        self.payment_duplicates
     }
 
     pub fn neighbors(&self) -> &[Neighbor] {
@@ -5184,11 +5214,41 @@ impl MeshNode {
         // relaying continues, as with an untrusted official
         // announcement. Passing proves a signed promise only, not
         // money, balance, or settlement.
-        if packet.packet_type == "PAYMENT_INTENT"
-            && !payment_intent_deliverable(&packet, self.now_ms() as f64 / 1000.0)
-        {
-            self.payment_dropped += 1;
-            return;
+        if packet.packet_type == "PAYMENT_INTENT" {
+            if !payment_intent_deliverable(&packet, self.now_ms() as f64 / 1000.0) {
+                self.payment_dropped += 1;
+                return;
+            }
+            // Replay-by-rewrap dedup: packet dedup keys on
+            // (origin, packet_id), so the same signed intent in a
+            // fresh packet would deliver twice and read as two
+            // promises. The gate above proved payer == packet
+            // origin and a non-empty intent_id, so that pair is
+            // the delivery key. Only authentic intents are
+            // recorded — a forged copy arriving first must never
+            // block the genuine intent behind it. A duplicate is
+            // counted and not delivered; relaying continues.
+            let intent_id = packet
+                .payload
+                .get_text_key("intent")
+                .and_then(|intent| intent.get_text_key("intent_id"))
+                .and_then(Value::as_text)
+                .unwrap_or_default();
+            let key = (packet.origin.clone(), intent_id.to_string());
+            if self.delivered_payment_intents.contains(&key) {
+                self.payment_duplicates += 1;
+                return;
+            }
+            self.delivered_payment_intents.insert(key.clone());
+            self.delivered_payment_intent_order.push_back(key);
+            while self.delivered_payment_intent_order.len() > MAX_DELIVERED_PAYMENT_INTENTS {
+                match self.delivered_payment_intent_order.pop_front() {
+                    Some(oldest) => {
+                        self.delivered_payment_intents.remove(&oldest);
+                    }
+                    None => break,
+                }
+            }
         }
         let mut text = None;
         match packet.packet_type.as_str() {
@@ -6852,6 +6912,96 @@ mod tests {
         b_clock.set(T0 + 86_400_000);
         assert_eq!(b.receive(&frame), ReceiveStatus::Delivered);
         assert_eq!(b.inbox().len(), 0);
+        assert_eq!(b.payment_dropped(), 1);
+    }
+
+    #[test]
+    fn payment_intent_rewrap_replay_delivered_once_forged_copy_does_not_block_genuine() {
+        // Packet dedup keys on (origin, packet_id), so the same
+        // signed intent rewrapped in a fresh packet signed by the
+        // payer would deliver twice and read as two promises.
+        // Delivery dedups on (payer, intent_id) instead — but
+        // only authentic intents are recorded, so a forged copy
+        // arriving first cannot block the genuine intent.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, _) = capturing_node("B", 2);
+        // A fresh packet id for a rewrapped/forged copy: flip one
+        // hex digit so it cannot collide with the genuine packet.
+        let fresh_packet_id = |packet: &Packet, pos: usize| {
+            let mut id: Vec<u8> = packet.packet_id.bytes().collect();
+            id[pos] = if id[pos] == b'0' { b'1' } else { b'0' };
+            String::from_utf8(id).unwrap()
+        };
+
+        // Genuine intent delivered once.
+        let genuine = a
+            .send_payment_intent(&b.node_id.clone(), 1500, "BRL", "bread", 7.0)
+            .unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        assert_eq!(b.receive(&frame), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.payment_duplicates(), 0);
+        assert_eq!(b.payment_dropped(), 0);
+
+        // The same intent rewrapped in a new packet signed by the
+        // payer is not delivered again, and is a duplicate, not
+        // a dropped (inauthentic) intent.
+        let mut rewrapped = genuine.clone();
+        rewrapped.packet_id = fresh_packet_id(&genuine, 0);
+        rewrapped.signature = Some(
+            a.identity
+                .sign(&rewrapped.signing_bytes().unwrap())
+                .to_vec(),
+        );
+        assert_eq!(
+            b.receive(&rewrapped.to_cbor().unwrap()),
+            ReceiveStatus::Delivered
+        );
+        assert_eq!(b.inbox().len(), 1); // unchanged
+        assert_eq!(b.payment_duplicates(), 1);
+        assert_eq!(b.payment_dropped(), 0); // unchanged
+
+        // A forged copy of a fresh intent (amount tampered after
+        // signing, packet re-signed by the payer) arrives first:
+        // dropped as inauthentic and NOT recorded, so the genuine
+        // intent with the same intent_id still delivers after it.
+        let second = a
+            .send_payment_intent(&b.node_id.clone(), 2000, "BRL", "milk", 7.0)
+            .unwrap();
+        let mut forged = second.clone();
+        forged.packet_id = fresh_packet_id(&second, 0);
+        let Value::Map(payload) = &mut forged.payload else {
+            panic!("payload is a map")
+        };
+        let Value::Map(intent) = &mut payload[0].1 else {
+            panic!("intent is a map")
+        };
+        for (key, value) in intent.iter_mut() {
+            if key == &Value::text("amount") {
+                *value = Value::Int(999_999);
+            }
+        }
+        forged.signature = Some(a.identity.sign(&forged.signing_bytes().unwrap()).to_vec());
+        assert_eq!(
+            b.receive(&forged.to_cbor().unwrap()),
+            ReceiveStatus::Delivered
+        );
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.payment_dropped(), 1);
+        assert_eq!(b.payment_duplicates(), 1);
+        let second_frame = a_frames.borrow()[1].clone();
+        assert_eq!(b.receive(&second_frame), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 2);
+        assert_eq!(b.payment_dropped(), 1);
+        assert_eq!(b.payment_duplicates(), 1);
+
+        // A different genuine intent from the same payer delivers.
+        a.send_payment_intent(&b.node_id.clone(), 500, "BRL", "coffee", 7.0)
+            .unwrap();
+        let third_frame = a_frames.borrow()[2].clone();
+        assert_eq!(b.receive(&third_frame), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 3);
+        assert_eq!(b.payment_duplicates(), 1);
         assert_eq!(b.payment_dropped(), 1);
     }
 
