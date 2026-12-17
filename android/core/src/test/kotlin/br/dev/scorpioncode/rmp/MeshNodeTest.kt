@@ -5323,6 +5323,167 @@ class MeshNodeTest {
         }
     }
     @Test
+    fun `same-bitmap ACK for another total does not block the genuine forward`() {
+        // The bitmap is ceil(total / 8) bytes, so totals that share
+        // a byte length can share the bitmap bytes too: a genuinely
+        // signed partial ACK for total 8 holding fragments 0..4 and
+        // the complete ACK for total 5 holding 0..4 carry the same
+        // single bitmap byte. Fragments are unauthenticated and the
+        // packet_id and destination travel in cleartext, so anyone
+        // can send forged total-8 fragments naming the victim's id
+        // to the destination and have the destination itself sign
+        // that partial ACK; an id is only unique per origin, so a
+        // same-id packet of another size reaches the same place
+        // honestly too. Remembering seen ACKs without the signed
+        // total made the decoy, forwarded first at full TTL, the
+        // deduplication entry for the genuine complete ACK at the
+        // same TTL -- suppressed as a duplicate, so the far sender
+        // never confirmed a delivered message. The signed total is
+        // part of the key now, as it already was in the completed
+        // and last-ACK tables. Oracles are the real
+        // emissions of a relay -- near -- far chain and the far
+        // sender's own tracker, never the key formula. Simulation
+        // only.
+        fun chain(): Triple<MeshNode, MeshNode, MeshNode> {
+            val medium = FakeMedium()
+            fun node(name: String) = MeshNode(
+                identity = Identity.generate(name),
+                transports = listOf(
+                    FakeTransport("lora", 200, medium, name),
+                ),
+            )
+            val relay = node("relay")
+            val near = node("near")
+            val far = node("far")
+            medium.link("relay", "near")
+            medium.link("near", "far")
+            return Triple(relay, near, far)
+        }
+        fun transport(node: MeshNode) = node.transports[0] as FakeTransport
+
+        // The complete ACK: the far node really sends a five-
+        // fragment packet reliably toward a destination that is
+        // not on the chain, so its tracker is waiting and no ACK
+        // has been drawn yet.
+        run {
+            val (relay, near, far) = chain()
+            val destination = Identity.generate("destination")
+            fun packet(text: String) = RmpPacket(
+                PacketType.TEXT, far.nodeId, far.identity.publicKeyBytes,
+                destination.nodeId,
+                linkedMapOf<String, JsonValue>("encrypted" to false, "text" to text),
+            ).sign { far.identity.sign(it) }
+            // A text that really fragments to five over this
+            // transport, measured with the real fragmentation.
+            val packet = (30..60).map { packet("abcdefghij".repeat(it)) }.first {
+                fragmentBytes(
+                    it.toCbor(), it.packetId, 200,
+                    destination = it.destination, ttl = it.ttl,
+                ).size == 5
+            }
+            val decoy = Ack(packet.packetId, 8, (0..4).toSet()).sign(
+                destination.signingKeyPair.private,
+                destination.publicKeyBytes,
+            )
+            val genuine = Ack(packet.packetId, 5, (0 until 5).toSet()).sign(
+                destination.signingKeyPair.private,
+                destination.publicKeyBytes,
+            )
+            assertTrue(decoy.verify(destination.nodeId))
+            assertTrue(genuine.verify(destination.nodeId))
+            assertFalse(decoy.isComplete())
+            assertTrue(genuine.isComplete())
+            assertArrayEquals(decoy.bitmap(), genuine.bitmap())
+            assertEquals(5, decoy.ttl)
+            assertEquals(5, genuine.ttl)
+            var result: DeliveryResult? = null
+            val sendThread = Thread {
+                result = far.sendReliable(packet, maxAttempts = 2, ackWaitS = 3.0)
+            }
+            sendThread.start()
+            // Wait for the real fragments to go out (the tracker
+            // entry is created before the first transmission), not
+            // for a guessed delay: the send is then in its ACK wait.
+            val deadlineMs = System.currentTimeMillis() + 10_000
+            while (transport(far).fragmentBroadcastCalls < 5 &&
+                System.currentTimeMillis() < deadlineMs
+            ) {
+                Thread.sleep(10)
+            }
+            assertTrue(transport(far).fragmentBroadcastCalls >= 5)
+            assertFalse(far.trackedAckComplete(packet.packetId))
+            assertEquals(0, transport(relay).ackBroadcastCalls)
+            assertEquals(0, transport(near).ackBroadcastCalls)
+            assertEquals(0, transport(far).ackBroadcastCalls)
+            // The decoy partial arrives first at full TTL and is
+            // forwarded once; the far tracker rightly ignores its
+            // wrong total.
+            assertEquals("ack", relay.receive(encodeAck(decoy)))
+            assertEquals(1, transport(relay).ackBroadcastCalls)
+            assertEquals(1, transport(near).ackBroadcastCalls)
+            assertEquals(0, transport(far).ackBroadcastCalls)
+            assertFalse(far.trackedAckComplete(packet.packetId))
+            // The genuine complete ACK, same bitmap bytes and same
+            // TTL, is a different signed frame: it forwards, and
+            // the far sender confirms delivery.
+            assertEquals("ack", relay.receive(encodeAck(genuine)))
+            assertEquals(2, transport(relay).ackBroadcastCalls)
+            assertEquals(2, transport(near).ackBroadcastCalls)
+            assertEquals(0, transport(far).ackBroadcastCalls)
+            assertTrue(far.trackedAckComplete(packet.packetId))
+            // Repeating the genuine ACK stays deduplicated.
+            relay.receive(encodeAck(genuine))
+            relay.receive(encodeAck(decoy))
+            assertEquals(2, transport(relay).ackBroadcastCalls)
+            assertEquals(2, transport(near).ackBroadcastCalls)
+            assertEquals(0, transport(far).ackBroadcastCalls)
+            assertEquals(0, transport(relay).ackUnicastCalls)
+            sendThread.join(10_000)
+            assertFalse(sendThread.isAlive)
+            assertTrue(result!!.delivered)
+            assertEquals(1, result!!.attempts)
+            assertEquals(5, result!!.fragmentsSent)
+            relay.stop(); near.stop(); far.stop()
+        }
+
+        // The empty-bitmap mirror: a signed total-8 reset and the
+        // genuine total-5 reset also share their one bitmap byte,
+        // so the first must not eat the second -- a sender that
+        // never hears the reset never retransmits everything. No
+        // node here sent the packet, so each node's own forward
+        // proves the frame reached it.
+        run {
+            val (relay, near, far) = chain()
+            val destination = Identity.generate("destination")
+            val packetId = "ef".repeat(16)
+            val decoy = Ack(packetId, 8, emptySet()).sign(
+                destination.signingKeyPair.private,
+                destination.publicKeyBytes,
+            )
+            val genuine = Ack(packetId, 5, emptySet()).sign(
+                destination.signingKeyPair.private,
+                destination.publicKeyBytes,
+            )
+            assertTrue(decoy.verify(destination.nodeId))
+            assertTrue(genuine.verify(destination.nodeId))
+            assertArrayEquals(decoy.bitmap(), genuine.bitmap())
+            assertEquals("ack", relay.receive(encodeAck(decoy)))
+            assertEquals(1, transport(relay).ackBroadcastCalls)
+            assertEquals(1, transport(near).ackBroadcastCalls)
+            assertEquals(1, transport(far).ackBroadcastCalls)
+            assertEquals("ack", relay.receive(encodeAck(genuine)))
+            assertEquals(2, transport(relay).ackBroadcastCalls)
+            assertEquals(2, transport(near).ackBroadcastCalls)
+            assertEquals(2, transport(far).ackBroadcastCalls)
+            relay.receive(encodeAck(genuine))
+            relay.receive(encodeAck(decoy))
+            assertEquals(2, transport(relay).ackBroadcastCalls)
+            assertEquals(2, transport(near).ackBroadcastCalls)
+            assertEquals(2, transport(far).ackBroadcastCalls)
+            relay.stop(); near.stop(); far.stop()
+        }
+    }
+    @Test
     fun `control frames over 200 bytes or with extra keys are rejected`() {
         // SPEC 6.3: a control frame is at most 200 bytes and its
         // map keys are exactly the keys the encoder writes. The

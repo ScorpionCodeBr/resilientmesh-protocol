@@ -192,7 +192,7 @@ in simulation, mirroring the reference node's core behavior
   Reliable sends tracked at once are capped at 64 by default
   (past the cap the oldest tracked send is evicted); the
   `maxTrackedPackets` constructor option raises or shrinks it.
-  deduplication (per-signer dedup, signature checked first).
+  deduplication (per-signer and signed-total dedup, signature checked first).
   ACKs route back along the fragments' return path (breadcrumbs,
   mirroring `rmp/node.py`): the destination sends each ACK
   (partial, complete, reset, late-duplicate full) directly to the

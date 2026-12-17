@@ -1184,3 +1184,96 @@ def test_better_ttl_control_copy_re_floods_past_a_deflated_forward():
     clock.advance(61)
     assert tight.receive(revocation2.to_bytes()) == "revocation"
     assert sent() == 2  # the stored best never rose, so it retries
+
+
+def test_same_bitmap_ack_for_another_total_does_not_block_the_genuine_forward():
+    """The signed total is part of the ACK deduplication key (SPEC
+    section 6.6), not just the bitmap bytes. A bitmap is
+    ceil(total/8) bytes, so 0x1F is fragments 0-4 of 8 and also the
+    complete ACK of a 5-fragment packet. Fragments are
+    unauthenticated and the id and destination travel in cleartext,
+    so anyone could feed the destination forged fragments at total
+    8 under the victim packet's id and be handed a genuinely signed
+    partial ACK carrying exactly the genuine complete ACK's bitmap
+    bytes; relayed first at full TTL, it used to make the genuine
+    ACK read as a duplicate at every TTL, and the sender never
+    confirmed a delivered message. The empty reset bitmap collided
+    the same way, leaving stale confirmations trusted. Oracles are
+    the relay's actual emissions and the far sender's tracker.
+    Simulation only."""
+    from rmp.ack import Ack, decode_ack, encode_ack, is_ack
+    from rmp.transports import SimulatedMedium
+
+    class CountingMedium(SimulatedMedium):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.emissions = []
+
+        def transmit(self, sender_id, profile, data, packet_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit(sender_id, profile, data, packet_id)
+
+        def transmit_to(self, sender_id, profile, data, packet_id, target_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit_to(
+                sender_id, profile, data, packet_id, target_id
+            )
+
+    medium = CountingMedium(seed=23)
+    relay = make_node("R", medium=medium)
+    near = make_node("N", medium=medium)
+    far = make_node("F", medium=medium)
+    for node, x in ((relay, 0), (near, 60), (far, 120)):
+        medium.set_position(node.node_id, x, 0)
+
+    def relay_acks(packet_id):
+        return [
+            decode_ack(raw)
+            for sender, raw in medium.emissions
+            if sender == relay.node_id
+            and is_ack(raw)
+            and decode_ack(raw).packet_id == packet_id
+        ]
+
+    dest = Identity.generate("C")
+
+    def signed(packet_id, total, received):
+        return encode_ack(
+            Ack(packet_id, total, frozenset(received)).sign(
+                dest.sign, dest.public_key_bytes
+            )
+        )
+
+    # Complete ACK: the total-8 partial with the same bitmap byte
+    # floods first at full TTL; the genuine total-5 complete ACK
+    # must still forward and confirm the delivery.
+    packet_id = "aa" * 16
+    far._ack_tracker.expect(packet_id, 5, dest.node_id)
+    assert relay.receive(signed(packet_id, 8, range(5))) == "ack"
+    assert [(a.total, a.ttl) for a in relay_acks(packet_id)] == [(8, 4)]
+    assert not far._ack_tracker.is_complete(packet_id)
+    assert relay.receive(signed(packet_id, 5, range(5))) == "ack"
+    assert [(a.total, a.ttl) for a in relay_acks(packet_id)] == [
+        (8, 4),
+        (5, 4),
+    ]
+    assert far._ack_tracker.is_complete(packet_id)
+    # The exact genuine frame still deduplicates.
+    assert relay.receive(signed(packet_id, 5, range(5))) == "ack"
+    assert len(relay_acks(packet_id)) == 2
+
+    # Reset mirror: an empty total-8 bitmap must not eat the
+    # genuine empty total-5 reset behind it -- the sender's stale
+    # confirmations have to clear so it retransmits everything.
+    other_id = "bb" * 16
+    far._ack_tracker.expect(other_id, 5, dest.node_id)
+    assert far.receive(signed(other_id, 5, {0, 1})) == "ack"
+    assert far._ack_tracker.received(other_id) == {0, 1}
+    assert relay.receive(signed(other_id, 8, ())) == "ack"
+    assert far._ack_tracker.received(other_id) == {0, 1}
+    assert relay.receive(signed(other_id, 5, ())) == "ack"
+    assert [(a.total, a.ttl) for a in relay_acks(other_id)] == [
+        (8, 4),
+        (5, 4),
+    ]
+    assert far._ack_tracker.received(other_id) == set()

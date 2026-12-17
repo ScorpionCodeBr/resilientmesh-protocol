@@ -827,6 +827,11 @@ impl Default for ReliableOptions {
 // (packet_id, total) -> SHA-256 of each completed chunk.
 type CompletedFragments = Vec<((String, usize), Vec<[u8; 32]>)>;
 
+// One ACK flood-deduplication identity: (packet_id, signed
+// total, bitmap, signer key) -- see the `seen_acks` field for
+// why every part belongs in the key.
+type SeenAckKey = (String, i128, Vec<u8>, Vec<u8>);
+
 // Sender-side state of one reliable send in flight: the packet
 // (kept for store-and-forward on give-up), its fragment frames,
 // and what the destination has confirmed. `complete` is set only
@@ -2186,14 +2191,22 @@ pub struct MeshNode {
     // MAX_TRACKED_PACKETS; an evicted send's packet is queued for
     // store-and-forward instead of vanishing).
     ack_tracker: Vec<ReliableState>,
-    // ACKs already forwarded, as ((packet_id, bitmap, signer
-    // key), best TTL forwarded): the signer is part of the key,
-    // so a forged ACK signed with an attacker's own key cannot
-    // deduplicate-block the genuine ACK, and the best TTL lets a
-    // strictly better copy re-flood past a deflated forward (see
-    // control_frame_is_duplicate). Oldest first, bounded by
-    // MAX_SEEN_ACKS.
-    seen_acks: VecDeque<((String, Vec<u8>, Vec<u8>), i32)>,
+    // ACKs already forwarded, as ((packet_id, total, bitmap,
+    // signer key), best TTL forwarded). The signer is part of
+    // the key, so a forged ACK signed with an attacker's own
+    // key cannot deduplicate-block the genuine ACK. The signed
+    // total is too: a bitmap is only ceil(total / 8) bytes, so
+    // the partial ACK for an 8-fragment version holding
+    // fragments 0..4 -- which anyone can make the destination
+    // sign with forged unauthenticated fragments under a victim
+    // id, and an id reused across origins reaches honestly --
+    // carries the very bitmap bytes of the complete ACK for a
+    // 5-fragment version, and without the total the forwarded
+    // decoy ate the genuine ACK at the same TTL. The best TTL
+    // lets a strictly better copy re-flood past a deflated
+    // forward (see control_frame_is_duplicate). Oldest first,
+    // bounded by MAX_SEEN_ACKS.
+    seen_acks: VecDeque<(SeenAckKey, i32)>,
     // Fragment return paths for routed ACKs: (packet_id,
     // destination) -> the neighbor that delivered the completing
     // fragment of the first verified reassembly. Bounded by
@@ -4965,7 +4978,7 @@ impl MeshNode {
 
     // -- fragment ACKs (SPEC section 6.6) ------------------------------
 
-    fn remember_seen_ack(&mut self, key: (String, Vec<u8>, Vec<u8>), ttl: i32) {
+    fn remember_seen_ack(&mut self, key: SeenAckKey, ttl: i32) {
         Self::remember_control_frame(&mut self.seen_acks, key, ttl, self.max_seen_acks);
     }
 
@@ -5075,6 +5088,7 @@ impl MeshNode {
         self.remember_seen_ack(
             (
                 ack.packet_id.clone(),
+                ack.total,
                 ack.bitmap.clone(),
                 ack.signer_pubkey.clone(),
             ),
@@ -5131,12 +5145,15 @@ impl MeshNode {
     // copy at this TTL or better was already forwarded, or its
     // TTL is spent. Verification happens before the ACK is
     // remembered: a relay verifies the signature against the
-    // signer key in the frame and deduplicates per signer, so a
-    // forged ACK injected mid-path — garbage signature under the
+    // signer key in the frame and deduplicates per signer and
+    // signed total (see the `seen_acks` field), so a forged ACK
+    // injected mid-path — garbage signature under the
     // destination's key, or a valid signature under an attacker's
     // key — cannot poison the deduplication and eat the genuine
-    // ACK. Forwarding follows the breadcrumb return path when one
-    // is recorded, flooding otherwise (and whenever the directed
+    // ACK, and neither can a genuinely signed ACK for another
+    // fragment count sharing its bitmap bytes. Forwarding
+    // follows the breadcrumb return path when one is recorded,
+    // flooding otherwise (and whenever the directed
     // send is refused).
     fn handle_ack(&mut self, frame: &[u8]) {
         let Ok(ack) = decode_ack(frame) else {
@@ -5174,6 +5191,7 @@ impl MeshNode {
         }
         let key = (
             ack.packet_id.clone(),
+            ack.total,
             ack.bitmap.clone(),
             ack.signer_pubkey.clone(),
         );
@@ -9407,6 +9425,157 @@ mod tests {
     }
 
     #[test]
+    fn same_bitmap_ack_for_another_total_does_not_block_the_genuine_forward() {
+        // The signed `total` belongs to the ACK flood
+        // deduplication identity. A bitmap is only
+        // ceil(total / 8) bytes, so the partial ACK for an
+        // 8-fragment version holding fragments 0..4 carries
+        // the very bitmap bytes of the complete ACK for a
+        // 5-fragment version of the same packet id, signed by
+        // the same destination. That decoy is reachable without
+        // any key: fragments are unauthenticated and the packet
+        // id and destination travel in cleartext, so anyone can
+        // send forged total-8 fragments under a victim id to
+        // the destination and the destination itself signs the
+        // partial ACK (an id reused across origins reaches the
+        // same collision honestly). Keyed without `total`, the
+        // relay forwarded the decoy at TTL 5 and then read the
+        // genuine complete ACK at TTL 5 as a duplicate at or
+        // below the stored best, so the sender beyond the relay
+        // never confirmed delivery. Oracles are the captured
+        // emissions and the sender's tracker state, never the
+        // key formula. Simulation only: frames are captured and
+        // handed on, no radio.
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (mut x, _, _) = capturing_node("X", 9);
+        let (x_directed, _) = directed_capture(&mut x);
+        let waiting = ReliableOptions {
+            max_attempts: 3,
+            ack_wait_ms: 60_000,
+        };
+        // A real reliable send from A to X, sized by trial so
+        // the genuine packet is exactly 5 fragments whatever
+        // the packet overhead is.
+        let mut chosen = None;
+        for chars in (1..=1_000).step_by(5) {
+            let (mut a, a_frames, _) = capturing_node("A", 1);
+            let (packet, _) = a
+                .send_text_reliable(
+                    &x.node_id.clone(),
+                    &"x".repeat(chars),
+                    Encryption::Plain,
+                    waiting,
+                )
+                .unwrap();
+            let fragments = drain(&a_frames);
+            if fragments.len() == 5 {
+                chosen = Some((a, a_frames, packet, fragments));
+                break;
+            }
+            assert!(fragments.len() < 5, "stepped past a 5-fragment send");
+        }
+        let (mut a, _a_frames, packet, fragments) =
+            chosen.expect("some text length sends exactly 5 fragments");
+        assert_eq!(
+            a.poll_reliable(&packet.packet_id).unwrap().missing,
+            vec![0, 1, 2, 3, 4]
+        );
+
+        // The decoy, really signed by the destination: forged
+        // unauthenticated fragments 0..4 of a total-8 version
+        // under the victim id, delivered to X, whose last
+        // partial ACK holds exactly those fragments.
+        for index in 0..5 {
+            let forged = encode_fragment(&Fragment {
+                packet_id: packet.packet_id.clone(),
+                index,
+                total: 8,
+                chunk: vec![0xaa; 8],
+                destination: Some(x.node_id.clone()),
+                ttl: Some(DEFAULT_TTL),
+            })
+            .unwrap();
+            x.receive_from(&forged, Some(&b.node_id.clone()));
+        }
+        let decoy_frame = drain_directed(&x_directed).pop().unwrap().1;
+        let decoy = decode_ack(&decoy_frame).unwrap();
+        assert_eq!(decoy.total, 8);
+        assert_eq!(decoy.received, vec![0, 1, 2, 3, 4]);
+        assert!(!decoy.is_complete());
+        assert_eq!(decoy.ttl, 5);
+        // The relay forwards the decoy once; handed on to the
+        // sender it confirms nothing (wrong signed total).
+        assert_eq!(b.receive(&decoy_frame), ReceiveStatus::Ack);
+        let emitted = drain(&b_frames);
+        assert_eq!(emitted.len(), 1);
+        let forwarded = decode_ack(&emitted[0]).unwrap();
+        assert_eq!(forwarded.total, 8);
+        assert_eq!(forwarded.ttl, 4);
+        a.receive_from(&emitted[0], Some(&b.node_id.clone()));
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.missing, vec![0, 1, 2, 3, 4]);
+
+        // The genuine fragments really deliver at X, whose
+        // complete ACK carries the decoy's exact bitmap bytes
+        // under the same id and signer, also at TTL 5.
+        for frame in &fragments {
+            x.receive_from(frame, Some(&b.node_id.clone()));
+        }
+        assert_eq!(x.inbox().len(), 1);
+        let healthy = drain_directed(&x_directed).pop().unwrap().1;
+        let genuine = decode_ack(&healthy).unwrap();
+        assert_eq!(genuine.total, 5);
+        assert!(genuine.is_complete());
+        assert_eq!(genuine.ttl, 5);
+        assert_eq!(genuine.bitmap, decoy.bitmap);
+        assert_eq!(genuine.signer_pubkey, decoy.signer_pubkey);
+        // It is a different signed ACK, so the relay forwards
+        // it and the sender's tracker completes.
+        b.receive(&healthy);
+        let emitted = drain(&b_frames);
+        assert_eq!(emitted.len(), 1);
+        let forwarded = decode_ack(&emitted[0]).unwrap();
+        assert_eq!(forwarded.total, 5);
+        assert!(forwarded.is_complete());
+        assert_eq!(forwarded.ttl, 4);
+        a.receive_from(&emitted[0], Some(&b.node_id.clone()));
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 1);
+        // Repeats of either ACK at TTL 5 stay deduplicated.
+        b.receive(&healthy);
+        b.receive(&decoy_frame);
+        assert!(drain(&b_frames).is_empty());
+
+        // The empty-bitmap mirror: a total-8 reset and a
+        // total-5 reset for one id share their bitmap bytes
+        // too, and neither may eat the other -- the eaten one
+        // is the "retransmit everything" its sender needs.
+        let other_id = "ab".repeat(16);
+        let reset8 = signed_ack(&x, &other_id, 8, vec![], 5);
+        let reset5 = signed_ack(&x, &other_id, 5, vec![], 5);
+        assert_eq!(
+            decode_ack(&reset8).unwrap().bitmap,
+            decode_ack(&reset5).unwrap().bitmap
+        );
+        b.receive(&reset8);
+        let emitted = drain(&b_frames);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(decode_ack(&emitted[0]).unwrap().total, 8);
+        b.receive(&reset5);
+        let emitted = drain(&b_frames);
+        assert_eq!(emitted.len(), 1);
+        let forwarded = decode_ack(&emitted[0]).unwrap();
+        assert_eq!(forwarded.total, 5);
+        assert!(forwarded.received.is_empty());
+        assert_eq!(forwarded.ttl, 4);
+        b.receive(&reset8);
+        b.receive(&reset5);
+        assert!(drain(&b_frames).is_empty());
+    }
+
+    #[test]
     fn control_frames_over_200_bytes_or_extra_keys_are_rejected() {
         // SPEC 6.3: every control frame (beacon, ACK, rotation,
         // revocation, route update, fragment) fits one 200-byte
@@ -11285,7 +11454,7 @@ mod tests {
         assert_eq!(node.completed_fragments.len(), MAX_COMPLETED_FRAGMENTS);
         assert_eq!(node.last_ack_sent.len(), MAX_LAST_ACK_SENT);
         for i in 0..1_100 {
-            node.remember_seen_ack((format!("{i:032x}"), vec![1], vec![2; 32]), MAX_ACK_TTL);
+            node.remember_seen_ack((format!("{i:032x}"), 1, vec![1], vec![2; 32]), MAX_ACK_TTL);
             node.note_sent(&format!("{i:032x}"), &destination);
         }
         assert_eq!(node.seen_acks.len(), MAX_SEEN_ACKS);

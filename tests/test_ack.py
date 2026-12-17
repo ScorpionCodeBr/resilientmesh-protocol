@@ -553,7 +553,7 @@ def test_ack_forjado_nao_bloqueia_ack_genuino():
     # The forgery is remembered only under the attacker's signer
     # key: the genuine ACK with the same bitmap is a different
     # deduplication entry, not a duplicate.
-    assert (packet_id, forged.bitmap(), forged.signer_pubkey) in a._seen_acks
+    assert (packet_id, 6, forged.bitmap(), forged.signer_pubkey) in a._seen_acks
     genuine = Ack(packet_id, 6, frozenset(range(6))).sign(
         b.identity.sign, b.identity.public_key_bytes
     )
@@ -601,7 +601,7 @@ def test_ack_forjado_no_relay_nao_bloqueia_ack_genuino():
     assert relay.receive(encode_ack(forged)) == "ack"
     # The genuine ACK is not a duplicate of the forgery.
     assert relay.receive(encode_ack(genuine)) == "ack"
-    assert (packet_id, genuine.bitmap(), dest.public_key_bytes) in relay._seen_acks
+    assert (packet_id, 6, genuine.bitmap(), dest.public_key_bytes) in relay._seen_acks
     # A genuine duplicate still deduplicates: no second entry.
     assert relay.receive(encode_ack(genuine)) == "ack"
     assert len(relay._seen_acks) == 2

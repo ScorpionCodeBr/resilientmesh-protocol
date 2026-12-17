@@ -1064,7 +1064,7 @@ export class MeshNode {
     // an ACK travels back along the fragments' actual path
     // instead of flooding).
     this._ackTracker = new Map(); // packet_id -> {total, received:Set, destination, complete}
-    this._seenAcks = new Map(); // "packet_id:bitmapHex:signerHex" -> best TTL
+    this._seenAcks = new Map(); // "packet_id:total:bitmapHex:signerHex" -> best TTL
     this._completedFragments = new Map(); // "packet_id:total" -> [chunk hashes]
     this._lastAckSent = new Map(); // "packet_id:total" -> received key
     this._sentPacketIds = new Map(); // packet_id -> Set of destinations
@@ -2807,8 +2807,11 @@ export class MeshNode {
   }
 
   // Sign and send an ACK for a fragmented packet addressed to
-  // this node. Remembered first, so the copy that comes back
-  // through the flood is not forwarded again by this node.
+  // this node. Remembered first, under the same signed-total
+  // key the relay path looks up, so the copy that comes back
+  // through the flood is not forwarded again by this node --
+  // and an ACK this node originated for one total never
+  // suppresses a same-bitmap ACK for another.
   // Routed ACKs: when nextHop is given — the neighbor that
   // delivered the fragment this ACK answers — the ACK is unicast
   // to that neighbor instead of broadcast, and each relay
@@ -2841,7 +2844,7 @@ export class MeshNode {
     const bitmap = decodeAck(frame).bitmap;
     this._rememberSeen(
       this._seenAcks,
-      `${packetId}:${bitmap.toString("hex")}:${this.signingPubkey.toString("hex")}`,
+      `${packetId}:${total}:${bitmap.toString("hex")}:${this.signingPubkey.toString("hex")}`,
       this.maxSeenAcks,
       ack.ttl,
     );
@@ -2879,7 +2882,12 @@ export class MeshNode {
   // spent. Verification happens before remembering, so a forged ACK
   // cannot poison the flood deduplication and block the genuine
   // one: a relay verifies the signature against the signer key in
-  // the frame and deduplicates per signer; the origin additionally
+  // the frame and deduplicates per signer and signed total (the
+  // bitmap alone does not name an ACK: it is ceil(total / 8)
+  // bytes, so a total-8 partial holding 0..4 and the total-5
+  // complete ACK carry the same 0x1f byte, and forged
+  // unauthenticated fragments under a cleartext id make the real
+  // destination sign the decoy); the origin additionally
   // requires the signer to be the packet's destination. Completion
   // needs a single complete ACK — a union of partial bitmaps can
   // cover every index while no version ever verified — and an
@@ -2923,7 +2931,7 @@ export class MeshNode {
     const signerId = nodeIdFromPublicKey(ack.signer_pubkey);
     if (this._sentPacketIds.get(ack.packet_id)?.has(signerId)) return "ack";
     if (!ack.verifySigner()) return "dropped"; // forged: unremembered
-    const key = `${ack.packet_id}:${ack.bitmap.toString("hex")}:${ack.signer_pubkey.toString("hex")}`;
+    const key = `${ack.packet_id}:${ack.total}:${ack.bitmap.toString("hex")}:${ack.signer_pubkey.toString("hex")}`;
     if (this._seenDuplicate(this._seenAcks, key, ack.ttl)) return "dropped";
     if (ack.ttl <= 1) {
       // Spent TTL: no emission and NOT remembered, like rotations

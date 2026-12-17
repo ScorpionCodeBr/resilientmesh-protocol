@@ -1678,7 +1678,7 @@ fits a LoRa frame:
   signer, so a forgery cannot block the genuine ACK there. A relay does not know the destination, so it
   cannot verify against it — but it verifies the signature against
   the signer key in the frame and deduplicates per signer
-  (`packet_id` + bitmap + signer key): a forged ACK injected
+  (`packet_id` + signed `total` + bitmap + signer key): a forged ACK injected
   mid-path carrying the destination's public key with a garbage
   signature fails that check and is neither remembered nor
   forwarded, and one signed with the attacker's own key is a
@@ -1724,6 +1724,26 @@ fits a LoRa frame:
   healthy exact copy — a strictly healthier verified copy
   forwards again, budget-charged, at most four forwards per
   frame per node.
+
+* **The signed total is part of the ACK deduplication key.** A
+  bitmap is ceil(total/8) bytes, so one byte string names
+  different frames at different totals: 0x1F is fragments 0-4 of
+  8 and also the complete ACK of a 5-fragment packet. Fragments
+  are unauthenticated and the id and destination travel in
+  cleartext, so anyone could feed the destination forged
+  fragments at total 8 under the victim packet's id and be handed
+  a genuinely signed partial ACK carrying exactly the genuine
+  complete ACK's bitmap bytes; keyed on the bitmap alone and
+  relayed first at full TTL, it made the genuine ACK read as a
+  duplicate at every TTL, and the sender never confirmed a
+  delivered message. The empty reset bitmap collided the same
+  way, leaving stale confirmations trusted; honest id reuse
+  across origins reached it too. The key is therefore
+  `packet_id` + signed `total` + bitmap + signer key, like every
+  other ACK table that already keys by total or destination. The
+  price is one extra bounded entry per distinct signed total,
+  each still signature-verified before it is remembered and
+  charged to the control-frame budget when forwarded.
 
 ### How it flows
 
@@ -1830,7 +1850,8 @@ fits a LoRa frame:
    arrives by flood is converted back to a unicast wherever a
    breadcrumb exists, so one failed hop does not make the rest of
    the path flood. Each distinct ACK is still forwarded once
-   (deduplicated by `packet_id` + bitmap + signer key, bounded by
+   (deduplicated by `packet_id` + signed `total` + bitmap +
+   signer key, bounded by
    TTL 5). A relay verifies the signature against the signer key
    in the frame before remembering or forwarding (it does not know
    the destination, so that is the check it can run); the sender
@@ -2640,9 +2661,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 392 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 76 vector/negative checks, 108 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 179 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 393 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 109 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 180 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

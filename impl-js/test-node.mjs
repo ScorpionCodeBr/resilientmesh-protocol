@@ -2009,6 +2009,151 @@ await checkAsync("better-TTL control copy re-floods past a deflated forward (rot
   }
 });
 
+await checkAsync("same-bitmap ACK for another total does not block the genuine forward", async () => {
+  // The signed total is part of an ACK's identity, not decoration:
+  // the bitmap is ceil(total / 8) bytes, so a partial ACK for
+  // total 8 holding fragments 0..4 and the complete ACK for
+  // total 5 holding 0..4 carry the identical bitmap byte (0x1f),
+  // and an empty-bitmap reset is 0x00 for either total. This is
+  // reachable without any key: fragments are unauthenticated
+  // (CRC32 only) and the packet_id and destination travel in
+  // cleartext, so anyone who heard the genuine fragments can send
+  // the destination forged fragments claiming total 8 under the
+  // same id, and the destination itself signs the partial ACK
+  // below (id reuse across origins reaches the same collision
+  // honestly). Deduplicating the flood by id, bitmap and signer
+  // alone made that genuinely signed decoy, forwarded first at
+  // TTL 5, swallow the genuine complete ACK at the same TTL as a
+  // duplicate, so the sender beyond the relay never confirmed a
+  // delivered message. Oracles are the relay's actual emissions,
+  // the sender's tracker and its reliable-send result, in
+  // simulation over captured in-memory frames, no radio.
+  const { node: a, frames: aOut } = capturingNode({ name: "A" });
+  const { node: b, frames: bOut } = capturingNode({ name: "B" });
+  const { node: relay, frames: relayOut } = capturingNode({ name: "R" });
+  const text = "resilient mesh ".repeat(20); // 300 chars: 5 fragments
+  const promise = a.sendTextReliable(b.nodeId, text, {
+    ackWaitMs: 50,
+    maxAttempts: 2,
+  });
+  assert.equal(aOut.length, 5);
+  const genuineFragment = decodeFragment(aOut[0]);
+  assert.equal(genuineFragment.total, 5);
+  // Forged fragments claiming total 8 under the genuine id,
+  // addressed to B: B signs a partial ACK for what that version
+  // holds, fragments 0..4.
+  for (let index = 0; index < 5; index++)
+    b.receive(
+      encodeFragment({
+        packet_id: genuineFragment.packet_id,
+        index,
+        total: 8,
+        chunk: Buffer.alloc(10, 0x78),
+        destination: b.nodeId,
+        ttl: genuineFragment.ttl,
+      }),
+    );
+  const decoyFrame = bOut.at(-1);
+  const decoy = decodeAck(decoyFrame);
+  assert.equal(decoy.total, 8);
+  assert.deepEqual(decoy.received, [0, 1, 2, 3, 4]); // partial, not complete
+  assert.equal(decoy.ttl, 5);
+  assert.equal(decoy.verify(b.nodeId), true); // B really signed it
+  // The decoy floods first, exactly once, and confirms nothing at
+  // the sender: its total is not the tracked packet's total.
+  assert.equal(relay.receive(decoyFrame), "ack");
+  assert.equal(relayOut.length, 1);
+  assert.equal(decodeAck(relayOut[0]).total, 8);
+  assert.equal(decodeAck(relayOut[0]).ttl, 4);
+  assert.equal(a.receive(relayOut[0]), "ack"); // ends at A, unrecorded
+  const tracker = a._ackTracker.get(genuineFragment.packet_id);
+  assert.equal(tracker.complete, false);
+  assert.equal(tracker.received.size, 0);
+  // The genuine fragments deliver off-relay; B's complete ACK
+  // differs from the decoy only in the signed total (and so the
+  // signature): same id, same bitmap bytes, same signer, TTL 5.
+  for (const frame of aOut) b.receive(frame);
+  assert.equal(b.inbox[0].text, text);
+  const genuineFrame = bOut.at(-1);
+  const genuine = decodeAck(genuineFrame);
+  assert.equal(genuine.total, 5);
+  assert.deepEqual(genuine.received, [0, 1, 2, 3, 4]); // complete
+  assert.equal(genuine.ttl, 5);
+  assert.equal(genuine.packet_id, decoy.packet_id);
+  assert.deepEqual(genuine.bitmap, decoy.bitmap);
+  assert.deepEqual(genuine.signer_pubkey, decoy.signer_pubkey);
+  // A different signed ACK, not a duplicate: it must forward at
+  // the same TTL the decoy was forwarded at, and that emission
+  // is what completes the sender's tracker.
+  assert.equal(relay.receive(genuineFrame), "ack");
+  assert.equal(relayOut.length, 2);
+  assert.equal(decodeAck(relayOut[1]).total, 5);
+  assert.equal(decodeAck(relayOut[1]).ttl, 4);
+  assert.equal(a.receive(relayOut[1]), "ack");
+  assert.equal(tracker.complete, true);
+  // Each total stays deduplicated on its own: neither repeat
+  // draws another emission.
+  assert.equal(relay.receive(genuineFrame), "dropped");
+  assert.equal(relay.receive(decoyFrame), "dropped");
+  assert.equal(relayOut.length, 2);
+  // The originated copies coming back to B through the flood are
+  // not forwarded again by B either, for either total: the
+  // remember-on-send key and the relay lookup key are the same.
+  const bEmissions = bOut.length;
+  assert.equal(b.receive(genuineFrame), "dropped");
+  assert.equal(b.receive(decoyFrame), "dropped");
+  assert.equal(bOut.length, bEmissions);
+  const { result } = await promise;
+  assert.equal(result.delivered, true);
+  assert.equal(result.attempts, 1);
+  assert.deepEqual(result.missing, []);
+
+  // Empty-bitmap mirror: a reset is 0x00 for total 8 and total 5
+  // alike. Junk reassemblies under one id draw a genuinely
+  // signed reset per total from the destination, and the relay
+  // must forward both -- swallowing the second would leave that
+  // sender trusting partial bitmaps instead of retransmitting
+  // everything (SPEC section 6.6).
+  {
+    const { node: dest, frames: destOut } = capturingNode({ name: "B" });
+    const { node: resetRelay, frames: resetRelayOut } = capturingNode({
+      name: "R",
+    });
+    const packetId = "ab".repeat(16);
+    const junkReassembly = (total) => {
+      for (let index = 0; index < total; index++)
+        dest.receive(
+          encodeFragment({
+            packet_id: packetId,
+            index,
+            total,
+            chunk: Buffer.alloc(10, 0xff),
+            destination: dest.nodeId,
+            ttl: 5,
+          }),
+        );
+      return destOut.at(-1);
+    };
+    const reset8Frame = junkReassembly(8);
+    const reset5Frame = junkReassembly(5);
+    const reset8 = decodeAck(reset8Frame);
+    const reset5 = decodeAck(reset5Frame);
+    assert.deepEqual(reset8.received, []);
+    assert.deepEqual(reset5.received, []);
+    assert.deepEqual(reset5.bitmap, reset8.bitmap);
+    assert.equal(reset8.verify(dest.nodeId), true);
+    assert.equal(reset5.verify(dest.nodeId), true);
+    assert.equal(resetRelay.receive(reset8Frame), "ack");
+    assert.equal(resetRelay.receive(reset5Frame), "ack");
+    assert.equal(resetRelayOut.length, 2);
+    assert.equal(decodeAck(resetRelayOut[0]).total, 8);
+    assert.equal(decodeAck(resetRelayOut[1]).total, 5);
+    assert.equal(resetRelay.receive(reset8Frame), "dropped");
+    assert.equal(resetRelay.receive(reset5Frame), "dropped");
+    assert.equal(resetRelayOut.length, 2);
+  }
+});
+
 // -- routed ACKs (SPEC section 6.6): breadcrumbs carry ACKs back
 // along the fragments' return path instead of flooding them,
 // mirroring tests/test_ack.py. Simulation only: frames cross

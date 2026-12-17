@@ -1190,24 +1190,56 @@ class MeshNode(
     // fragments the receiver confirmed.
     private val ackTracker = AckTracker(maxTracked = maxTrackedPackets)
 
-    // ACK frames already seen, as (packet_id, bitmap hex, signer
-    // pubkey hex) -> the best (highest) TTL at which the ACK was
-    // forwarded or remembered here (flood deduplication). A copy
-    // at or below that TTL is a duplicate; a strictly higher-TTL
-    // copy is forwarded again, because the unsigned TTL lets a
-    // deflated-but-not-spent copy arrive first (re-emitted at
-    // TTL 2 by anyone who heard the genuine ACK, or delivered by
-    // a long honest detour) — marking it plainly seen made the
-    // later healthy TTL-5 exact copy read as a duplicate of a
-    // frame that only ever went one more hop, so nodes beyond the
-    // next hop never got it. The bounded price is at most 4
-    // forwards per frame per node (the TTL 2, 3, 4, 5 staircase),
-    // each charged to the control-frame budget; inflating the
-    // unsigned TTL straight to 5 in one shot was already
-    // possible. The signer is part of the key, so a forged ACK
-    // signed with an attacker's own key cannot deduplicate-block
-    // the genuine ACK (see handleAck).
-    private val seenAcks = LinkedHashMap<Triple<String, String, String>, Int>()
+    /** True when a tracked reliable send has its complete ACK
+     * (diagnostics/tests). */
+    internal fun trackedAckComplete(packetId: String): Boolean =
+        ackTracker.isComplete(packetId)
+
+    // ACK frames already seen, as (packet_id, signed total,
+    // bitmap hex, signer pubkey hex) -> the best (highest) TTL at
+    // which the ACK was forwarded or remembered here (flood
+    // deduplication). A copy at or below that TTL is a duplicate;
+    // a strictly higher-TTL copy is forwarded again, because the
+    // unsigned TTL lets a deflated-but-not-spent copy arrive
+    // first (re-emitted at TTL 2 by anyone who heard the genuine
+    // ACK, or delivered by a long honest detour) — marking it
+    // plainly seen made the later healthy TTL-5 exact copy read
+    // as a duplicate of a frame that only ever went one more hop,
+    // so nodes beyond the next hop never got it. The bounded
+    // price is at most 4 forwards per frame per node (the TTL 2,
+    // 3, 4, 5 staircase), each charged to the control-frame
+    // budget; inflating the unsigned TTL straight to 5 in one
+    // shot was already possible. The signer is part of the key,
+    // so a forged ACK signed with an attacker's own key cannot
+    // deduplicate-block the genuine ACK (see handleAck). The
+    // signed total is part of it too: the bitmap is
+    // ceil(total / 8) bytes, so a genuinely signed partial ACK
+    // for total 8 holding fragments 0..4 carries the same single
+    // bitmap byte as the complete ACK for total 5 holding 0..4
+    // (likewise their empty-bitmap resets). Fragments are
+    // unauthenticated and the packet_id and destination travel in
+    // cleartext, so anyone can have the destination itself sign
+    // that total-8 partial by sending it forged fragments naming
+    // the victim's id, and an id is only unique per origin, so a
+    // same-id packet of another size reaches the same place
+    // honestly too. Without the total, the decoy forwarded first
+    // at full TTL was the deduplication entry for the genuine
+    // complete ACK at the same TTL, and the sender never
+    // confirmed a delivered message.
+    private data class SeenAckKey(
+        val packetId: String,
+        val total: Int,
+        val bitmapHex: String,
+        val signerPubkeyHex: String,
+    )
+
+    private val seenAcks = LinkedHashMap<SeenAckKey, Int>()
+
+    /** The one deduplication key for [ack], for every site that
+     * remembers or looks an ACK up (originated and relayed). */
+    private fun seenAckKey(ack: Ack): SeenAckKey = SeenAckKey(
+        ack.packetId, ack.total, ack.bitmap().toHex(), ack.signerPubkey.toHex(),
+    )
 
     // Fragmented packets already completed and delivered here, as
     // (packet_id, total) -> the SHA-256 of each chunk, in index
@@ -3139,7 +3171,7 @@ class MeshNode(
     /** Remember an ACK at the best TTL forwarded/remembered here
      * (see [rememberRotation]: an update does not refresh the
      * insertion-ordered eviction order). */
-    private fun rememberAck(key: Triple<String, String, String>, ttl: Int) {
+    private fun rememberAck(key: SeenAckKey, ttl: Int) {
         seenAcks[key] = ttl
         while (seenAcks.size > maxSeenAcks) {
             seenAcks.remove(seenAcks.keys.first())
@@ -3190,10 +3222,7 @@ class MeshNode(
         val signed = ack.sign(identity.signingKeyPair.private, identity.publicKeyBytes)
         // Originated here at full TTL: remembered at that TTL, so
         // a returning copy never re-forwards.
-        rememberAck(
-            Triple(signed.packetId, signed.bitmap().toHex(), signed.signerPubkey.toHex()),
-            signed.ttl,
-        )
+        rememberAck(seenAckKey(signed), signed.ttl)
         // Routed ACKs (v0.7): when `nextHop` is given — the neighbor
         // that delivered the fragment this ACK answers — the ACK is
         // unicast to that neighbor instead of broadcast, and each
@@ -3223,7 +3252,9 @@ class MeshNode(
         // A relay does not know the destination, so it cannot verify
         // against it — but it verifies the signature against the
         // signer key in the frame (Ack.verifySigner) and deduplicates
-        // per signer. Remembering first under (packet_id, bitmap)
+        // per signer and signed total (see seenAcks: the same bitmap
+        // bytes under another total are a different signed frame).
+        // Remembering first under (packet_id, bitmap)
         // alone let a forged ACK injected mid-path — signed with the
         // attacker's own key, or carrying the destination's public
         // key with a garbage signature — poison the relay's seen
@@ -3233,7 +3264,8 @@ class MeshNode(
         // unremembered, the own-key forgery is a different
         // deduplication entry from the genuine ACK (and still dies
         // at the origin, the trust boundary), and genuine copies —
-        // same signer, same bitmap — still deduplicate as before.
+        // same signer, same total, same bitmap — still deduplicate
+        // as before.
         if (ack.packetId in ackTracker && ackTracker.record(ack)) {
             // I originated the packet and the ACK is genuine (signed
             // by its destination, right fragment count): it ends
@@ -3260,7 +3292,7 @@ class MeshNode(
             return
         }
         if (!ack.verifySigner()) return // forged signature: neither remembered nor forwarded
-        val key = Triple(ack.packetId, ack.bitmap().toHex(), ack.signerPubkey.toHex())
+        val key = seenAckKey(ack)
         // The signature was verified above, before this check, so
         // a strictly higher-TTL copy that falls through here is
         // already known genuine under its signer; a copy at or

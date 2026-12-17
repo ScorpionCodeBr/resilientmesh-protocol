@@ -1158,10 +1158,13 @@ class Node:
         # must not stand in for the healthy flood behind it.
         self._seen_rotations: dict[tuple[str, str], int] = {}
         self._seen_revocations: dict[str, int] = {}
-        # (packet_id, bitmap, signer_pubkey): the signer is part of
-        # the key, so a forged ACK signed with an attacker's own key
-        # cannot deduplicate-block the genuine ACK (see _handle_ack).
-        self._seen_acks: dict[tuple[str, bytes, bytes], int] = {}  # -> best TTL
+        # (packet_id, total, bitmap, signer_pubkey): the signer is
+        # part of the key, so a forged ACK signed with an attacker's
+        # own key cannot deduplicate-block the genuine ACK, and so
+        # is the signed total -- a bitmap is ceil(total/8) bytes, so
+        # the same bitmap bytes describe different packets at
+        # different totals (see _handle_ack).
+        self._seen_acks: dict[tuple[str, int, bytes, bytes], int] = {}  # -> best TTL
         # Fragment return paths for routed ACKs (v0.7, see
         # `_remember_breadcrumb`): (packet_id, destination) -> the
         # neighbor that delivered the completing fragment of the
@@ -3070,7 +3073,7 @@ class Node:
                 )
         return reached
 
-    def _remember_ack(self, key: tuple[str, bytes, bytes], ttl: int) -> None:
+    def _remember_ack(self, key: tuple[str, int, bytes, bytes], ttl: int) -> None:
         """Remember a forwarded ACK and the TTL it was forwarded
         at (bounded flood deduplication). Updating an existing
         entry keeps its eviction place."""
@@ -3136,7 +3139,7 @@ class Node:
             return False
         ack = ack.sign(self.identity.sign, self.identity.public_key_bytes)
         self._remember_ack(
-            (ack.packet_id, ack.bitmap(), ack.signer_pubkey), ack.ttl
+            (ack.packet_id, ack.total, ack.bitmap(), ack.signer_pubkey), ack.ttl
         )
         raw = encode_ack(ack)
         if next_hop is not None:
@@ -3196,6 +3199,23 @@ class Node:
         budget-charged, at most four forwards per frame per node
         (see `_handle_rotation`).
 
+        The signed `total` is part of the deduplication key, not
+        just the bitmap bytes. A bitmap is ceil(total/8) bytes, so
+        one byte string names different frames at different totals:
+        0x1F is fragments 0-4 of 8 and also the complete ACK for a
+        5-fragment packet. Fragments are unauthenticated and the id
+        and destination travel in cleartext, so anyone could feed
+        the destination forged fragments at total 8 under the
+        victim packet's id and be handed a genuinely signed partial
+        ACK with exactly those bitmap bytes; relayed first at full
+        TTL, it made the genuine complete ACK read as a duplicate
+        at every TTL, and the sender never confirmed a delivered
+        message (the empty reset bitmap collided the same way).
+        Honest id reuse across origins reached it too -- every
+        other ACK table already keys by total or destination. The
+        price is one extra bounded entry per distinct signed total,
+        each still signature-verified and budget-charged.
+
         Routed ACKs (v0.7): when this node relayed fragments of the
         packet, its breadcrumb says which neighbor sent them, and the
         ACK is unicast to that neighbor — back along the fragments'
@@ -3235,7 +3255,7 @@ class Node:
             return
         if not ack.verify_signer():
             return  # forged signature: neither remembered nor forwarded
-        key = (ack.packet_id, ack.bitmap(), ack.signer_pubkey)
+        key = (ack.packet_id, ack.total, ack.bitmap(), ack.signer_pubkey)
         if ack.ttl <= self._seen_acks.get(key, -1):
             return  # forwarded already with as many hops left
         if ack.ttl <= 1:

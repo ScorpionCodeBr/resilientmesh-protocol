@@ -416,6 +416,25 @@ check("rotation and revocation TTLs are capped at 0..5 at decode", () => {
   }
 });
 
+check("ACK TTL is capped at 0..5 at decode", () => {
+  // The ACK mirror of the rotation/revocation pin above, and
+  // parity with Python, Kotlin and Rust: the TTL is the one
+  // unsigned field (relays decrement it), so an inflated copy
+  // must not flood past the TTL-5 radius or extend the node's
+  // better-TTL dedup staircase (at most 4 forwards per frame
+  // per node). The boundaries still decode -- TTL 0 is spent,
+  // not malformed. Only the unsigned TTL changes; every signed
+  // field is the genuine vector's.
+  const ack = decodeAck(Buffer.from(vectors.acks[0].hex, "hex"));
+  for (const ttl of [0, 5])
+    assert.equal(decodeAck(encodeAck({ ...ack, ttl })).ttl, ttl);
+  for (const ttl of [6, -1])
+    assert.throws(
+      () => decodeAck(encodeAck({ ...ack, ttl })),
+      /ACK ttl out of range/,
+    );
+});
+
 check("canonical JSON floats use the Python repr spelling", () => {
   // The signing form is Python's json spelling: exponent below 1e-4
   // and at 1e16. JS String() switches at 1e-6/1e21, which spelled

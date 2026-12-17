@@ -285,6 +285,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "better-TTL control copy re-floods past a deflated forward"),
         "Rust": (f"{RS}/node.rs", "better_ttl_control_copy_re_floods_past_a_deflated_forward"),
     },
+    "same-bitmap ACK for another total does not block the genuine forward": {
+        "Python": (f"{PY}/test_limits.py", "test_same_bitmap_ack_for_another_total_does_not_block_the_genuine_forward"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "same-bitmap ACK for another total does not block the genuine forward"),
+        "JavaScript": (f"{JS}/test-node.mjs", "same-bitmap ACK for another total does not block the genuine forward"),
+        "Rust": (f"{RS}/node.rs", "same_bitmap_ack_for_another_total_does_not_block_the_genuine_forward"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]
