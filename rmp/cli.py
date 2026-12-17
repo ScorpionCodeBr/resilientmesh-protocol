@@ -57,6 +57,7 @@ import sys
 import threading
 import time
 
+from rmp import __version__
 from rmp.identity import Identity
 from rmp.node import Node
 from rmp.packet import Packet, PacketType
@@ -609,8 +610,11 @@ def cmd_node(args) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="rmp", description="ResilientMesh Protocol (RMP) — v1.0"
+        prog="rmp",
+        description=f"ResilientMesh Protocol (RMP) — v{__version__}",
     )
+    parser.add_argument("--version", action="version",
+                        version=f"rmp {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_keygen = sub.add_parser("keygen", help="generate a new identity")

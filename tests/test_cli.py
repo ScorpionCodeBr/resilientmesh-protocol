@@ -492,3 +492,20 @@ def test_cli_port_in_use_suggests_another_port(tmp_path, capsys):
     assert rc == 1
     err = capsys.readouterr().err
     assert "already in use" in err and "pick another --port" in err
+
+
+def test_version_flag_and_module_entry(capsys):
+    """`rmp --version` and `python -m rmp` must work for a fresh user."""
+    import pytest
+
+    from rmp import __version__
+    from rmp.cli import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.strip() == f"rmp {__version__}"
+
+    import rmp.__main__ as module_entry
+
+    assert module_entry.main is main
