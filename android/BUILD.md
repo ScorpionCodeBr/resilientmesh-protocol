@@ -1,6 +1,6 @@
 # Building the Android app
 
-> **Honest status (updated 2026-12-16): the app COMPILES —
+> **Honest status (updated 2026-12-17): the app COMPILES —
 > `:app:assembleDebug` succeeded and produced a signed debug APK
 > (see below). It has still never run on a phone.** What was
 > compiled and tested is the `:core` module (pure Kotlin/JVM,
@@ -19,8 +19,11 @@
 > ```bash
 > gradle :core:test :app:assembleDebug
 > # APK: android/app/build/outputs/apk/debug/app-debug.apk
-> # Verified 2026-12-16: BUILD SUCCESSFUL, 7,878,020 bytes,
-> # sha256 6896294ab9b3e88cb1c5d49a727d8a8205105c5ef3c33ed9058e3e0100af2f02,
+> # Verified 2026-12-17 (clean rebuild of the frozen v1.0 tree):
+> # BUILD SUCCESSFUL, 7,624,532 bytes,
+> # sha256 74cf2cab29605c070fafe86c3c9c2f41e59d9348888f380e6df2e38d4791ad32
+> # (size/hash vary per build — debug signing and zip timestamps;
+> # they identify that build, not a reproducible artifact),
 > # package br.dev.scorpioncode.rmp 1.0.0, minSdk 33, targetSdk 34,
 > # apksigner v2 verified, launchable MainActivity.
 > ```
