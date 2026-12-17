@@ -1511,9 +1511,12 @@ pub enum RouteUpdateOutcome {
     Retracted,
     /// Stale, malformed, a route to self, or the table is full.
     Rejected,
-    /// A retraction for a destination with no route (nothing to
-    /// remove; the generation is still remembered when the source
-    /// table has room for it).
+    /// A retraction for a destination with no live route: a
+    /// never-seen or strictly newer generation is remembered when
+    /// the source table has room for it, while a repeat of the
+    /// remembered generation changes nothing -- no expiry renewal,
+    /// no eviction-place touch, only a distance-drop marker, if
+    /// any, is locked.
     Ignored,
     /// A refresh re-costed the route to infinity or beyond (the
     /// neighbor's advertised metric did not move, this node's link
@@ -1946,6 +1949,21 @@ impl RouteTable {
         // recovery can resurrect it.
         self.distance_dropped
             .retain(|dropped| dropped.destination != destination);
+        if !removed
+            && self
+                .seen
+                .iter()
+                .any(|(dest, seen, _)| dest == destination && *seen == seqno)
+        {
+            // One-shot state, never a refresh (SPEC section 4.7):
+            // this generation is already remembered and no live
+            // route was removed, so a repeat -- a captured frame
+            // replayed while its signer stays a neighbor -- renews
+            // neither the expiry nor the eviction place. A
+            // distance-drop marker was still locked above, keeping
+            // the original expiry.
+            return RouteUpdateOutcome::Ignored;
+        }
         self.remember_seen(destination, seqno, now_ms);
         if removed {
             RouteUpdateOutcome::Retracted
@@ -10836,6 +10854,105 @@ mod tests {
             RouteUpdateOutcome::Accepted
         );
         assert_eq!(table.lookup(&dest, T0).unwrap().metric, 63_512);
+    }
+
+    #[test]
+    fn replayed_retraction_cannot_keep_a_destination_dead() {
+        // A retraction is one-shot state, never a refresh (SPEC
+        // 4.7). Route frames carry no timestamp or nonce, so anyone
+        // in range can capture an honest neighbor's one-shot
+        // retraction and replay the exact bytes while the signer
+        // remains a neighbor. That used to renew the tombstone's
+        // 90 s expiry (and its eviction place) every time, even with
+        // no route left to remove, so one captured frame a minute
+        // suppressed a live destination's route forever. Times are
+        // literals against the 90 s expiry; the oracle is the
+        // observable outcome and lookup. Simulation only; no radio.
+        let (mut victim, _victim_frames, victim_clock) = capturing_node("V", 21);
+        let (mut relay, relay_frames, relay_clock) = capturing_node("R", 22);
+        let destination = plain_node("D", 23).node_id;
+        let finite = signed_route_frame(&relay, vec![(&destination, 256, 1)]);
+        let retraction = signed_route_frame(&relay, vec![(&destination, 65_535, 1)]);
+        // The signer stays an honest current neighbor throughout:
+        // that is what makes the captured frame replayable at all.
+        let set_time = |offset_ms: i64| {
+            victim_clock.set(T0 + offset_ms);
+            relay_clock.set(T0 + offset_ms);
+        };
+        beacon_to(&mut relay, &relay_frames, &mut victim);
+        victim.receive(&finite);
+        assert_eq!(victim.route_to(&destination).unwrap().next_hop, relay.node_id);
+        assert_eq!(victim.route_to(&destination).unwrap().metric, 512);
+        victim.receive(&retraction);
+        assert_eq!(victim.route_to(&destination), None);
+        set_time(60_000);
+        beacon_to(&mut relay, &relay_frames, &mut victim);
+        victim.receive(&retraction); // the captured bytes, replayed
+        // (a) Inside the original 90 s the tombstone still does its
+        // job.
+        set_time(80_000);
+        beacon_to(&mut relay, &relay_frames, &mut victim);
+        victim.receive(&finite);
+        assert_eq!(victim.route_to(&destination), None);
+        // Past the original expiry the replay bought nothing: the
+        // live destination is re-learned. (A replay after this point
+        // would remove the live route again, like any retraction
+        // from its next hop -- no tombstone is ever held open by
+        // replaying into an empty table.)
+        set_time(95_000);
+        beacon_to(&mut relay, &relay_frames, &mut victim);
+        victim.receive(&finite);
+        assert_eq!(victim.route_to(&destination).unwrap().metric, 512);
+
+        let own = "11".repeat(32);
+        let new_table = |max_seen: usize| {
+            RouteTable::new(own.clone(), ROUTE_EXPIRY_MS, MAX_ROUTES, max_seen)
+        };
+        // (b) Never seen: the tombstone is still created, but born
+        // non-renewable.
+        let mut table = new_table(MAX_SEEN_DESTINATIONS);
+        assert_eq!(table.update("dest", "next", 1, 65_535, 256, T0), RouteUpdateOutcome::Ignored);
+        assert_eq!(table.update("dest", "next", 1, 65_535, 256, T0 + 60_000), RouteUpdateOutcome::Ignored);
+        assert_eq!(table.update("dest", "next", 1, 0, 256, T0 + 80_000), RouteUpdateOutcome::Rejected);
+        assert_eq!(table.update("dest", "next", 1, 0, 256, T0 + 95_000), RouteUpdateOutcome::Accepted);
+        assert!(table.lookup("dest", T0 + 95_000).is_some());
+
+        // (c) A strictly higher sequence number replaces the
+        // tombstone and blocks for its own window; a replay of it
+        // renews nothing.
+        let mut table = new_table(MAX_SEEN_DESTINATIONS);
+        assert_eq!(table.update("dest", "next", 1, 65_535, 256, T0), RouteUpdateOutcome::Ignored);
+        assert_eq!(table.update("dest", "next", 2, 65_535, 256, T0 + 60_000), RouteUpdateOutcome::Ignored);
+        assert_eq!(table.update("dest", "next", 2, 0, 256, T0 + 95_000), RouteUpdateOutcome::Rejected);
+        assert_eq!(table.update("dest", "next", 2, 65_535, 256, T0 + 95_000), RouteUpdateOutcome::Ignored);
+        // 155 s: past the second window (60 + 90).
+        assert_eq!(table.update("dest", "next", 2, 0, 256, T0 + 155_000), RouteUpdateOutcome::Accepted);
+        assert!(table.lookup("dest", T0 + 155_000).is_some());
+
+        // (d) A distance-dropped generation: a same-sequence
+        // retraction still locks it, but keeps the original expiry.
+        let mut table = new_table(MAX_SEEN_DESTINATIONS);
+        assert_eq!(table.update("dest", "next-a", 5, 63_000, 256, T0), RouteUpdateOutcome::Accepted);
+        assert_eq!(table.update("dest", "next-a", 5, 63_000, 4_096, T0), RouteUpdateOutcome::Unreachable);
+        assert_eq!(table.lookup("dest", T0), None);
+        assert_eq!(table.update("dest", "next-a", 5, 65_535, 256, T0 + 60_000), RouteUpdateOutcome::Ignored);
+        // 70 s: locked, so even a clean path is refused.
+        assert_eq!(table.update("dest", "next-b", 5, 1_000, 256, T0 + 70_000), RouteUpdateOutcome::Rejected);
+        // 95 s after the drop: the lock expired with it.
+        assert_eq!(table.update("dest", "next-b", 5, 1_000, 256, T0 + 95_000), RouteUpdateOutcome::Accepted);
+        assert_eq!(table.lookup("dest", T0 + 95_000).unwrap().metric, 1_256);
+
+        // (e) No eviction-place touch: a replayed tombstone is still
+        // the oldest entry, so past the cap it is the one evicted.
+        let mut table = new_table(3);
+        for dest in ["r0", "r1", "r2"] {
+            assert_eq!(table.update(dest, "next", 1, 65_535, 256, T0), RouteUpdateOutcome::Ignored);
+        }
+        assert_eq!(table.update("r0", "next", 1, 65_535, 256, T0 + 60_000), RouteUpdateOutcome::Ignored);
+        assert_eq!(table.update("r3", "next", 1, 65_535, 256, T0 + 60_000), RouteUpdateOutcome::Ignored);
+        assert_eq!(table.update("r1", "next", 1, 0, 256, T0 + 60_000), RouteUpdateOutcome::Rejected);
+        assert_eq!(table.update("r0", "next", 1, 0, 256, T0 + 60_000), RouteUpdateOutcome::Accepted);
+        assert!(table.lookup("r0", T0 + 60_000).is_some());
     }
 
     #[test]

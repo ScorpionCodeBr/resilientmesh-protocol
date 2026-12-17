@@ -56,7 +56,12 @@ package br.dev.scorpioncode.rmp
 //   neighbor's direct route. The source table remembers the
 //   generation, so a stale finite advertisement cannot resurrect
 //   the route; the entry itself expires after 90 s, so a live
-//   destination is re-learned at most one expiry window later.
+//   destination is re-learned at most one expiry window later. A
+//   retraction is one-shot state, never a refresh: repeating one
+//   for a generation already remembered, with no live route left
+//   to remove, changes nothing (no expiry renewal, no
+//   eviction-place touch), so a captured frame replayed while its
+//   signer stays a neighbor cannot keep a destination dead.
 // * A refresh may re-cost a route, never re-route it. When the same
 //   neighbor re-advertises the same destination at the same
 //   advertised metric, only this node's measured link cost may have
@@ -267,8 +272,11 @@ class RouteTable(
      * retraction removed the route), "rejected" (stale, malformed, a
      * route to self, a finite advertisement whose total reaches
      * infinity, or the table is full), or "ignored" (a retraction
-     * for a destination with no route — the source table was still
-     * updated). A stored metric never reaches INFINITY_METRIC: a
+     * for a destination with no live route: a never-seen or
+     * strictly newer generation is remembered when the source
+     * table has room, while a repeat of the remembered generation
+     * changes nothing — no expiry renewal, no eviction-place
+     * touch, only a distance-drop marker, if any, is locked). A stored metric never reaches INFINITY_METRIC: a
      * total of 65534 is storable, 65535 is not, and a too-far entry
      * records no sequence number, so a later clean advertisement
      * from the same or a newer generation can still win.
@@ -467,6 +475,16 @@ class RouteTable(
         // A retraction after a distance drop locks the generation
         // like any other: no same-generation recovery after it.
         distanceDropped.remove(destination)
+        if (!removed && seenSeqno[destination] == seqno) {
+            // One-shot state, never a refresh (SPEC section 4.7):
+            // this generation is already remembered and no live
+            // route was removed, so a repeat -- a captured frame
+            // replayed while its signer stays a neighbor -- renews
+            // neither the expiry nor the eviction place. A
+            // distance-drop marker was still locked above, keeping
+            // the original expiry.
+            return "ignored"
+        }
         rememberSeenLocked(destination, seqno, now)
         return if (removed) "retracted" else "ignored"
     }

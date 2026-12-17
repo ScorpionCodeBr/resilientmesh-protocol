@@ -80,7 +80,11 @@ Design decisions (read before changing this file):
   no route) is rejected. The source-table entry itself expires after
   90 s, so a genuinely live destination is re-learned at most one
   expiry window later — and meanwhile the flood fallback still
-  delivers to it. There is no periodic sequence-number bump and no
+  delivers to it. A retraction is one-shot state, never a refresh:
+  repeating one for a generation already remembered, with no live
+  route left to remove, changes nothing (no expiry renewal, no
+  eviction-place touch), so a captured frame replayed while its
+  signer stays a neighbor cannot keep a destination dead. There is no periodic sequence-number bump and no
   Babel-style sequence-number request yet (future work, SPEC 4.7).
 * **At most 2 routes per update frame.** A frame with 2 entries is
   192 bytes and still fits a 200-byte LoRa frame; 3 entries are 231
@@ -371,7 +375,12 @@ class RouteTable:
         * ``"rejected"`` — stale, malformed, a route to self, or
           the table is full;
         * ``"ignored"`` — a retraction for a destination with no
-          route and no source-table entry (nothing to do);
+          live route: a never-seen or strictly newer generation is
+          remembered in the source table (when it has room), while
+          a repeat of the remembered generation changes nothing —
+          no expiry renewal and no eviction-place touch, only a
+          distance-drop marker, if any, is locked (see
+          ``_retract_locked``);
         * ``"unreachable"`` — a refresh whose re-costed metric
           reached infinity dropped the route, without locking its
           generation (see ``_distance_dropped``). A finite entry
@@ -604,6 +613,17 @@ class RouteTable:
         storing it anyway is what let retractions for ever-new
         destinations grow the table without bound."""
         removed = self._routes.pop(destination, None) is not None
+        if not removed and self._seen_seqno.get(destination) == seqno:
+            # One-shot state, never a refresh (SPEC section 4.7):
+            # this generation is already remembered and no live
+            # route was removed, so a repeat -- a captured frame
+            # replayed while its signer stays a neighbor -- renews
+            # neither the expiry nor the eviction place. The one
+            # exception is a distance-drop marker: the retraction
+            # still locks that generation, keeping the original
+            # expiry.
+            self._distance_dropped.pop(destination, None)
+            return "ignored"
         self._remember_seen_locked(destination, seqno, now)
         return "retracted" if removed else "ignored"
 

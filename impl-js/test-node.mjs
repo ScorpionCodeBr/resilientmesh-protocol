@@ -6026,4 +6026,116 @@ check("a throwing onMessage cannot kill the complete fragment ACK", () => {
   );
 });
 
+check("replayed retraction cannot keep a destination dead", () => {
+  // A retraction is one-shot state, never a refresh (SPEC 4.7).
+  // Route frames carry no timestamp or nonce, so anyone in range can
+  // capture an honest neighbor's one-shot retraction and replay the
+  // exact bytes while the signer remains a neighbor. That used to
+  // renew the tombstone's 90 s expiry (and its eviction place) every
+  // time, even with no route left to remove, so one captured frame a
+  // minute suppressed a live destination's route forever. Times are
+  // literals against the 90 s expiry; the oracle is the observable
+  // outcome and lookup. Simulation only; no radio.
+  let nowMs = Date.now();
+  const now = () => nowMs;
+  const { node: victim } = capturingNode({ name: "V", now });
+  const { node: relay, frames: relayOut } = capturingNode({ name: "R", now });
+  const destination = new MeshNode({ name: "D" }).nodeId;
+  const frame = (metric) =>
+    encodeRouteUpdate(
+      signRouteUpdate(
+        [{ destination, metric, seqno: 1 }],
+        relay.signingPubkey,
+        (bytes) => cryptoSign(null, bytes, relay._signingPrivateKey),
+      ),
+    );
+  const finite = frame(256);
+  const retraction = frame(65_535);
+  // The signer stays an honest current neighbor throughout: that is
+  // what makes the captured frame replayable at all.
+  const beacon = () => {
+    relayOut.length = 0;
+    relay.sendBeacon();
+    victim.receive(relayOut.shift());
+  };
+  beacon();
+  assert.equal(victim.receive(finite), "route-update");
+  assert.equal(victim.routes.lookup(destination).nextHop, relay.nodeId);
+  assert.equal(victim.routes.lookup(destination).metric, 512);
+  assert.equal(victim.receive(retraction), "route-update");
+  assert.equal(victim.routes.lookup(destination), null);
+  nowMs += 60_000;
+  beacon();
+  victim.receive(retraction); // the captured bytes, replayed
+  // (a) Inside the original 90 s the tombstone still does its job.
+  nowMs += 20_000; // 80 s after the retraction
+  beacon();
+  victim.receive(finite);
+  assert.equal(victim.routes.lookup(destination), null);
+  // Past the original expiry the replay bought nothing: the live
+  // destination is re-learned. (A replay after this point would
+  // remove the live route again, like any retraction from its next
+  // hop -- no tombstone is ever held open by replaying into an
+  // empty table.)
+  nowMs += 15_000; // 95 s after the retraction
+  beacon();
+  victim.receive(finite);
+  assert.equal(victim.routes.lookup(destination).metric, 512);
+
+  // (b) Never seen: the tombstone is still created, but born
+  // non-renewable.
+  let t = 1_000_000;
+  let table = new RouteTable("self", { now: () => t });
+  assert.equal(table.update("dest", "next", 1, 65_535), "ignored");
+  t += 60_000;
+  assert.equal(table.update("dest", "next", 1, 65_535), "ignored");
+  t += 20_000; // 80 s: still blocked
+  assert.equal(table.update("dest", "next", 1, 0), "rejected");
+  t += 15_000; // 95 s: learnable
+  assert.equal(table.update("dest", "next", 1, 0), "accepted");
+  assert.ok(table.lookup("dest"));
+
+  // (c) A strictly higher sequence number replaces the tombstone and
+  // blocks for its own window; a replay of it renews nothing.
+  t = 1_000_000;
+  table = new RouteTable("self", { now: () => t });
+  assert.equal(table.update("dest", "next", 1, 65_535), "ignored");
+  t += 60_000;
+  assert.equal(table.update("dest", "next", 2, 65_535), "ignored");
+  t += 35_000; // 95 s after the first, 35 s into the second
+  assert.equal(table.update("dest", "next", 2, 0), "rejected");
+  assert.equal(table.update("dest", "next", 2, 65_535), "ignored"); // replay
+  t += 60_000; // 155 s: past the second window (60 + 90)
+  assert.equal(table.update("dest", "next", 2, 0), "accepted");
+  assert.ok(table.lookup("dest"));
+
+  // (d) A distance-dropped generation: a same-sequence retraction
+  // still locks it, but keeps the original expiry.
+  t = 1_000_000;
+  table = new RouteTable("self", { now: () => t });
+  assert.equal(table.update("dest", "next-a", 5, 63_000, { linkCost: 256 }), "accepted");
+  assert.equal(table.update("dest", "next-a", 5, 63_000, { linkCost: 4_096 }), "unreachable");
+  assert.equal(table.lookup("dest"), null);
+  t += 60_000;
+  assert.equal(table.update("dest", "next-a", 5, 65_535), "ignored");
+  t += 10_000; // 70 s: locked, so even a clean path is refused
+  assert.equal(table.update("dest", "next-b", 5, 1_000, { linkCost: 256 }), "rejected");
+  t += 25_000; // 95 s after the drop: the lock expired with it
+  assert.equal(table.update("dest", "next-b", 5, 1_000, { linkCost: 256 }), "accepted");
+  assert.equal(table.lookup("dest").metric, 1_256);
+
+  // (e) No eviction-place touch: a replayed tombstone is still the
+  // oldest entry, so past the cap it is the one evicted.
+  t = 1_000_000;
+  table = new RouteTable("self", { now: () => t, maxSeenDestinations: 3 });
+  for (const dest of ["r0", "r1", "r2"])
+    assert.equal(table.update(dest, "next", 1, 65_535), "ignored");
+  t += 60_000;
+  assert.equal(table.update("r0", "next", 1, 65_535), "ignored"); // replay
+  assert.equal(table.update("r3", "next", 1, 65_535), "ignored");
+  assert.equal(table.update("r1", "next", 1, 0), "rejected");
+  assert.equal(table.update("r0", "next", 1, 0), "accepted");
+  assert.ok(table.lookup("r0"));
+});
+
 console.log(`\n${checks} checks passed`);

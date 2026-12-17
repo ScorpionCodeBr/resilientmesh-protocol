@@ -1046,3 +1046,121 @@ def test_poisoned_ghost_route_does_not_erase_the_victims_own_advertisement():
     victim.advertise_routes()
     assert neighbor.routes.lookup(victim.node_id) is not None
     assert neighbor.routes.lookup(ghost) is None
+
+
+def test_replayed_retraction_cannot_keep_a_destination_dead():
+    """A retraction is one-shot state, never a refresh (SPEC 4.7).
+
+    Route frames carry no timestamp or nonce, so anyone in range can
+    capture an honest neighbor's one-shot retraction and replay the
+    exact bytes while the signer remains a neighbor. That used to
+    renew the tombstone's 90 s expiry (and its eviction place) every
+    time, even with no route left to remove, so one captured frame a
+    minute suppressed a live destination's route forever -- the
+    legitimate sequence number could never outbid it. Times below
+    are literals against the 90 s expiry; the oracle is the
+    observable outcome and lookup. Simulation only; no radio.
+    """
+    clock = FakeClock()
+    medium = SimulatedMedium(seed=3)
+    # Out of radio range of each other: every frame below is handed
+    # over by the test, so the captured bytes are exactly the bytes
+    # replayed and nothing else reaches the victim.
+    victim = make_routed_node("V", medium, clock, x=0.0)
+    relay = make_routed_node("R", medium, clock, x=500.0)
+    destination = Identity.generate("D").node_id
+    finite = encode_route_update(
+        signed_update(relay.identity, [(destination, 256, 1)]))
+    retraction = encode_route_update(
+        signed_update(relay.identity, [(destination, 65_535, 1)]))
+
+    def beacon():
+        # The signer stays an honest current neighbor throughout:
+        # that is what makes the captured frame replayable at all.
+        victim.receive(relay.send_beacon().to_bytes())
+
+    beacon()
+    assert victim.receive(finite) == "route-update"
+    assert victim.routes.lookup(destination).next_hop == relay.node_id
+    assert victim.routes.lookup(destination).metric == 512
+    assert victim.receive(retraction) == "route-update"
+    assert victim.routes.lookup(destination) is None
+    clock.advance(60)
+    beacon()
+    victim.receive(retraction)  # the captured bytes, replayed
+    # (a) Inside the original 90 s the tombstone still does its job:
+    # a same-generation finite advertisement is not resurrected.
+    clock.advance(20)  # 80 s after the retraction
+    beacon()
+    victim.receive(finite)
+    assert victim.routes.lookup(destination) is None
+    # Past the original expiry the replay bought nothing: the live
+    # destination is re-learned. (A replay after this point would
+    # remove the live route again, like any retraction from its
+    # next hop -- no tombstone is ever held open by replaying into an
+    # empty table.)
+    clock.advance(15)  # 95 s after the retraction
+    beacon()
+    victim.receive(finite)
+    assert victim.routes.lookup(destination) is not None
+    assert victim.routes.lookup(destination).metric == 512
+
+    # (b) A destination never seen: the tombstone is still created
+    # (a stale finite copy arriving just after must not resurrect
+    # it), but it is born non-renewable.
+    clock = FakeClock()
+    table = RouteTable("self", clock=clock)
+    assert table.update("dest", "next", 1, 65_535) == "ignored"
+    clock.advance(60)
+    assert table.update("dest", "next", 1, 65_535) == "ignored"
+    clock.advance(20)  # 80 s: still blocked
+    assert table.update("dest", "next", 1, 0) == "rejected"
+    clock.advance(15)  # 95 s: learnable
+    assert table.update("dest", "next", 1, 0) == "accepted"
+    assert table.lookup("dest") is not None
+
+    # (c) A strictly higher sequence number is genuinely newer
+    # information: it replaces the tombstone and blocks for its own
+    # window -- and a replay of that generation renews nothing.
+    clock = FakeClock()
+    table = RouteTable("self", clock=clock)
+    assert table.update("dest", "next", 1, 65_535) == "ignored"
+    clock.advance(60)
+    assert table.update("dest", "next", 2, 65_535) == "ignored"
+    clock.advance(35)  # 95 s after the first, 35 s into the second
+    assert table.update("dest", "next", 2, 0) == "rejected"
+    assert table.update("dest", "next", 2, 65_535) == "ignored"  # replay
+    clock.advance(60)  # 155 s: past the second window (60 + 90)
+    assert table.update("dest", "next", 2, 0) == "accepted"
+    assert table.lookup("dest") is not None
+
+    # (d) A distance-dropped generation: a same-sequence retraction
+    # still locks it (no same-generation recovery after it), but
+    # keeps the original expiry instead of extending it.
+    clock = FakeClock()
+    table = RouteTable("self", clock=clock)
+    assert table.update("dest", "next-a", 5, 63_000, link_cost=256) == "accepted"
+    assert table.update("dest", "next-a", 5, 63_000, link_cost=4_096) == "unreachable"
+    assert table.lookup("dest") is None
+    clock.advance(60)
+    assert table.update("dest", "next-a", 5, 65_535) == "ignored"
+    clock.advance(10)  # 70 s: locked, so even a clean path is refused
+    assert table.update("dest", "next-b", 5, 1_000, link_cost=256) == "rejected"
+    clock.advance(25)  # 95 s after the drop: the lock expired with it
+    assert table.update("dest", "next-b", 5, 1_000, link_cost=256) == "accepted"
+    assert table.lookup("dest").metric == 1_256
+
+    # (e) No eviction-place touch either: a replayed tombstone is
+    # still the oldest entry, so past the cap it is the one evicted,
+    # not a younger tombstone.
+    clock = FakeClock()
+    table = RouteTable("self", clock=clock, max_seen_destinations=3)
+    for dest in ("r0", "r1", "r2"):
+        assert table.update(dest, "next", 1, 65_535) == "ignored"
+    clock.advance(60)
+    assert table.update("r0", "next", 1, 65_535) == "ignored"  # replay
+    assert table.update("r3", "next", 1, 65_535) == "ignored"
+    # r1 is still remembered; r0, the oldest, was evicted.
+    assert table.update("r1", "next", 1, 0) == "rejected"
+    assert table.update("r0", "next", 1, 0) == "accepted"
+    assert table.lookup("r0") is not None

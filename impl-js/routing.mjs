@@ -247,8 +247,13 @@ export class RouteTable {
   //                 route (or confirmed it is gone);
   //   "rejected"  — stale, malformed, a route to self, too far
   //                 (below), or the table is full;
-  //   "ignored"   — a retraction for a destination with no route
-  //                 and no source-table entry (nothing to do);
+  //   "ignored"   — a retraction for a destination with no live
+  //                 route: a never-seen or strictly newer
+  //                 generation is remembered (when the source
+  //                 table has room), while a repeat of the
+  //                 remembered generation changes nothing — no
+  //                 expiry renewal, no eviction-place touch, only
+  //                 a distance-drop marker, if any, is locked;
   //   "unreachable" — a refresh re-costed the live route to
   //                 infinity or past it (below), so the route was
   //                 dropped. No retraction is triggered: callers
@@ -499,6 +504,17 @@ export class RouteTable {
   // bound.
   _retract(destination, seqno, nowMs) {
     const removed = this._routes.delete(destination);
+    if (!removed && this._seenSeqno.get(destination) === seqno) {
+      // One-shot state, never a refresh (SPEC section 4.7): this
+      // generation is already remembered and no live route was
+      // removed, so a repeat -- a captured frame replayed while
+      // its signer stays a neighbor -- renews neither the expiry
+      // nor the eviction place. The one exception is a
+      // distance-drop marker: the retraction still locks that
+      // generation, keeping the original expiry.
+      this._distanceDropped.delete(destination);
+      return "ignored";
+    }
     this._rememberSeen(destination, seqno, nowMs);
     return removed ? "retracted" : "ignored";
   }

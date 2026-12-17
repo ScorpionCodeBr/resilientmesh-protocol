@@ -1257,6 +1257,41 @@ live route is never evicted — and a retraction that cannot be
 remembered is simply ignored; an evicted destination can be
 re-learned from a stale advertisement, exactly as after expiry.
 
+A retraction is one-shot state, never a refresh. Route-update
+frames carry no timestamp and no nonce, so a captured retraction
+can be replayed byte for byte while its signer remains a neighbor
+of the victim; renewing the tombstone on every repeat would let
+one captured frame a minute suppress a live destination's route
+indefinitely, with no key and no neighbor status of the replayer's
+own. The table rule, in every implementation: a retraction that
+removes a live route stores the tombstone with a fresh 90 s expiry;
+a retraction for a destination never seen still creates the
+tombstone (a stale finite copy arriving just after must not
+resurrect it), born non-renewable; a strictly higher sequence
+number is genuinely newer information and replaces the tombstone
+with its own window; and a repeat of the remembered generation
+with no live route left to remove changes nothing at all — no
+expiry renewal and no eviction-place touch — except that a
+distance-drop marker for that generation is still locked, keeping
+the original expiry. Honest residuals, declared and not fixed
+here: an *active* malicious neighbor can still re-retract with
+increasing sequence numbers or simply blackhole traffic (the
+declared Babel trust model, section 10); the same captured frame
+replayed *after* the destination has been re-learned removes the
+live route again, because without a timestamp or nonce it is
+indistinguishable from a genuine retraction by the next hop — so
+an active replayer can force repeated suppression windows, but
+must catch each re-learning and can never hold a tombstone open by
+replaying into an empty table; and replay of *finite* entries
+(a captured periodic frame keeping a dead route alive while the
+signer remains a neighbor) is indistinguishable from honest
+refresh — a periodic re-advertisement of an unchanged table is
+byte-identical — so fixing it would require a wire change
+(timestamp or nonce in route frames), a spec-version decision,
+not a maintenance rule. Delivery is degraded, never lost, in all
+of these: a suppressed or stale route falls back to controlled
+flooding within TTL 5.
+
 **Forwarding.** The route decision lives in the transmit path, so
 origination, relay, and store-and-forward retries all route
 automatically. A unicast packet with a known route goes to its next
@@ -2055,7 +2090,7 @@ section should be repeated as fact on the basis of a field result.
   here, on the JVM, with cross-language test vectors
   (`android/scripts/gen_vectors.py` generates them from the real
   Python implementation; `VectorsTest` decodes and re-encodes every
-  one): **410 Kotlin `:core` tests**, plus the Python suite
+  one): **411 Kotlin `:core` tests**, plus the Python suite
   (section 11). The debug APK builds here (`android/BUILD.md`); it
   has never been installed or run on a phone.
 * **Transports.** `BleTransport` (advertising + GATT server/client,
@@ -2832,7 +2867,7 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 410 `:core` tests, `VectorsTest`, debug APK build |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 411 `:core` tests, `VectorsTest`, debug APK build |
 | JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 119 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
 | Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 191 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 

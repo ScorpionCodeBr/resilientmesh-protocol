@@ -524,4 +524,121 @@ class RoutingTest {
         assertEquals("accepted", improved.update("dest", "next-a", 5, 63000, linkCost = 512))
         assertEquals(63512, improved.lookup("dest")!!.metric)
     }
+
+    @Test
+    fun `replayed retraction cannot keep a destination dead`() {
+        // A retraction is one-shot state, never a refresh (SPEC 4.7).
+        // Route frames carry no timestamp or nonce, so anyone in range
+        // can capture an honest neighbor's one-shot retraction and
+        // replay the exact bytes while the signer remains a neighbor.
+        // That used to renew the tombstone's 90 s expiry (and its
+        // eviction place) every time, even with no route left to
+        // remove, so one captured frame a minute suppressed a live
+        // destination's route forever. Times are literals against the
+        // 90 s expiry; the oracle is the observable outcome and
+        // lookup. Simulation only; no radio.
+        val clock = FakeClock()
+        fun node(name: String): MeshNode {
+            val identity = Identity.generate(name)
+            return MeshNode(
+                identity = identity,
+                presence = NeighborTable(clock = { clock.nowMs }),
+                routeTable = RouteTable(identity.nodeId, clock = { clock.nowMs }),
+            )
+        }
+        val victim = node("V")
+        val relay = node("R")
+        val destination = Identity.generate("D").nodeId
+        val finite = encodeRouteUpdate(
+            signedUpdate(relay.identity, listOf(RouteEntry(destination, 256, 1))),
+        )
+        val retraction = encodeRouteUpdate(
+            signedUpdate(relay.identity, listOf(RouteEntry(destination, 65535, 1))),
+        )
+        // The signer stays an honest current neighbor throughout:
+        // that is what makes the captured frame replayable at all.
+        fun beacon() = victim.receive(relay.sendBeacon().toBytes())
+        beacon()
+        assertEquals("route-update", victim.receive(finite))
+        assertEquals(relay.nodeId, victim.routes.lookup(destination)!!.nextHop)
+        assertEquals(512, victim.routes.lookup(destination)!!.metric)
+        assertEquals("route-update", victim.receive(retraction))
+        assertNull(victim.routes.lookup(destination))
+        clock.advance(60_000)
+        beacon()
+        victim.receive(retraction) // the captured bytes, replayed
+        // (a) Inside the original 90 s the tombstone still does its job.
+        clock.advance(20_000) // 80 s after the retraction
+        beacon()
+        victim.receive(finite)
+        assertNull(victim.routes.lookup(destination))
+        // Past the original expiry the replay bought nothing: the
+        // live destination is re-learned. (A replay after this point
+        // would remove the live route again, like any retraction
+        // from its next hop -- no tombstone is ever held open by
+        // replaying into an empty table.)
+        clock.advance(15_000) // 95 s after the retraction
+        beacon()
+        victim.receive(finite)
+        assertEquals(512, victim.routes.lookup(destination)!!.metric)
+
+        // (b) Never seen: the tombstone is still created, but born
+        // non-renewable.
+        val clockB = FakeClock()
+        val neverSeen = RouteTable("self", clock = { clockB.nowMs })
+        assertEquals("ignored", neverSeen.update("dest", "next", 1, 65535))
+        clockB.advance(60_000)
+        assertEquals("ignored", neverSeen.update("dest", "next", 1, 65535))
+        clockB.advance(20_000) // 80 s: still blocked
+        assertEquals("rejected", neverSeen.update("dest", "next", 1, 0))
+        clockB.advance(15_000) // 95 s: learnable
+        assertEquals("accepted", neverSeen.update("dest", "next", 1, 0))
+        assertNotNull(neverSeen.lookup("dest"))
+
+        // (c) A strictly higher sequence number replaces the
+        // tombstone and blocks for its own window; a replay of it
+        // renews nothing.
+        val clockC = FakeClock()
+        val newer = RouteTable("self", clock = { clockC.nowMs })
+        assertEquals("ignored", newer.update("dest", "next", 1, 65535))
+        clockC.advance(60_000)
+        assertEquals("ignored", newer.update("dest", "next", 2, 65535))
+        clockC.advance(35_000) // 95 s after the first, 35 s into the second
+        assertEquals("rejected", newer.update("dest", "next", 2, 0))
+        assertEquals("ignored", newer.update("dest", "next", 2, 65535)) // replay
+        clockC.advance(60_000) // 155 s: past the second window (60 + 90)
+        assertEquals("accepted", newer.update("dest", "next", 2, 0))
+        assertNotNull(newer.lookup("dest"))
+
+        // (d) A distance-dropped generation: a same-sequence
+        // retraction still locks it, but keeps the original expiry.
+        val clockD = FakeClock()
+        val dropped = RouteTable("self", clock = { clockD.nowMs })
+        assertEquals("accepted", dropped.update("dest", "next-a", 5, 63000, linkCost = 256))
+        assertEquals("unreachable", dropped.update("dest", "next-a", 5, 63000, linkCost = 4096))
+        assertNull(dropped.lookup("dest"))
+        clockD.advance(60_000)
+        assertEquals("ignored", dropped.update("dest", "next-a", 5, 65535))
+        clockD.advance(10_000) // 70 s: locked, even a clean path is refused
+        assertEquals("rejected", dropped.update("dest", "next-b", 5, 1000, linkCost = 256))
+        clockD.advance(25_000) // 95 s after the drop: the lock expired with it
+        assertEquals("accepted", dropped.update("dest", "next-b", 5, 1000, linkCost = 256))
+        assertEquals(1256, dropped.lookup("dest")!!.metric)
+
+        // (e) No eviction-place touch: a replayed tombstone is still
+        // the oldest entry, so past the cap it is the one evicted.
+        val clockE = FakeClock()
+        val capped = RouteTable(
+            "self", clock = { clockE.nowMs }, maxSeenDestinations = 3,
+        )
+        for (dest in listOf("r0", "r1", "r2")) {
+            assertEquals("ignored", capped.update(dest, "next", 1, 65535))
+        }
+        clockE.advance(60_000)
+        assertEquals("ignored", capped.update("r0", "next", 1, 65535)) // replay
+        assertEquals("ignored", capped.update("r3", "next", 1, 65535))
+        assertEquals("rejected", capped.update("r1", "next", 1, 0))
+        assertEquals("accepted", capped.update("r0", "next", 1, 0))
+        assertNotNull(capped.lookup("r0"))
+    }
 }
