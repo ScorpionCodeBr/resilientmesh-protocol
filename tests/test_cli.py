@@ -509,3 +509,39 @@ def test_version_flag_and_module_entry(capsys):
     import rmp.__main__ as module_entry
 
     assert module_entry.main is main
+
+
+def test_cli_startup_arguments_fail_fast(tmp_path, capsys):
+    """Malformed --port/--peer/--official-key refuse clearly.
+
+    A short official key used to be stored as trust that could
+    never match, --port 0 bound an undialable ephemeral port, a
+    peer without a port gave a cryptic unpack error, and an
+    out-of-range peer port was accepted silently — in each case
+    the node looked online while being unreachable/untrusting.
+    """
+    import pytest
+
+    from rmp.cli import main
+
+    identity_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(identity_path)
+    base = ["node", "--identity", str(identity_path)]
+
+    with pytest.raises(SystemExit) as exc:
+        main(base + ["--port", "0"])
+    assert exc.value.code == 2
+    assert "--port must be between 1 and 65535" in capsys.readouterr().err
+
+    for extra, needle in [
+        (["--peer", "localhost"], "must be host:port"),
+        (["--peer", "127.0.0.1:notaport"], "numeric port"),
+        (["--peer", "127.0.0.1:99999"], "between 1 and 65535"),
+        (["--official-key", "abcd"], "64 hex characters"),
+        (["--official-key", "zz" * 32], "64 hex characters"),
+    ]:
+        rc = main(base + ["--port", str(_free_port())] + extra)
+        assert rc == 1, extra
+        captured = capsys.readouterr()
+        assert needle in captured.err, extra
+        assert "online" not in captured.out, extra

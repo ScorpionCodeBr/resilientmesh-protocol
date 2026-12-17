@@ -315,6 +315,32 @@ def _print_incoming(packet: Packet, node: Node | None = None) -> None:
     print("rmp> ", end="", flush=True)
 
 
+def _parse_peer(peer: str) -> tuple[str, int]:
+    """Parse a --peer host:port, failing fast with a usable message.
+
+    A malformed peer used to surface as a cryptic unpack error, and
+    an out-of-range port was accepted silently — the node looked
+    online while that peer could never be reached.
+    """
+    host, sep, port_text = peer.rpartition(":")
+    if not sep or not host.strip():
+        raise ValueError(
+            f"--peer {peer!r} must be host:port, e.g. 127.0.0.1:9002"
+        )
+    try:
+        port = int(port_text)
+    except ValueError:
+        raise ValueError(
+            f"--peer {peer!r} must be host:port with a numeric port, "
+            "e.g. 127.0.0.1:9002"
+        ) from None
+    if not 0 < port < 65536:
+        raise ValueError(
+            f"--peer {peer!r} port must be between 1 and 65535"
+        )
+    return host, port
+
+
 def cmd_keygen(args) -> int:
     if os.path.exists(args.out) and not getattr(args, "force", False):
         print(f"error: {_clean(args.out)} already exists — refusing to "
@@ -360,15 +386,35 @@ def cmd_node(args) -> int:
         store=PacketStore(args.store) if getattr(args, "store", None) else None,
     )
     node_holder["node"] = node
+    # Validate every startup argument before opening the listener:
+    # a node that looks online with a silently useless official key
+    # or an unreachable peer is worse than a clear refusal.
+    peers = [_parse_peer(peer) for peer in args.peer or []]
     for key_hex in args.official_key or []:
         # Official-channel trust is configured out of band (SPEC
         # section 9): without a key here, no official announcement
-        # is ever displayed as official on this node.
-        node.trusted_official_keys.add(bytes.fromhex(key_hex))
+        # is ever displayed as official on this node. Go through
+        # trust_official_key so a truncated/typo'd key is refused
+        # instead of stored as trust that can never match.
+        try:
+            key = bytes.fromhex(key_hex)
+        except ValueError:
+            raise ValueError(
+                "--official-key must be 64 hex characters (the raw "
+                "32-byte Ed25519 public key, e.g. from /whoami's "
+                "signing_pubkey)"
+            ) from None
+        try:
+            node.trust_official_key(key)
+        except ValueError:
+            raise ValueError(
+                "--official-key must be 64 hex characters (the raw "
+                "32-byte Ed25519 public key, e.g. from /whoami's "
+                "signing_pubkey)"
+            ) from None
     node.start_tcp(args.port)
-    for peer in args.peer or []:
-        host, port = peer.rsplit(":", 1)
-        node.add_tcp_peer(host, int(port))
+    for host, port in peers:
+        node.add_tcp_peer(host, port)
     # Presence beacons are how neighbors are discovered (and how the
     # first message to a neighbor gets encrypted automatically);
     # without this the CLI node never announced itself and /peers
@@ -646,7 +692,9 @@ def main(argv: list[str] | None = None) -> int:
     p_node.set_defaults(func=cmd_node)
 
     args = parser.parse_args(argv)
-    if getattr(args, "port", 0) and not 0 < args.port < 65536:
+    # Port 0 included: it binds an ephemeral port nobody can dial,
+    # while the banner would still print "listening on ...:0".
+    if hasattr(args, "port") and not 0 < args.port < 65536:
         parser.error("--port must be between 1 and 65535")
     try:
         return args.func(args)
