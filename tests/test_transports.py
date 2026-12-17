@@ -1,6 +1,8 @@
 """Tests for the simulated transports and the medium (rmp/transports.py)."""
 
 import socket
+import struct
+import threading
 import time
 
 import pytest
@@ -10,6 +12,7 @@ from rmp.transports import (
     LORA,
     MAX_TCP_CONNECTIONS,
     MAX_TCP_FRAME_BYTES,
+    TCP_FRAME_DEADLINE_S,
     TCP_STALL_TIMEOUT_S,
     WIFI_DIRECT,
     LoopbackTCPTransport,
@@ -250,9 +253,10 @@ def _wait_for(predicate, timeout_s=2.0):
 def test_loopback_tcp_slowloris_constants_match_js_rust():
     """The caps are the shared cross-implementation values, not local
     inventions: same names and numbers as JavaScript/Rust."""
-    assert MAX_TCP_FRAME_BYTES == 10_000_000
+    assert MAX_TCP_FRAME_BYTES == 1_000_000
     assert MAX_TCP_CONNECTIONS == 64
     assert TCP_STALL_TIMEOUT_S == 5.0
+    assert TCP_FRAME_DEADLINE_S == 30.0
 
 
 def test_loopback_tcp_stalled_connection_is_dropped():
@@ -278,6 +282,98 @@ def test_loopback_tcp_stalled_connection_is_dropped():
             "127.0.0.1", transport.actual_port, b"hello"
         )
         _wait_for(lambda: received == [b"hello"])
+    finally:
+        transport.stop()
+
+
+def test_loopback_tcp_drip_connection_is_dropped_at_frame_deadline():
+    """A drip connection — one byte every 0.1 s, faster than the
+    0.5 s stall timeout, so the stall defense never fires — is still
+    dropped at the absolute frame deadline instead of holding its
+    handler and connection slot indefinitely. Nothing is delivered,
+    and the server still delivers a good frame after it."""
+    received = []
+    transport = LoopbackTCPTransport(
+        0,
+        lambda data, via: received.append(data),
+        stall_timeout_s=0.5,
+        frame_deadline_s=0.35,
+    )
+    transport.start()
+    try:
+        with socket.create_connection(
+            ("127.0.0.1", transport.actual_port), timeout=2
+        ) as drip:
+            frame = struct.pack(">I", 100) + b"x" * 100
+            stop = threading.Event()
+
+            def trickle():
+                try:
+                    for byte in frame:
+                        if stop.is_set():
+                            return
+                        drip.sendall(bytes([byte]))
+                        time.sleep(0.1)
+                except OSError:
+                    pass  # server closed the connection: the point
+
+            thread = threading.Thread(target=trickle, daemon=True)
+            started = time.monotonic()
+            thread.start()
+            try:
+                drip.settimeout(2)
+                # The server closes the drip connection on its own
+                # around the 0.35 s deadline despite the activity:
+                # recv returns b"" well within 2 s, not a timeout.
+                assert drip.recv(1) == b""
+                assert time.monotonic() - started < 2.0
+            finally:
+                stop.set()
+                thread.join(timeout=2)
+        assert received == []  # the incomplete frame delivered nothing
+        assert LoopbackTCPTransport.send(
+            "127.0.0.1", transport.actual_port, b"hello"
+        )
+        _wait_for(lambda: received == [b"hello"])
+    finally:
+        transport.stop()
+
+
+def test_loopback_tcp_oversized_header_is_dropped():
+    """A header announcing more than MAX_TCP_FRAME_BYTES is dropped
+    at the header: the connection is closed and nothing is delivered,
+    without the server waiting for (or buffering) the announced body."""
+    received = []
+    transport = LoopbackTCPTransport(
+        0, lambda data, via: received.append(data)
+    )
+    transport.start()
+    try:
+        with socket.create_connection(
+            ("127.0.0.1", transport.actual_port), timeout=2
+        ) as conn:
+            conn.sendall(struct.pack(">I", 1_000_001))
+            conn.settimeout(2)
+            assert conn.recv(1) == b""
+        assert received == []
+    finally:
+        transport.stop()
+
+
+def test_loopback_tcp_frame_at_exact_cap_is_delivered_intact():
+    """A frame of exactly MAX_TCP_FRAME_BYTES is legitimate (it
+    equals MAX_PACKET_BYTES) and arrives byte-for-byte intact."""
+    received = []
+    transport = LoopbackTCPTransport(
+        0, lambda data, via: received.append(data)
+    )
+    transport.start()
+    try:
+        payload = b"x" * 1_000_000
+        assert LoopbackTCPTransport.send(
+            "127.0.0.1", transport.actual_port, payload
+        )
+        _wait_for(lambda: received == [payload])
     finally:
         transport.stop()
 
@@ -321,14 +417,17 @@ def test_loopback_tcp_connection_cap_drops_over_cap_frames():
 
 
 def test_loopback_tcp_invalid_options_rejected():
-    """A cap below 1 or a non-positive stall timeout would make the
-    server useless or undefended; both are refused up front."""
+    """A cap below 1 or a non-positive stall timeout / frame deadline
+    would make the server useless or undefended; all are refused up
+    front."""
     on_receive = lambda data, via: None  # noqa: E731
     for kwargs in (
         {"max_connections": 0},
         {"max_connections": -1},
         {"stall_timeout_s": 0},
         {"stall_timeout_s": -1.0},
+        {"frame_deadline_s": 0},
+        {"frame_deadline_s": -1},
     ):
         with pytest.raises(ValueError):
             LoopbackTCPTransport(0, on_receive, **kwargs)

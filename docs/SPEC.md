@@ -1108,10 +1108,17 @@ keys and ACK fragmented sends exactly as radio neighbors do
 over TCP and never sent them there; the Rust transport below
 exposed the asymmetry). The Rust implementation
 (`impl-rs/src/transport.rs`) speaks the same framing, binds
-loopback only, caps a received frame at 10,000,000 bytes, handles
-at most 64 connections at once, and drops a connection that stalls
-mid-frame after 5 s. The JavaScript implementation
-(`impl-js/transport.mjs`) speaks it too, with the same caps, and
+loopback only, caps a received frame at 1,000,000 bytes (the
+section 2.2 packet cap — no legitimate frame is larger, control
+frames are at most 200 bytes), handles at most 64 connections at
+once, drops a connection that stalls mid-frame after 5 s, and
+enforces an absolute 30 s deadline to complete a frame, so a
+drip-feed of one byte just inside the stall timeout cannot hold a
+connection slot (and its frame buffer) indefinitely. The Python
+reference enforces the same caps and deadline, and the JavaScript
+implementation (`impl-js/transport.mjs`) speaks it too, with the
+same caps (its deadline restarts after each complete frame, since
+it accepts several frames per connection), and
 refuses non-loopback peers outright; because its node's transmit
 contract is synchronous while a TCP send is not, a failed send
 marks the peer down (later transmissions report it unreached, so
@@ -2266,9 +2273,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 328 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 66 vector/negative checks, 73 node checks, 8 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 141 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 360 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 67 vector/negative checks, 85 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 157 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

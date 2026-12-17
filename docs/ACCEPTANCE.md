@@ -220,6 +220,24 @@ again — the settlement queue's `intent_id` deduplication remains
 the authority against settling twice (SPEC section 8). Pinned by
 the 29th behavioral-matrix case (116/116 cells).
 
+**TCP drip slowloris (following round):** the loopback TCP
+transports (Python, JavaScript, Rust — Kotlin has no TCP
+transport; its Android Wi-Fi Direct link is a persistent socket
+already capped at 1,000,000-byte frames and 32 relay clients with
+a 90 s read timeout, so a dripping group member holds only its own
+slot) capped a received frame at 10,000,000 bytes and timed out
+only per read, so one byte just inside the 5 s stall timeout held
+a connection slot and up to 10 MB of buffer indefinitely (64 slots
+= 640 MB forcible). The frame cap is now 1,000,000 bytes — the
+section 2.2 packet cap, since no legitimate frame is larger and
+control frames are at most 200 bytes — and an absolute 30 s
+deadline to complete a frame applies regardless of drip activity
+(JavaScript restarts it after each complete frame, as it accepts
+several per connection; its chunk-list buffering also removes the
+quadratic concat a 1-byte drip forced). Pinned by drip, oversized
+and exactly-at-cap tests in each of the three suites (SPEC section
+6.1).
+
 Verdict: the gate again **found real flaws; the user-blocking and
 relay-crashing ones are fixed and tested**, the rest are recorded
 above. v1.0 is **not** closed by this round: remaining closing

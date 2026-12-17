@@ -291,9 +291,11 @@ separated kinds:
   node_id), and `poll` feeds received frames into the node.
   Loopback only — no external interface, no radio. Where Python
   is silent this hardens: received frames are capped at
-  10,000,000 bytes (Python's sanity cap), at most 64 connections
-  are handled at once, and a connection stalling mid-frame is
-  dropped after a 5 s read timeout. An incoming connection still
+  1,000,000 bytes (the packet cap — no legitimate frame is
+  larger), at most 64 connections are handled at once, a
+  connection stalling mid-frame is dropped after a 5 s read
+  timeout, and an absolute 30 s frame deadline drops a
+  drip-feeding connection that never quite stalls. An incoming connection still
   cannot name its node (SPEC section 6.4), so received frames
   carry no sender; each frame verifies on its own signature.
 

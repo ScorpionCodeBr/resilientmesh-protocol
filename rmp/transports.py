@@ -338,11 +338,19 @@ class SimulatedMedium:
 # Slowloris defenses for the loopback TCP server, mirrored in the
 # JavaScript and Rust implementations (same names, same values): a
 # received frame is capped, at most this many connections are handled
-# at once, and a connection that stalls mid-frame is dropped after
-# this long instead of holding its handler thread forever.
-MAX_TCP_FRAME_BYTES = 10_000_000
+# at once, a connection that stalls mid-frame is dropped after this
+# long instead of holding its handler thread forever, and a complete
+# frame (header + body) must arrive within an absolute deadline from
+# accept — the drip defense: trickling one byte at a time, each byte
+# inside the stall timeout, still cannot hold a connection slot past
+# the deadline. The frame cap equals MAX_PACKET_BYTES (rmp/packet.py):
+# no legitimate frame exceeds it (control frames are <= 200 bytes), so
+# a larger announced frame is dropped at the header instead of being
+# buffered — which also bounds what a drip can make the server hold.
+MAX_TCP_FRAME_BYTES = 1_000_000
 MAX_TCP_CONNECTIONS = 64
 TCP_STALL_TIMEOUT_S = 5.0
+TCP_FRAME_DEADLINE_S = 30.0
 
 
 class LoopbackTCPTransport:
@@ -356,8 +364,10 @@ class LoopbackTCPTransport:
 
     `max_connections` caps how many connections are handled at once
     (further connections are closed immediately rather than spawning
-    unbounded threads) and `stall_timeout_s` is how long a connection
-    may stall mid-frame before it is dropped.
+    unbounded threads), `stall_timeout_s` is how long a connection
+    may stall mid-frame before it is dropped, and `frame_deadline_s`
+    is the absolute deadline from accept to a complete frame
+    (header + body), regardless of drip activity.
     """
 
     def __init__(
@@ -366,6 +376,7 @@ class LoopbackTCPTransport:
         on_receive,
         max_connections: int = MAX_TCP_CONNECTIONS,
         stall_timeout_s: float = TCP_STALL_TIMEOUT_S,
+        frame_deadline_s: float = TCP_FRAME_DEADLINE_S,
     ):
         if max_connections < 1:
             raise ValueError(
@@ -375,9 +386,14 @@ class LoopbackTCPTransport:
             raise ValueError(
                 f"stall_timeout_s must be positive, got {stall_timeout_s!r}"
             )
+        if not frame_deadline_s > 0:
+            raise ValueError(
+                f"frame_deadline_s must be positive, got {frame_deadline_s!r}"
+            )
         self.port = port
         self.max_connections = max_connections
         self.stall_timeout_s = stall_timeout_s
+        self.frame_deadline_s = frame_deadline_s
         self._on_receive = on_receive
         self._server: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -433,16 +449,18 @@ class LoopbackTCPTransport:
     def _handle_conn(self, conn: socket.socket) -> None:
         try:
             # A connection that stalls mid-frame is dropped when the
-            # recv times out (socket.timeout, an OSError) instead of
-            # holding this thread — and its connection slot — forever.
-            conn.settimeout(self.stall_timeout_s)
-            header = self._recv_exact(conn, 4)
+            # recv times out instead of holding this thread — and its
+            # connection slot — forever; the absolute frame deadline
+            # also drops a drip connection that keeps trickling bytes
+            # inside the stall timeout but never completes the frame.
+            deadline = time.monotonic() + self.frame_deadline_s
+            header = self._recv_exact(conn, 4, deadline, self.stall_timeout_s)
             if not header:
                 return
             size = struct.unpack(">I", header)[0]
             if size > MAX_TCP_FRAME_BYTES:  # sanity check: never accept a giant frame
                 return
-            data = self._recv_exact(conn, size)
+            data = self._recv_exact(conn, size, deadline, self.stall_timeout_s)
             if data:
                 self._on_receive(data, via="loopback-tcp")
         except OSError:
@@ -453,14 +471,23 @@ class LoopbackTCPTransport:
                 self._active_connections -= 1
 
     @staticmethod
-    def _recv_exact(conn: socket.socket, n: int) -> bytes:
-        buf = b""
+    def _recv_exact(
+        conn: socket.socket, n: int, deadline: float, stall_timeout_s: float
+    ) -> bytes:
+        buf = bytearray()
         while len(buf) < n:
-            chunk = conn.recv(n - len(buf))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return b""
+            conn.settimeout(min(stall_timeout_s, remaining))
+            try:
+                chunk = conn.recv(n - len(buf))
+            except socket.timeout:
+                return b""
             if not chunk:
                 return b""
             buf += chunk
-        return buf
+        return bytes(buf)
 
     @staticmethod
     def send(host: str, port: int, data: bytes, timeout: float = 5.0) -> bool:

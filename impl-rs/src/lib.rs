@@ -42,7 +42,7 @@ pub use store::{PacketStore, DEFAULT_MAX_AGE_SECONDS, DEFAULT_MAX_PACKETS};
 pub use transport::{
     profile_by_name, Delivery, DeliveryRecord, LoopbackTcpTransport, SimulatedMedium, TcpNodeLink,
     Transmission, TransportProfile, BLE, LOOPBACK, LORA, MAX_TCP_CONNECTIONS, MAX_TCP_FRAME_BYTES,
-    WIFI_DIRECT,
+    TCP_FRAME_DEADLINE, WIFI_DIRECT,
 };
 
 use std::collections::{BTreeSet, HashMap, HashSet};

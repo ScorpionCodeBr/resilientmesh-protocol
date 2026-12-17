@@ -10,6 +10,7 @@
 // Run: node impl-js/test-transport.mjs   (exit 0 = all checks passed)
 
 import assert from "node:assert/strict";
+import { connect } from "node:net";
 
 import { MeshNode } from "./node.mjs";
 import {
@@ -17,7 +18,11 @@ import {
   LORA,
   LOOPBACK,
   LoopbackTcpTransport,
+  MAX_TCP_CONNECTIONS,
+  MAX_TCP_FRAME_BYTES,
   SimulatedMedium,
+  TCP_FRAME_DEADLINE_MS,
+  TCP_STALL_TIMEOUT_MS,
   TcpNodeLink,
   WIFI_DIRECT,
   profileByName,
@@ -31,6 +36,30 @@ async function check(name, fn) {
 }
 
 const LOSSLESS_BLE = { ...BLE, lossRate: 0 };
+
+async function waitFor(condition, message) {
+  const deadline = Date.now() + 5_000;
+  while (!condition()) {
+    assert.ok(Date.now() < deadline, message);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+// A raw client socket, for speaking (or mis-speaking) the framing
+// by hand: drip-feeding bytes, oversized headers.
+function rawClient(port) {
+  const socket = connect({ host: "127.0.0.1", port });
+  socket.on("error", () => {});
+  const closed = new Promise((resolve) => socket.once("close", resolve));
+  const connected = new Promise((resolve) => socket.once("connect", resolve));
+  return { socket, closed, connected };
+}
+
+function headerFor(length) {
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(length, 0);
+  return header;
+}
 
 await check("profiles match SPEC section 6 and resolve by name", () => {
   assert.equal(WIFI_DIRECT.rangeMeters, 100);
@@ -242,6 +271,102 @@ await check("loopback TCP: giant frames and non-loopback peers are refused", asy
       () => LoopbackTcpTransport.send(port, Buffer.from("x"), { host: "192.0.2.1" }),
       RangeError,
     );
+  } finally {
+    await transport.stop();
+  }
+});
+
+await check("loopback TCP: frame cap, connection cap and timeout constants", () => {
+  assert.equal(MAX_TCP_FRAME_BYTES, 1_000_000);
+  assert.equal(MAX_TCP_CONNECTIONS, 64);
+  assert.equal(TCP_STALL_TIMEOUT_MS, 5_000);
+  assert.equal(TCP_FRAME_DEADLINE_MS, 30_000);
+});
+
+await check("loopback TCP: invalid frameDeadlineMs is rejected", () => {
+  for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY])
+    assert.throws(
+      () => new LoopbackTcpTransport(() => {}, { frameDeadlineMs: bad }),
+      RangeError,
+      `frameDeadlineMs=${bad}`,
+    );
+  assert.throws(
+    () => new LoopbackTcpTransport(() => {}, { frameDeadlineMs: "30000" }),
+    TypeError,
+  );
+});
+
+await check("loopback TCP: a byte drip cannot outlive the frame deadline", async () => {
+  const received = [];
+  const transport = new LoopbackTcpTransport((frame) => received.push(frame), {
+    stallTimeoutMs: 500, // the drip below never stalls this long
+    frameDeadlineMs: 350,
+  });
+  try {
+    const port = await transport.start();
+    const { socket, closed, connected } = rawClient(port);
+    const started = Date.now();
+    await connected;
+    socket.write(headerFor(100)); // a 100-byte frame that never completes
+    const drip = setInterval(() => socket.write(Buffer.from("x")), 100);
+    try {
+      await Promise.race([
+        closed,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("drip connection never dropped")), 5_000),
+        ),
+      ]);
+    } finally {
+      clearInterval(drip);
+      socket.destroy();
+    }
+    const elapsed = Date.now() - started;
+    // Dropped around the 350 ms deadline despite activity every
+    // 100 ms — the stall timeout (500 ms) alone would never fire.
+    assert.ok(elapsed >= 300, `dropped too early: ${elapsed} ms`);
+    assert.ok(elapsed < 2_000, `dropped too late: ${elapsed} ms`);
+    assert.equal(received.length, 0);
+    // The server is unharmed: a well-behaved frame still lands.
+    assert.equal(await LoopbackTcpTransport.send(port, Buffer.from("after")), true);
+    await waitFor(() => received.length === 1, "good frame never arrived");
+    assert.equal(received[0].toString(), "after");
+  } finally {
+    await transport.stop();
+  }
+});
+
+await check("loopback TCP: a header over the 1 MB cap destroys the connection", async () => {
+  const received = [];
+  const transport = new LoopbackTcpTransport((frame) => received.push(frame));
+  try {
+    const port = await transport.start();
+    const { socket, closed, connected } = rawClient(port);
+    await connected;
+    socket.write(headerFor(1_000_001));
+    await Promise.race([
+      closed,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("oversized connection never dropped")), 5_000),
+      ),
+    ]);
+    socket.destroy();
+    assert.equal(received.length, 0);
+  } finally {
+    await transport.stop();
+  }
+});
+
+await check("loopback TCP: an exactly-1 MB frame is delivered intact", async () => {
+  const received = [];
+  const transport = new LoopbackTcpTransport((frame) => received.push(frame));
+  try {
+    const port = await transport.start();
+    const frame = Buffer.alloc(1_000_000);
+    for (let i = 0; i < frame.length; i++) frame[i] = i % 251;
+    assert.equal(await LoopbackTcpTransport.send(port, frame), true);
+    await waitFor(() => received.length === 1, "1 MB frame never arrived");
+    assert.equal(received[0].length, 1_000_000);
+    assert.ok(received[0].equals(frame), "1 MB frame arrived corrupted");
   } finally {
     await transport.stop();
   }

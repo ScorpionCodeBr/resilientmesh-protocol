@@ -19,10 +19,14 @@
 //
 // Hardening, matching the Rust transport where the Python
 // reference is silent: a received TCP frame is capped at
-// MAX_TCP_FRAME_BYTES (the Python sanity cap), at most
-// MAX_TCP_CONNECTIONS connections are handled at once, and a
-// connection that stalls mid-frame is dropped after a timeout
-// instead of holding a socket forever. The simulated medium's
+// MAX_TCP_FRAME_BYTES (the largest legitimate packet; control
+// frames are far smaller), at most MAX_TCP_CONNECTIONS
+// connections are handled at once, a connection that stalls
+// mid-frame is dropped after a timeout, and each frame must
+// complete within TCP_FRAME_DEADLINE_MS of the previous one (or
+// of connecting) no matter how steadily its bytes drip in — a
+// slowloris drip resets the stall timeout but never the
+// deadline. The simulated medium's
 // delivery log is unbounded, as in Python: it is a test
 // instrument, not network-facing.
 //
@@ -311,9 +315,14 @@ export class SimulatedMedium {
 // LoopbackTcpTransport: REAL transport over localhost
 // ---------------------------------------------------------------------
 
-export const MAX_TCP_FRAME_BYTES = 10_000_000;
+// Equals MAX_PACKET_BYTES: no legitimate frame exceeds it.
+export const MAX_TCP_FRAME_BYTES = 1_000_000;
 export const MAX_TCP_CONNECTIONS = 64;
 export const TCP_STALL_TIMEOUT_MS = 5_000;
+// Absolute deadline to complete the current frame (header +
+// body), regardless of drip activity; restarts after each
+// complete frame, so an idle connection also dies within it.
+export const TCP_FRAME_DEADLINE_MS = 30_000;
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
@@ -328,14 +337,22 @@ export class LoopbackTcpTransport {
     maxFrameBytes = MAX_TCP_FRAME_BYTES,
     maxConnections = MAX_TCP_CONNECTIONS,
     stallTimeoutMs = TCP_STALL_TIMEOUT_MS,
+    frameDeadlineMs = TCP_FRAME_DEADLINE_MS,
   } = {}) {
     if (typeof onReceive !== "function")
       throw new TypeError("onReceive must be a function");
+    if (typeof frameDeadlineMs !== "number")
+      throw new TypeError("frameDeadlineMs must be a number");
+    if (!Number.isFinite(frameDeadlineMs) || frameDeadlineMs <= 0)
+      throw new RangeError(
+        `frameDeadlineMs must be positive and finite, got ${frameDeadlineMs}`,
+      );
     this._onReceive = onReceive;
     this.port = port;
     this._maxFrameBytes = maxFrameBytes;
     this._maxConnections = maxConnections;
     this._stallTimeoutMs = stallTimeoutMs;
+    this._frameDeadlineMs = frameDeadlineMs;
     this._server = null;
     this._sockets = new Set();
   }
@@ -377,24 +394,71 @@ export class LoopbackTcpTransport {
     }
     this._sockets.add(socket);
     socket.setTimeout(this._stallTimeoutMs, () => socket.destroy());
-    let buffer = Buffer.alloc(0);
+    // Absolute per-frame deadline: armed at accept, restarted
+    // after each complete frame. Drip activity does not extend
+    // it, unlike the stall timeout above.
+    let deadlineTimer = null;
+    const armDeadline = () => {
+      clearTimeout(deadlineTimer);
+      deadlineTimer = setTimeout(() => socket.destroy(), this._frameDeadlineMs);
+      deadlineTimer.unref();
+    };
+    armDeadline();
+    // Chunk list + total length, concatenated only once a full
+    // header/frame is in hand: re-concatenating on every chunk
+    // is quadratic under a 1-byte drip. `head` indexes the first
+    // unconsumed chunk so consuming never shifts the list.
+    let chunks = [];
+    let head = 0;
+    let buffered = 0;
     let wanted = null; // frame size once the header is in
+    const compact = () => {
+      if (head === chunks.length) {
+        chunks = [];
+        head = 0;
+      } else if (head > 1024 && head * 2 >= chunks.length) {
+        chunks = chunks.slice(head);
+        head = 0;
+      }
+    };
+    // Remove and return the first n buffered bytes (n <= buffered).
+    const take = (n) => {
+      if (n === 0) return Buffer.alloc(0);
+      const first = chunks[head];
+      buffered -= n;
+      if (first.length >= n) {
+        if (first.length === n) head++;
+        else chunks[head] = first.subarray(n);
+        compact();
+        return first.subarray(0, n);
+      }
+      const parts = [];
+      let collected = 0;
+      while (collected < n) {
+        const chunk = chunks[head++];
+        parts.push(chunk);
+        collected += chunk.length;
+      }
+      const joined = Buffer.concat(parts, collected);
+      if (collected > n) chunks[--head] = joined.subarray(n);
+      compact();
+      return joined.subarray(0, n);
+    };
     socket.on("data", (chunk) => {
-      buffer = Buffer.concat([buffer, chunk]);
+      chunks.push(chunk);
+      buffered += chunk.length;
       for (;;) {
         if (wanted === null) {
-          if (buffer.length < 4) return;
-          wanted = buffer.readUInt32BE(0);
-          buffer = buffer.subarray(4);
+          if (buffered < 4) return;
+          wanted = take(4).readUInt32BE(0);
           // Sanity cap: never accept a giant frame.
           if (wanted > this._maxFrameBytes) {
             socket.destroy();
             return;
           }
         }
-        if (buffer.length < wanted) return;
-        const frame = Buffer.from(buffer.subarray(0, wanted));
-        buffer = buffer.subarray(wanted);
+        if (buffered < wanted) return;
+        const frame = Buffer.from(take(wanted));
         wanted = null;
         try {
           this._onReceive(frame, "loopback-tcp");
@@ -402,10 +466,14 @@ export class LoopbackTcpTransport {
           // A receiver that throws must not kill the server; the
           // frame is dropped, as a radio frame would be.
         }
+        armDeadline(); // the next frame gets a fresh deadline
       }
     });
     socket.on("error", () => {});
-    socket.on("close", () => this._sockets.delete(socket));
+    socket.on("close", () => {
+      clearTimeout(deadlineTimer);
+      this._sockets.delete(socket);
+    });
   }
 
   // Send one frame to a loopback peer. Resolves true when the

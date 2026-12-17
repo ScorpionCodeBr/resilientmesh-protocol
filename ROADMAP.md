@@ -2526,6 +2526,19 @@ limiting against DoS; no PKI/automatic key exchange.
   checks + 85 node checks + 8 transport checks, 360 Kotlin `:core`
   tests, 155 Rust tests incl. conformance vectors, demo ALL
   SCENARIOS PASSED).
+* **TCP drip slowloris (Dec/2026):** the loopback TCP transports
+  (Python/JavaScript/Rust; Kotlin has no TCP transport and its
+  Android Wi-Fi Direct socket already caps frames at 1,000,000
+  bytes and relay clients at 32 with a 90 s read timeout) no
+  longer let a drip-feed hold a connection: the received-frame cap
+  drops from 10,000,000 to 1,000,000 bytes (the packet cap — no
+  legitimate frame is larger) and an absolute 30 s deadline to
+  complete a frame applies however steadily bytes arrive inside
+  the 5 s stall timeout. Simulation/loopback only — no radio
+  claim (541 Python tests, 67 JS wire checks + 85 node checks +
+  13 transport checks, 360 Kotlin `:core` tests unchanged, 157
+  Rust tests incl. conformance vectors, demo ALL SCENARIOS
+  PASSED).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

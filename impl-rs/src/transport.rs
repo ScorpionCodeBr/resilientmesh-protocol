@@ -25,12 +25,15 @@
 //!   this binds no external interface and is not a radio.
 //!
 //! Hardening where the Python reference is silent, stated plainly:
-//! a received TCP frame is capped at [`MAX_TCP_FRAME_BYTES`] (the
-//! Python sanity cap), at most [`MAX_TCP_CONNECTIONS`] connections
-//! are handled at once, and a connection that stalls mid-frame is
-//! dropped after a read timeout instead of holding a thread
-//! forever. The simulated medium's delivery log is unbounded, as
-//! in Python: it is a test instrument, not network-facing.
+//! a received TCP frame is capped at [`MAX_TCP_FRAME_BYTES`], at
+//! most [`MAX_TCP_CONNECTIONS`] connections are handled at once, a
+//! connection that stalls mid-frame is dropped after a read
+//! timeout, and the whole frame (header plus body) must arrive
+//! within [`TCP_FRAME_DEADLINE`] of the connection being accepted,
+//! however steadily its bytes drip in — so a slowloris-style drip
+//! cannot hold a connection slot forever. The simulated medium's
+//! delivery log is unbounded, as in Python: it is a test
+//! instrument, not network-facing.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -38,7 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::node::{MeshNode, ReceiveStatus};
 
@@ -474,10 +477,11 @@ fn pair_key(a: &str, b: &str) -> (String, String) {
     }
 }
 
-/// Largest frame the loopback TCP transport accepts — the Python
-/// reference's sanity cap (`rmp/transports.py`), well above the
-/// 1 MB profile cap so a conforming peer is never refused.
-pub const MAX_TCP_FRAME_BYTES: usize = 10_000_000;
+/// Largest frame the loopback TCP transport accepts. This equals
+/// `MAX_PACKET_BYTES`, the largest legitimate packet, so no
+/// conforming peer is ever refused (control frames are at most
+/// 200 bytes); anything larger is dropped unread.
+pub const MAX_TCP_FRAME_BYTES: usize = 1_000_000;
 
 /// Connections handled at once; further connections are dropped
 /// rather than spawning unbounded threads.
@@ -485,6 +489,16 @@ pub const MAX_TCP_CONNECTIONS: usize = 64;
 
 /// A connection that stalls mid-frame is dropped after this long.
 const TCP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Absolute deadline, from connection accept, for a complete TCP
+/// frame (header plus body) to arrive, regardless of drip
+/// activity. The per-read stall timeout alone would let a peer
+/// hold a connection slot forever by sending one byte just
+/// inside each stall window; this deadline bounds the whole
+/// frame. A conforming peer sends a frame in one write, so 30
+/// seconds is generous even for a maximum-size frame on a slow
+/// link.
+pub const TCP_FRAME_DEADLINE: Duration = Duration::from_secs(30);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -615,7 +629,7 @@ fn accept_loop(listener: TcpListener, sender: Sender<Vec<u8>>, stop: Arc<AtomicB
                 let sender = sender.clone();
                 let active = active.clone();
                 thread::spawn(move || {
-                    handle_connection(stream, &sender);
+                    handle_connection(stream, &sender, TCP_FRAME_DEADLINE);
                     active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
@@ -627,19 +641,56 @@ fn accept_loop(listener: TcpListener, sender: Sender<Vec<u8>>, stop: Arc<AtomicB
     }
 }
 
-fn handle_connection(mut stream: TcpStream, sender: &Sender<Vec<u8>>) {
-    let _ = stream.set_read_timeout(Some(TCP_READ_TIMEOUT));
+/// Read exactly `buf.len()` bytes, failing when either the
+/// per-read stall timeout ([`TCP_READ_TIMEOUT`]) or the absolute
+/// frame `deadline` expires, whichever comes first. Each read
+/// gets `min(stall timeout, time remaining until the deadline)`,
+/// so drip activity can never extend the frame past the deadline
+/// — unlike `read_exact` under a fixed read timeout, where every
+/// dripped chunk would reset the stall window.
+fn read_exact_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "TCP frame deadline expired",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining.min(TCP_READ_TIMEOUT)))?;
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed mid-frame",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn handle_connection(mut stream: TcpStream, sender: &Sender<Vec<u8>>, deadline: Duration) {
+    let deadline = Instant::now() + deadline;
     let mut header = [0u8; 4];
-    if stream.read_exact(&mut header).is_err() {
+    if read_exact_deadline(&mut stream, &mut header, deadline).is_err() {
         return;
     }
     let size = u32::from_be_bytes(header) as usize;
     if size == 0 || size > MAX_TCP_FRAME_BYTES {
-        // Sanity cap, as in Python: never read a giant frame.
+        // Sanity cap: never read a giant frame.
         return;
     }
     let mut data = vec![0u8; size];
-    if stream.read_exact(&mut data).is_err() {
+    if read_exact_deadline(&mut stream, &mut data, deadline).is_err() {
         return;
     }
     let _ = sender.send(data);
@@ -954,6 +1005,66 @@ mod tests {
             b"nobody",
             Duration::from_millis(500),
         ));
+    }
+
+    #[test]
+    fn loopback_tcp_delivers_frame_at_exactly_the_cap() {
+        let mut server = LoopbackTcpTransport::bind(0).unwrap();
+        let port = server.actual_port();
+        let frame: Vec<u8> = (0..MAX_TCP_FRAME_BYTES).map(|i| (i % 251) as u8).collect();
+        assert!(LoopbackTcpTransport::send_frame(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            &frame,
+            Duration::from_secs(5),
+        ));
+        assert_eq!(
+            server.recv_timeout(Duration::from_secs(5)),
+            Some(frame),
+            "a frame of exactly MAX_TCP_FRAME_BYTES arrives intact"
+        );
+        server.stop();
+    }
+
+    #[test]
+    fn tcp_drip_is_cut_off_at_the_frame_deadline() {
+        // A slowloris drip: the header promises a body, then one
+        // byte arrives every 100 ms — always inside the 5 s stall
+        // timeout, so only the absolute frame deadline can end
+        // the connection. With a 350 ms deadline, handle_connection
+        // must return around then, long before the drip completes
+        // the frame, and deliver nothing.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (server_side, _peer) = listener.accept().unwrap();
+        let shutdown = client.try_clone().unwrap();
+        let writer = thread::spawn(move || {
+            let _ = client.write_all(&10u32.to_be_bytes());
+            for _ in 0..10 {
+                thread::sleep(Duration::from_millis(100));
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+            }
+        });
+        let (sender, receiver) = mpsc::channel::<Vec<u8>>();
+        let started = Instant::now();
+        handle_connection(server_side, &sender, Duration::from_millis(350));
+        let elapsed = started.elapsed();
+        let _ = shutdown.shutdown(Shutdown::Both);
+        let _ = writer.join();
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "returned before the deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "drip held the connection past the deadline: {elapsed:?}"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "an incomplete dripped frame is never delivered"
+        );
     }
 
     #[test]

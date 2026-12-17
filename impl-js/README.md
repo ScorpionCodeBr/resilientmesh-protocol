@@ -239,7 +239,8 @@ transport, kept honestly apart:
 - `LoopbackTcpTransport` / `TcpNodeLink` are **real** TCP on
   127.0.0.1 with the Python framing (4-byte big-endian length +
   frame, one connection per send), the same caps as Rust
-  (10,000,000-byte frames, 64 connections, 5 s stall timeout),
+  (1,000,000-byte frames, 64 connections, 5 s stall timeout,
+  30 s absolute frame deadline against drip-feeding),
   and non-loopback peers refused outright. A failed send marks
   the peer down so the node queues instead of believing it; a
   later successful probe retries the queued packets. Same
