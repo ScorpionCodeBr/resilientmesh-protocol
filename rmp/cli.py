@@ -327,6 +327,19 @@ def _print_incoming(packet: Packet, node: Node | None = None) -> None:
     print("rmp> ", end="", flush=True)
 
 
+def _parse_coordinate(token: str) -> float:
+    """Parse a /location coordinate as people actually type/paste it.
+
+    Accepts a decimal comma ("-15,79", the pt-BR form) and the
+    trailing comma from a pasted map pair ("-15.79, -47.88").
+    A token with both separators is ambiguous and refused.
+    """
+    text = token.strip().rstrip(",")
+    if "," in text and "." in text:
+        raise ValueError(f"ambiguous coordinate {token!r}")
+    return float(text.replace(",", "."))
+
+
 def _parse_peer(peer: str) -> tuple[str, int]:
     """Parse a --peer host:port, failing fast with a usable message.
 
@@ -604,7 +617,9 @@ def cmd_node(args) -> int:
                     if dest is None:
                         print("rmp> ", end="", flush=True)
                         continue
-                    cents, currency = int(parts[1]), parts[2]
+                    # Currency codes are case-insensitive to type
+                    # ("brl" is BRL); the wire form stays uppercase.
+                    cents, currency = int(parts[1]), parts[2].upper()
                     memo = parts[3] if len(parts) > 3 else ""
                     try:
                         packet = node.send_payment_intent(
@@ -675,7 +690,8 @@ def cmd_node(args) -> int:
             elif line.startswith("/location "):
                 parts = line[10:].split(None, 3)
                 try:
-                    lat, lon = float(parts[1]), float(parts[2])
+                    lat = _parse_coordinate(parts[1])
+                    lon = _parse_coordinate(parts[2])
                 except (IndexError, ValueError):
                     print("usage: /location <node_id|prefix|name> <lat> <lon> [note]")
                 else:

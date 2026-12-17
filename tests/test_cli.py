@@ -161,6 +161,32 @@ def test_cli_hurried_typing_still_runs_commands(
     assert "unknown command" not in out
 
 
+def test_cli_location_and_pay_accept_natural_typing(
+    tmp_path, monkeypatch, capsys
+):
+    # Coordinates pasted from a map ("-15.79, -47.88"), typed with a
+    # decimal comma ("-15,79"), and a lowercase currency ("brl")
+    # are the same commands, not usage errors.
+    identity_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(identity_path)
+    dest = Identity.generate("Bia").node_id
+    out = _run_cli(
+        monkeypatch,
+        capsys,
+        identity_path,
+        [
+            f"/location {dest} -15.79, -47.88 shelter",
+            f"/location {dest} -15,79 -47,88 shelter",
+            f"/pay {dest} 1500 brl lunch",
+            f"/location {dest} -1.234,56 -47.88",
+        ],
+    )
+    assert out.count("(location to") == 2
+    assert "(payment intent queued for retry" in out
+    # Both separators at once stays ambiguous: usage, no send.
+    assert out.count("usage: /location") == 1
+
+
 def test_keygen_refuses_to_overwrite_identity(tmp_path, capsys):
     import argparse as _ap
 
