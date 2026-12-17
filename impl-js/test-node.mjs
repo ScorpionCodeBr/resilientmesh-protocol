@@ -2746,6 +2746,68 @@ check("route table caps: full table and source-table eviction", () => {
   );
 });
 
+check("route metric never reaches infinity: too-far rejected unremembered, ETX crossing drops and recovers", () => {
+  let nowMs = 1_000_000;
+  const table = new RouteTable("self", { now: () => nowMs });
+  // Boundary: a total of 65534 is a real route, 65535 is infinity
+  // and never stored — and the too-far advertisement leaves no
+  // source-table entry, so the same seqno at a clean metric is
+  // still learned afterwards.
+  assert.equal(table.update("d1", "b", 1, 65278, { linkCost: 256 }), "accepted");
+  assert.equal(table.lookup("d1").metric, 65534);
+  assert.equal(table.update("d2", "b", 1, 65279, { linkCost: 256 }), "rejected");
+  assert.equal(table.lookup("d2"), null);
+  assert.equal(table.seenSeqno("d2"), null);
+  assert.equal(table.update("d2", "b", 1, 0, { linkCost: 256 }), "accepted");
+  assert.equal(table.lookup("d2").metric, 256);
+  // A finite advertisement far past infinity once the link cost is
+  // added (65534 + 256) is likewise rejected unremembered, never
+  // stored to be re-advertised in a frame peers would refuse whole.
+  assert.equal(table.update("d3", "b", 1, 65534, { linkCost: 256 }), "rejected");
+  assert.equal(table.lookup("d3"), null);
+  assert.equal(table.seenSeqno("d3"), null);
+  assert.equal(table.update("d3", "b", 1, 0, { linkCost: 256 }), "accepted");
+  assert.equal(table.lookup("d3").metric, 256);
+  // ETX crossing: the neighbor still advertises 63000, but this
+  // node's measured link cost degrades to 4096, so the re-costed
+  // total (67096) reaches past infinity. The route is dropped as
+  // unreachable, not stored at an impossible metric, while its
+  // generation stays remembered.
+  assert.equal(table.update("d4", "b", 5, 63000, { linkCost: 256 }), "accepted");
+  assert.equal(table.lookup("d4").metric, 63256);
+  assert.equal(
+    table.update("d4", "b", 5, 63000, { linkCost: 4096 }),
+    "unreachable",
+  );
+  assert.equal(table.lookup("d4"), null);
+  assert.equal(table.seenSeqno("d4"), 5);
+  // An older generation stays stale, and a same-generation path no
+  // better than the dropped route's 63256 (65000 + 256 = 65256 via
+  // another neighbor) cannot resurrect it; a strictly better one
+  // can, from any neighbor.
+  assert.equal(table.update("d4", "c", 4, 0, { linkCost: 256 }), "rejected");
+  assert.equal(table.update("d4", "c", 5, 65000, { linkCost: 256 }), "rejected");
+  assert.equal(table.lookup("d4"), null);
+  assert.equal(table.update("d4", "c", 5, 1000, { linkCost: 256 }), "accepted");
+  assert.equal(table.lookup("d4").metric, 1256);
+  assert.equal(table.lookup("d4").nextHop, "c");
+  // Recovery on the same path: after the same drop, the same
+  // neighbor advertising the same 63000 over a link improved to
+  // 512 is stored again at 63512, even though that is worse than
+  // the dropped 63256 — only this node's link cost moved.
+  const fresh = new RouteTable("self", { now: () => nowMs });
+  assert.equal(fresh.update("d4", "b", 5, 63000, { linkCost: 256 }), "accepted");
+  assert.equal(fresh.lookup("d4").metric, 63256);
+  assert.equal(
+    fresh.update("d4", "b", 5, 63000, { linkCost: 4096 }),
+    "unreachable",
+  );
+  assert.equal(fresh.lookup("d4"), null);
+  assert.equal(fresh.update("d4", "b", 5, 63000, { linkCost: 512 }), "accepted");
+  assert.equal(fresh.lookup("d4").metric, 63512);
+  assert.equal(fresh.lookup("d4").nextHop, "b");
+});
+
 check("link cost for quality: ETX units, cap, unknown neighbor", () => {
   assert.equal(linkCostForQuality(null), LINK_COST);
   assert.equal(linkCostForQuality(1.0), 256);

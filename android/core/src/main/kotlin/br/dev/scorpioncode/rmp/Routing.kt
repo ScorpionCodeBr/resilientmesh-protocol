@@ -211,6 +211,23 @@ class RouteTable(
     // (see DEFAULT_MAX_SEEN_DESTINATIONS).
     private val seenSeqno = LinkedHashMap<String, Int>()
     private val seenExpiresAtMs = LinkedHashMap<String, Long>()
+
+    /**
+     * A route dropped because a refresh re-costed it to infinity or
+     * beyond (see [update]): the old stored metric is the feasibility
+     * distance a same-generation recovery must strictly beat, unless
+     * the same neighbor re-advertises the same advertised metric over
+     * a link that improved enough. Cleared when a route is stored,
+     * on a retraction, and when the source-table entry expires or is
+     * evicted.
+     */
+    private data class DistanceDropped(
+        val metric: Int,
+        val nextHop: String,
+        val advertisedMetric: Int,
+    )
+
+    private val distanceDropped = HashMap<String, DistanceDropped>()
     // Addresses that are this node (the current one plus retired
     // ones after key rotations).
     private val selfIds = HashSet<String>()
@@ -241,11 +258,20 @@ class RouteTable(
      * or a strictly better one), "refreshed" (the same route again:
      * only the expiry moved — or the metric was re-costed because
      * this node's measured link cost moved while the neighbor's
-     * advertised metric did not), "retracted" (a retraction removed
-     * the route), "rejected" (stale, malformed, a route to self, or
-     * the table is full), or "ignored" (a retraction for a
-     * destination with no route — the source table was still
-     * updated).
+     * advertised metric did not), "unreachable" (a refresh re-costed
+     * the route to infinity or beyond, so it was dropped — no
+     * triggered retraction; the generation stays remembered with
+     * the dropped route's feasibility distance, so the same
+     * generation can still recover through a strictly better path
+     * or the same neighbor over an improved link), "retracted" (a
+     * retraction removed the route), "rejected" (stale, malformed, a
+     * route to self, a finite advertisement whose total reaches
+     * infinity, or the table is full), or "ignored" (a retraction
+     * for a destination with no route — the source table was still
+     * updated). A stored metric never reaches INFINITY_METRIC: a
+     * total of 65534 is storable, 65535 is not, and a too-far entry
+     * records no sequence number, so a later clean advertisement
+     * from the same or a newer generation can still win.
      * `advertisedMetric` is the metric as the neighbor advertised
      * it; the stored metric adds this node's measured link cost to
      * that neighbor (`linkCost`, ETX-like — see
@@ -274,6 +300,7 @@ class RouteTable(
         if (seenExpiry != null && now > seenExpiry) {
             seenSeqno.remove(destination)
             seenExpiresAtMs.remove(destination)
+            distanceDropped.remove(destination)
         }
         val seen = seenSeqno[destination]
 
@@ -288,10 +315,54 @@ class RouteTable(
             return retractLocked(destination, seqno, now)
         }
         if (seen != null && seqno < seen) return "rejected"
+        val newMetric = advertisedMetric + linkCost
         if (seen != null && seqno == seen) {
             val current = routes[destination]
-                ?: return "rejected" // route gone, generation remembered: stale
-            val newMetric = advertisedMetric + linkCost
+            if (current == null) {
+                // Route gone, generation remembered: stale — unless
+                // it was dropped for reaching infinity on a refresh,
+                // in which case this generation may still recover:
+                // a total strictly better than the dropped route's
+                // feasibility distance, from any neighbor, or the
+                // same neighbor at the same advertised metric over a
+                // link that improved enough to stay below infinity.
+                val dropped = distanceDropped[destination] ?: return "rejected"
+                if (newMetric >= INFINITY_METRIC) return "rejected"
+                if (newMetric >= dropped.metric &&
+                    !(nextHop == dropped.nextHop &&
+                        advertisedMetric == dropped.advertisedMetric)
+                ) {
+                    return "rejected"
+                }
+                if (routes.size >= maxRoutes) return "rejected"
+                return storeLocked(destination, nextHop, seqno, newMetric, now, linkCost)
+            }
+            if (newMetric >= INFINITY_METRIC) {
+                // Too far to store, ever. The one case that changes
+                // anything is a refresh crossing infinity: the same
+                // neighbor, the advertised metric unchanged from
+                // what this route was stored with — only this node's
+                // measured link cost moved, and the route is no
+                // longer reachable through it. Drop the route, keep
+                // the generation (extended like a refresh) and the
+                // dropped route's feasibility distance, and send no
+                // triggered retraction: downstream keeps the old
+                // metric until expiry or a new generation, exactly
+                // as with any refresh re-costing.
+                if (nextHop == current.nextHop &&
+                    advertisedMetric == current.metric - current.linkCost
+                ) {
+                    distanceDropped[destination] = DistanceDropped(
+                        metric = current.metric,
+                        nextHop = current.nextHop,
+                        advertisedMetric = advertisedMetric,
+                    )
+                    routes.remove(destination)
+                    seenExpiresAtMs[destination] = now + expiryMs
+                    return "unreachable"
+                }
+                return "rejected"
+            }
             if (newMetric < current.metric) {
                 return storeLocked(destination, nextHop, seqno, newMetric, now, linkCost)
             }
@@ -322,8 +393,14 @@ class RouteTable(
         }
         // Newer generation than anything seen (or the first one): it
         // wins even with a worse metric — genuinely newer information.
+        // A total reaching infinity is never stored, though, and
+        // records no sequence number and changes no existing route
+        // or dropped-route record: an older live route stays until
+        // it expires, and a later clean advertisement from the same
+        // or a newer generation can still win.
+        if (newMetric >= INFINITY_METRIC) return "rejected"
         if (destination !in routes && routes.size >= maxRoutes) return "rejected"
-        return storeLocked(destination, nextHop, seqno, advertisedMetric + linkCost, now, linkCost)
+        return storeLocked(destination, nextHop, seqno, newMetric, now, linkCost)
     }
 
     /**
@@ -344,6 +421,7 @@ class RouteTable(
                 ?: return false
             seenSeqno.remove(oldest)
             seenExpiresAtMs.remove(oldest)
+            distanceDropped.remove(oldest)
         }
         seenSeqno[destination] = seqno
         seenExpiresAtMs[destination] = now + expiryMs
@@ -374,6 +452,7 @@ class RouteTable(
             destination = destination, nextHop = nextHop, seqno = seqno,
             metric = metric, expiresAtMs = now + expiryMs, linkCost = linkCost,
         )
+        distanceDropped.remove(destination)
         return "accepted"
     }
 
@@ -385,6 +464,9 @@ class RouteTable(
         // it anyway is what let retractions for ever-new
         // destinations grow the table without bound.
         val removed = routes.remove(destination) != null
+        // A retraction after a distance drop locks the generation
+        // like any other: no same-generation recovery after it.
+        distanceDropped.remove(destination)
         rememberSeenLocked(destination, seqno, now)
         return if (removed) "retracted" else "ignored"
     }
@@ -415,6 +497,7 @@ class RouteTable(
         if (expiresAt != null && clock() > expiresAt) {
             seenSeqno.remove(destination)
             seenExpiresAtMs.remove(destination)
+            distanceDropped.remove(destination)
             return null
         }
         return seenSeqno[destination]
@@ -451,6 +534,7 @@ class RouteTable(
         for (dest in expiredSeen) {
             seenSeqno.remove(dest)
             seenExpiresAtMs.remove(dest)
+            distanceDropped.remove(dest)
         }
         return expired
     }

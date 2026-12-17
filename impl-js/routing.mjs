@@ -198,6 +198,18 @@ export class RouteTable {
     // cap eviction below reads.
     this._seenSeqno = new Map();
     this._seenExpiresAtMs = new Map();
+    // Routes dropped because a refresh re-costed them to infinity
+    // or past it (see update()): destination -> {metric, nextHop,
+    // advertisedMetric}, the dropped route's stored metric (its
+    // feasibility distance), the neighbor it went through, and the
+    // metric that neighbor had advertised. The generation stays in
+    // the source table, so without this record no same-generation
+    // advertisement could ever be judged against the dropped route
+    // — the destination would stay unrouted until expiry even with
+    // a clean path on offer. A record lives only as long as its
+    // source-table entry: storing a route, a retraction, expiry
+    // and eviction all clear it.
+    this._distanceDropped = new Map();
   }
 
   // -- own identity -------------------------------------------------------
@@ -233,16 +245,40 @@ export class RouteTable {
   //                 advertised metric did not;
   //   "retracted" — a retraction (metric infinity) removed the
   //                 route (or confirmed it is gone);
-  //   "rejected"  — stale, malformed, a route to self, or the
-  //                 table is full;
+  //   "rejected"  — stale, malformed, a route to self, too far
+  //                 (below), or the table is full;
   //   "ignored"   — a retraction for a destination with no route
-  //                 and no source-table entry (nothing to do).
+  //                 and no source-table entry (nothing to do);
+  //   "unreachable" — a refresh re-costed the live route to
+  //                 infinity or past it (below), so the route was
+  //                 dropped. No retraction is triggered: callers
+  //                 only act on "accepted" and "retracted", and the
+  //                 next periodic advertisement simply omits it.
   // advertisedMetric is the metric as the neighbor advertised it;
   // the stored metric adds this node's measured link cost to that
   // neighbor (options.linkCost, ETX-like; LINK_COST when the link
   // was never measured), except for a retraction (infinity stays
   // infinity). A route's own sequence number is the origin's, not
   // the neighbor's.
+  //
+  // A finite advertisement whose total (advertised + link cost)
+  // reaches INFINITY_METRIC is never stored: 65534 is the largest
+  // real route, and a route stored at or past infinity could not
+  // even be re-advertised — peers refuse the whole frame. Such an
+  // entry is "rejected" and unremembered (its sequence number is
+  // not recorded, an existing route or dropped-route record is
+  // untouched), so a clean advertisement of the same or a newer
+  // generation can still win later; a newer generation that is
+  // only too far leaves the older live route standing until it
+  // expires. The one exception is a refresh of the live route
+  // itself — same sequence number, same next hop, the neighbor's
+  // advertised metric unchanged, only this node's measured link
+  // cost degraded across infinity: that path is genuinely gone,
+  // so the route is dropped ("unreachable"), its generation stays
+  // remembered, and the dropped route is recorded so the same
+  // generation can recover through a strictly better path from
+  // any neighbor, or through the same neighbor at the same
+  // advertised metric once the link improves enough.
   update(destination, nextHop, seqno, advertisedMetric, options = {}) {
     const nowMs = options.nowMs ?? this._now();
     const linkCost = options.linkCost ?? LINK_COST;
@@ -272,6 +308,7 @@ export class RouteTable {
     if (seenExpires !== undefined && nowMs > seenExpires) {
       this._seenSeqno.delete(destination);
       this._seenExpiresAtMs.delete(destination);
+      this._distanceDropped.delete(destination);
     }
     const seen = this._seenSeqno.get(destination);
     // A retraction only ever concerns the path through its sender:
@@ -289,15 +326,65 @@ export class RouteTable {
     }
     if (seen !== undefined && seqno < seen)
       return "rejected"; // older generation: stale advertisement
+    const newMetric = advertisedMetric + linkCost;
     if (seen !== undefined && seqno === seen) {
       const current = this._routes.get(destination);
       if (!current) {
-        // The route is gone but the generation is remembered (a
-        // retraction was seen): a finite advertisement from the
-        // same generation is stale and must not resurrect it.
-        return "rejected";
+        const dropped = this._distanceDropped.get(destination);
+        if (!dropped) {
+          // The route is gone but the generation is remembered (a
+          // retraction was seen): a finite advertisement from the
+          // same generation is stale and must not resurrect it.
+          return "rejected";
+        }
+        // The route was dropped when its link degraded across
+        // infinity. The same generation recovers only through a
+        // path strictly better than the dropped route's metric
+        // (its feasibility distance, from any neighbor), or
+        // through the same neighbor at the same advertised metric
+        // once the link has improved enough to come back below
+        // infinity — anything else could count upward around a
+        // loop. A too-far entry, a path that qualifies neither
+        // way, and a full table are all rejected with the record
+        // left standing for a later advertisement.
+        if (newMetric >= INFINITY_METRIC) return "rejected";
+        if (
+          newMetric >= dropped.metric &&
+          !(
+            nextHop === dropped.nextHop &&
+            advertisedMetric === dropped.advertisedMetric
+          )
+        )
+          return "rejected";
+        if (this._routes.size >= this.maxRoutes)
+          return "rejected"; // table full
+        return this._store(
+          destination, nextHop, seqno, newMetric, nowMs, linkCost,
+        );
       }
-      const newMetric = advertisedMetric + linkCost;
+      if (newMetric >= INFINITY_METRIC) {
+        if (
+          nextHop !== current.nextHop ||
+          advertisedMetric !== current.metric - current.linkCost
+        )
+          return "rejected"; // too far, and not this route's refresh
+        // A refresh of the live route whose measured link cost
+        // degraded across infinity: the neighbor advertised the
+        // same metric the route was stored with, so this path is
+        // genuinely gone. Drop the route instead of storing an
+        // impossible metric, keep the generation remembered (its
+        // expiry extended, as a refresh extends it), and record
+        // the dropped route so the same generation can recover
+        // above. No retraction is triggered.
+        this._routes.delete(destination);
+        this._distanceDropped.set(destination, {
+          metric: current.metric,
+          nextHop: current.nextHop,
+          advertisedMetric,
+        });
+        this._seenExpiresAtMs.set(destination, nowMs + this.expiryMs);
+        return "unreachable";
+      }
       if (newMetric < current.metric)
         return this._store(
           destination, nextHop, seqno, newMetric, nowMs, linkCost,
@@ -329,12 +416,15 @@ export class RouteTable {
     }
     // Newer generation than anything seen (or the first one): it
     // wins even with a worse metric — it is genuinely newer
-    // information.
+    // information. Too far is the exception: a total at or past
+    // infinity is rejected unremembered, leaving any older live
+    // route (or dropped-route record) standing, so a clean
+    // advertisement of this generation can still win later.
+    if (newMetric >= INFINITY_METRIC) return "rejected";
     if (!this._routes.has(destination) && this._routes.size >= this.maxRoutes)
       return "rejected"; // table full
     return this._store(
-      destination, nextHop, seqno, advertisedMetric + linkCost,
-      nowMs, linkCost,
+      destination, nextHop, seqno, newMetric, nowMs, linkCost,
     );
   }
 
@@ -343,7 +433,11 @@ export class RouteTable {
   // refreshes its place. Past the cap the oldest entry with no live
   // route is evicted; an entry backing a live route is never
   // evicted. Returns false when every entry backs a live route and
-  // this destination cannot be remembered at all.
+  // this destination cannot be remembered at all. Remembering a
+  // generation — a store or a retraction — also clears any
+  // dropped-route record for the destination, and evicting an
+  // entry clears its record: a record never outlives the
+  // source-table entry it belongs to.
   _rememberSeen(destination, seqno, nowMs) {
     if (this._seenSeqno.has(destination)) {
       this._seenSeqno.delete(destination);
@@ -354,12 +448,14 @@ export class RouteTable {
         if (!this._routes.has(oldest)) {
           this._seenSeqno.delete(oldest);
           this._seenExpiresAtMs.delete(oldest);
+          this._distanceDropped.delete(oldest);
           evicted = true;
           break;
         }
       }
       if (!evicted) return false;
     }
+    this._distanceDropped.delete(destination);
     this._seenSeqno.set(destination, seqno);
     this._seenExpiresAtMs.set(destination, nowMs + this.expiryMs);
     return true;
@@ -439,6 +535,7 @@ export class RouteTable {
     if (expiresAtMs !== undefined && this._now() > expiresAtMs) {
       this._seenSeqno.delete(destination);
       this._seenExpiresAtMs.delete(destination);
+      this._distanceDropped.delete(destination);
       return null;
     }
     return this._seenSeqno.get(destination) ?? null;
@@ -491,6 +588,7 @@ export class RouteTable {
       if (nowMs > expiresAtMs) {
         this._seenSeqno.delete(destination);
         this._seenExpiresAtMs.delete(destination);
+        this._distanceDropped.delete(destination);
       }
     }
     return expired;

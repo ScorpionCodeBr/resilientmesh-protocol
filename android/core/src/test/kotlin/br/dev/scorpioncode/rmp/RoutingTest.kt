@@ -473,4 +473,55 @@ class RoutingTest {
             RouteTable("self", maxSeenDestinations = 0)
         }
     }
+
+    @Test
+    fun `route metric never reaches infinity too-far rejected ETX crossing recovers`() {
+        // The link cost was added uncapped: a finite advertisement
+        // near infinity was stored at or above INFINITY_METRIC, so
+        // lookup returned it while peers rejected the whole frame
+        // that re-advertised it.
+        val clock = FakeClock()
+        val table = RouteTable("self", clock = { clock.nowMs })
+        // Boundary: a total of 65534 is storable, 65535 is not. The
+        // too-far entry records no sequence number, so a clean
+        // advertisement from the same generation still wins.
+        assertEquals("accepted", table.update("edge", "next", 1, 65278, linkCost = 256))
+        assertEquals(65534, table.lookup("edge")!!.metric)
+        assertEquals("rejected", table.update("too-far", "next", 1, 65279, linkCost = 256))
+        assertNull(table.lookup("too-far"))
+        assertNull(table.seenSeqno("too-far"))
+        assertEquals("accepted", table.update("too-far", "next", 1, 0, linkCost = 256))
+        assertEquals(256, table.lookup("too-far")!!.metric)
+        // A ghost just below infinity is too far once the link is added.
+        assertEquals("rejected", table.update("ghost", "next", 1, 65534, linkCost = 256))
+        assertNull(table.lookup("ghost"))
+        assertEquals("accepted", table.update("ghost", "next", 1, 0, linkCost = 256))
+
+        // ETX crossing: only this node's link cost moved, and the new
+        // total reaches infinity, so the route is dropped as
+        // unreachable while its generation stays remembered.
+        val crossing = RouteTable("self", clock = { clock.nowMs })
+        assertEquals("accepted", crossing.update("dest", "next-a", 5, 63000, linkCost = 256))
+        assertEquals(63256, crossing.lookup("dest")!!.metric)
+        assertEquals("unreachable", crossing.update("dest", "next-a", 5, 63000, linkCost = 4096))
+        assertNull(crossing.lookup("dest"))
+        // An older generation stays rejected, and so does another
+        // neighbor that is not strictly better than the dropped
+        // route's feasibility distance.
+        assertEquals("rejected", crossing.update("dest", "next-b", 4, 0, linkCost = 256))
+        assertEquals("rejected", crossing.update("dest", "next-b", 5, 65000, linkCost = 256))
+        assertNull(crossing.lookup("dest"))
+        assertEquals("accepted", crossing.update("dest", "next-b", 5, 1000, linkCost = 256))
+        assertEquals(1256, crossing.lookup("dest")!!.metric)
+
+        // The same drop, then the same link improves enough: the same
+        // neighbor at the same advertised metric recovers the route,
+        // even above the dropped metric.
+        val improved = RouteTable("self", clock = { clock.nowMs })
+        assertEquals("accepted", improved.update("dest", "next-a", 5, 63000, linkCost = 256))
+        assertEquals("unreachable", improved.update("dest", "next-a", 5, 63000, linkCost = 4096))
+        assertNull(improved.lookup("dest"))
+        assertEquals("accepted", improved.update("dest", "next-a", 5, 63000, linkCost = 512))
+        assertEquals(63512, improved.lookup("dest")!!.metric)
+    }
 }

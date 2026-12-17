@@ -963,3 +963,86 @@ def test_reliable_send_routes_fragments():
     ]
     assert len(from_a) == 6
     assert all(to_node == next_hop for _, to_node in from_a)
+
+def test_route_metric_never_reaches_infinity_too_far_rejected_etx_crossing_recovers():
+    """A stored route metric stays below infinity (65,535), always.
+
+    Decode already rejected an advertised metric above 65,535, but
+    the table added the local link cost uncapped: 65,534 + 256 was
+    stored as a real route at 65,790, lookup returned it for
+    forwarding, and the next re-advertisement chunk carrying it was
+    rejected whole by every conforming peer -- taking the innocent
+    route in the same chunk with it. An honest node hits the same
+    wall without an attacker: 17 hops at the maximum link cost
+    already pass infinity. Fixed values below; the oracle is the
+    observable outcome and lookup, not the code's own arithmetic.
+    """
+    clock = FakeClock()
+    own, hop, other = "ee" * 32, "22" * 32, "33" * 32
+    table = RouteTable(own, clock=clock)
+
+    # Boundary, exactly: 65,534 is a real route, 65,535 is not.
+    assert table.update("11" * 32, hop, 1, 65_278, link_cost=256) == "accepted"
+    assert table.lookup("11" * 32).metric == 65_534
+    assert table.update("44" * 32, hop, 1, 65_279, link_cost=256) == "rejected"
+    assert table.lookup("44" * 32) is None
+    # The too-far seqno was not remembered: a clean path at the same
+    # seqno is accepted at once, not blocked until expiry.
+    assert table.update("44" * 32, other, 1, 0, link_cost=256) == "accepted"
+    assert table.lookup("44" * 32).metric == 256
+
+    # The poisoned ghost itself: never stored, same seqno still open.
+    assert table.update("00" * 32, hop, 1, 65_534, link_cost=256) == "rejected"
+    assert table.lookup("00" * 32) is None
+    assert table.update("00" * 32, other, 1, 0, link_cost=256) == "accepted"
+
+    # ETX degradation crossing: the neighbor's advertisement is
+    # unchanged, only the measured local link got worse. The route
+    # drops without locking the generation.
+    dest = "55" * 32
+    assert table.update(dest, hop, 5, 63_000, link_cost=256) == "accepted"
+    assert table.lookup(dest).metric == 63_256
+    assert table.update(dest, hop, 5, 63_000, link_cost=4_096) == "unreachable"
+    assert table.lookup(dest) is None
+    # Older generations stay rejected, and a same-seqno path worse
+    # than the dropped route cannot replace it (it may run through
+    # this node -- feasibility is not waived by the drop).
+    assert table.update(dest, other, 4, 0, link_cost=256) == "rejected"
+    assert table.update(dest, other, 5, 65_000, link_cost=256) == "rejected"
+    assert table.lookup(dest) is None
+    # A strictly better clean path at the same seqno restores it.
+    assert table.update(dest, other, 5, 1_000, link_cost=256) == "accepted"
+    assert table.lookup(dest).metric == 1_256
+
+    # Or the same link improving again restores the same path, even
+    # at a metric above the one it dropped from.
+    dest2 = "66" * 32
+    assert table.update(dest2, hop, 5, 63_000, link_cost=256) == "accepted"
+    assert table.update(dest2, hop, 5, 63_000, link_cost=4_096) == "unreachable"
+    assert table.update(dest2, hop, 5, 63_000, link_cost=512) == "accepted"
+    assert table.lookup(dest2).metric == 63_512
+
+
+def test_poisoned_ghost_route_does_not_erase_the_victims_own_advertisement():
+    """Node level: a ghost at 65,534 sorted into the victim's first
+    re-advertisement chunk used to make every neighbor reject the
+    whole frame, so the victim vanished from their route tables.
+    Now the ghost is never stored and the victim's own route still
+    reaches its neighbor. Simulation only."""
+    clock = FakeClock()
+    medium = SimulatedMedium(seed=2)
+    attacker = make_routed_node("M", medium, clock, x=0.0)
+    victim = make_routed_node("A", medium, clock, x=60.0)
+    neighbor = make_routed_node("C", medium, clock, x=120.0)
+    for node in (attacker, victim, neighbor):
+        node.send_beacon()
+    ghost = "00" * 32
+    frame = RouteUpdate(
+        signer_pubkey=attacker.identity.public_key_bytes,
+        entries=((ghost, 65_534, 1),),
+    ).sign(attacker.identity.sign, attacker.identity.public_key_bytes)
+    victim.receive(encode_route_update(frame))
+    assert victim.routes.lookup(ghost) is None
+    victim.advertise_routes()
+    assert neighbor.routes.lookup(victim.node_id) is not None
+    assert neighbor.routes.lookup(ghost) is None

@@ -202,8 +202,14 @@ def link_cost_for_quality(reception_ratio: float | None) -> int:
 #: Metric that means "no route" — a retraction (Babel's infinity).
 INFINITY_METRIC = 65_535
 
-#: Largest metric a real route may have (anything at or above this
-#: is a retraction, not a route).
+#: Largest metric a real route may have. A finite advertisement
+#: whose metric plus the local link cost reaches INFINITY_METRIC
+#: is too far to route to: it is rejected unremembered, never
+#: stored and never clamped (SPEC section 4.7). Clamping would
+#: advertise a metric no path actually has and could close a
+#: forwarding loop around the clamped value; storing it above
+#: infinity made every conforming peer reject the whole
+#: re-advertisement chunk carrying it.
 MAX_ROUTE_METRIC = INFINITY_METRIC - 1
 
 #: Default period between full route advertisements (same as the
@@ -302,6 +308,14 @@ class RouteTable:
         # destination is always re-learnable.
         self._seen_seqno: dict[str, int] = {}
         self._seen_expires_at: dict[str, float] = {}
+        # Routes dropped because a link-cost refresh carried their
+        # metric to infinity: destination -> (stored metric, next
+        # hop, advertised metric) at the drop. The generation stays
+        # in the source table (older ones stay rejected) but is not
+        # locked like a retraction: a strictly better clean path at
+        # the same seqno, or the same path once the link improves,
+        # restores it. Cleared with the source entry it belongs to.
+        self._distance_dropped: dict[str, tuple[int, str, int]] = {}
 
     # -- own identity -------------------------------------------------------
 
@@ -357,7 +371,13 @@ class RouteTable:
         * ``"rejected"`` — stale, malformed, a route to self, or
           the table is full;
         * ``"ignored"`` — a retraction for a destination with no
-          route and no source-table entry (nothing to do).
+          route and no source-table entry (nothing to do);
+        * ``"unreachable"`` — a refresh whose re-costed metric
+          reached infinity dropped the route, without locking its
+          generation (see ``_distance_dropped``). A finite entry
+          that is simply too far (advertised plus link cost at or
+          above infinity) is ``"rejected"`` and its seqno is not
+          remembered, so a clean path at the same seqno still wins.
 
         `advertised_metric` is the metric as the neighbor advertised
         it; the stored metric adds this node's measured link cost
@@ -402,6 +422,7 @@ class RouteTable:
             if seen_expires is not None and now > seen_expires:
                 del self._seen_seqno[destination]
                 del self._seen_expires_at[destination]
+                self._distance_dropped.pop(destination, None)
             seen = self._seen_seqno.get(destination)
             # A retraction only ever concerns the path through its
             # sender: if this node's route to the destination goes
@@ -420,13 +441,60 @@ class RouteTable:
                 return "rejected"  # older generation: stale advertisement
             if seen is not None and seqno == seen:
                 current = self._routes.get(destination)
-                if current is None:
-                    # The route is gone but the generation is
-                    # remembered (a retraction was seen): a finite
-                    # advertisement from the same generation is
-                    # stale and must not resurrect it.
-                    return "rejected"
                 new_metric = advertised_metric + link_cost
+                if current is None:
+                    dropped = self._distance_dropped.get(destination)
+                    if dropped is None:
+                        # The route is gone but the generation is
+                        # remembered (a retraction was seen): a finite
+                        # advertisement from the same generation is
+                        # stale and must not resurrect it.
+                        return "rejected"
+                    # Dropped for distance, not retracted: the same
+                    # generation may return, but feasibility is not
+                    # waived. Either a strictly better clean path
+                    # than the dropped route (a worse same-seqno path
+                    # may run through this node), or the very same
+                    # path -- same next hop, same advertised metric
+                    # -- once the local link improves enough.
+                    if new_metric > MAX_ROUTE_METRIC:
+                        return "rejected"
+                    old_metric, old_hop, old_advertised = dropped
+                    if not (
+                        new_metric < old_metric
+                        or (next_hop == old_hop
+                            and advertised_metric == old_advertised)
+                    ):
+                        return "rejected"
+                    if len(self._routes) >= self.max_routes:
+                        return "rejected"  # table full; marker stays
+                    return self._store_locked(
+                        destination, next_hop, seqno,
+                        new_metric, now, link_cost,
+                    )
+                if new_metric > MAX_ROUTE_METRIC:
+                    if (
+                        next_hop == current.next_hop
+                        and advertised_metric
+                        == current.metric - current.link_cost
+                    ):
+                        # Only the measured local link moved, and it
+                        # carried this route to infinity: drop it
+                        # rather than store or advertise a metric no
+                        # conforming peer accepts. No retraction is
+                        # triggered -- downstream copies simply stop
+                        # being refreshed -- and the generation stays
+                        # open under the recovery rule above.
+                        self._distance_dropped[destination] = (
+                            current.metric, current.next_hop,
+                            advertised_metric,
+                        )
+                        del self._routes[destination]
+                        self._seen_expires_at[destination] = (
+                            now + self.expiry_s
+                        )
+                        return "unreachable"
+                    return "rejected"  # too far; route unchanged
                 if new_metric < current.metric:
                     return self._store_locked(
                         destination, next_hop, seqno,
@@ -457,7 +525,13 @@ class RouteTable:
                 return "rejected"
             # Newer generation than anything seen (or the first one):
             # it wins even with a worse metric — it is genuinely
-            # newer information.
+            # newer information. Unless it is too far to route to:
+            # then it is rejected WITHOUT remembering its seqno, so
+            # a clean path at that same seqno from another neighbor
+            # is not blocked until expiry. An older live route stays
+            # until it expires on its own.
+            if advertised_metric + link_cost > MAX_ROUTE_METRIC:
+                return "rejected"
             if destination not in self._routes and len(self._routes) >= self.max_routes:
                 return "rejected"  # table full
             return self._store_locked(
@@ -476,6 +550,7 @@ class RouteTable:
         live route is never evicted. Returns False when every entry
         backs a live route and this destination cannot be
         remembered at all."""
+        self._distance_dropped.pop(destination, None)
         if destination in self._seen_seqno:
             del self._seen_seqno[destination]
             del self._seen_expires_at[destination]
@@ -484,6 +559,7 @@ class RouteTable:
                 if oldest not in self._routes:
                     del self._seen_seqno[oldest]
                     del self._seen_expires_at[oldest]
+                    self._distance_dropped.pop(oldest, None)
                     break
             else:
                 return False
@@ -566,6 +642,7 @@ class RouteTable:
             if expires_at is not None and self._clock() > expires_at:
                 del self._seen_seqno[destination]
                 del self._seen_expires_at[destination]
+                self._distance_dropped.pop(destination, None)
                 return None
             return self._seen_seqno.get(destination)
 
@@ -622,6 +699,7 @@ class RouteTable:
         for dest in expired_seen:
             del self._seen_seqno[dest]
             del self._seen_expires_at[dest]
+            self._distance_dropped.pop(dest, None)
         return sorted(expired, key=lambda r: r.destination)
 
     def __len__(self) -> int:

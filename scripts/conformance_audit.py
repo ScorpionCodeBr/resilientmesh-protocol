@@ -268,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
                 "JavaScript wire vectors (77 checks)",
                 [node, "impl-js/test.mjs"], timeout=300))
             checks.append(run_suite(
-                "JavaScript node behavior (109 checks)",
+                "JavaScript node behavior (110 checks)",
                 [node, "impl-js/test-node.mjs"], timeout=300))
             checks.append(run_suite(
                 "JavaScript transports (13 checks, emulated medium + "

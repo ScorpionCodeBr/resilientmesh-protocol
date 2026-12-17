@@ -291,6 +291,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "same-bitmap ACK for another total does not block the genuine forward"),
         "Rust": (f"{RS}/node.rs", "same_bitmap_ack_for_another_total_does_not_block_the_genuine_forward"),
     },
+    "route metric never reaches infinity: too-far rejected unremembered, ETX crossing drops and recovers": {
+        "Python": (f"{PY}/test_routing.py", "test_route_metric_never_reaches_infinity_too_far_rejected_etx_crossing_recovers"),
+        "Kotlin": (f"{KT}/RoutingTest.kt", "route metric never reaches infinity too-far rejected ETX crossing recovers"),
+        "JavaScript": (f"{JS}/test-node.mjs", "route metric never reaches infinity: too-far rejected unremembered, ETX crossing drops and recovers"),
+        "Rust": (f"{RS}/node.rs", "route_metric_never_reaches_infinity_too_far_rejected_etx_crossing_recovers"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

@@ -1098,6 +1098,46 @@ arrives, because it rejects a higher metric for the same
 generation — so a metric *increase* propagates slowly, one expiry
 window at a time.
 
+**A real route never reaches infinity.** The largest metric a real
+route may have is 65,534 (`MAX_ROUTE_METRIC`). Decode always
+rejected an advertised metric above 65,535, but the table once
+added the local link cost uncapped: a ghost advertised at 65,534
+was stored at 65,790, returned by lookup for forwarding, and the
+next re-advertisement chunk carrying it was rejected whole by every
+conforming peer — taking the innocent route in the same 2-entry
+chunk with it, so the victim could vanish from its neighbors' route
+tables while the ghost was refreshed. No attacker is required: 17
+hops at the maximum link cost already pass infinity, so an honest
+node in a large lossy mesh would eventually advertise frames every
+peer rejects. The rule is rejection, never clamping: a clamped
+metric is a metric no path actually has, it hides how far the
+destination really is, and equal clamped values on both sides of a
+path can close a forwarding loop the feasibility condition exists
+to prevent. A finite entry whose advertised metric plus the local
+link cost reaches 65,535 is rejected **without remembering its
+sequence number**, so a clean path at that same sequence number
+from another neighbor is accepted at once instead of being blocked
+until expiry; an older live route simply stays until it expires.
+The refresh crossing is defined separately: when the same neighbor
+re-advertises the same metric and only the measured local link cost
+carried the route to infinity, the route is dropped (`unreachable`)
+with no triggered retraction — downstream copies stop being
+refreshed and expire — and the generation is kept but not locked
+like a retraction. It returns at the same sequence number only
+through a strictly better clean path than the dropped route (a
+worse same-generation path may run through this node, so
+feasibility is not waived by the drop) or through the very same
+path once the local link improves enough; older generations stay
+rejected. Honest residual: a destination genuinely beyond metric
+range has no routed unicast here — but TTL 5 already bounds reach
+far inside that range (five worst-case links cost 20,480), so the
+rejection removes only routes no packet could have used, plus the
+poisoned ones. Pinned by the same behavioral case in all four
+implementations, including the exact boundary (65,534 stored,
+65,535 not a real route) and, in the reference, the node-level
+ghost that no longer erases the victim's own advertisement.
+Simulation only.
+
 **The route-update frame.** A signed CBOR link-layer frame, like a
 beacon or an ACK — not a packet — so it is never forwarded and has
 no TTL field:
@@ -2661,9 +2701,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 393 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 109 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 180 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 394 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 110 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 181 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

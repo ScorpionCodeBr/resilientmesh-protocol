@@ -276,6 +276,10 @@ pub const LINK_QUALITY_WINDOW: usize = 16;
 pub const MAX_LINK_COST: i64 = LINK_COST * LINK_QUALITY_WINDOW as i64; // 4096
 /// Metric that means "no route" — a retraction (Babel's infinity).
 pub const INFINITY_METRIC: i64 = 65_535;
+/// Largest metric a stored route may have: a finite advertisement
+/// whose total (advertised metric plus this node's link cost)
+/// reaches `INFINITY_METRIC` is too far and is never stored.
+pub const MAX_ROUTE_METRIC: i64 = INFINITY_METRIC - 1;
 /// How long a route lives without a refresh (3 advertisement
 /// rounds, the same horizon as neighbor expiry).
 pub const ROUTE_EXPIRY_MS: i64 = 90_000;
@@ -1449,6 +1453,11 @@ pub enum RouteUpdateOutcome {
     /// remove; the generation is still remembered when the source
     /// table has room for it).
     Ignored,
+    /// A refresh re-costed the route to infinity or beyond (the
+    /// neighbor's advertised metric did not move, this node's link
+    /// cost did): the route was dropped, the generation stays
+    /// remembered, and no retraction is triggered.
+    Unreachable,
 }
 
 impl RouteUpdateOutcome {
@@ -1459,8 +1468,25 @@ impl RouteUpdateOutcome {
             RouteUpdateOutcome::Retracted => "retracted",
             RouteUpdateOutcome::Rejected => "rejected",
             RouteUpdateOutcome::Ignored => "ignored",
+            RouteUpdateOutcome::Unreachable => "unreachable",
         }
     }
+}
+
+// A route dropped because a refresh re-costed it to infinity or
+// beyond (see `RouteTable::update`): what it was stored with, so
+// the same generation can recover only on a strictly better total
+// than `metric` (the feasibility distance), or on the same path
+// (`next_hop` at the same `advertised_metric`) once this node's
+// link cost falls enough to keep the total finite. One per
+// destination, always backed by a source-table entry, so the
+// source-table cap bounds these too.
+#[derive(Debug, Clone)]
+struct DistanceDropped {
+    destination: String,
+    metric: i64,
+    next_hop: String,
+    advertised_metric: i64,
 }
 
 /// The route table: destination -> next hop, sequence number,
@@ -1489,6 +1515,12 @@ pub struct RouteTable {
     // the entry expires with the route, so a live destination is
     // always re-learnable.
     seen: Vec<(String, i64, i64)>, // (destination, seqno, expires_at_ms)
+    // Routes dropped by a refresh re-costing them to infinity or
+    // beyond, at most one per destination. A marker never coexists
+    // with a live route; it is cleared when a route is stored, on
+    // retraction, and with its source-table entry (expiry or
+    // eviction).
+    distance_dropped: Vec<DistanceDropped>,
 }
 
 impl RouteTable {
@@ -1507,6 +1539,7 @@ impl RouteTable {
             own_seqno: 1,
             routes: Vec::new(),
             seen: Vec::new(),
+            distance_dropped: Vec::new(),
         }
     }
 
@@ -1557,7 +1590,13 @@ impl RouteTable {
     /// is rejected, so metrics can never count upward around a
     /// loop; a refresh from the same neighbor at the same
     /// advertised metric may re-cost the route when only the link
-    /// cost moved, but never re-routes it.
+    /// cost moved, but never re-routes it. A finite total reaching
+    /// `INFINITY_METRIC` is never stored: a too-far advertisement
+    /// is rejected without recording its sequence number or
+    /// changing an existing route, while a refresh re-costing the
+    /// current route that far drops it as
+    /// `RouteUpdateOutcome::Unreachable` (see `DistanceDropped`
+    /// for how the same generation can recover).
     pub fn update(
         &mut self,
         destination: &str,
@@ -1593,6 +1632,8 @@ impl RouteTable {
         {
             if now_ms > self.seen[pos].2 {
                 self.seen.remove(pos);
+                self.distance_dropped
+                    .retain(|dropped| dropped.destination != destination);
             }
         }
         let seen_seqno = self
@@ -1627,13 +1668,76 @@ impl RouteTable {
                 .find(|r| r.destination == destination)
                 .cloned()
             else {
-                // The route is gone but the generation is remembered
-                // (a retraction was seen): a finite advertisement
-                // from the same generation is stale and must not
-                // resurrect it.
-                return RouteUpdateOutcome::Rejected;
+                // The route is gone but the generation is remembered.
+                // After a retraction a finite advertisement from the
+                // same generation is stale and must not resurrect it;
+                // after a distance drop it may recover, but only on
+                // a strictly better total than the dropped metric
+                // (the feasibility distance, from any neighbor) or
+                // on the same path at the same advertised metric
+                // once this node's link cost falls enough to keep
+                // the total finite. Anything else — too far, worse,
+                // or a full table — is rejected with the marker kept.
+                let Some(dropped) = self
+                    .distance_dropped
+                    .iter()
+                    .find(|dropped| dropped.destination == destination)
+                    .cloned()
+                else {
+                    return RouteUpdateOutcome::Rejected;
+                };
+                let new_metric = advertised_metric + link_cost;
+                if new_metric > MAX_ROUTE_METRIC {
+                    return RouteUpdateOutcome::Rejected; // still too far
+                }
+                if new_metric >= dropped.metric
+                    && !(next_hop == dropped.next_hop
+                        && advertised_metric == dropped.advertised_metric)
+                {
+                    return RouteUpdateOutcome::Rejected;
+                }
+                if self.routes.len() >= self.max_routes {
+                    return RouteUpdateOutcome::Rejected; // table full
+                }
+                return self.store(destination, next_hop, seqno, new_metric, link_cost, now_ms);
             };
             let new_metric = advertised_metric + link_cost;
+            if new_metric > MAX_ROUTE_METRIC {
+                // Too far to store. Only the refresh re-costing
+                // condition — the current next hop advertising the
+                // metric this route was stored with, so only this
+                // node's measured link cost moved — drops the route;
+                // any other too-far entry leaves it unchanged.
+                if next_hop != current.next_hop
+                    || advertised_metric != current.metric - current.link_cost
+                {
+                    return RouteUpdateOutcome::Rejected;
+                }
+                // The link degraded past infinity: drop the route,
+                // keep the generation remembered (its source entry
+                // extended as a refresh extends it, so an older
+                // generation stays stale), and remember what was
+                // dropped for the recovery check above. No retraction
+                // is triggered: the caller ignores this outcome, and
+                // neighbors' copies expire on their own horizon.
+                self.routes.retain(|r| r.destination != destination);
+                if let Some(entry) = self
+                    .seen
+                    .iter_mut()
+                    .find(|(dest, _, _)| dest == destination)
+                {
+                    entry.2 = now_ms + self.expiry_ms;
+                }
+                self.distance_dropped
+                    .retain(|dropped| dropped.destination != destination);
+                self.distance_dropped.push(DistanceDropped {
+                    destination: destination.to_string(),
+                    metric: current.metric,
+                    next_hop: current.next_hop.clone(),
+                    advertised_metric,
+                });
+                return RouteUpdateOutcome::Unreachable;
+            }
             if new_metric < current.metric {
                 return self.store(destination, next_hop, seqno, new_metric, link_cost, now_ms);
             }
@@ -1675,20 +1779,22 @@ impl RouteTable {
         }
         // Newer generation than anything seen (or the first one):
         // it wins even with a worse metric — it is genuinely newer
-        // information.
+        // information. Unless it is too far: a total reaching
+        // infinity is rejected without recording its sequence
+        // number and without changing an existing route or
+        // distance-dropped marker, so an older live route stays
+        // until it expires and a later clean advertisement at the
+        // same or a newer sequence number can still win.
+        let new_metric = advertised_metric + link_cost;
+        if new_metric > MAX_ROUTE_METRIC {
+            return RouteUpdateOutcome::Rejected;
+        }
         if !self.routes.iter().any(|r| r.destination == destination)
             && self.routes.len() >= self.max_routes
         {
             return RouteUpdateOutcome::Rejected; // table full
         }
-        self.store(
-            destination,
-            next_hop,
-            seqno,
-            advertised_metric + link_cost,
-            link_cost,
-            now_ms,
-        )
+        self.store(destination, next_hop, seqno, new_metric, link_cost, now_ms)
     }
 
     // Remember a destination's generation in the source table,
@@ -1712,7 +1818,9 @@ impl RouteTable {
                 .position(|(dest, _, _)| !self.routes.iter().any(|r| &r.destination == dest));
             match victim {
                 Some(pos) => {
-                    self.seen.remove(pos);
+                    let (evicted, _, _) = self.seen.remove(pos);
+                    self.distance_dropped
+                        .retain(|dropped| dropped.destination != evicted);
                 }
                 None => return false,
             }
@@ -1749,6 +1857,8 @@ impl RouteTable {
         if !self.remember_seen(destination, seqno, now_ms) {
             return RouteUpdateOutcome::Rejected; // source table full of live routes
         }
+        self.distance_dropped
+            .retain(|dropped| dropped.destination != destination);
         self.routes.retain(|r| r.destination != destination);
         self.routes.push(Route {
             destination: destination.to_string(),
@@ -1769,6 +1879,11 @@ impl RouteTable {
         let before = self.routes.len();
         self.routes.retain(|r| r.destination != destination);
         let removed = self.routes.len() != before;
+        // A retraction after a distance drop locks the generation
+        // as retracted: the marker goes, so no same-generation
+        // recovery can resurrect it.
+        self.distance_dropped
+            .retain(|dropped| dropped.destination != destination);
         self.remember_seen(destination, seqno, now_ms);
         if removed {
             RouteUpdateOutcome::Retracted
@@ -1811,6 +1926,8 @@ impl RouteTable {
             .position(|(dest, _, _)| dest == destination)?;
         if now_ms > self.seen[pos].2 {
             self.seen.remove(pos);
+            self.distance_dropped
+                .retain(|dropped| dropped.destination != destination);
             return None;
         }
         Some(self.seen[pos].1)
@@ -1859,8 +1976,16 @@ impl RouteTable {
             .cloned()
             .collect();
         self.routes.retain(|r| now_ms <= r.expires_at_ms);
+        let expired_seen: Vec<String> = self
+            .seen
+            .iter()
+            .filter(|(_, _, expires_at_ms)| now_ms > *expires_at_ms)
+            .map(|(destination, _, _)| destination.clone())
+            .collect();
         self.seen
             .retain(|(_, _, expires_at_ms)| now_ms <= *expires_at_ms);
+        self.distance_dropped
+            .retain(|dropped| !expired_seen.contains(&dropped.destination));
         expired.sort_by(|a, b| a.destination.cmp(&b.destination));
         expired
     }
@@ -10065,6 +10190,107 @@ mod tests {
             table.update(&dest, &hop_b, 1, 0, 256, T0 + ROUTE_EXPIRY_MS + 1),
             RouteUpdateOutcome::Accepted
         );
+    }
+
+    #[test]
+    fn route_metric_never_reaches_infinity_too_far_rejected_etx_crossing_recovers() {
+        let own = "11".repeat(32);
+        let hop_b = "bb".repeat(32);
+        let hop_c = "cc".repeat(32);
+        let new_table = || {
+            RouteTable::new(
+                own.clone(),
+                ROUTE_EXPIRY_MS,
+                MAX_ROUTES,
+                MAX_SEEN_DESTINATIONS,
+            )
+        };
+        // Boundary: a total of 65534 is storable, 65535 (infinity)
+        // is not. The too-far entry records no sequence number, so
+        // a clean advertisement at the same sequence number wins.
+        let mut table = new_table();
+        let dest_a = "dd".repeat(32);
+        let dest_b = "de".repeat(32);
+        assert_eq!(
+            table.update(&dest_a, &hop_b, 1, 65_278, 256, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(table.lookup(&dest_a, T0).unwrap().metric, 65_534);
+        let outcome = table.update(&dest_b, &hop_b, 1, 65_279, 256, T0);
+        assert_eq!(table.lookup(&dest_b, T0), None);
+        assert_eq!(outcome, RouteUpdateOutcome::Rejected);
+        assert_eq!(
+            table.update(&dest_b, &hop_b, 1, 0, 256, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(table.lookup(&dest_b, T0).unwrap().metric, 256);
+        // A finite ghost just below infinity, plus this node's link
+        // cost, is past infinity: never stored, and its sequence
+        // number is not remembered either.
+        let dest_c = "df".repeat(32);
+        let outcome = table.update(&dest_c, &hop_b, 1, 65_534, 256, T0);
+        assert_eq!(table.lookup(&dest_c, T0), None);
+        assert_eq!(outcome, RouteUpdateOutcome::Rejected);
+        assert_eq!(
+            table.update(&dest_c, &hop_b, 1, 0, 256, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        // ETX crossing: the neighbor advertises the same metric,
+        // but this node's measured link cost degrades enough that
+        // the total reaches infinity. The route is dropped as
+        // unreachable, the generation stays remembered, and only
+        // a strictly better total (or the same path on an improved
+        // link, below) recovers it at this sequence number.
+        let mut table = new_table();
+        let dest = "dd".repeat(32);
+        assert_eq!(
+            table.update(&dest, &hop_b, 5, 63_000, 256, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(table.lookup(&dest, T0).unwrap().metric, 63_256);
+        let outcome = table.update(&dest, &hop_b, 5, 63_000, 4_096, T0);
+        assert_eq!(outcome, RouteUpdateOutcome::Unreachable);
+        assert_eq!(outcome.as_str(), "unreachable");
+        assert_eq!(table.lookup(&dest, T0), None);
+        // An older generation stays stale after the drop.
+        assert_eq!(
+            table.update(&dest, &hop_b, 4, 0, 256, T0),
+            RouteUpdateOutcome::Rejected
+        );
+        assert_eq!(table.lookup(&dest, T0), None);
+        // Another neighbor worse than the dropped metric does not
+        // recover the destination.
+        assert_eq!(
+            table.update(&dest, &hop_c, 5, 65_000, 256, T0),
+            RouteUpdateOutcome::Rejected
+        );
+        assert_eq!(table.lookup(&dest, T0), None);
+        // A strictly better total from another neighbor does.
+        assert_eq!(
+            table.update(&dest, &hop_c, 5, 1_000, 256, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        let route = table.lookup(&dest, T0).unwrap();
+        assert_eq!(route.metric, 1_256);
+        assert_eq!(route.next_hop, hop_c);
+        // Improved link: the same path, at the same advertised
+        // metric, recovers once this node's link cost falls enough
+        // to keep the total finite — even above the dropped metric.
+        let mut table = new_table();
+        assert_eq!(
+            table.update(&dest, &hop_b, 5, 63_000, 256, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(
+            table.update(&dest, &hop_b, 5, 63_000, 4_096, T0),
+            RouteUpdateOutcome::Unreachable
+        );
+        assert_eq!(table.lookup(&dest, T0), None);
+        assert_eq!(
+            table.update(&dest, &hop_b, 5, 63_000, 512, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(table.lookup(&dest, T0).unwrap().metric, 63_512);
     }
 
     #[test]
