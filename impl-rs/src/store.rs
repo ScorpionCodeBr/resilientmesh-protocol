@@ -41,8 +41,8 @@
 //! field, is such an entry and is dropped on load. The
 //! stored `destination` is likewise taken from the packet itself
 //! on load and on a higher-TTL replacement, where the reference
-//! keeps the entry's original field. Saves are atomic (temp file
-//! + rename, the reference's `.tmp` sibling name), rewritten on
+//! keeps the entry's original field. Saves are atomic (fresh
+//! unique temp file + rename), rewritten on
 //! every change: simple and robust at this scale, no locking —
 //! one writer at a time, as in Python.
 //!
@@ -427,31 +427,56 @@ impl PacketStore {
         // insertion order — both load either).
         let text = canonical_json(&entries, true)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        // The reference's temp name: the path with its suffix
-        // replaced by ".tmp" (store.json -> store.tmp), renamed
-        // over the target so a crash never leaves a half file.
-        let tmp = path.with_extension("tmp");
-        // Owner-only on Unix: create the temp file 0600 and tighten
-        // it before writing (a pre-existing temp file may be wider),
-        // then tighten the final file after the rename too, so the
-        // saved store is 0600 even if it existed wider. Best
-        // effort: a chmod failure does not fail the save.
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        // Fresh unique temp name in the same directory, created
+        // with create_new so an existing file is never truncated
+        // into service as the temp, then renamed over the target
+        // so a crash never leaves a half file. The temp name must
+        // never be the deterministic stem + ".tmp": for a store
+        // at queue.json that is queue.tmp, a file the user may
+        // already own, and truncating + renaming it destroyed
+        // that file on the first save. Owner-only on Unix (0600
+        // at creation); the final file is tightened after the
+        // rename too, best effort.
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "store".to_string());
+        let mut attempt = 0;
+        let (tmp, mut file) = loop {
+            let unique = format!(
+                "{}.{}.{}.tmp",
+                file_name,
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            let tmp = parent.join(unique);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&tmp) {
+                Ok(file) => break (tmp, file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 100 => {
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let result = (|| -> io::Result<()> {
             file.write_all(text.as_bytes())?;
+            drop(file);
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        #[cfg(not(unix))]
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)?;
+        result?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1108,6 +1133,28 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_never_destroys_a_neighbor_tmp_file() {
+        // The save temp must be a fresh unique file, never the
+        // deterministic stem + ".tmp": for a store at queue.json
+        // that name is queue.tmp, which may be a file the user
+        // already owns — truncating and renaming it destroyed
+        // that file on the first save.
+        let dir = temp_dir("neighbor-tmp");
+        let neighbor = dir.join("queue.tmp");
+        std::fs::write(&neighbor, "IMPORTANT USER NOTES\n").unwrap();
+        let path = dir.join("queue.json");
+        let mut store = PacketStore::with_limits(Some(path.clone()), 3600.0, 500).unwrap();
+        assert!(store.add(packet("origin-a", "id-0", 5)).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&neighbor).unwrap(),
+            "IMPORTANT USER NOTES\n"
+        );
+        let mut reloaded = PacketStore::with_limits(Some(path), 3600.0, 500).unwrap();
+        assert_eq!(reloaded.len().unwrap(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

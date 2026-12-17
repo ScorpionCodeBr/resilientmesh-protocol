@@ -35,8 +35,8 @@
 // load rather than crashing a later retry — the one place this
 // is stricter than the reference, which keeps such an entry
 // until it is touched.
-// Saves are atomic (temp file + rename, the reference's ".tmp"
-// sibling name) and owner-only (mode 0600 where the platform
+// Saves are atomic (fresh unique temp file + rename) and
+// owner-only (mode 0600 where the platform
 // supports it, even when a wider-mode file was already there),
 // rewritten on every change: simple and robust at this scale,
 // no locking — one writer at a time, as in Python.
@@ -47,15 +47,19 @@
 //
 // Node.js standard library only, like the rest of impl-js/.
 
+import { randomBytes } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
-  writeFileSync,
+  unlinkSync,
+  writeSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { dirname } from "node:path";
 
 import { CborFloat, Packet, canonicalJson, parseJsonStrict } from "./rmp.mjs";
 
@@ -271,32 +275,43 @@ export class PacketStore {
 
   _saveToFile() {
     mkdirSync(dirname(this.path), { recursive: true });
-    // The reference's temp name: the path with its suffix replaced
-    // by ".tmp" (store.json -> store.tmp), renamed over the target
-    // so a crash never leaves a half file. canonicalJson spells
-    // the same JSON object Python's json.dumps writes (sorted keys
-    // here; Python preserves insertion order — both load either).
-    const name = basename(this.path);
-    const dot = name.lastIndexOf(".");
-    const tmpName = dot > 0 ? `${name.slice(0, dot)}.tmp` : `${name}.tmp`;
-    const tmp = join(dirname(this.path), tmpName);
-    // Owner-only: stored packets are private queue contents. The
-    // write mode only applies when the temp file is created, so
-    // chmod as well — a pre-existing temp (or, after the rename,
-    // target) file with a wider mode must not carry over. Best
-    // effort: platforms without POSIX modes ignore this instead
-    // of failing the save.
-    writeFileSync(
-      tmp,
-      canonicalJson(Object.fromEntries(this._entries), true),
-      { encoding: "utf8", mode: 0o600 },
+    // Fresh unique temp file in the same directory, renamed over
+    // the target so a crash never leaves a half file. The temp
+    // name must never be the deterministic stem + ".tmp": for a
+    // store at queue.json that is queue.tmp, a file the user may
+    // already own, and truncating + renaming it destroyed that
+    // file on the first save. canonicalJson spells the same JSON
+    // object Python's json.dumps writes (sorted keys here; Python
+    // preserves insertion order — both load either). Owner-only:
+    // stored packets are private queue contents, created 0600
+    // with "wx" so an existing file is never truncated into
+    // service as the temp.
+    const text = canonicalJson(
+      Object.fromEntries(this._entries),
+      true,
     );
+    const tmp =
+      `${this.path}.${process.pid}.` +
+      `${randomBytes(6).toString("hex")}.tmp`;
+    let fd = -1;
     try {
-      chmodSync(tmp, 0o600);
-    } catch {
-      // No POSIX mode support here; the save still stands.
+      fd = openSync(tmp, "wx", 0o600);
+      const blob = Buffer.from(text, "utf8");
+      let offset = 0;
+      while (offset < blob.length)
+        offset += writeSync(fd, blob, offset, blob.length - offset);
+      closeSync(fd);
+      fd = -1;
+      renameSync(tmp, this.path);
+    } catch (error) {
+      if (fd >= 0) closeSync(fd);
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // The temp file may never have been created.
+      }
+      throw error;
     }
-    renameSync(tmp, this.path);
     try {
       chmodSync(this.path, 0o600);
     } catch {

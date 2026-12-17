@@ -205,17 +205,34 @@ class PacketStore:
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._entries), encoding="utf-8")
-            # Owner-only where the platform has modes: queued
-            # packets carry metadata (who talks to whom, when)
-            # even when payloads are encrypted. Best effort —
-            # a filesystem without modes must not fail the save.
+            # Fresh temp file in the same directory, created 0600
+            # by mkstemp (queued packets carry metadata — who
+            # talks to whom, when — even when payloads are
+            # encrypted), then renamed over the target: atomic,
+            # never leaves a half file. The temp name must be
+            # unique, never the deterministic stem + ".tmp": for
+            # --store queue.json that name is queue.tmp, a file
+            # the user may already own, and truncating + renaming
+            # it destroyed that file on the first save (and two
+            # stores sharing a stem, queue.json/queue.txt, would
+            # clobber each other's temp).
+            import tempfile
+
+            fd, tmp_name = tempfile.mkstemp(
+                dir=self.path.parent,
+                prefix=self.path.name + ".",
+                suffix=".tmp",
+            )
             try:
-                os.chmod(tmp, 0o600)
-            except OSError:
-                pass
-            tmp.replace(self.path)  # atomic write: never leaves a half file
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(self._entries))
+                os.replace(tmp_name, self.path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
         except OSError as exc:
             self.last_save_error = str(exc)
             raise

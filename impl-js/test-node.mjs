@@ -2438,6 +2438,26 @@ check("persistence: store quarantine naming, empty and non-object", () => {
   });
 });
 
+check("store: save never destroys a neighbor .tmp file", () => {
+  withTempDir((dir) => {
+    // The save temp must be a fresh unique file, never the
+    // deterministic stem + ".tmp": for a store at queue.json
+    // that name is queue.tmp, which may be a file the user
+    // already owns — truncating and renaming it destroyed that
+    // file on the first save.
+    const neighbor = join(dir, "queue.tmp");
+    writeFileSync(neighbor, "IMPORTANT USER NOTES\n", "utf8");
+    const storePath = join(dir, "queue.json");
+    const store = new PacketStore({ path: storePath });
+    const b = new MeshNode({ name: "B" });
+    const { node: sender, frames } = capturingNode({ name: "A" });
+    sender.sendText(b.nodeId, "queued");
+    assert.equal(store.add(Packet.fromBytes(frames[0])), true);
+    assert.equal(readFileSync(neighbor, "utf8"), "IMPORTANT USER NOTES\n");
+    assert.equal(new PacketStore({ path: storePath }).size, 1);
+  });
+});
+
 check("store: a pre-ttl_proof entry is dropped on load", () => {
   withTempDir((dir) => {
     const { node: a, frames } = capturingNode({ name: "A" });

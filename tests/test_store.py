@@ -633,3 +633,23 @@ def test_store_directory_path_is_not_renamed_as_corrupt(tmp_path):
     assert store.quarantined_path is None
     assert (path / "keep.txt").read_text(encoding="utf-8") == "mine"
     assert not (tmp_path / "queue.corrupt").exists()
+
+
+def test_store_save_never_destroys_a_neighbor_tmp_file(tmp_path):
+    """The save temp must be a fresh unique file, never the
+    deterministic stem + ".tmp": for --store queue.json that name
+    is queue.tmp, which may be a file the user already owns —
+    truncating and renaming it destroyed that file on the first
+    save. The neighbor must survive byte for byte, the queue must
+    persist, and no temp may be left behind."""
+    neighbor = tmp_path / "queue.tmp"
+    neighbor.write_text("IMPORTANT USER NOTES\n", encoding="utf-8")
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    store = PacketStore(tmp_path / "queue.json")
+    assert store.add(_packet(a, b.node_id)) is True
+    assert neighbor.read_text(encoding="utf-8") == "IMPORTANT USER NOTES\n"
+    assert len(PacketStore(tmp_path / "queue.json")) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "queue.json", "queue.tmp",
+    ]

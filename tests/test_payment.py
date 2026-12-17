@@ -317,3 +317,23 @@ def test_payment_intent_rewrap_replay_delivered_once():
     a._send(second.to_packet(a.identity))
     assert len(b.inbox) == 2
     assert b.payment_duplicates == 1
+
+
+def test_payment_queue_save_never_destroys_a_neighbor_tmp_file(tmp_path):
+    """Same temp-name rule as the packet store: queue.json's save
+    must not truncate/rename a pre-existing queue.tmp the user
+    owns."""
+    neighbor = tmp_path / "queue.tmp"
+    neighbor.write_text("IMPORTANT USER NOTES\n", encoding="utf-8")
+    pagador = Identity.generate("ana")
+    recebedor = Identity.generate("bia")
+    fila = PaymentQueue(path=tmp_path / "queue.json")
+    fila.add(
+        create_intent(pagador, recebedor.node_id, 1500),
+        pagador.public_key_bytes,
+    )
+    assert neighbor.read_text(encoding="utf-8") == "IMPORTANT USER NOTES\n"
+    assert len(PaymentQueue(path=tmp_path / "queue.json")) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "queue.json", "queue.tmp",
+    ]

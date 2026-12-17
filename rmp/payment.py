@@ -396,12 +396,32 @@ class PaymentQueue:
         if not self.path:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps([i.to_dict() for i in self._intents.values()]),
-            encoding="utf-8",
+        # Unique temp name, as in the packet store: the
+        # deterministic stem + ".tmp" could be a file the user
+        # already owns (queue.json -> queue.tmp), and truncating
+        # + renaming it would destroy that file.
+        import os
+        import tempfile
+
+        fd, tmp_name = tempfile.mkstemp(
+            dir=self.path.parent,
+            prefix=self.path.name + ".",
+            suffix=".tmp",
         )
-        tmp.replace(self.path)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        [i.to_dict() for i in self._intents.values()]
+                    )
+                )
+            os.replace(tmp_name, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def _load(self) -> None:
         try:
