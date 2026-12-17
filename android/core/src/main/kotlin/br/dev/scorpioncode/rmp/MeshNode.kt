@@ -1930,9 +1930,38 @@ class MeshNode(
         var attemptsUsed = 0
         try {
             for (attempt in 1..maxAttempts) {
+                // A complete ACK may have arrived during the wait
+                // after the last round: this round transmits
+                // nothing, so it is not an attempt.
+                if (ackTracker.isComplete(packet.packetId)) break
                 attemptsUsed = attempt
-                val missing = ackTracker.missing(packet.packetId)
-                if (missing.isEmpty()) break
+                // An evicted tracker entry also reads as nothing
+                // missing, but it is not the stale union below:
+                // with no entry no ACK can ever be recorded, so
+                // stop here exactly as before instead of
+                // retransmitting into a tracker that cannot hear.
+                if (packet.packetId !in ackTracker) break
+                var missing = ackTracker.missing(packet.packetId)
+                if (missing.isEmpty()) {
+                    // Every index was confirmed held by some partial
+                    // ACK, yet no single complete ACK arrived (SPEC
+                    // section 6.6: delivery is that complete ACK,
+                    // never the union of partials). The confirmations
+                    // are stale: a forged fragment can poison the
+                    // destination's reassembly, the destination
+                    // discards it and answers with an empty-bitmap
+                    // reset, and that one reset can be lost on the
+                    // air -- "a lost ACK is harmless" -- after which
+                    // the only unconfirmed fragment, resent alone,
+                    // completes the union while the destination
+                    // holds almost nothing. Clear the confirmations
+                    // locally, as the lost reset would have, and
+                    // retransmit every fragment: a normal attempt,
+                    // still bounded by the same budget, instead of
+                    // stopping with attempts unused.
+                    ackTracker.clearConfirmations(packet.packetId)
+                    missing = (0 until total).toList()
+                }
                 transmitFragments(
                     transports.indexOfFirst { it === lora },
                     lora, fragments, missing, packet.destination,
@@ -1953,10 +1982,23 @@ class MeshNode(
             // retryPending() can try again when the destination
             // reappears, instead of dropping it silently.
             val stored = store.add(packet)
+            // The note names the attempts actually used, never the
+            // budget: a send can stop before the budget (an evicted
+            // tracker entry), and a full union of partials with no
+            // complete ACK is not "0 fragments unconfirmed" success
+            // in disguise -- it is exactly the stale-confirmation
+            // case above, out of attempts. An evicted entry keeps
+            // the plain note: nothing was confirmed held, the
+            // tracker simply no longer knows the packet.
+            val note = if (packet.packetId in ackTracker && missing.isEmpty()) {
+                "gave up after $attemptsUsed attempts; every fragment was confirmed held but no complete ACK arrived"
+            } else {
+                "gave up after $attemptsUsed attempts; ${missing.size} of $total fragments unconfirmed"
+            }
             return DeliveryResult(
                 packet.packetId, false, attemptsUsed, fragmentsSent,
                 missing = missing, stored = stored,
-                note = "gave up after $maxAttempts attempts; ${missing.size} of $total fragments unconfirmed",
+                note = note,
             )
         } finally {
             ackTracker.forget(packet.packetId)

@@ -240,6 +240,25 @@ class ThrowingTransport(
     }
 }
 
+/**
+ * A transport that lets a test see every frame on its way out:
+ * [intercept] runs before the frame reaches the medium and returns
+ * true to lose it on the air. A lost frame still reports handed to
+ * the radio, so the node does not fall back to flooding a copy the
+ * air would have to lose twice. Everything else is the wrapped
+ * [FakeTransport] unchanged.
+ */
+class InterceptingTransport(
+    private val inner: FakeTransport,
+    private val intercept: (ByteArray) -> Boolean,
+) : RmpTransport by inner {
+    override fun broadcast(data: ByteArray): Boolean =
+        if (intercept(data)) true else inner.broadcast(data)
+
+    override fun unicast(data: ByteArray, targetNodeId: String): Boolean =
+        if (intercept(data)) true else inner.unicast(data, targetNodeId)
+}
+
 class MeshNodeTest {
 
     private fun wifiNode(name: String, medium: FakeMedium, vararg links: String): MeshNode {
@@ -1147,6 +1166,102 @@ class MeshNodeTest {
         assertTrue(second.stored)
         assertTrue(alice.store.pendingFor(bob.nodeId).any { it.packetId == packet2.packetId })
         assertEquals(1, bob.inbox.size)
+    }
+
+    @Test
+    fun `lost reset ack union of partials retransmits all`() {
+        // A forged fragment 0 (fragments carry a CRC only) races
+        // the genuine one to the destination, which partial-ACKs
+        // what it holds, fails verification on the poisoned
+        // reassembly, discards it and answers with the
+        // empty-bitmap reset -- and that one reset ACK is lost on
+        // the air (SPEC section 6.6: "a lost ACK is harmless").
+        // The sender resends only fragment 5, the one index no
+        // partial ever confirmed; the destination now holds just
+        // it and partial-ACKs just it, so the union of partials
+        // covers every index while no complete ACK ever arrived.
+        // The sender used to stop there, budget unused, with a
+        // note falsely claiming the maximum attempts and 0
+        // fragments unconfirmed. The confirmations are stale: a
+        // round that starts with nothing missing and no complete
+        // ACK clears them locally, as the lost reset would have,
+        // and retransmits every fragment within the same budget.
+        val text = "abcdefghij".repeat(50) // 500 chars, 6 fragments
+        data class Outcome(
+            val result: DeliveryResult,
+            val transmitted: List<Int>,
+            val resetsDropped: Int,
+            val inboxTexts: List<JsonValue>,
+        )
+        fun run(maxAttempts: Int): Outcome {
+            val medium = FakeMedium()
+            var resetsDropped = 0
+            val bob = MeshNode(
+                identity = Identity.generate("bob"),
+                transports = listOf(
+                    InterceptingTransport(FakeTransport("lora", 200, medium, "bob")) { data ->
+                        val reset = isAck(data) && decodeAck(data).received.isEmpty()
+                        if (reset) resetsDropped += 1
+                        reset // the reset ACK is lost on the air
+                    },
+                ),
+            )
+            val transmitted = ArrayList<Int>()
+            var injected = false
+            val alice = MeshNode(
+                identity = Identity.generate("alice"),
+                transports = listOf(
+                    InterceptingTransport(FakeTransport("lora", 200, medium, "alice")) { data ->
+                        if (isFragment(data)) {
+                            val fragment = decodeFragment(data)
+                            transmitted.add(fragment.index)
+                            if (!injected && fragment.index == 0) {
+                                injected = true
+                                // The attacker plants its fragment 0
+                                // just before the genuine one arrives.
+                                bob.receive(
+                                    encodeFragment(
+                                        fragment.copy(
+                                            data = ByteArray(fragment.data.size) { 'X'.code.toByte() },
+                                        ),
+                                    ),
+                                )
+                            }
+                        }
+                        false
+                    },
+                ),
+            )
+            medium.link("alice", "bob")
+            val (_, result) = alice.sendTextReliable(
+                bob.nodeId, text, maxAttempts = maxAttempts, ackWaitS = 0.0,
+            )
+            return Outcome(result, transmitted.toList(), resetsDropped, bob.inbox.map { it.payload["text"] })
+        }
+        // Budget left: the third round retransmits every fragment
+        // and the destination, holding only fragment 5, completes
+        // the genuine packet and answers with the complete ACK.
+        val delivered = run(maxAttempts = 3)
+        assertEquals(1, delivered.resetsDropped)
+        assertEquals((0..5).toList() + 5 + (0..5).toList(), delivered.transmitted)
+        assertTrue(delivered.result.delivered)
+        assertEquals(3, delivered.result.attempts)
+        assertEquals(listOf(text), delivered.inboxTexts)
+        // Budget spent exactly when the union fills: an honest
+        // give-up naming the attempts actually used, never
+        // "0 of 6 fragments unconfirmed".
+        val spent = run(maxAttempts = 2)
+        assertEquals(1, spent.resetsDropped)
+        assertEquals((0..5).toList() + 5, spent.transmitted)
+        assertFalse(spent.result.delivered)
+        assertEquals(2, spent.result.attempts)
+        assertEquals(emptyList<Int>(), spent.result.missing)
+        assertTrue(spent.result.stored)
+        assertEquals(
+            "gave up after 2 attempts; every fragment was confirmed held but no complete ACK arrived",
+            spent.result.note,
+        )
+        assertEquals(emptyList<JsonValue>(), spent.inboxTexts)
     }
 
     @Test

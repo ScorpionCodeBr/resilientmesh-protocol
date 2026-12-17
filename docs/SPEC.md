@@ -1590,7 +1590,22 @@ fits a LoRa frame:
    message that never arrived.
 2. **A lost ACK is harmless.** The sender resends the fragments its
    last ACK did not confirm (or all of them, when no ACK arrived at
-   all). A duplicate fragment at the destination is answered with a
+   all). The reset ACK needs one extra rule to keep that true: if
+   the reset itself is the frame lost on air, the sender resends
+   only the fragments the poisoned reassembly had not confirmed,
+   the destination — now holding just those — partial-ACKs them,
+   and the union of partials covers every index while nothing
+   ever verified (reassembly expiry or a restart between rounds
+   reaches the same state). The union never counted as delivery,
+   but it must not stop retransmission either: a round that would
+   start with nothing missing and no complete ACK means the
+   confirmations are stale, so the sender clears them locally,
+   exactly as the lost reset would have, and retransmits every
+   fragment as a normal attempt inside the same budget. Before
+   this rule the sender stopped transmitting with attempts unused
+   and reported giving up after the full budget with zero
+   fragments unconfirmed, for a message the destination did not
+   hold (reproduced in simulation in all four implementations). A duplicate fragment at the destination is answered with a
    full ACK — the destination remembers completed fragmented packets
    for this — and the router's deduplication discards the reassembled
    duplicate, so the message is delivered exactly once. The
@@ -1698,7 +1713,11 @@ fits a LoRa frame:
    it — one hop takes 0.5–2 s). After the last attempt the sender
    returns a `DeliveryResult` saying which fragments are still
    missing, and stores the packet in store-and-forward so a later
-   `retry_pending()` can try again. Giving up is a *result*, not a
+   `retry_pending()` can try again. The result counts the attempts
+   actually transmitted, and when the budget ends with every
+   fragment confirmed held at some point but no complete ACK, it
+   says exactly that — never "0 fragments unconfirmed" as if
+   delivery had almost happened. Giving up is a *result*, not a
    silent failure.
 5. **Scope.** Only fragmented *unicast* packets are retransmitted,
    and only when sent with `send_text_reliable` / `send_reliable`.

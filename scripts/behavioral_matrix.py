@@ -231,6 +231,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "inbox byte budget evicts oldest past the byte cap"),
         "Rust": (f"{RS}/node.rs", "inbox_byte_budget_evicts_oldest_past_byte_cap"),
     },
+    "lost reset ACK: union of partials never stops retransmission": {
+        "Python": (f"{PY}/test_ack.py", "test_lost_reset_ack_union_of_partials_retransmits_all"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "lost reset ack union of partials retransmits all"),
+        "JavaScript": (f"{JS}/test-node.mjs", "lost reset ACK: union of partials retransmits all"),
+        "Rust": (f"{RS}/node.rs", "lost_reset_ack_union_of_partials_retransmits_all"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

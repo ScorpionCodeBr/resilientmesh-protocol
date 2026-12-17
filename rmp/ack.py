@@ -100,12 +100,26 @@ Design decisions (read before changing this file):
   ACK (signed like any ACK): the tracker clears its confirmed set,
   so the sender retransmits every fragment instead of believing a
   delivery that never happened. A reset is only ever trusted from
-  the destination's key, exactly like any other ACK.
+  the destination's key, exactly like any other ACK. The reset can
+  itself be lost on the air, though (a lost ACK must be harmless,
+  SPEC section 6.6): the sender then resends only the fragments
+  never confirmed, the destination partial-ACKs the few bytes it
+  now holds, and the union of the partials covers every index with
+  no complete ACK and nothing actually delivered. An empty missing
+  list without a complete ACK therefore never means "done" -- it
+  means the confirmations are stale (a reset, or a reassembly
+  expiry, was missed), so the sender clears them locally, exactly
+  as the lost reset would have, and retransmits every fragment
+  while attempts remain. Delivery still counts only on a single
+  complete ACK.
 * **The sender gives up cleanly.** After ``DEFAULT_MAX_ATTEMPTS``
   rounds (3), the sender stops, reports which fragments are still
-  missing, and stores the packet in store-and-forward so a later
-  ``retry_pending()`` can try again when the destination reappears.
-  Giving up is a *result*, not a silent failure.
+  missing -- or, when every fragment was confirmed held but no
+  complete ACK ever arrived, says exactly that instead of claiming
+  zero fragments unconfirmed -- and stores the packet in
+  store-and-forward so a later ``retry_pending()`` can try again
+  when the destination reappears. Giving up is a *result*, not a
+  silent failure, and the note names the attempts actually used.
 * **Only unicast fragmented packets are retransmitted.** Broadcasts
   have no single receiver to ACK them, and short packets that fit in
   one frame take the existing best-effort path unchanged. Reliable
@@ -550,9 +564,35 @@ class AckTracker:
             state = self._states.get(packet_id)
             return bool(state) and state["complete"]
 
+    def clear_confirmations(self, packet_id: str) -> bool:
+        """Clear every confirmation for a tracked packet, as a reset
+        ACK would (see `record`), and return True. Returns False
+        without changing anything when the packet is not tracked --
+        an evicted entry is never resurrected -- or when a complete
+        ACK already arrived, since delivery is never un-confirmed
+        locally.
+
+        The sender calls this when a retransmission round would
+        start with nothing missing and no complete ACK: the
+        confirmations can only be stale (the destination's reset
+        was lost on the air, or its reassembly expired), because a
+        destination really holding a verified copy answers with a
+        complete ACK, not partials. Clearing makes the round
+        retransmit every fragment instead of stopping with budget
+        unused."""
+        with self._lock:
+            state = self._states.get(packet_id)
+            if state is None or state["complete"]:
+                return False
+            state["received"] = set()
+            return True
+
     def missing(self, packet_id: str) -> list[int]:
         """Indices not yet confirmed for the packet (all of them when
-        no ACK has arrived at all)."""
+        no ACK has arrived at all). An untracked packet also returns
+        an empty list, so an empty result alone never proves every
+        fragment was confirmed -- `clear_confirmations` and
+        membership distinguish the two."""
         with self._lock:
             state = self._states.get(packet_id)
             if state is None:

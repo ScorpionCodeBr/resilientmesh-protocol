@@ -46,7 +46,10 @@
 // signed bitmap ACKs — partial while incomplete, complete only
 // after the reassembled packet verifies AND is delivered, an
 // empty-bitmap reset when verification or delivery fails — and
-// `sendTextReliable` resends only the unconfirmed fragments.
+// `sendTextReliable` resends only the unconfirmed fragments —
+// unless partials union to cover every index with no complete
+// ACK (a lost reset), when the stale confirmations are cleared
+// and every fragment is retransmitted inside the same budget.
 // ACKs route back along the fragments' return path (routed-ACK
 // breadcrumbs, SPEC section 6.6, mirroring rmp/node.py): the
 // destination answers each fragment directly to the neighbor
@@ -2497,11 +2500,36 @@ export class MeshNode {
     let attemptsUsed = 0;
     try {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        attemptsUsed = attempt;
-        const missing = [];
+        // A complete ACK can arrive during the wait below: it
+        // ends the send without counting a round that would
+        // transmit nothing.
+        if (tracker.complete) break;
+        let missing = [];
         for (let i = 0; i < total; i++)
           if (!tracker.received.has(i)) missing.push(i);
-        if (missing.length === 0) break;
+        if (missing.length === 0) {
+          // Every index was confirmed held at some point, yet no
+          // complete ACK arrived, so the confirmations cannot
+          // all describe the version the destination now holds —
+          // for example a poisoned reassembly was discarded, its empty-
+          // bitmap reset was lost on the air, and the partial
+          // ACKs of the two versions union to cover everything
+          // while no version ever verified. SPEC section 6.6
+          // makes a lost ACK harmless and delivery a single
+          // complete ACK, never that union, so the confirmations
+          // are stale — clear them locally, exactly as the lost
+          // reset would have, and retransmit every fragment as
+          // a normal attempt inside the existing budget. An
+          // evicted tracker is not this case: the closure still
+          // holds its confirmations (missing never conflates
+          // evicted with union-full here), but ACKs no longer
+          // reach it, so it gives up as before rather than being
+          // resurrected into the tracker table.
+          if (this._ackTracker.get(packet.packet_id) !== tracker) break;
+          tracker.received.clear();
+          missing = [...Array(total).keys()];
+        }
+        attemptsUsed = attempt;
         // Routed fragments (SPEC section 4.7): each missing
         // fragment is unicast to the next hop when a route is
         // known, flooding unchanged when it is unreachable.
@@ -2536,7 +2564,10 @@ export class MeshNode {
         fragmentsSent,
         missing,
         stored,
-        note: `gave up after ${maxAttempts} attempts; ${missing.length} of ${total} fragments unconfirmed`,
+        note:
+          missing.length === 0
+            ? `gave up after ${attemptsUsed} attempts; every fragment was confirmed held but no complete ACK arrived`
+            : `gave up after ${attemptsUsed} attempts; ${missing.length} of ${total} fragments unconfirmed`,
       };
     } finally {
       this._ackTracker.delete(packet.packet_id);

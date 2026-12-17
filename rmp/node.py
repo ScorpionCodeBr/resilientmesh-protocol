@@ -1997,10 +1997,36 @@ class Node:
         attempts_used = 0
         try:
             for attempt in range(1, max_attempts + 1):
-                attempts_used = attempt
+                if self._ack_tracker.is_complete(packet.packet_id):
+                    # The complete ACK arrived while waiting between
+                    # rounds: no round is transmitted here, so none
+                    # is counted (`attempts` is rounds actually sent).
+                    break
                 missing = self._ack_tracker.missing(packet.packet_id)
                 if not missing:
-                    break
+                    # Every fragment was confirmed held, yet no single
+                    # complete ACK arrived. That is never delivery --
+                    # partials only confirm unauthenticated bytes --
+                    # and it is not a reason to stop with attempts
+                    # unused: the confirmations are stale. The
+                    # destination discarded a poisoned reassembly and
+                    # its empty-bitmap reset was lost on the air (or
+                    # the reassembly expired), then a later partial
+                    # completed the union of indices. Clear the
+                    # confirmations locally, as the lost reset would
+                    # have, and retransmit every fragment; this is a
+                    # normal attempt, bounded by the same budget.
+                    # `missing` is also empty for an untracked packet,
+                    # and clearing refuses that case: an evicted
+                    # tracker entry is neither resurrected nor looped
+                    # on, and a complete ACK that landed in the
+                    # meantime is never un-confirmed.
+                    if not self._ack_tracker.clear_confirmations(
+                        packet.packet_id
+                    ):
+                        break
+                    missing = list(range(total))
+                attempts_used = attempt
                 self._transmit_fragments(
                     lora, fragments, missing, packet.packet_id,
                     packet.destination,
@@ -2024,6 +2050,19 @@ class Node:
             # retry_pending() can try again when the destination
             # reappears, instead of dropping it silently.
             stored = self.store.add(packet)
+            # The note names the attempts actually transmitted, not
+            # the budget, and an empty missing list without a
+            # complete ACK is said plainly: "0 fragments
+            # unconfirmed" read as success for a message that was
+            # never confirmed delivered.
+            note = (
+                f"gave up after {attempts_used} attempts; "
+                "every fragment was confirmed held but no complete "
+                "ACK arrived"
+                if not missing
+                else f"gave up after {attempts_used} attempts; "
+                f"{len(missing)} of {total} fragments unconfirmed"
+            )
             return DeliveryResult(
                 packet.packet_id,
                 False,
@@ -2031,10 +2070,7 @@ class Node:
                 fragments_sent,
                 missing=missing,
                 stored=stored,
-                note=(
-                    f"gave up after {max_attempts} attempts; "
-                    f"{len(missing)} of {total} fragments unconfirmed"
-                ),
+                note=note,
             )
         finally:
             self._ack_tracker.forget(packet.packet_id)

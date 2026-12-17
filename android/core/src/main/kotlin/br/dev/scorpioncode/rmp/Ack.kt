@@ -374,6 +374,22 @@ class AckTracker(private val maxTracked: Int = MAX_TRACKED_PACKETS) {
     fun isComplete(packetId: String): Boolean =
         states[packetId]?.complete ?: false
 
+    /** Forget every fragment confirmation for a tracked packet,
+     * as the destination's empty-bitmap reset would. The sender
+     * does this locally when partial ACKs have confirmed every
+     * index between them but no complete ACK arrived: those
+     * confirmations are stale (the destination may have discarded
+     * a poisoned reassembly and its reset been lost on the air),
+     * so the next round retransmits everything and only fresh
+     * ACKs count from there. The complete flag is deliberately
+     * left alone: the caller has already checked that no complete
+     * ACK arrived, and one racing in now must never be erased.
+     * An untracked packet stays untracked. */
+    @Synchronized
+    fun clearConfirmations(packetId: String) {
+        states[packetId]?.received?.clear()
+    }
+
     /** Indices not yet confirmed for the packet (all of them when no ACK has arrived at all). */
     @Synchronized
     fun missing(packetId: String): List<Int> {

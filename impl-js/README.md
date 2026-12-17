@@ -182,7 +182,10 @@ in simulation, mirroring the reference node's core behavior
   empty-bitmap reset when verification or delivery fails, and a
   full ACK for a late duplicate fragment whose chunk hashes match
   the completed packet. `sendTextReliable` (async) resends only the
-  unconfirmed fragments for up to 3 attempts, then gives up with a
+  unconfirmed fragments for up to 3 attempts — unless partials
+  union to cover every index with no complete ACK (a lost reset),
+  when the stale confirmations are cleared and every fragment is
+  retransmitted inside the same budget — then gives up with a
   result and stores the packet; completion needs a single complete
   ACK from the destination's key, never a union of partials, and a
   forged ACK cannot fake delivery or poison a relay's flood

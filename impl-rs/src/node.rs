@@ -4196,10 +4196,16 @@ impl MeshNode {
     ///
     /// One edge, mirroring the Python sender: if partial bitmaps
     /// together cover every fragment but no single complete ACK
-    /// arrived (it was lost, or a reset is still in flight), there
-    /// is nothing missing to resend, so after the wait the send
-    /// gives up and stores the packet instead of counting a
-    /// delivery nobody confirmed.
+    /// arrived, those confirmations are stale — for example, the
+    /// destination discarded a poisoned reassembly and its reset
+    /// ACK was lost on the air, so the union of partials covers
+    /// every index while the destination actually holds only the
+    /// fragments resent since. "Nothing missing" is then false,
+    /// so after the wait, while attempts remain, the confirmations
+    /// are cleared as a reset ACK would clear them and every
+    /// fragment is retransmitted as a normal attempt. Only a
+    /// single complete ACK ever counts as delivery, and the send
+    /// gives up only when the attempts are exhausted.
     pub fn poll_reliable(&mut self, packet_id: &str) -> Option<DeliveryResult> {
         let pos = self
             .ack_tracker
@@ -4218,7 +4224,7 @@ impl MeshNode {
             return Some(state.pending_result());
         }
         let missing = state.missing();
-        if missing.is_empty() || state.attempts >= state.max_attempts {
+        if state.attempts >= state.max_attempts {
             let state = self.ack_tracker.remove(pos);
             let stored = self.queue_pending(state.packet.clone());
             let note = if missing.is_empty() {
@@ -4230,20 +4236,35 @@ impl MeshNode {
             } else {
                 format!(
                     "gave up after {} attempts; {} of {} fragments unconfirmed",
-                    state.max_attempts,
+                    state.attempts,
                     missing.len(),
                     state.total
                 )
             };
             return Some(state.result(false, stored, note));
         }
+        // Every index confirmed by partials, yet no complete ACK
+        // (checked above): the confirmations are stale, as when a
+        // reset ACK was lost after the destination discarded a
+        // poisoned reassembly. Clear them as that reset would have
+        // and retransmit every fragment, instead of believing a
+        // union the destination does not actually hold.
+        let stale_union = missing.is_empty();
+        let indices: Vec<usize> = if stale_union {
+            (0..state.total).collect()
+        } else {
+            missing
+        };
         let packet = state.packet.clone();
         let fragments = state.fragments.clone();
-        self.transmit_fragments(&packet, &fragments, &missing);
+        if stale_union {
+            self.ack_tracker[pos].received.clear();
+        }
+        self.transmit_fragments(&packet, &fragments, &indices);
         let now_ms = self.now_ms();
         let state = &mut self.ack_tracker[pos];
         state.attempts += 1;
-        state.fragments_sent += missing.len();
+        state.fragments_sent += indices.len();
         state.last_attempt_ms = now_ms;
         Some(state.pending_result())
     }
@@ -9774,6 +9795,129 @@ mod tests {
         let result = a.poll_reliable(&packet.packet_id).unwrap();
         assert!(result.delivered);
         assert_eq!(result.fragments_sent, 2 * total);
+    }
+
+    #[test]
+    fn lost_reset_ack_union_of_partials_retransmits_all() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let text = long_text();
+        let (packet, _) = a
+            .send_text_reliable(&b.node_id.clone(), &text, Encryption::Plain, reliable_now())
+            .unwrap();
+        let fragments = drain(&a_frames);
+        let total = fragments.len();
+        assert!(total > 2);
+        // A forged fragment wins slot 0 (CRC32 is not a MAC), so
+        // the destination partial-ACKs the poisoned reassembly as
+        // it grows, then discards it on failed verification and
+        // answers with an empty-bitmap reset.
+        let genuine0 = decode_fragment(&fragments[0]).unwrap();
+        let poisoned = encode_fragment(&Fragment {
+            chunk: vec![0xaa; genuine0.chunk.len()],
+            ..genuine0
+        })
+        .unwrap();
+        assert_eq!(
+            b.receive_from(&poisoned, Some(&a.node_id.clone())),
+            ReceiveStatus::Fragment
+        );
+        let mut status = ReceiveStatus::Fragment;
+        for frame in &fragments {
+            status = b.receive_from(frame, Some(&a.node_id.clone()));
+        }
+        assert_eq!(status, ReceiveStatus::Invalid);
+        assert_eq!(b.inbox().len(), 0);
+        let ack_frames: Vec<Vec<u8>> = drain_directed(&b_directed)
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect();
+        let reset = decode_ack(ack_frames.last().unwrap()).unwrap();
+        assert!(reset.received.is_empty());
+        assert!(reset.verify(&b.node_id));
+        assert!(ack_frames
+            .iter()
+            .all(|ack| !decode_ack(ack).unwrap().is_complete()));
+        // The one reset ACK is lost on the air: only the partials
+        // reach the sender, which still believes every fragment
+        // but the last is held and resends just that one.
+        for ack in &ack_frames[..ack_frames.len() - 1] {
+            a.receive_from(ack, Some(&b.node_id.clone()));
+        }
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.attempts, 2);
+        assert_eq!(result.missing, vec![total - 1]);
+        let resent = drain(&a_frames);
+        assert_eq!(resent.len(), 1);
+        assert_eq!(
+            decode_fragment(&resent[0]).unwrap().index,
+            (total - 1) as i128
+        );
+        // The destination discarded the rest, so it now holds only
+        // that fragment and partial-ACKs just it. The sender's
+        // union of partials covers every index, but no single
+        // complete ACK ever arrived and nothing was delivered.
+        assert_eq!(
+            b.receive_from(&resent[0], Some(&a.node_id.clone())),
+            ReceiveStatus::Fragment
+        );
+        assert_eq!(b.inbox().len(), 0);
+        let partials: Vec<Vec<u8>> = drain_directed(&b_directed)
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect();
+        assert_eq!(partials.len(), 1);
+        let partial = decode_ack(&partials[0]).unwrap();
+        assert_eq!(partial.received, vec![(total - 1) as i128]);
+        assert!(!partial.is_complete());
+        assert!(partial.verify(&b.node_id));
+        a.receive_from(&partials[0], Some(&b.node_id.clone()));
+        // With an attempt still in the budget the sender must not
+        // give up on that stale union: the confirmations clear,
+        // as the lost reset would have cleared them, and every
+        // fragment goes out again as a normal attempt.
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert!(!result.stored);
+        assert_eq!(result.attempts, 3);
+        assert_eq!(result.missing, (0..total).collect::<Vec<_>>());
+        assert_eq!(result.fragments_sent, 2 * total + 1);
+        assert!(a.pending().is_empty());
+        let resent = drain(&a_frames);
+        assert_eq!(resent.len(), total);
+        let indices: Vec<i128> = resent
+            .iter()
+            .map(|frame| decode_fragment(frame).unwrap().index)
+            .collect();
+        assert_eq!(indices, (0..total as i128).collect::<Vec<_>>());
+        // That full retransmission delivers for real, and only
+        // the destination's complete ACK says so.
+        let statuses: Vec<ReceiveStatus> = resent
+            .iter()
+            .map(|frame| b.receive_from(frame, Some(&a.node_id.clone())))
+            .collect();
+        assert!(statuses.contains(&ReceiveStatus::Delivered));
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some(text.as_str()));
+        let ack_frames: Vec<Vec<u8>> = drain_directed(&b_directed)
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect();
+        assert!(ack_frames
+            .iter()
+            .any(|ack| decode_ack(ack).unwrap().is_complete()));
+        for ack in &ack_frames {
+            a.receive_from(ack, Some(&b.node_id.clone()));
+        }
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 3);
+        assert_eq!(result.fragments_sent, 2 * total + 1);
+        assert!(result.missing.is_empty());
+        assert!(!result.stored);
+        assert_eq!(a.poll_reliable(&packet.packet_id), None);
     }
 
     #[test]

@@ -1747,6 +1747,104 @@ check("poisoned reassembly draws a reset ACK, then genuine fragments deliver", (
   assert.equal(complete.received.length, complete.total);
 });
 
+await checkAsync("lost reset ACK: union of partials retransmits all", async () => {
+  // SPEC section 6.6: "A lost ACK is harmless", and delivery
+  // needs a single complete ACK, never a union of partials. A
+  // forged fragment 0 poisons B's reassembly, so B partial-ACKs
+  // every index but the last, then discards the poisoned packet
+  // and answers the last fragment with an empty-bitmap reset —
+  // which is lost on the air here. A resends only the one
+  // unconfirmed fragment, B (now holding just it) partial-ACKs
+  // just it, and the union of the two versions covers every
+  // index while no version ever verified. The sender must not
+  // stop with budget unused: confirmations that cover
+  // everything yet brought no complete ACK are stale, so the
+  // next round clears them and retransmits every fragment.
+  const run = async (maxAttempts) => {
+    const a = new MeshNode({ name: "A" });
+    const b = new MeshNode({ name: "B" });
+    const transmitted = [];
+    let total = 0;
+    let injected = false;
+    let resetsDropped = 0;
+    a.transmit = (frame) => {
+      const fragment = decodeFragment(frame);
+      total = fragment.total;
+      transmitted.push(fragment.index);
+      if (!injected) {
+        injected = true; // forged chunk wins slot 0 (CRC is not a MAC)
+        b.receive(
+          encodeFragment({
+            ...fragment,
+            chunk: Buffer.alloc(fragment.chunk.length, 0x58),
+          }),
+        );
+      }
+      b.receive(frame);
+      return 1;
+    };
+    b.transmit = (frame) => {
+      if (decodeAck(frame).received.length === 0) {
+        resetsDropped++; // the reset ACK is lost on the air
+        return 1;
+      }
+      a.receive(frame);
+      return 1;
+    };
+    const { result } = await a.sendTextReliable(b.nodeId, LONG_TEXT, {
+      ackWaitMs: 0,
+      maxAttempts,
+    });
+    return { a, b, result, transmitted, total, resetsDropped };
+  };
+  const { b, result, transmitted, total, resetsDropped } = await run(3);
+  const all = [...Array(total).keys()];
+  assert.ok(total > 2);
+  assert.equal(resetsDropped, 1);
+  // Everything, then only the unconfirmed last fragment, then —
+  // the union full but nothing verified — everything again,
+  // inside the same 3-attempt budget.
+  assert.deepEqual(transmitted, [...all, total - 1, ...all]);
+  assert.equal(result.delivered, true);
+  assert.equal(result.attempts, 3);
+  assert.equal(result.fragmentsSent, 2 * total + 1);
+  assert.equal(b.inbox.length, 1);
+  assert.equal(b.inbox[0].text, LONG_TEXT);
+  // The same union with the budget spent gives up honestly: the
+  // attempts actually used, and no claim of unconfirmed
+  // fragments when every index was confirmed held at some point.
+  const spent = await run(2);
+  assert.equal(spent.resetsDropped, 1);
+  assert.equal(spent.result.delivered, false);
+  assert.equal(spent.result.attempts, 2);
+  assert.deepEqual(spent.result.missing, []);
+  assert.equal(spent.result.stored, true);
+  assert.equal(
+    spent.result.note,
+    "gave up after 2 attempts; every fragment was confirmed held but no complete ACK arrived",
+  );
+  // A complete ACK arriving during the wait ends the send
+  // without counting a round that transmitted nothing.
+  const a = new MeshNode({ name: "A" });
+  const late = new MeshNode({ name: "B" });
+  const acks = [];
+  a.transmit = (frame) => {
+    late.receive(frame);
+    return 1;
+  };
+  late.transmit = (frame) => {
+    acks.push(Buffer.from(frame));
+    return 1;
+  };
+  const promise = a.sendTextReliable(late.nodeId, LONG_TEXT, {
+    ackWaitMs: 20,
+  });
+  a.receive(acks.at(-1)); // the complete ACK, mid-wait
+  const { result: waited } = await promise;
+  assert.equal(waited.delivered, true);
+  assert.equal(waited.attempts, 1);
+});
+
 check("maxFrameBytes fragments on send and relay; every frame fits", () => {
   const a = new MeshNode({ name: "A", maxFrameBytes: 200 });
   const b = new MeshNode({ name: "B", maxFrameBytes: 200 });

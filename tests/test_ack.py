@@ -1052,6 +1052,108 @@ def test_forged_fragment_cannot_fake_delivery():
     assert result.fragments_sent == 12  # 6 poisoned + 6 retransmitted
 
 
+class LostResetMedium(ForgingMedium):
+    """`ForgingMedium` plus one lost frame: every empty-bitmap reset
+    ACK is dropped on the air when `drop_reset` is set -- the unicast
+    and the flood fallback that follows it, so one reset counts
+    twice. Everything else, partial and complete ACKs included,
+    travels normally."""
+
+    def __init__(self, *args, drop_reset=True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.drop_reset = drop_reset
+        self.resets_dropped = 0
+
+    def _is_lost_reset(self, data):
+        if not self.drop_reset or not is_ack(data):
+            return False
+        try:
+            ack = decode_ack(data)
+        except ValueError:
+            return False
+        if ack.received:
+            return False
+        self.resets_dropped += 1
+        return True
+
+    def transmit(self, sender_id, profile, data, packet_id):
+        if self._is_lost_reset(data):
+            return set()
+        return super().transmit(sender_id, profile, data, packet_id)
+
+    def transmit_to(self, sender_id, profile, data, packet_id, target_id):
+        if self._is_lost_reset(data):
+            return set()
+        return super().transmit_to(
+            sender_id, profile, data, packet_id, target_id
+        )
+
+
+def _lost_reset_nodes(drop_reset):
+    medium = LostResetMedium(seed=3, mode="slot", drop_reset=drop_reset)
+    a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+    b = make_node("B", medium=medium, profiles=[LORA_LOSSLESS])
+    medium.dest_node = b
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 50, 0)
+    return medium, a, b
+
+
+def test_lost_reset_ack_union_of_partials_retransmits_all():
+    """A lost reset ACK is harmless (SPEC 6.6): stale confirmations
+    are cleared locally and every fragment is retransmitted.
+
+    The forged fragment 0 poisons B's reassembly, B discards it and
+    answers with the empty-bitmap reset -- and that reset is lost on
+    the air. A still believes fragments 0-4 are held, resends only
+    fragment 5, and B, now holding just that one, partial-ACKs {5}:
+    the union of the partials covers every index, with no complete
+    ACK and nothing delivered. The sender used to stop there ("if
+    not missing: break") with budget unused, then claim it had used
+    every attempt with 0 fragments unconfirmed. Now an empty missing
+    list without a complete ACK means the confirmations are stale:
+    they are cleared, as the lost reset would have, all fragments go
+    out again within the same budget, and delivery still counts only
+    on the single complete ACK that follows.
+    """
+    medium, a, b = _lost_reset_nodes(drop_reset=True)
+    pkt, result = a.send_text_reliable(b.node_id, TEXT_500, ack_wait_s=0.01)
+    assert medium.resets_dropped == 2  # the reset: unicast + flood
+    received = [p for p in b.inbox if p.packet_id == pkt.packet_id]
+    assert result.delivered
+    assert len(received) == 1  # actually in the inbox, not just claimed
+    assert received[0].payload["text"] == TEXT_500
+    assert result.attempts == 3
+    # 6 poisoned + fragment 5 alone + all 6 again after the local clear.
+    assert result.fragments_sent == 13
+
+    # Control: the same poisoning with the reset delivered needs no
+    # local clear -- the reset itself triggers the full resend.
+    medium, a, b = _lost_reset_nodes(drop_reset=False)
+    pkt, result = a.send_text_reliable(b.node_id, TEXT_500, ack_wait_s=0.01)
+    assert medium.resets_dropped == 0
+    assert result.delivered
+    assert len([p for p in b.inbox if p.packet_id == pkt.packet_id]) == 1
+    assert result.attempts == 2
+    assert result.fragments_sent == 12
+
+    # Budget spent exactly when the union closes: giving up is honest
+    # about the attempts used and never reads as success.
+    _medium, a, b = _lost_reset_nodes(drop_reset=True)
+    _pkt, result = a.send_text_reliable(
+        b.node_id, TEXT_500, max_attempts=2, ack_wait_s=0.01
+    )
+    assert not result.delivered
+    assert result.attempts == 2
+    assert result.missing == []
+    assert result.note == (
+        "gave up after 2 attempts; every fragment was confirmed held "
+        "but no complete ACK arrived"
+    )
+    assert result.stored  # kept for a later retry, not silently lost
+    assert b.inbox == []
+
+
 def test_forged_total_cannot_block_genuine_version():
     """A forged first fragment claiming total=128 lands in its own
     partial (keyed by total) and cannot make the genuine 6-fragment
