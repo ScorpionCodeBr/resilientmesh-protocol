@@ -53,9 +53,19 @@ MARKERS = ["RMP-FRAG", "RMP-ACK", "RMP-BEACON", "RMP-ROTATE",
            "RMP-REVOKE", "RMP-ROUTE"]
 # Phrasings that were once true (or once a typo) and must not come back.
 STALE_PHRASES = {
-    "docs/SPEC.md": ["never compiled here", "What v0.1 does NOT protect"],
+    "docs/SPEC.md": ["never compiled here", "What v0.1 does NOT protect",
+                     "mesh demonstration (10 scenarios)"],
     "docs/INTEROP.md": ["reference portable reference"],
     "android/BUILD.md": ["~/.toolchain/"],
+    # v1.0/Android status: the spec is frozen and BLE/Wi-Fi Direct exist
+    # in the Android app (compile, never run on a phone); only LoRa is
+    # simulated. Pre-freeze / pre-Android phrasings must not come back.
+    "README.md": ["freeze candidate",
+                  "BLE/Wi-Fi Direct/LoRa do not exist",
+                  "BLE and Wi-Fi Direct are the remainder of v0.6"],
+    "README.pt-BR.md": ["candidata a congelamento",
+                        "BLE/Wi-Fi Direct/LoRa reais não existem",
+                        "BLE e Wi-Fi Direct reais (Android) são o restante"],
 }
 
 
@@ -208,20 +218,20 @@ def kotlin_check() -> Check:
     script = os.environ.get("RMP_BUILD_SCRIPT") or str(
         Path.home() / "workspace/.toolchain/build-rmp.sh")
     if not Path(script).exists():
-        return Check("Kotlin :core suite (374 tests, VectorsTest)",
+        return Check("Kotlin :core suite (377 tests, VectorsTest)",
                      "SKIP",
                      "no local Android build script; set "
                      "RMP_BUILD_SCRIPT to a `gradle :core:test` runner")
-    return run_suite("Kotlin :core suite (374 tests, VectorsTest)",
+    return run_suite("Kotlin :core suite (377 tests, VectorsTest)",
                      [script, ":core:test"], timeout=1800)
 
 
 def rust_check() -> Check:
     cargo = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
     if not Path(cargo).exists():
-        return Check("Rust suite (165 tests, vectors + node + transports)",
+        return Check("Rust suite (169 tests, vectors + node + transports)",
                      "SKIP", "cargo not found")
-    return run_suite("Rust suite (165 tests, vectors + node + transports)",
+    return run_suite("Rust suite (169 tests, vectors + node + transports)",
                      [cargo, "test", "--quiet"], timeout=1800,
                      cwd=ROOT / "impl-rs")
 
@@ -258,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
                 "JavaScript wire vectors (75 checks)",
                 [node, "impl-js/test.mjs"], timeout=300))
             checks.append(run_suite(
-                "JavaScript node behavior (95 checks)",
+                "JavaScript node behavior (98 checks)",
                 [node, "impl-js/test-node.mjs"], timeout=300))
             checks.append(run_suite(
                 "JavaScript transports (13 checks, emulated medium + "

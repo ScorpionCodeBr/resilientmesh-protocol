@@ -48,3 +48,13 @@ tasks.register<JavaExec>("runInteropHarness") {
     classpath = sourceSets["interop"].runtimeClasspath
     standardInput = System.`in`
 }
+
+// The harness is our own test code and needs main's internal
+// sameFilePath guard (identity and store must be different files,
+// checked before PacketStore construction can touch either file).
+// Associating the compilation makes it a friend of main, like the
+// test compilation already is, without widening the public API.
+kotlin {
+    target.compilations.getByName("interop")
+        .associateWith(target.compilations.getByName("main"))
+}

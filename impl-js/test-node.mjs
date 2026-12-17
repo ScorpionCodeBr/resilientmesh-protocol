@@ -856,6 +856,35 @@ check("location unicast and SOS coordinates reach the peer intact", () => {
   assert.equal("latitude" in b.inbox[3].packet.payload, false);
 });
 
+check("sendLocation refuses out-of-range coordinates before minting", () => {
+  // Mirrors the Python reference (tests/test_cli.py): a solo
+  // node's pending queue is the witness — a refused coordinate
+  // must not mint a packet every receiver would drop and queue
+  // it store-and-forward.
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  for (const bad of [999, NaN, Infinity, -Infinity, -91, "0", null, true, 10n])
+    assert.throws(
+      () => a.sendLocation(b.nodeId, bad, 0),
+      /latitude out of range:/,
+    );
+  for (const bad of [181, -181, NaN, Infinity, -Infinity, "0", null, false])
+    assert.throws(
+      () => a.sendLocation(b.nodeId, 0, bad),
+      /longitude out of range:/,
+    );
+  assert.throws(
+    () => a.sendLocation(b.nodeId, 999, 0),
+    { name: "TypeError", message: "latitude out of range: 999" },
+  );
+  assert.equal(a.pending.length, 0); // nothing undeliverable queued
+  // The WGS84 boundaries themselves are accepted (and, alone,
+  // queue like any valid send).
+  a.sendLocation(b.nodeId, 90, 180);
+  a.sendLocation(b.nodeId, -90, -180);
+  assert.equal(a.pending.length, 2);
+});
+
 check("store-and-forward: queued while alone, retried on a new neighbor's beacon", () => {
   const a = new MeshNode({ name: "A" });
   const b = new MeshNode({ name: "B" });

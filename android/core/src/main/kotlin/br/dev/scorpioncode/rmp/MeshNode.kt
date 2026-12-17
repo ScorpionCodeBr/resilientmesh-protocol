@@ -1984,6 +1984,17 @@ class MeshNode(
     /** Send a location (latitude/longitude) to a node. */
     fun sendLocation(destination: String, latitude: Double, longitude: Double, note: String = ""): RmpPacket {
         requireUnicastDestination(destination)
+        // Reject coordinates the wire format itself cannot carry
+        // (NaN/Infinity are malformed JSON, SPEC section 2.2) or
+        // that are outside WGS84, instead of minting a packet
+        // every receiver must drop — or worse, delivering
+        // nonsense.
+        require(coordinateInRange(latitude, -90.0, 90.0)) {
+            "latitude out of range: $latitude"
+        }
+        require(coordinateInRange(longitude, -180.0, 180.0)) {
+            "longitude out of range: $longitude"
+        }
         val packet = createPacket(
             PacketType.LOCATION,
             destination,

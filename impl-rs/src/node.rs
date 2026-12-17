@@ -4260,6 +4260,17 @@ impl MeshNode {
         note: &str,
     ) -> NodeResult<Packet> {
         validate_unicast_destination(destination)?;
+        // Reject coordinates the wire format itself cannot carry
+        // (NaN/Infinity are malformed JSON, SPEC section 2.2) or
+        // that are outside WGS84, instead of minting a packet
+        // every receiver must drop — or worse, delivering
+        // nonsense.
+        if !coordinate_in_range(Some(&Value::Float(latitude)), -90.0, 90.0) {
+            return fail(format!("latitude out of range: {latitude}"));
+        }
+        if !coordinate_in_range(Some(&Value::Float(longitude)), -180.0, 180.0) {
+            return fail(format!("longitude out of range: {longitude}"));
+        }
         let payload = text_map(vec![
             ("latitude", Value::Float(latitude)),
             ("longitude", Value::Float(longitude)),
@@ -7578,6 +7589,50 @@ mod tests {
         let frame = a_frames.borrow()[2].clone();
         assert_eq!(b.receive(&frame), ReceiveStatus::Relayed);
         assert_eq!(b.inbox()[2].packet.payload.get_text_key("latitude"), None);
+    }
+
+    #[test]
+    fn send_location_refuses_out_of_range_coordinates_before_minting() {
+        // Mirrors the Python reference (tests/test_cli.py): a
+        // solo node's pending queue is the witness — a refused
+        // coordinate must not mint a packet every receiver would
+        // drop and queue it store-and-forward.
+        let mut a = plain_node("A", 1);
+        let b = plain_node("B", 2);
+        a.transmit = None; // nobody in range: a valid send queues
+        for bad in [999.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -91.0] {
+            let error = a
+                .send_location(&b.node_id, bad, 0.0, "")
+                .err()
+                .expect("out-of-range latitude must be refused");
+            assert!(
+                error.to_string().starts_with("latitude out of range: "),
+                "unexpected error: {error}"
+            );
+        }
+        for bad in [181.0, -181.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = a
+                .send_location(&b.node_id, 0.0, bad, "")
+                .err()
+                .expect("out-of-range longitude must be refused");
+            assert!(
+                error.to_string().starts_with("longitude out of range: "),
+                "unexpected error: {error}"
+            );
+        }
+        assert_eq!(
+            a.send_location(&b.node_id, 999.0, 0.0, "")
+                .err()
+                .expect("999 latitude must be refused")
+                .to_string(),
+            "latitude out of range: 999"
+        );
+        assert!(a.pending().is_empty()); // nothing undeliverable queued
+        // The WGS84 boundaries themselves are accepted (and,
+        // alone, queue like any valid send).
+        a.send_location(&b.node_id, 90.0, 180.0, "").unwrap();
+        a.send_location(&b.node_id, -90.0, -180.0, "").unwrap();
+        assert_eq!(a.pending().len(), 2);
     }
 
     #[test]

@@ -2272,6 +2272,23 @@ export class MeshNode {
   // in the reference, so the payload shape matches on the wire.
   sendLocation(destination, latitude, longitude, note = "") {
     validateUnicastDestination(destination);
+    // Reject coordinates the wire format itself cannot carry
+    // (NaN/Infinity are malformed JSON, SPEC section 2.2) or that
+    // are outside WGS84, instead of minting a packet every
+    // receiver must drop — or worse, delivering nonsense. The
+    // typeof guard matters: coordinateInRange also accepts the
+    // BigInt/CborFloat wire spellings, but the local API takes a
+    // JS number, as in sendPaymentIntent.
+    if (
+      typeof latitude !== "number" ||
+      !coordinateInRange(latitude, -90, 90)
+    )
+      throw new TypeError(`latitude out of range: ${String(latitude)}`);
+    if (
+      typeof longitude !== "number" ||
+      !coordinateInRange(longitude, -180, 180)
+    )
+      throw new TypeError(`longitude out of range: ${String(longitude)}`);
     return this._send(
       this._createPacket("LOCATION", destination, {
         latitude,

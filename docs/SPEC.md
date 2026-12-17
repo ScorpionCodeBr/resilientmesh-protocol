@@ -2035,7 +2035,7 @@ rmp/
 impl-js/               third implementation (JavaScript, Node stdlib): wire layer passing the conformance vectors + an independent node (beacons, E2EE, flooding, distance-vector routing, fragmentation/reliable ACKs, rotation/revocation, store-and-forward, emulated medium and real loopback TCP, identity + queue persistence in the reference file formats) interoperating live with the Python reference in simulation — docs/INTEROP.md
 impl-rs/               fourth implementation (Rust): wire layer + node with routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference file formats, interoperating live with the Python reference — docs/INTEROP.md
 android/               Kotlin `:core` port (byte-identical wire format) + Android app with BLE/Wi-Fi Direct transports (compiles; never run on a phone)
-scripts/demo_mesh.py   mesh demonstration (10 scenarios)
+scripts/demo_mesh.py   mesh demonstration (11 scenarios)
 scripts/scale_sim.py   routing-at-scale simulation (v0.7) — flooding cost vs shortest path, routed mode
 tests/                 Python test suite (including the conformance vectors and the JS/Rust live interop tests)
 docs/SPEC.md           this document

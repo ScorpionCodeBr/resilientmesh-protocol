@@ -452,6 +452,38 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `sendLocation refuses out-of-range coordinates before minting`() {
+        // Mirrors the Python reference (tests/test_cli.py): a
+        // solo node's pending queue is the witness — a refused
+        // coordinate must not mint a packet every receiver would
+        // drop and queue it store-and-forward.
+        val alice = MeshNode(identity = Identity.generate("alice"))
+        val bobId = Identity.generate("bob").nodeId
+        for (bad in listOf(999.0, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, -91.0)) {
+            val error = assertThrows<IllegalArgumentException> {
+                alice.sendLocation(bobId, bad, 0.0)
+            }
+            assertTrue(error.message!!.startsWith("latitude out of range: "))
+        }
+        for (bad in listOf(181.0, -181.0, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+            val error = assertThrows<IllegalArgumentException> {
+                alice.sendLocation(bobId, 0.0, bad)
+            }
+            assertTrue(error.message!!.startsWith("longitude out of range: "))
+        }
+        val error = assertThrows<IllegalArgumentException> {
+            alice.sendLocation(bobId, 999.0, 0.0)
+        }
+        assertEquals("latitude out of range: 999.0", error.message)
+        assertEquals(0, alice.pending.size) // nothing undeliverable queued
+        // The WGS84 boundaries themselves are accepted (and,
+        // alone, queue like any valid send).
+        alice.sendLocation(bobId, 90.0, 180.0)
+        alice.sendLocation(bobId, -90.0, -180.0)
+        assertEquals(2, alice.pending.size)
+    }
+
+    @Test
     fun `sos broadcast reaches every node`() {
         val medium = FakeMedium()
         val alice = wifiNode("alice", medium, "bob", "carol")

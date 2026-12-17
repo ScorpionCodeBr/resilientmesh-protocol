@@ -477,20 +477,83 @@ def _parse_peer(peer: str) -> tuple[str, int]:
 
     A malformed peer used to surface as a cryptic unpack error, and
     an out-of-range port was accepted silently — the node looked
-    online while that peer could never be reached.
+    online while that peer could never be reached. Splitting on
+    the last colon alone also accepted "127.0.0.1:19032:9999"
+    (host "127.0.0.1:19032"), spaces inside the host or port, and
+    int() spellings such as "+9002", "9_002" and non-ASCII digits,
+    none of which the TCP transport can dial. Outer whitespace is
+    forgiven (a pasted value); anything malformed inside is
+    refused before the listener opens. The host is validated by
+    shape only, never resolved: this node must work offline, and
+    a hostname that merely does not resolve yet may still be the
+    right peer once the network is up. IPv6 peers are refused
+    while the TCP transport is IPv4-only.
     """
-    host, sep, port_text = peer.rpartition(":")
-    if not sep or not host.strip():
+    text = peer.strip()
+    host, sep, port_text = text.partition(":")
+    if not sep or ":" in port_text:
+        note = (
+            " (IPv6 peers are not supported yet — the TCP "
+            "transport is IPv4-only; use an IPv4 address or "
+            "hostname)" if text.startswith("[") or "::" in text
+            else ""
+        )
+        raise ValueError(
+            f"--peer {peer!r} must be host:port, e.g. 127.0.0.1:9002"
+            f"{note}"
+        )
+    # Hostname/IPv4 shape: dot-separated labels of ASCII letters,
+    # digits, hyphens and underscores, no label empty (one
+    # trailing dot for a fully qualified name is fine) and none
+    # starting or ending with a hyphen. This refuses whitespace,
+    # brackets and other punctuation inside the host.
+    labels = host.removesuffix(".").split(".")
+    if (
+        not host
+        or len(host) > 253
+        or any(
+            not label
+            or len(label) > 63
+            or label.startswith("-")
+            or label.endswith("-")
+            or not all(
+                char.isascii()
+                and (char.isalnum() or char in "-_")
+                for char in label
+            )
+            for label in labels
+        )
+    ):
         raise ValueError(
             f"--peer {peer!r} must be host:port, e.g. 127.0.0.1:9002"
         )
-    try:
-        port = int(port_text)
-    except ValueError:
+    # A host made only of digits and dots claims to be an IPv4
+    # address; "999.999.1.1" is not a hostname to resolve later,
+    # it is a typo that could never be dialed.
+    if all(char.isdigit() or char == "." for char in host):
+        try:
+            ipaddress.IPv4Address(host.removesuffix("."))
+        except ValueError:
+            raise ValueError(
+                f"--peer {peer!r} must be host:port, "
+                "e.g. 127.0.0.1:9002"
+            ) from None
+    # ASCII digits only: int() alone also accepts a sign,
+    # underscores, surrounding spaces and non-ASCII digits.
+    if not port_text or not port_text.isascii() \
+            or not port_text.isdigit():
         raise ValueError(
             f"--peer {peer!r} must be host:port with a numeric port, "
             "e.g. 127.0.0.1:9002"
-        ) from None
+        )
+    # Bound the conversion: an unbounded digit string trips
+    # Python's int() digit limit instead of the range message.
+    significant = port_text.lstrip("0")
+    if len(significant) > 5:
+        raise ValueError(
+            f"--peer {peer!r} port must be between 1 and 65535"
+        )
+    port = int(significant) if significant else 0
     if not 0 < port < 65536:
         raise ValueError(
             f"--peer {peer!r} port must be between 1 and 65535"

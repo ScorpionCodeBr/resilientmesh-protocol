@@ -673,6 +673,80 @@ def test_cli_startup_arguments_fail_fast(tmp_path, capsys):
         assert "online" not in captured.out, host
 
 
+def test_parse_peer_refuses_malformed_host_and_port():
+    """A malformed --peer must refuse at startup, not start
+    "online" with a peer that can never be dialed (an SOS then
+    queues forever with no hint why). Splitting on the last
+    colon and trusting int() accepted every spelling below."""
+    import pytest
+
+    from rmp.cli import _parse_peer
+
+    for peer in [
+        "127.0.0.1:19032:9999",   # extra :9999 pasted on
+        " 127.0.0.1 :19032",      # space inside the host
+        "host name:9002",
+        "host: 9002",             # space inside the port
+        "[::1]:9002",             # IPv6: transport is IPv4-only
+        "::1:9002",
+        "host:+9002",             # int() accepts a sign
+        "host:-9002",
+        "host:9_002",             # int() accepts underscores
+        "host:٩٠٠٢",       # Arabic-Indic digits
+        "host:９００２",       # fullwidth digits
+        "host:²",            # superscript: isdigit, not a port
+        ":9002",                  # no host
+        "host:",                  # no port
+        "host",                   # no separator
+        "999.999.1.1:9002",       # IPv4-shaped typo
+        "-host:9002",
+        "host-:9002",
+        ".host:9002",
+        "host..local:9002",
+        "ho/st:9002",
+        "user@host:9002",
+        "host:0",
+        "host:65536",
+        "host:" + "9" * 5000,     # range error, not int() limit
+    ]:
+        with pytest.raises(ValueError, match="--peer"):
+            _parse_peer(peer)
+
+    # The IPv6 refusal says why, not just "malformed".
+    with pytest.raises(ValueError, match="IPv6.*IPv4-only"):
+        _parse_peer("[::1]:9002")
+
+    # Valid peers keep working: IPv4, hostname, fully qualified
+    # name, underscore/hyphen labels, and pasted outer whitespace.
+    assert _parse_peer("127.0.0.1:9002") == ("127.0.0.1", 9002)
+    assert _parse_peer("localhost:9002") == ("localhost", 9002)
+    assert _parse_peer("peer-1.example.local:9002") == (
+        "peer-1.example.local", 9002)
+    assert _parse_peer("my_host:9002") == ("my_host", 9002)
+    assert _parse_peer("localhost.:9002") == ("localhost.", 9002)
+    assert _parse_peer(" 127.0.0.1:9002 ") == ("127.0.0.1", 9002)
+    assert _parse_peer("host:09002") == ("host", 9002)
+
+
+def test_cli_malformed_peer_refuses_before_online(tmp_path, capsys):
+    # End to end through main(): the refusal is the existing
+    # "error: --peer ... must be host:port" shape, exit nonzero,
+    # and the node never claims to be online.
+    from rmp.cli import main
+
+    identity_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(identity_path)
+    base = ["node", "--identity", str(identity_path),
+            "--port", str(_free_port())]
+    for peer in ("127.0.0.1:19032:9999", "[::1]:9002",
+                 "host: 9002", "host:+9002"):
+        assert main(base + ["--peer", peer]) == 1, peer
+        captured = capsys.readouterr()
+        assert "error: --peer" in captured.err, peer
+        assert "must be host:port" in captured.err, peer
+        assert "online" not in captured.out, peer
+
+
 def test_cli_corrupt_store_warns_at_startup(tmp_path, monkeypatch, capsys):
     """A corrupt --store starts with an empty queue; the CLI must
     say so (and where the evidence was preserved) instead of
