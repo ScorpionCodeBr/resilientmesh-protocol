@@ -73,8 +73,9 @@ def test_ttl_zero_nao_envenena_copia_viva():
 def test_melhor_ttl_retransmite_de_novo():
     """A better-TTL copy is relayed again; the app still gets it once.
 
-    B first hears a packet via a long detour (TTL 1 left) and relays a
-    dead copy; C drops it and D never sees it. When the same packet
+    B first hears a packet via a long detour (TTL 1 left): that copy
+    ends at B, neither relayed nor stored, and D never sees it. When
+    the same packet
     arrives at B with TTL 5 left, B relays it again and D receives it.
     Without this, a branch of the flood dies early and nodes behind it
     lose the packet (found by the scale simulation).
@@ -98,11 +99,13 @@ def test_melhor_ttl_retransmite_de_novo():
     for _ in range(4):
         stale = stale.forwarded()
     assert stale.ttl == 1
-    # B relays a dead copy (TTL 0) and stores the packet: D was not
-    # reached by anyone, so the router keeps it for later.
-    assert b.receive(stale.to_bytes()) == "stored"
+    # The stale copy dies at B: relayed, it could only leave at TTL 0,
+    # which C would drop without delivery, so B neither transmits nor
+    # stores it — but it stays remembered at TTL 1.
+    assert b.receive(stale.to_bytes()) == "dropped"
+    assert len(b.store) == 0
     assert not any(p.packet_id == stale.packet_id for p in d.inbox)
-    # B relays the live copy (TTL 4) and stores it again (D is still
+    # B relays the live copy (TTL 4) and stores it (D is still
     # not in B's range); C relays onward and D receives it — once.
     assert b.receive(live.to_bytes()) == "stored"
     assert len([p for p in d.inbox if p.packet_id == stale.packet_id]) == 1
@@ -218,8 +221,9 @@ def test_loop_nao_inunda_para_sempre():
 
 
 def test_ttl_limita_saltos():
-    """With TTL 1, the packet makes only one hop: B processes it (and relays with
-    TTL 0), but C never receives it — the packet dies from exhausted TTL."""
+    """With TTL 1, the packet makes only one hop: B processes it and it
+    ends there — C never receives it, and B spends no transmission on
+    a TTL-0 copy C would drop without delivery."""
     medium, a, b, c = make_chain()
     pkt = Packet(
         type=PacketType.TEXT,
@@ -232,8 +236,12 @@ def test_ttl_limita_saltos():
     pkt.sign(a.identity.sign)
     a.router.mark_seen(pkt.packet_id)
     a._transmit(pkt)
-    assert b.router.seen_count() == 1  # B saw it and tried to relay
+    assert b.router.seen_count() == 1  # B saw it; its last hop ended there
     assert not any(p.packet_id == pkt.packet_id for p in c.inbox)
+    assert not any(
+        rec.from_node == b.node_id and rec.packet_id == pkt.packet_id
+        for rec in medium.deliveries
+    )
 
 
 def test_packet_id_reused_by_another_origin_is_not_a_duplicate():
@@ -307,3 +315,83 @@ def test_inflated_ttl_copy_is_invalid_and_genuine_relays():
     assert ttl_proof_valid(
         received[0].packet_id, received[0].ttl, received[0].ttl_proof
     )
+
+
+def test_ttl_one_relay_is_dropped_never_stored_or_reported_delivered():
+    """A relay copy at TTL 1 ends at this node (SPEC section 4).
+
+    TTL is the maximum number of transmissions and a TTL-0 copy is
+    dropped without delivery, so a relay holding TTL 1 has no live
+    copy to send: forwarded, it leaves at TTL 0 and the destination
+    drops it at the door. The router used to transmit it anyway —
+    the link layer reported the destination reached, so the packet
+    read as "relayed", and a stored copy retried later was removed
+    and reported delivered while the destination's inbox stayed
+    empty (or, with the destination absent, re-flooded dead on every
+    retry until expiry). Now the copy is neither transmitted nor
+    stored, a legacy stored one is dropped honestly, and local
+    delivery at TTL 1 — mine or broadcast — is unchanged. Controls:
+    a TTL-2 relay still delivers one hop away, and this node's own
+    queued TTL-1 packet still goes out at TTL 1 and arrives.
+    """
+    def transmissions_from(medium, node, packet_id):
+        return [
+            rec for rec in medium.deliveries
+            if rec.from_node == node.node_id and rec.packet_id == packet_id
+        ]
+
+    def at_ttl(packet, ttl):
+        while packet.ttl > ttl:
+            packet = packet.forwarded()
+        return packet
+
+    # Unicast relay at TTL 1, destination C in B's range: dropped,
+    # no transmission, no store, C gets nothing.
+    medium, a, b, c = make_chain()
+    pkt = at_ttl(_packet_from(a.identity, c.node_id, ttl=5), 1)
+    assert b.receive(pkt.to_bytes()) == "dropped"
+    assert c.inbox == []
+    assert len(b.store) == 0
+    assert transmissions_from(medium, b, pkt.packet_id) == []
+
+    # Broadcast at TTL 1: delivered here once, never flooded on.
+    medium, a, b, c = make_chain()
+    sos = at_ttl(
+        _packet_from(a.identity, BROADCAST_DESTINATION,
+                     pkt_type=PacketType.SOS, ttl=5), 1)
+    assert b.receive(sos.to_bytes()) == "delivered"
+    assert len([p for p in b.inbox if p.packet_id == sos.packet_id]) == 1
+    assert c.inbox == []
+    assert transmissions_from(medium, b, sos.packet_id) == []
+
+    # Addressed to this node at TTL 1: delivered, as always.
+    medium, a, b, c = make_chain()
+    mine = at_ttl(_packet_from(a.identity, b.node_id, ttl=5), 1)
+    assert b.receive(mine.to_bytes()) == "delivered"
+    assert len([p for p in b.inbox if p.packet_id == mine.packet_id]) == 1
+
+    # A legacy store file can still hold a TTL-1 relay copy: the retry
+    # drops it without transmitting and never reports it delivered,
+    # even with the destination in range.
+    medium, a, b, c = make_chain()
+    legacy = at_ttl(_packet_from(a.identity, c.node_id, ttl=5), 1)
+    b.store.add(legacy)
+    assert b.router.retry_pending(c.node_id) == []
+    assert len(b.store) == 0
+    assert c.inbox == []
+    assert transmissions_from(medium, b, legacy.packet_id) == []
+
+    # Control: a TTL-2 relay still delivers to C, one hop away.
+    medium, a, b, c = make_chain()
+    live = at_ttl(_packet_from(a.identity, c.node_id, ttl=5), 2)
+    assert b.receive(live.to_bytes()) == "relayed"
+    assert len([p for p in c.inbox if p.packet_id == live.packet_id]) == 1
+
+    # Control: this node's own queued TTL-1 packet is not a relay
+    # copy — it goes out at its stored TTL and the neighbor gets it.
+    medium, a, b, c = make_chain()
+    own = _packet_from(b.identity, c.node_id, ttl=1)
+    b.router.mark_seen(own.packet_id)
+    b.store.add(own)
+    assert b.router.retry_pending(c.node_id) == [own.packet_id]
+    assert len([p for p in c.inbox if p.packet_id == own.packet_id]) == 1

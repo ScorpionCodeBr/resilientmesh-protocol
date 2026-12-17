@@ -349,8 +349,15 @@ order:
    (per-node rate limiting, section 4.5). The packet is not delivered,
    not relayed, not stored — and no reply is sent.
 6. **Is it for me (or broadcast)?** → Deliver to the application (inbox).
-7. **Is it for another node and is there TTL left?** → Retransmit to all
-   neighbors with TTL−1 and the `ttl_proof` advanced one hash step.
+7. **Is there a hop left beyond this node (TTL 2 or more)?** →
+   Retransmit to all neighbors with TTL−1 and the `ttl_proof`
+   advanced one hash step. A copy that arrives at TTL 1 ends here:
+   it is still delivered locally (step 6), but a relay could only
+   send it on at TTL 0, which step 2 drops without delivery — so it
+   is neither retransmitted nor stored (`dropped` for a unicast
+   addressed elsewhere, `delivered` for a broadcast whose last hop
+   ended here). It stays remembered at TTL 1, so a later copy with
+   more hops left is still processed and relayed.
 8. **Specific destination not reached by anyone?** → Store in
    store-and-forward (section 4.3) to try again later.
 
@@ -510,6 +517,23 @@ neighbor sent something (discovery) or via an explicit attempt
   copy (TTL at or below 0, which only a hand-edited store file can
   hold) is dropped instead of retried until expiry — mirroring the
   JavaScript and Rust nodes.
+* Fixed (Dec/2026): a relay copy at TTL 1 is no longer transmitted,
+  stored, or reported delivered, in any of the four implementations.
+  Forwarded, it could only leave at TTL 0 — dropped without delivery
+  by every node (section 4, step 2) — yet the link layer reported the
+  destination reached, so the packet read as relayed, and a stored
+  copy retried later was removed and counted delivered while the
+  destination's inbox stayed empty (with the destination absent, it
+  re-flooded dead on every retry until expiry). A TTL-1 copy now ends
+  at the node it reached — delivered locally if it is for that node
+  or a broadcast, dropped unstored otherwise, remembered so a
+  better-TTL copy still relays — and a legacy store file's TTL-1
+  relay copy is dropped on retry without a transmission or a false
+  delivery. This node's own queued TTL-1 packet is not a relay copy:
+  it still goes out at TTL 1 and a neighbor receives it. Delivery
+  reach is unchanged (the TTL-0 copy never delivered); what changed
+  is the dead traffic and the false success. Proven by the mirrored
+  TTL-1 case in the behavioral matrix (`scripts/behavioral_matrix.py`).
 
 Implementation: `rmp/router.py`, `rmp/store.py`.
 
@@ -995,8 +1019,10 @@ exhaustion at the flood fallback: the routed leg spends hops
 walking toward the dead relay (3 of 5 in the diagnosed case), the
 flood restarts at its neighbor with what TTL is left (2), and the
 shortest live detour from there is longer (3 hops) — so the copy
-reaches the destination with TTL 0 and is dropped at the doorstep
-(a TTL-0 copy is dropped without delivery, by design). The loss is
+runs out one hop short (as measured then, the copy reached the
+destination with TTL 0 and was dropped at the doorstep; a TTL-1
+relay copy is no longer transmitted at all, section 4 — same
+delivery outcome, no dead transmission). The loss is
 intermittent (about half the runs with the same seed): at the node
 where the detour diverges, the via-victim route and the detour tie
 exactly, and the route table keeps the first-arrived — so the pair

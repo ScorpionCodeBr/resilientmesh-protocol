@@ -208,6 +208,149 @@ check("TTL 0 is dropped unremembered; absurd TTLs are invalid", () => {
   assert.equal(b.inbox.length, 1);
 });
 
+check("TTL 1 relay is dropped, never stored or reported delivered", () => {
+  // TTL is the maximum number of transmissions and a TTL-0 copy
+  // is dropped without delivery, so relaying a TTL-1 copy could
+  // only send a dead TTL-0 copy. Every frame a watched node
+  // transmits, flooded or directed, is recorded, so "no onward
+  // frame" is observed on the wire, not inferred from a status.
+  const watch = (node) => {
+    const frames = [];
+    const transmit = node.transmit;
+    const transmitTo = node.transmitTo;
+    node.transmit = (frame, ...rest) => {
+      frames.push(Buffer.from(frame));
+      return transmit(frame, ...rest);
+    };
+    if (typeof transmitTo === "function")
+      node.transmitTo = (frame, ...rest) => {
+        frames.push(Buffer.from(frame));
+        return transmitTo(frame, ...rest);
+      };
+    return frames;
+  };
+
+  // (a) A TTL-1 unicast for someone else, with the destination
+  // itself linked and in range: dropped, not relayed, not stored,
+  // and no frame leaves the relay for it.
+  {
+    const { node: a, frames } = capturingNode({ name: "A" });
+    const relay = new MeshNode({ name: "relay" });
+    const destination = new MeshNode({ name: "D" });
+    linkNodes(relay, destination);
+    const sentFrames = watch(relay);
+    a.sendText(destination.nodeId, "one hop too few");
+    assert.equal(relay.receive(withTtl(frames[0], 1)), "dropped");
+    assert.equal(destination.inbox.length, 0);
+    assert.equal(relay.store.size, 0);
+    assert.equal(relay.pending.length, 0);
+    assert.equal(sentFrames.length, 0);
+    // The dead copy stays remembered at its best TTL, so a later
+    // copy with more hops left still relays and arrives.
+    assert.equal(relay.receive(withTtl(frames[0], 2)), "relayed");
+    assert.deepEqual(
+      destination.inbox.map((entry) => entry.text),
+      ["one hop too few"],
+    );
+  }
+
+  // (b) A TTL-1 broadcast is delivered locally, once, and not
+  // flooded onward as a dead copy.
+  {
+    const { node: a, frames } = capturingNode({ name: "A" });
+    const relay = new MeshNode({ name: "relay" });
+    const peer = new MeshNode({ name: "peer" });
+    linkNodes(relay, peer);
+    const sentFrames = watch(relay);
+    a.sendSos("last hop SOS");
+    assert.equal(relay.receive(withTtl(frames[0], 1)), "delivered");
+    assert.deepEqual(
+      relay.inbox.map((entry) => entry.text),
+      ["last hop SOS"],
+    );
+    assert.equal(peer.inbox.length, 0);
+    assert.equal(relay.store.size, 0);
+    assert.equal(sentFrames.length, 0);
+  }
+
+  // (c) A TTL-1 unicast addressed to this node still delivers:
+  // the last hop was spent reaching it.
+  {
+    const { node: a, frames } = capturingNode({ name: "A" });
+    const destination = new MeshNode({ name: "D" });
+    const peer = new MeshNode({ name: "peer" });
+    linkNodes(destination, peer);
+    const sentFrames = watch(destination);
+    a.sendText(destination.nodeId, "arrived on the last hop");
+    assert.equal(destination.receive(withTtl(frames[0], 1)), "delivered");
+    assert.deepEqual(
+      destination.inbox.map((entry) => entry.text),
+      ["arrived on the last hop"],
+    );
+    assert.equal(sentFrames.length, 0);
+  }
+
+  // (d) A legacy store can still hold a TTL-1 relay copy (the
+  // router used to store one). Retrying it with the destination
+  // reachable removes it honestly: no frame, and its id is never
+  // reported as sent.
+  {
+    const { node: a, frames } = capturingNode({ name: "A" });
+    const relay = new MeshNode({ name: "relay" });
+    const destination = new MeshNode({ name: "D" });
+    linkNodes(relay, destination);
+    const sentFrames = watch(relay);
+    const packet = a.sendText(destination.nodeId, "legacy dead relay");
+    relay.store.add(Packet.fromBytes(withTtl(frames[0], 1)));
+    assert.equal(relay.store.size, 1);
+    const sent = relay.retryPending();
+    assert.equal(sent.includes(packet.packet_id), false);
+    assert.deepEqual(sent, []);
+    assert.equal(relay.store.size, 0);
+    assert.equal(destination.inbox.length, 0);
+    assert.equal(sentFrames.length, 0);
+  }
+
+  // (e) Control: a TTL-2 relay still spends one hop and delivers
+  // to the destination in range, at TTL 1.
+  {
+    const { node: a, frames } = capturingNode({ name: "A" });
+    const relay = new MeshNode({ name: "relay" });
+    const destination = new MeshNode({ name: "D" });
+    linkNodes(relay, destination);
+    const sentFrames = watch(relay);
+    a.sendText(destination.nodeId, "two hops are enough");
+    assert.equal(relay.receive(withTtl(frames[0], 2)), "relayed");
+    assert.deepEqual(
+      destination.inbox.map((entry) => entry.text),
+      ["two hops are enough"],
+    );
+    assert.equal(sentFrames.length, 1);
+    assert.equal(Packet.fromBytes(sentFrames[0]).ttl, 1);
+    assert.equal(relay.store.size, 0);
+  }
+
+  // An own TTL-1 copy in the store is not a dead relay: it still
+  // goes out at TTL 1, delivers to a neighbor in range, and is
+  // honestly reported sent.
+  {
+    const { node: sender, frames } = capturingNode({ name: "sender" });
+    const destination = new MeshNode({ name: "D" });
+    const packet = sender.sendText(destination.nodeId, "my last hop");
+    sender.store.add(Packet.fromBytes(withTtl(frames[0], 1)));
+    linkNodes(sender, destination);
+    const sentFrames = watch(sender);
+    assert.deepEqual(sender.retryPending(), [packet.packet_id]);
+    assert.deepEqual(
+      destination.inbox.map((entry) => entry.text),
+      ["my last hop"],
+    );
+    assert.equal(sentFrames.length, 1);
+    assert.equal(Packet.fromBytes(sentFrames[0]).ttl, 1);
+    assert.equal(sender.store.size, 0);
+  }
+});
+
 check("inflated TTL copy is invalid; genuine copy relays with advanced proof", () => {
   const { node: a, frames } = capturingNode({ name: "A" });
   const { node: b, frames: relayed } = capturingNode({ name: "B" });
@@ -2146,14 +2289,23 @@ check("failed directed send floods with the honest remaining TTL; return copy is
   assert.equal(a.receive(withTtl(frames[0], 3)), "duplicate");
   assert.equal(aTransmissions, 0);
   // With only 2 hops left at A the same detour is honestly too
-  // long: A relays at TTL 1, E at TTL 0, and the copy dies at F
-  // unremembered instead of being revived by a restarted TTL.
+  // long: A relays at TTL 1 to E, and E drops the copy without
+  // transmitting or storing it — an onward hop would leave TTL 0,
+  // which nobody delivers — so F never hears it, instead of the
+  // copy being revived by a restarted TTL. E still remembers it
+  // at TTL 1, so a later better-TTL copy could relay.
   const short = origin.sendText(c.nodeId, "not enough hops left");
   assert.equal(a.receive(withTtl(frames[1], 2)), "relayed");
   assert.equal(
     c.inbox.some((entry) => entry.packet.packet_id === short.packet_id),
     false,
   );
+  assert.equal(e._seen.get(`${origin.nodeId}:${short.packet_id}`), 1);
+  assert.equal(
+    e.pending.some((entry) => entry.packet.packet_id === short.packet_id),
+    false,
+  );
+  assert.equal(f._seen.has(`${origin.nodeId}:${short.packet_id}`), false);
 });
 
 check("ETX: beacon gaps price the link into the route metric", () => {

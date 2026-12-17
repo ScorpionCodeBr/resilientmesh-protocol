@@ -3097,11 +3097,19 @@ export class MeshNode {
     const isBroadcast = packet.destination === BROADCAST_DESTINATION;
     if ((isMine || isBroadcast) && !alreadySeen) this._deliver(packet);
     if (isMine) return "delivered"; // reached its destination; no relay
+    // TTL is the maximum number of transmissions, and a TTL-0
+    // copy is dropped without delivery, so a copy with at most
+    // one hop left can never deliver onward: spending that hop
+    // would leave TTL 0. Do not transmit or store the dead copy
+    // (and never report it relayed or stored as if it could
+    // still arrive). It stays remembered above at its best TTL,
+    // so a later copy with more hops left still relays. A
+    // broadcast was already delivered locally above; a unicast
+    // for someone else is honestly dropped here.
+    if (packet.ttl <= 1) return isBroadcast ? "delivered" : "dropped";
 
     // Relay the flooded copy with one hop spent and the proof
-    // advanced one step. With TTL 1 the relayed copy carries
-    // TTL 0 and the next node drops it unremembered, exactly as
-    // the Python router forwards it.
+    // advanced one step.
     const forwarded = packet.forwarded();
     const reached = this._transmitPacket(forwarded);
     // Store-and-forward: a unicast relay that reached nobody is
@@ -3367,7 +3375,9 @@ export class MeshNode {
   // Retry every stored packet (called when a new neighbor's beacon
   // arrives, and callable directly). Originated packets go out at
   // their stored TTL; relayed packets go out with one hop spent,
-  // as they would have. Each attempt is counted in the store
+  // as they would have — except a relay copy with at most one hop
+  // left, which can never deliver onward and is removed unsent
+  // (see _retryPending). Each attempt is counted in the store
   // before transmitting (and persisted), as the reference's
   // router marks it; a packet that reaches at least one neighbor
   // leaves the store. Returns the packet_ids that reached at
@@ -3385,11 +3395,18 @@ export class MeshNode {
         if (!worthRetrying(packet)) continue;
         const relay =
           packet.origin !== this.nodeId && !this._aliases.has(packet.origin);
-        if (relay && packet.ttl <= 0) {
-          // A relay copy with no hops left can never deliver
-          // (only a hand-edited store file can hold one; the
-          // router drops TTL-0 copies unstored). Drop it instead
-          // of retrying a dead packet until expiry.
+        if (relay && packet.ttl <= 1) {
+          // A relay copy with at most one hop left can never
+          // deliver onward: spending that hop would leave TTL 0
+          // (or less), which every receiver drops without
+          // delivery. The router no longer stores such a copy,
+          // but a legacy or hand-edited store file can still hold
+          // one. Remove it honestly — no transmission, and its id
+          // never joins the sent list — instead of sending a dead
+          // copy and reporting success, or retrying it until
+          // expiry. Own and alias copies are unchanged: an own
+          // TTL-1 packet still goes out at TTL 1 and can deliver
+          // to a neighbor in range.
           this.store.remove(packet.packet_id, packet.origin);
           continue;
         }

@@ -200,9 +200,12 @@ def test_router_stores_best_ttl_copy():
     medium.set_position(d.node_id, 180, 0)
 
     live = _packet_with_ttl(a.identity, d.node_id, ttl=5)
-    stale = _copy_at_ttl(live, 1)
+    # TTL 2, not 1: a TTL-1 relay copy ends at B unstored (it could
+    # only leave at TTL 0, dropped without delivery), so the stale
+    # copy a relay can actually store still has a hop beyond B.
+    stale = _copy_at_ttl(live, 2)
     assert b.receive(stale.to_bytes()) == "stored"
-    assert b.store.pending_for(d.node_id)[0].ttl == 1
+    assert b.store.pending_for(d.node_id)[0].ttl == 2
     assert b.receive(live.to_bytes()) == "stored"
     assert len(b.store.pending_for(d.node_id)) == 1
     assert b.store.pending_for(d.node_id)[0].ttl == 5

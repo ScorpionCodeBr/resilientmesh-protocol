@@ -42,9 +42,9 @@ spelling, canonical base64, timestamp conversion, strict JSON),
 unit tests in `src/node.rs` pin the node behavior below, unit
 tests in `src/identity.rs`/`src/store.rs` pin the persistence
 formats and semantics, and unit tests in `src/transport.rs` pin
-the transports — 165 Rust tests in total (46 vector and
-negative-case checks, 12 codec unit tests, 92 node unit tests,
-3 identity tests, 4 store tests, 8 transport tests).
+the transports — 170 Rust tests in total (46 vector and
+negative-case checks, 12 codec unit tests, 95 node unit tests,
+3 identity tests, 6 store tests, 8 transport tests).
 
 ## Wire layer (`src/lib.rs`)
 
@@ -151,10 +151,18 @@ reliably, rotates and revokes keys, and persists:
   flooded with TTL-1 and the proof advanced, and a genuine
   TTL-0 copy is dropped unremembered so a
   later live copy still arrives — the Python router's semantics.
+  TTL counts transmissions, so a copy arriving with TTL 1 has
+  spent its last one: it is delivered locally when addressed
+  here or broadcast, but never relayed or stored (a unicast for
+  somebody else is dropped, still remembered at TTL 1 so a later
+  better-TTL copy relays), since forwarding it could only mint
+  a TTL-0 copy nobody delivers.
 - Store-and-forward: a send or relay that reaches nobody is
   queued (cap 500, 24 h expiry) and retried by `retry_pending()`
   and when a new neighbor's beacon arrives, attempts counted
-  before each retry. With `NodeOptions::store_path` (or a
+  before each retry; a legacy stored relay copy with TTL 1 or
+  less is removed on retry without a transmission and never
+  reported sent. With `NodeOptions::store_path` (or a
   `PacketStore` object) the queue persists in the reference's
   JSON format — keyed by `origin:packet_id`,
   `{destination, packet, stored_at, attempts}`, oldest evicted

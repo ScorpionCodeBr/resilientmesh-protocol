@@ -3973,7 +3973,9 @@ class Router(
      * DoS defense, SPEC section 4.5; dropped, not relayed),
      * "delivered", "relayed", "stored", "dropped" (TTL exhausted — a
      * TTL-0 copy is dropped without being remembered, so a later live
-     * copy of the same packet is still processed).
+     * copy of the same packet is still processed; a TTL-1 copy that is
+     * not for this node has no transmission left to relay it with, so
+     * it is dropped remembered but neither transmitted nor stored).
      */
     @Synchronized
     fun handle(packet: RmpPacket): String {
@@ -4039,6 +4041,20 @@ class Router(
         // 4. Relay, if there is anywhere to send it.
         if (isMine) return "delivered" // reached its destination; no need to go on
 
+        // TTL is the maximum number of transmissions, so the last
+        // one a TTL-1 copy was allowed is the one that brought it
+        // here (in practice ttl == 1; a TTL-0 copy was dropped
+        // above). Relaying it would emit a TTL-0 copy every receiver
+        // drops without delivery — dead traffic that could even be
+        // reported "relayed" when the destination was in range — and
+        // storing it could only retry that same dead copy. So neither
+        // transmit nor store it: a broadcast was delivered locally
+        // above and has no hops left to relay, a unicast for someone
+        // else is dropped. The packet stays remembered with its best
+        // TTL (above), so a later copy with more hops left is still
+        // processed and relayed.
+        if (packet.ttl <= 1) return if (isBroadcast) "delivered" else "dropped"
+
         val reached = transmitFn(packet.forwarded())
 
         // 5. Store-and-forward: specific destination nobody reached.
@@ -4060,18 +4076,26 @@ class Router(
      * exactly the TTL limit never got it (the queued SOS was even
      * deleted after the short retry). A relay copy goes out
      * forwarded — one hop spent, proof advanced — as it would have
-     * when it was heard. This mirrors the JavaScript and Rust nodes.
+     * when it was heard, so a relay copy at TTL 1 or less has no
+     * transmission left and is removed without being transmitted or
+     * reported delivered. This mirrors the JavaScript and Rust nodes.
      */
     fun retryPending(destination: String): List<String> {
         val store = this.store ?: return emptyList()
         val delivered = ArrayList<String>()
         for (packet in store.pendingFor(destination)) {
             val relay = packet.origin != nodeId && packet.origin !in aliases
-            if (relay && packet.ttl <= 0) {
-                // A relay copy with no hops left can never deliver
-                // (only a hand-edited store file can hold one; the
-                // router drops TTL-0 copies unstored). Drop it instead
-                // of retrying a dead packet until expiry.
+            if (relay && packet.ttl <= 1) {
+                // A relay copy at TTL 1 or less can never deliver:
+                // forwarding it would spend its last hop on a TTL-0
+                // copy every receiver drops without delivery. The
+                // router no longer stores such a copy, but a store
+                // file written by an older version (or edited by
+                // hand) can still hold one. Remove it honestly —
+                // never transmitted, never reported delivered —
+                // instead of retrying a dead packet until expiry.
+                // Own copies are untouched: an own TTL-1 copy still
+                // goes out at TTL 1 below and can deliver.
                 store.remove(packet.packetId, packet.origin)
                 continue
             }
@@ -4514,8 +4538,8 @@ class PacketStore(
      * A copy of an already-stored packet with more hops left replaces
      * the stored one. The first copy a relay hears can arrive via a
      * long detour (little TTL left); a later copy via the short path
-     * has more hops left, and retrying the stale copy would send a
-     * packet that dies on the first hop. The original storage time
+     * has more hops left, and retrying the stale copy would travel
+     * fewer hops than the packet still has. The original storage time
      * and the attempt count are kept: the expiry still runs from
      * when the packet was first stored, and retries already made
      * still count. Copies of one packet differ only in TTL and

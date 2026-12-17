@@ -218,20 +218,20 @@ def kotlin_check() -> Check:
     script = os.environ.get("RMP_BUILD_SCRIPT") or str(
         Path.home() / "workspace/.toolchain/build-rmp.sh")
     if not Path(script).exists():
-        return Check("Kotlin :core suite (382 tests, VectorsTest)",
+        return Check("Kotlin :core suite (383 tests, VectorsTest)",
                      "SKIP",
                      "no local Android build script; set "
                      "RMP_BUILD_SCRIPT to a `gradle :core:test` runner")
-    return run_suite("Kotlin :core suite (382 tests, VectorsTest)",
+    return run_suite("Kotlin :core suite (383 tests, VectorsTest)",
                      [script, ":core:test"], timeout=1800)
 
 
 def rust_check() -> Check:
     cargo = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
     if not Path(cargo).exists():
-        return Check("Rust suite (169 tests, vectors + node + transports)",
+        return Check("Rust suite (170 tests, vectors + node + transports)",
                      "SKIP", "cargo not found")
-    return run_suite("Rust suite (169 tests, vectors + node + transports)",
+    return run_suite("Rust suite (170 tests, vectors + node + transports)",
                      [cargo, "test", "--quiet"], timeout=1800,
                      cwd=ROOT / "impl-rs")
 
@@ -268,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
                 "JavaScript wire vectors (75 checks)",
                 [node, "impl-js/test.mjs"], timeout=300))
             checks.append(run_suite(
-                "JavaScript node behavior (98 checks)",
+                "JavaScript node behavior (99 checks)",
                 [node, "impl-js/test-node.mjs"], timeout=300))
             checks.append(run_suite(
                 "JavaScript transports (13 checks, emulated medium + "

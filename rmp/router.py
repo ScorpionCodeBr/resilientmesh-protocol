@@ -29,8 +29,10 @@ flooding**. Each node that receives a packet does the following:
 2b. Is the origin inside its packet budget? → If not, discard
    (per-node rate limiting, v0.7 — SPEC section 4.5).
 3. Is the packet for me (or broadcast)? → Deliver to the application.
-4. Is there TTL left? → Relay to all neighbors (except whoever sent it),
-   with TTL decreased by 1.
+4. Is there a hop left beyond this node (TTL 2 or more)? → Relay to all
+   neighbors (except whoever sent it), with TTL decreased by 1. A
+   TTL-1 copy ends here: relayed, it could only leave at TTL 0, which
+   every node drops without delivery.
 5. Was the destination not reached by anyone? → Store it in store-and-forward
    to try again when the destination reappears.
 
@@ -128,12 +130,15 @@ class Router:
         "invalid"   — invalid signature, fake origin or absurd TTL.
         "rate_limited" — the origin crossed its packet budget (DoS
             defense, SPEC section 4.5); dropped, not relayed.
-        "delivered" — it was for this node (and did not need relaying).
+        "delivered" — it was for this node (and did not need relaying),
+            or a broadcast whose last hop ended here.
         "relayed"   — delivered (broadcast) and/or relayed onward.
         "stored"    — destination not reached; stored to try later.
         "dropped"   — TTL exhausted and it was not for this node (a TTL-0
             copy is dropped without being remembered, so a later live
-            copy of the same packet is still processed).
+            copy of the same packet is still processed; a TTL-1 relay
+            copy is remembered, so a later better-TTL copy still
+            relays, but it is neither transmitted nor stored).
         """
         # 0. TTL proof gate, before deduplication: an unauthenticated
         # hop count (a captured copy inflated past the TTL its proof
@@ -177,9 +182,11 @@ class Router:
         if not packet.verify(crypto.verify_signature):
             return "invalid"  # invalid signature: altered or forged
 
-        # A packet that reaches here has TTL left: with TTL 1 it takes
-        # 1 hop and stops; a copy with TTL 0 was already dropped above,
-        # before remembering, so a dead copy cannot poison a live one.
+        # A packet that reaches here has TTL left: at TTL 1 the hop
+        # that brought it here was its last (it can still deliver
+        # locally, never relay); a copy with TTL 0 was already dropped
+        # above, before remembering, so a dead copy cannot poison a
+        # live one.
 
         # 2b. Per-origin rate limit (v0.7 DoS defense, SPEC section 4.5).
         # Only validly signed packets reach this point, so the origin
@@ -214,6 +221,20 @@ class Router:
         # 4. Relay, if there is anywhere to send it.
         if is_mine:
             return "delivered"  # reached its destination; no need to go on
+
+        if packet.ttl <= 1:
+            # The hop that brought this copy here was its last: a
+            # relay could only send it on at TTL 0, which every node
+            # drops without delivery (SPEC section 4). Transmitting
+            # it anyway was dead traffic on every radio — and worse,
+            # the link layer reported the destination "reached", so
+            # the packet read as relayed (or, stored and retried, as
+            # delivered) while the destination had dropped it at the
+            # door. A broadcast ends here honestly, delivered above;
+            # a unicast for someone else dies here, unstored. The
+            # copy stays remembered at TTL 1, so a later copy with
+            # more hops left is still processed and relayed.
+            return "delivered" if is_broadcast else "dropped"
 
         reached = self._transmit(packet.forwarded())
 
@@ -251,11 +272,18 @@ class Router:
                 packet.origin != self.node_id
                 and packet.origin not in self._aliases
             )
-            if relay and packet.ttl <= 0:
-                # A relay copy with no hops left can never deliver
-                # (only a hand-edited store file can hold one; the
-                # router drops TTL-0 copies unstored). Drop it instead
-                # of retrying a dead packet until expiry.
+            if relay and packet.ttl <= 1:
+                # A relay copy with at most one hop left can never
+                # deliver: forwarded, it leaves at TTL 0, which every
+                # node drops without delivery — yet the link layer
+                # would report the destination reached and the retry
+                # would count it delivered. The router no longer
+                # stores such a copy, but a store file written by an
+                # older version (or by hand) can still hold one. Drop
+                # it honestly instead of transmitting a dead packet,
+                # reporting a false delivery, or retrying it until
+                # expiry. An own copy at TTL 1 is different: it goes
+                # out at its stored TTL and a neighbor still gets it.
                 self.store.remove(packet.packet_id, packet.origin)
                 continue
             self.store.mark_attempt(packet.packet_id, packet.origin)

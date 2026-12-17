@@ -57,6 +57,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "TTL 0 is dropped unremembered"),
         "Rust": (f"{RS}/node.rs", "ttl_zero_dropped_unremembered_absurd_ttls_invalid"),
     },
+    "TTL 1 relay dropped, never stored or reported delivered": {
+        "Python": (f"{PY}/test_router.py", "test_ttl_one_relay_is_dropped_never_stored_or_reported_delivered"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "ttl-one relay is dropped, never stored or reported delivered"),
+        "JavaScript": (f"{JS}/test-node.mjs", "TTL 1 relay is dropped, never stored or reported delivered"),
+        "Rust": (f"{RS}/node.rs", "ttl_one_relay_is_dropped_never_stored_or_reported_delivered"),
+    },
     "forged/tampered/malformed frames dropped silently": {
         "Python": (f"{PY}/test_packet.py", "test_adulterar_payload_invalida_assinatura"),
         "Kotlin": (f"{KT}/MeshNodeTest.kt", "tampered packet is rejected"),

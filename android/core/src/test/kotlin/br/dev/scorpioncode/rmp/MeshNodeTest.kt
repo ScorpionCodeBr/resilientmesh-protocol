@@ -794,9 +794,10 @@ class MeshNodeTest {
 
     @Test
     fun `better ttl copy is relayed again`() {
-        // Bob first hears a packet with TTL 1 left and relays a dead
-        // copy; when the same packet arrives with TTL 5 left, Bob relays
-        // it again and Dave receives it — once.
+        // Bob first hears a packet with TTL 1 left — no transmission
+        // left to relay it with, so it is dropped unstored; when the
+        // same packet arrives with TTL 5 left, the remembered best TTL
+        // lets Bob process and relay it, and Dave receives it — once.
         val medium = FakeMedium()
         // Chain: alice <-> bob <-> carol <-> dave.
         val alice = wifiNode("alice", medium, "bob")
@@ -807,9 +808,10 @@ class MeshNodeTest {
             PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes, dave.nodeId,
             linkedMapOf("encrypted" to false, "text" to "Hello!"),
         ).sign { alice.identity.sign(it) }
-        // Bob relays a dead copy (TTL 0) and stores the packet: Dave
-        // was not reached by anyone.
-        assertEquals("stored", bob.receive(packet.forwarded().forwarded().forwarded().forwarded().toJsonBytes()))
+        // The TTL-1 copy is dropped, neither relayed nor stored:
+        // Dave was not reached by anyone.
+        assertEquals("dropped", bob.receive(packet.forwarded().forwarded().forwarded().forwarded().toJsonBytes()))
+        assertEquals(0, bob.store.size())
         assertEquals(0, dave.inbox.size)
         // Bob relays the live copy (TTL 4); Carol relays onward and
         // Dave receives it — once.
@@ -821,8 +823,10 @@ class MeshNodeTest {
     @Test
     fun `store keeps the best ttl copy`() {
         // A relay that first stores a stale copy ends up storing the
-        // live one, so the retry sends a packet that can still travel
-        // instead of one that dies on the first hop.
+        // live one, so the retry sends a packet with every hop it
+        // still has instead of the detour copy's remainder. (The
+        // stale copy is TTL 2: a TTL-1 relay copy is dropped unstored
+        // — see the ttl-one test below.)
         val medium = FakeMedium()
         // Chain: alice <-> bob <-> carol <-> dave.
         val alice = wifiNode("alice", medium, "bob")
@@ -833,9 +837,11 @@ class MeshNodeTest {
             PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes, dave.nodeId,
             linkedMapOf("encrypted" to false, "text" to "Hello!"),
         ).sign { alice.identity.sign(it) }
-        // Bob stores the stale copy (TTL 1 left).
-        assertEquals("stored", bob.receive(packet.forwarded().forwarded().forwarded().forwarded().toJsonBytes()))
-        assertEquals(1, bob.store.pendingFor(dave.nodeId).single().ttl)
+        // Bob stores the stale copy (TTL 2 left; Carol hears it at
+        // TTL 1 and cannot relay it on to Dave).
+        assertEquals("stored", bob.receive(packet.forwarded().forwarded().forwarded().toJsonBytes()))
+        assertEquals(2, bob.store.pendingFor(dave.nodeId).single().ttl)
+        assertEquals(0, dave.inbox.size)
         // Bob stores the live copy (TTL 5 left): the stored copy is
         // replaced, not duplicated, and Dave receives the packet once.
         assertEquals("stored", bob.receive(packet.toJsonBytes()))
@@ -845,6 +851,105 @@ class MeshNodeTest {
         // A worse copy afterwards is a duplicate and changes nothing.
         assertEquals("duplicate", bob.receive(packet.forwarded().forwarded().forwarded().toJsonBytes()))
         assertEquals(5, bob.store.pendingFor(dave.nodeId).single().ttl)
+    }
+
+    @Test
+    fun `ttl-one relay is dropped, never stored or reported delivered`() {
+        // TTL is the maximum number of transmissions and a TTL-0 copy
+        // is dropped without delivery, so a relay holding a TTL-1
+        // copy has no transmission left: forwarding it emitted dead
+        // TTL-0 traffic, reported "relayed" when the destination was
+        // in range (which dropped it), and a stored copy's retry even
+        // reported it delivered. Observable evidence throughout: the
+        // relay transport's transmission counters, the inboxes, the
+        // store and the retry's delivered list.
+        val medium = FakeMedium()
+        // Chain: alice <-> bob <-> carol. Carol beacons, so Bob knows
+        // the destination is in range — exactly the case that used to
+        // read as a false "relayed"/"delivered".
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice", "carol")
+        val carol = wifiNode("carol", medium, "bob")
+        carol.sendBeacon()
+        val bobTransport = bob.transports[0] as FakeTransport
+        fun bobTransmissions() = bobTransport.broadcastCalls + bobTransport.unicastCalls
+        fun packetFrom(
+            origin: MeshNode, destination: String, text: String,
+            type: PacketType = PacketType.TEXT,
+        ) = RmpPacket(
+            type, origin.identity.nodeId, origin.identity.publicKeyBytes, destination,
+            if (type == PacketType.SOS) linkedMapOf("text" to text)
+            else linkedMapOf("encrypted" to false, "text" to text),
+        ).sign { origin.identity.sign(it) }
+        fun atTtl(packet: RmpPacket, ttl: Int): RmpPacket {
+            var copy = packet
+            while (copy.ttl > ttl) copy = copy.forwarded()
+            assertEquals(ttl, copy.ttl)
+            return copy
+        }
+        fun inboxCopies(node: MeshNode, packetId: String) =
+            node.inbox.filter { it.packetId == packetId }
+
+        // (a) TTL-1 unicast relay, destination in range: dropped, not
+        // transmitted, not stored, and Carol gets nothing.
+        val relayed = packetFrom(alice, carol.nodeId, "one hop too far")
+        bobTransport.resetCounters()
+        assertEquals("dropped", bob.receive(atTtl(relayed, 1).toJsonBytes()))
+        assertEquals(0, bobTransmissions())
+        assertEquals(0, bob.store.size())
+        assertTrue(inboxCopies(carol, relayed.packetId).isEmpty())
+        // Control: the same packet at TTL 2 — one transmission more,
+        // and a better copy than the remembered TTL-1 one — relays
+        // for real and Carol receives it at TTL 1.
+        assertEquals("relayed", bob.receive(atTtl(relayed, 2).toJsonBytes()))
+        assertEquals(1, bobTransmissions())
+        assertEquals(1, inboxCopies(carol, relayed.packetId).single().ttl)
+        assertEquals(0, bob.store.size())
+
+        // (b) TTL-1 broadcast: delivered locally once, nothing sent
+        // onward to either neighbor, nothing stored.
+        val sos = packetFrom(alice, BROADCAST_DESTINATION, "last hop SOS", PacketType.SOS)
+        bobTransport.resetCounters()
+        assertEquals("delivered", bob.receive(atTtl(sos, 1).toJsonBytes()))
+        assertEquals("duplicate", bob.receive(atTtl(sos, 1).toJsonBytes()))
+        assertEquals(1, inboxCopies(bob, sos.packetId).size)
+        assertEquals(0, bobTransmissions())
+        assertTrue(inboxCopies(carol, sos.packetId).isEmpty())
+        assertTrue(inboxCopies(alice, sos.packetId).isEmpty())
+        assertEquals(0, bob.store.size())
+
+        // (c) TTL-1 addressed to this node still delivers: the last
+        // transmission was spent bringing it here.
+        val mine = packetFrom(alice, bob.nodeId, "just made it")
+        assertEquals("delivered", bob.receive(atTtl(mine, 1).toJsonBytes()))
+        assertEquals(1, inboxCopies(bob, mine.packetId).single().ttl)
+
+        // (d) A legacy TTL-1 relay copy already in the store (an older
+        // version's store file, put here directly), destination
+        // reachable: the retry removes it without transmitting and
+        // never reports it delivered.
+        val legacy = packetFrom(alice, carol.nodeId, "queued by an older version")
+        assertTrue(bob.store.add(atTtl(legacy, 1)))
+        bobTransport.resetCounters()
+        val legacyDelivered = bob.router.retryPending(carol.nodeId)
+        assertFalse(legacy.packetId in legacyDelivered)
+        assertTrue(legacyDelivered.isEmpty())
+        assertEquals(0, bobTransmissions())
+        assertEquals(0, bob.store.size())
+        assertTrue(inboxCopies(carol, legacy.packetId).isEmpty())
+
+        // Own queued TTL-1 copy is unchanged: it was never transmitted,
+        // so it still goes out at TTL 1 and Carol receives it.
+        val own = packetFrom(bob, carol.nodeId, "my own last hop")
+        assertTrue(bob.store.add(atTtl(own, 1)))
+        bobTransport.resetCounters()
+        assertEquals(listOf(own.packetId), bob.router.retryPending(carol.nodeId))
+        assertEquals(1, bobTransmissions())
+        assertEquals(1, inboxCopies(carol, own.packetId).single().ttl)
+        assertEquals(0, bob.store.size())
+        alice.stop()
+        bob.stop()
+        carol.stop()
     }
 
     @Test
@@ -2428,8 +2533,9 @@ class MeshNodeTest {
         // Bob is 3 hops (Dave, Eve, Carol) — 3 + 3 > TTL 5. The
         // fallback flood cannot refund the spent hops: the TTL is
         // authenticated by the hash chain, so Bob floods with the
-        // honest remaining TTL 2 and the detour copy reaches Carol
-        // with TTL 0 and is dropped. The packet is not lost,
+        // honest remaining TTL 2 and the detour copy dies at Eve:
+        // it arrives there at TTL 1, with no transmission left to
+        // relay it on to Carol. The packet is not lost,
         // though: Bob stores it and the retry delivers once Vic is
         // back. Bob's route to Carol goes via Vic (2 hops) rather
         // than via Dave (3), so the fallback is forced — no tie to
@@ -2469,7 +2575,7 @@ class MeshNodeTest {
         (bob.transports[0] as FakeTransport).resetCounters()
         val packet = alice.sendText(carol.nodeId, "via the detour")
         // No restart: the flood carried TTL 2, so the 3-hop detour
-        // died at Carol's doorstep with TTL 0.
+        // died at Eve, one hop short of Carol, at TTL 1.
         assertFalse(carol.inbox.any { it.packetId == packet.packetId })
         assertEquals(1, (bob.transports[0] as FakeTransport).broadcastCalls)
         // Bob stored the copy he received (TTL 3 left) instead of

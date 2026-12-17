@@ -122,9 +122,16 @@ in simulation, mirroring the reference node's core behavior
   options tune the budget, window, block and tracked-origins
   cap, validated as in `rmp/limits.py`),
   delivered to a capped inbox (readable text exposed, decrypted
-  when addressed to this node), relayed flooded with TTL-1 and the proof advanced, and a
-  TTL-0 copy is dropped unremembered so a later live copy still
-  arrives — the Python router's semantics.
+  when addressed to this node), and relayed flooded with the TTL
+  decremented by one and the proof advanced. TTL is the maximum
+  number of transmissions: a TTL-1 copy still delivers locally
+  when it is addressed to this node or broadcast, but it is never
+  relayed or stored — an onward hop would leave TTL 0, which
+  nobody delivers — so a TTL-1 unicast for someone else returns
+  `dropped` and a TTL-1 broadcast returns `delivered`, both
+  remembered at their best TTL so a later better-TTL copy still
+  relays. A TTL-0 copy is dropped unremembered so a later live
+  copy still arrives — the Python router's semantics.
 - A global control-frame emission budget caps the
   attacker-triggerable control frames — generated ACKs (partial,
   complete, reset), forwarded ACKs, and forwarded
@@ -146,7 +153,11 @@ in simulation, mirroring the reference node's core behavior
   `retryPending()`, when a new neighbor's beacon arrives, and on
   the beacon round for known neighbors; each attempt is counted
   before transmitting, a higher-TTL copy replaces the stored one
-  keeping its stored-at time and attempt count, entries expire
+  keeping its stored-at time and attempt count, a stored relay
+  copy with at most one hop left (only a legacy or hand-edited
+  store can hold one) is removed on retry without transmitting
+  and never reported as sent — an own TTL-1 packet still sends
+  at TTL 1 — entries expire
   after 24 h, and the queue holds 500 packets, oldest evicted
   first (counted in `pendingDropped`). With `storePath` (or a
   `PacketStore` object) the queue persists in the reference's

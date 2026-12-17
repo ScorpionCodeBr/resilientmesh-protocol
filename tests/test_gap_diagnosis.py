@@ -35,8 +35,10 @@ earlier chain values that would prove a higher TTL were never
 disclosed. The fallback now floods with the TTL that remains, so
 the pair delivers only when the detour fits in it: on the fixed
 topology the 3-hop routed leg leaves TTL 2 against a 3-hop detour
-and the packet is lost at the doorstep, and the N=50 seed-23 grid
-probe is 4/5 within TTL, the one loss mechanism "ttl-exhausted".
+and the packet is lost one hop short, and the N=50 seed-23 grid
+probe is 4/5 or 5/5 within TTL depending on which side of the
+hash-randomized tie a process lands on, any loss mechanism
+"ttl-exhausted".
 That is the honest bound of a 5-hop budget, not a bug to paper
 over; pairs whose detour fits (the route-avoids-victim side of the
 tie, the smaller grids) still deliver.
@@ -76,12 +78,12 @@ def _build_fixed_topology():
     reach B directly (113 m) and A cannot reach DST directly
     (153 m) — the detour from F is exactly 3 hops (F -> A -> B ->
     DST), while the routed leg to F is 3 hops, so 3 + 3 = 6 > TTL 5:
-    the copy arrives at DST with TTL 0. At R2 the two 3-hop routes
+    the copy runs out at B, one hop short of DST. At R2 the two 3-hop routes
     to DST tie (via F or via A) — the tie is resolved by
     advertisement order, F before A in creation order, so R2 routes
     via F deterministically (see the module docstring). A's own
     route to DST ties too (via VIC or via B, both 2 hops) — either
-    way the copy still arrives with TTL 0.
+    way the copy still runs out one hop short.
     """
     clock = FakeClock()
     medium = SimulatedMedium(seed=23)
@@ -163,8 +165,8 @@ def test_gap_mechanism_on_fixed_topology():
     spends 3 of the 5 TTL hops walking to the dead relay's neighbor,
     the flood fallback there carries the 2 hops that remain (the
     hash chain cannot be rewound to 5), and the 3-hop live detour
-    does not fit — the copy reaches the destination with TTL 0 and
-    is dropped at the doorstep. Delivery only happens when the
+    does not fit — the copy ends at TTL 1 one hop short of the
+    destination and is not transmitted further. Delivery only happens when the
     detour fits in the remaining TTL (see
     test_gap_delivery_when_route_avoids_victim)."""
     analysis = _run_fixed_scenario(want_via_victim=True)
@@ -213,16 +215,25 @@ def test_gap_is_bounded_by_remaining_ttl_on_the_grid():
     arrival order, see the module docstring): in the runs where the
     route went via the victim the pair was lost by TTL exhaustion.
     The v0.8 TTL restart hid that by rewinding the budget; with the
-    hash chain the fallback floods at the remaining TTL, so the
-    probe is 4/5 within TTL and the one loss is the diagnosed pair:
-    fallback flood at TTL 2 against a longer detour."""
+    hash chain the fallback floods at the remaining TTL. The tie
+    itself is still resolved by hash-randomized arrival order, so a
+    given process measures 4/5 (route via the victim) or 5/5 (route
+    avoids it) — observed both ways on the same code, Dec/2026, after
+    the exact-4 assertion this test used to carry failed on a 5/5
+    process. What is invariant, and what this pins: at most the one
+    diagnosed pair is lost, and when it is lost the mechanism is TTL
+    exhaustion, fallback flood at TTL 2 against a longer detour.
+    The loss itself is proven deterministically on the fixed
+    topology above, where the tie is forced."""
     result = diagnose_gap(50, 23)
     assert result["gap_within_ttl"] == 5
-    assert result["gap_delivered_within_ttl"] == 4
-    assert len(result["lost_within_ttl"]) == 1
-    lost = result["lost_within_ttl"][0]
-    assert lost["mechanism"] == "ttl-exhausted"
-    assert lost["fallback"][2] == 2
+    assert result["gap_delivered_within_ttl"] in (4, 5)
+    assert len(result["lost_within_ttl"]) == (
+        5 - result["gap_delivered_within_ttl"]
+    )
+    for lost in result["lost_within_ttl"]:
+        assert lost["mechanism"] == "ttl-exhausted"
+        assert lost["fallback"][2] == 2
 
 
 def test_gap_delivery_is_complete_elsewhere():

@@ -5356,11 +5356,26 @@ impl MeshNode {
             return ReceiveStatus::Delivered; // reached its destination; no relay
         }
 
+        // TTL counts transmissions, so a copy arriving with TTL 1
+        // has just spent its last one: forwarding it would mint a
+        // TTL-0 copy every node drops without delivery, and
+        // reporting that Relayed (or Stored, when nobody was in
+        // range) would claim progress that cannot happen. Do not
+        // transmit and do not store it. A broadcast was already
+        // delivered locally above, so it ends here delivered; a
+        // unicast for somebody else is honestly dropped. The copy
+        // stays remembered at its best TTL above, so a later copy
+        // with more hops left still relays.
+        if packet.ttl <= 1 {
+            return if is_broadcast {
+                ReceiveStatus::Delivered
+            } else {
+                ReceiveStatus::Dropped
+            };
+        }
+
         // Relay the flooded copy with one hop spent and the TTL
         // proof advanced one chain step (`Packet::forwarded`).
-        // With TTL 1 the relayed copy carries TTL 0 and the next
-        // node drops it unremembered, exactly as the Python
-        // router forwards it.
         let forwarded = packet.forwarded();
         let reached = self.transmit_packet(&forwarded);
         // Store-and-forward: a unicast relay that reached nobody is
@@ -5597,7 +5612,11 @@ impl MeshNode {
     /// would have. Each attempt is counted
     /// in the store before transmitting (and persisted), as the
     /// reference's router marks it; a packet that reaches at
-    /// least one neighbor leaves the store. Returns the
+    /// least one neighbor leaves the store. A stored relay copy
+    /// with TTL 1 or less (a legacy or hand-edited store; the
+    /// router no longer queues one) is removed without a
+    /// transmission and never reported sent, since forwarding it
+    /// could only mint a TTL-0 copy nobody delivers. Returns the
     /// packet_ids that reached at least one neighbor; the rest
     /// stay queued.
     pub fn retry_pending(&mut self) -> Vec<String> {
@@ -5624,11 +5643,15 @@ impl MeshNode {
             }
             let relay =
                 packet.origin != self.node_id && !self.old_node_ids.contains(&packet.origin);
-            if relay && packet.ttl <= 0 {
-                // A relay copy with no hops left can never deliver
-                // (only a hand-edited store file can hold one; the
-                // router drops TTL-0 copies unstored). Drop it
-                // instead of retrying a dead packet until expiry.
+            if relay && packet.ttl <= 1 {
+                // Forwarding a relay copy with TTL 1 or less spends
+                // its last transmission on a TTL-0 copy every node
+                // drops without delivery, so it can never deliver
+                // (only a legacy or hand-edited store file can hold
+                // one; the router neither relays nor stores it).
+                // Remove it honestly — no transmission, and its id
+                // never joins the sent list — instead of reporting
+                // a false success or retrying it until expiry.
                 let _ = self.store.remove(&packet.packet_id, Some(&packet.origin));
                 continue;
             }
@@ -6025,6 +6048,107 @@ mod tests {
         assert_eq!(b.receive(&with_ttl(&frame2, 6)), ReceiveStatus::Invalid);
         assert_eq!(b.receive(&with_ttl(&frame2, -1)), ReceiveStatus::Invalid);
         assert_eq!(b.inbox().len(), 1);
+    }
+
+    #[test]
+    fn ttl_one_relay_is_dropped_never_stored_or_reported_delivered() {
+        // TTL counts transmissions and a TTL-0 copy is dropped
+        // without delivery, so a copy arriving with TTL 1 has no
+        // relay left in it: forwarding it could only waste a
+        // transmission and then claim Relayed, Stored or sent for
+        // a packet nobody can ever deliver.
+        //
+        // (a) A TTL-1 unicast for somebody else, with a neighbor
+        // in range (the capturing transmit reports one reached):
+        // dropped, nothing transmitted, nothing stored. It stays
+        // remembered at TTL 1, so the better-TTL copy behind it
+        // still relays instead of reading as a duplicate.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let elsewhere = plain_node("D", 4);
+        a.send_text(&elsewhere.node_id, "last hop", Encryption::Plain)
+            .unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        assert_eq!(b.receive(&with_ttl(&frame, 1)), ReceiveStatus::Dropped);
+        assert!(b_frames.borrow().is_empty(), "TTL-1 relay transmitted");
+        assert!(b.pending().is_empty(), "TTL-1 relay stored");
+        assert!(b.inbox().is_empty());
+        assert_eq!(b.receive(&frame), ReceiveStatus::Relayed);
+        assert_eq!(b_frames.borrow().len(), 1);
+        assert_eq!(Packet::from_bytes(&b_frames.borrow()[0]).unwrap().ttl, 4);
+        // With nobody in range the same copy is not Stored either:
+        // the transmit is never even attempted.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let captured = b_frames.clone();
+        b.transmit = Some(Box::new(move |frame| {
+            captured.borrow_mut().push(frame.to_vec());
+            0 // nobody in range
+        }));
+        a.send_text(&elsewhere.node_id, "alone", Encryption::Plain)
+            .unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        assert_eq!(b.receive(&with_ttl(&frame, 1)), ReceiveStatus::Dropped);
+        assert!(b_frames.borrow().is_empty(), "TTL-1 relay transmitted");
+        assert!(b.pending().is_empty(), "TTL-1 relay stored");
+
+        // (b) A TTL-1 broadcast is delivered here exactly once and
+        // flooded no further.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        a.send_broadcast("shelter open", "info", false).unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        let last = with_ttl(&frame, 1);
+        assert_eq!(b.receive(&last), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some("shelter open"));
+        assert_eq!(b.receive(&last), ReceiveStatus::Duplicate);
+        assert_eq!(b.inbox().len(), 1);
+        assert!(b_frames.borrow().is_empty(), "TTL-1 broadcast flooded");
+        assert!(b.pending().is_empty());
+
+        // (c) A TTL-1 unicast for this node still delivers: the
+        // last transmission was the one that brought it here.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        a.send_text(&b.node_id.clone(), "just made it", Encryption::Plain)
+            .unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        assert_eq!(b.receive(&with_ttl(&frame, 1)), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some("just made it"));
+        assert!(b_frames.borrow().is_empty());
+        assert!(b.pending().is_empty());
+
+        // (d) A legacy store still holding a TTL-1 relay copy:
+        // retrying it, with a neighbor reporting reached, removes
+        // it without transmitting and never reports its id sent.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        a.send_text(&elsewhere.node_id, "legacy queue", Encryption::Plain)
+            .unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        let legacy = Packet::from_bytes(&with_ttl(&frame, 1)).unwrap();
+        assert!(b.queue_pending(legacy));
+        assert_eq!(b.pending().len(), 1);
+        assert_eq!(b.retry_pending(), Vec::<String>::new());
+        assert!(b.pending().is_empty(), "legacy TTL-1 relay kept");
+        assert!(b_frames.borrow().is_empty(), "legacy TTL-1 relay sent");
+
+        // (e) Control: a TTL-2 relay still has one transmission to
+        // spend, and the TTL-1 copy it mints delivers at the
+        // destination.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let mut d = plain_node("D", 4);
+        a.send_text(&d.node_id.clone(), "two hops", Encryption::Plain)
+            .unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        assert_eq!(b.receive(&with_ttl(&frame, 2)), ReceiveStatus::Relayed);
+        let relayed = b_frames.borrow()[0].clone();
+        assert_eq!(b_frames.borrow().len(), 1);
+        assert_eq!(Packet::from_bytes(&relayed).unwrap().ttl, 1);
+        assert_eq!(d.receive(&relayed), ReceiveStatus::Delivered);
+        assert_eq!(d.inbox()[0].text.as_deref(), Some("two hops"));
     }
 
     #[test]
