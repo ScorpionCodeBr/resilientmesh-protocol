@@ -128,9 +128,9 @@ def test_cli_bare_command_shows_usage_not_unknown(
     )
     assert "usage: /sos <text>" in out
     assert "usage: /msg <node_id|prefix|name> <text>" in out
-    assert "usage: /pay <node_id> <cents> <currency> [memo]" in out
-    assert "usage: /block <node_id> [reason]" in out
-    assert "usage: /location <node_id> <lat> <lon> [note]" in out
+    assert "usage: /pay <node_id|prefix|name> <cents> <currency> [memo]" in out
+    assert "usage: /block <node_id|prefix|name> [reason]" in out
+    assert "usage: /location <node_id|prefix|name> <lat> <lon> [note]" in out
     # Only the truly unknown command gets the unknown reply.
     assert out.count("unknown command") == 1
 
@@ -625,3 +625,28 @@ def test_cli_world_readable_identity_warns_at_startup(
     args.port = _free_port()
     assert cmd_node(args) == 0
     assert "permissions" not in capsys.readouterr().err
+
+
+def test_cli_pay_location_block_unknown_name_not_false_success(
+    tmp_path, monkeypatch, capsys
+):
+    # /msg resolves a neighbor name/prefix; /pay, /location and
+    # /block must too. Before: /pay and /location refused a name,
+    # and /block Bia blocked the literal string "Bia" while
+    # claiming success — the neighbor stayed unblocked.
+    identity_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(identity_path)
+    out = _run_cli(
+        monkeypatch,
+        capsys,
+        identity_path,
+        [
+            "/block Bia spam",
+            "/pay Bia 100 BRL lunch",
+            "/location Bia -15.79 -47.88 shelter",
+        ],
+    )
+    assert out.count("unknown neighbor 'Bia'") == 3
+    assert "on this node only" not in out
+    assert "payment intent" not in out
+    assert "location to" not in out

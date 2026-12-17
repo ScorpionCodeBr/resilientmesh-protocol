@@ -16,7 +16,7 @@ Usage:
         /official <text>         send an official announcement (SPEC
                                  section 9: delivered as official only
                                  at nodes trusting this node's key)
-        /pay <node_id> <cents> <currency> [memo]
+        /pay <node_id|prefix|name> <cents> <currency> [memo]
                                  send a signed payment intent (SPEC
                                  section 8: a provable promise, NOT
                                  money or settlement)
@@ -35,10 +35,10 @@ Usage:
                                  this node stops sending and peers
                                  drop its packets; use if the key may
                                  be compromised)
-        /block <node_id> [reason]
+        /block <node_id|prefix|name> [reason]
                                  block a node on this node only (no
                                  broadcast; nobody else is told)
-        /location <node_id> <lat> <lon> [note]
+        /location <node_id|prefix|name> <lat> <lon> [note]
                                  send your location to a node
         /inbox                   show received messages
         /peers                   show known neighbors
@@ -96,10 +96,10 @@ def _clean(value: object) -> str:
 _COMMANDS = (
     "/msg <node_id|prefix|name> <text> | /sos <text> | "
     "/broadcast <text> | /official <text> | "
-    "/pay <node_id> <cents> <currency> [memo] | "
+    "/pay <node_id|prefix|name> <cents> <currency> [memo] | "
     "/revoke-other <pubkey_hex> [reason] | /rotate | "
-    "/revoke-self [reason] | /block <node_id> [reason] | "
-    "/location <node_id> <lat> <lon> [note] | "
+    "/revoke-self [reason] | /block <node_id|prefix|name> [reason] | "
+    "/location <node_id|prefix|name> <lat> <lon> [note] | "
     "/whoami | /inbox | /peers | /routes | /trust | /pending | "
     "/help | /quit"
 )
@@ -110,10 +110,10 @@ _BARE_USAGE = {
     "/sos": "/sos <text>",
     "/broadcast": "/broadcast <text>",
     "/official": "/official <text>",
-    "/pay": "/pay <node_id> <cents> <currency> [memo]",
+    "/pay": "/pay <node_id|prefix|name> <cents> <currency> [memo]",
     "/revoke-other": "/revoke-other <pubkey_hex> [reason]",
-    "/block": "/block <node_id> [reason]",
-    "/location": "/location <node_id> <lat> <lon> [note]",
+    "/block": "/block <node_id|prefix|name> [reason]",
+    "/location": "/location <node_id|prefix|name> <lat> <lon> [note]",
 }
 
 
@@ -455,8 +455,9 @@ def cmd_node(args) -> int:
         print(f"  TCP peers: {_clean(', '.join(args.peer))}")
     print(f"Commands: {_COMMANDS}")
     print("Tip: /peers shows neighbors once their beacon arrives "
-          "(first beacon is immediate, then every 30 s); /msg accepts "
-          "a name or a unique node_id prefix from /peers.")
+          "(first beacon is immediate, then every 30 s); /msg, /pay, "
+          "/location and /block accept a name or a unique node_id "
+          "prefix from /peers.")
     print("rmp> ", end="", flush=True)
 
     try:
@@ -567,11 +568,18 @@ def cmd_node(args) -> int:
                 # anything longer is refused without converting it.
                 if len(parts) < 3 or not parts[1].isascii() \
                         or not parts[1].isdigit() or len(parts[1]) > 16:
-                    print("usage: /pay <node_id> <cents> <currency> [memo] "
+                    print("usage: /pay <node_id|prefix|name> <cents> <currency> [memo] "
                           "(cents: a whole number, at most "
                           "1000000000000000)")
                 else:
-                    dest, cents, currency = parts[0], int(parts[1]), parts[2]
+                    # Same destination forms as /msg (name/prefix):
+                    # a hurried /pay Bia ... must not fail where
+                    # /msg Bia ... works.
+                    dest = _resolve_dest(node, parts[0])
+                    if dest is None:
+                        print("rmp> ", end="", flush=True)
+                        continue
+                    cents, currency = int(parts[1]), parts[2]
                     memo = parts[3] if len(parts) > 3 else ""
                     try:
                         packet = node.send_payment_intent(
@@ -628,18 +636,28 @@ def cmd_node(args) -> int:
             elif line.startswith("/block "):
                 parts = line[7:].split(" ", 1)
                 reason = parts[1] if len(parts) > 1 else "blocked"
-                blocked = node.revoke_local(parts[0], reason)
-                print(f"(blocked {_clean(parts[0][:8])}... on this node only)"
+                # Resolve like /msg: blocking the literal string
+                # "Bia" would claim success while the neighbor
+                # stays unblocked.
+                dest = _resolve_dest(node, parts[0])
+                if dest is None:
+                    print("rmp> ", end="", flush=True)
+                    continue
+                blocked = node.revoke_local(dest, reason)
+                print(f"(blocked {_clean(dest[:8])}... on this node only)"
                       if blocked else
-                      f"({_clean(parts[0][:8])}... was already blocked here)")
+                      f"({_clean(dest[:8])}... was already blocked here)")
             elif line.startswith("/location "):
                 parts = line[10:].split(" ", 3)
                 try:
-                    dest = parts[0]
                     lat, lon = float(parts[1]), float(parts[2])
                 except (IndexError, ValueError):
-                    print("usage: /location <node_id> <lat> <lon> [note]")
+                    print("usage: /location <node_id|prefix|name> <lat> <lon> [note]")
                 else:
+                    dest = _resolve_dest(node, parts[0])
+                    if dest is None:
+                        print("rmp> ", end="", flush=True)
+                        continue
                     note = parts[3] if len(parts) > 3 else ""
                     try:
                         packet = node.send_location(dest, lat, lon, note)
@@ -653,7 +671,7 @@ def cmd_node(args) -> int:
             elif line.startswith("/msg "):
                 parts = line[5:].split(" ", 1)
                 if len(parts) != 2:
-                    print("usage: /msg <node_id> <text>")
+                    print("usage: /msg <node_id|prefix|name> <text>")
                 else:
                     dest = _resolve_dest(node, parts[0])
                     if dest is None:
