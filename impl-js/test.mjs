@@ -385,6 +385,37 @@ expectMalformed("fragment with a corrupt CRC is malformed", () => {
   decodeFragment(stale);
 });
 
+check("rotation and revocation TTLs are capped at 0..5 at decode", () => {
+  // Parity with Python, Kotlin and Rust, and with the ACK decode:
+  // the TTL is unsigned, so an inflated copy must not flood past
+  // the TTL-5 radius or extend the node's better-TTL dedup
+  // staircase (at most 4 forwards per frame per node). The
+  // boundaries still decode -- TTL 0 is spent, not malformed.
+  // Only the unsigned TTL changes; every signed field is the
+  // genuine vector's.
+  const rotation = decodeRotation(Buffer.from(vectors.rotations[0].hex, "hex"));
+  const revocation = decodeRevocation(
+    Buffer.from(vectors.revocations[0].hex, "hex"),
+  );
+  for (const ttl of [0, 5]) {
+    assert.equal(decodeRotation(encodeRotation({ ...rotation, ttl })).ttl, ttl);
+    assert.equal(
+      decodeRevocation(encodeRevocation({ ...revocation, ttl })).ttl,
+      ttl,
+    );
+  }
+  for (const ttl of [6, -1]) {
+    assert.throws(
+      () => decodeRotation(encodeRotation({ ...rotation, ttl })),
+      /rotation ttl out of range/,
+    );
+    assert.throws(
+      () => decodeRevocation(encodeRevocation({ ...revocation, ttl })),
+      /revocation ttl out of range/,
+    );
+  }
+});
+
 check("canonical JSON floats use the Python repr spelling", () => {
   // The signing form is Python's json spelling: exponent below 1e-4
   // and at 1e16. JS String() switches at 1e-6/1e21, which spelled

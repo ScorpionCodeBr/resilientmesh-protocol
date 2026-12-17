@@ -87,6 +87,7 @@ from rmp.presence import (
 )
 from rmp.rotation import (
     DEFAULT_MAX_REVOCATIONS,
+    MAX_KEY_FRAME_TTL,
     DEFAULT_MAX_ROTATIONS,
     KeyRegistry,
     Revocation,
@@ -1147,15 +1148,20 @@ class Node:
         # Rotations this node already announced (its own history, so
         # it can prove the chain if asked).
         self._rotation_history: list[RotationAnnouncement] = []
-        # Rotation/revocation frames already seen, as
-        # (old_node_id, new_node_id) / node_id — a node forwards each
-        # distinct frame once (flood deduplication, like ACKs).
-        self._seen_rotations: dict[tuple[str, str], None] = {}
-        self._seen_revocations: dict[str, None] = {}
+        # Rotation/revocation frames already forwarded, as
+        # (old_node_id, new_node_id) / node_id -> the best (highest)
+        # TTL forwarded at. A copy with no more hops left than that
+        # is a duplicate; a strictly healthier copy floods again,
+        # the control-frame mirror of the router's better-TTL
+        # packet exception (SPEC sections 4.6 and 6.6): the TTL is
+        # unsigned, so a deflated TTL-2 copy forwarded at TTL 1
+        # must not stand in for the healthy flood behind it.
+        self._seen_rotations: dict[tuple[str, str], int] = {}
+        self._seen_revocations: dict[str, int] = {}
         # (packet_id, bitmap, signer_pubkey): the signer is part of
         # the key, so a forged ACK signed with an attacker's own key
         # cannot deduplicate-block the genuine ACK (see _handle_ack).
-        self._seen_acks: dict[tuple[str, bytes, bytes], None] = {}
+        self._seen_acks: dict[tuple[str, bytes, bytes], int] = {}  # -> best TTL
         # Fragment return paths for routed ACKs (v0.7, see
         # `_remember_breadcrumb`): (packet_id, destination) -> the
         # neighbor that delivered the completing fragment of the
@@ -1536,7 +1542,8 @@ class Node:
             self._beacon_counter = 0
             self._rotation_history.append(announcement)
             self._remember_rotation(
-                (announcement.old_node_id, announcement.new_node_id)
+                (announcement.old_node_id, announcement.new_node_id),
+                announcement.ttl,
             )
             self._broadcast_raw(
                 announcement.to_bytes(),
@@ -1565,7 +1572,7 @@ class Node:
                 raise RuntimeError("own revocation was rejected by the registry")
             self.trusted_official_keys.discard(self.identity.public_key_bytes)
             self._revoked_self = True
-            self._remember_revocation(revocation.node_id)
+            self._remember_revocation(revocation.node_id, revocation.ttl)
             self._broadcast_raw(
                 revocation.to_bytes(), f"revocation:{revocation.node_id}"
             )
@@ -1618,7 +1625,7 @@ class Node:
                 # as when a revocation arrives from the mesh.
                 self.routes.remove_via(revocation.node_id)
                 self.trusted_official_keys.discard(revoked_pubkey)
-            self._remember_revocation(revocation.node_id)
+            self._remember_revocation(revocation.node_id, revocation.ttl)
             self._broadcast_raw(
                 revocation.to_bytes(),
                 f"revocation:{revocation.node_id}",
@@ -2763,15 +2770,19 @@ class Node:
         self._control_frame_times.append(now)
         return True
 
-    def _remember_rotation(self, key: tuple[str, str]) -> None:
-        """Remember a forwarded rotation (bounded flood deduplication)."""
-        self._seen_rotations[key] = None
+    def _remember_rotation(self, key: tuple[str, str], ttl: int) -> None:
+        """Remember a forwarded rotation and the TTL it was
+        forwarded at (bounded flood deduplication). Updating an
+        existing entry keeps its eviction place."""
+        self._seen_rotations[key] = ttl
         while len(self._seen_rotations) > self.max_seen_rotations:
             self._seen_rotations.pop(next(iter(self._seen_rotations)))
 
-    def _remember_revocation(self, node_id: str) -> None:
-        """Remember a forwarded revocation (bounded flood deduplication)."""
-        self._seen_revocations[node_id] = None
+    def _remember_revocation(self, node_id: str, ttl: int) -> None:
+        """Remember a forwarded revocation and the TTL it was
+        forwarded at (bounded flood deduplication). Updating an
+        existing entry keeps its eviction place."""
+        self._seen_revocations[node_id] = ttl
         while len(self._seen_revocations) > self.max_seen_revocations:
             self._seen_revocations.pop(next(iter(self._seen_revocations)))
 
@@ -2806,14 +2817,32 @@ class Node:
         as seen, so a later duplicate copy (the registry calls
         it a duplicate; the seen set does not know it) attempts
         the forward again once the window slides.
+
+        Deduplication remembers the best TTL forwarded at, not
+        just the frame: the TTL is unsigned, so a deflated TTL-2
+        exact copy (or a long honest detour) forwarded at TTL 1
+        used to make the later healthy TTL-5 copy read as a
+        duplicate, and nodes beyond the next hop never learned
+        the rotation. A strictly healthier exact copy floods
+        again -- the router's better-TTL packet exception, for
+        control frames -- still through the registry duplicate
+        and exact-signed-fields match, still budget-charged, and
+        a budget-suppressed healthier copy leaves the stored
+        best unchanged so a later copy retries. The staircase
+        price is bounded: at most four forwards per frame per
+        node (TTL 2, 3, 4, 5), each charged, and inflating to 5
+        in one shot was already possible (SPEC section 4.6).
         """
         try:
             announcement = RotationAnnouncement.from_bytes(raw)
         except ValueError:
             return
         key = (announcement.old_node_id, announcement.new_node_id)
-        if key in self._seen_rotations:
-            return
+        if announcement.ttl <= self._seen_rotations.get(key, -1):
+            return  # forwarded already with as many hops left
+        # A strictly healthier copy falls through: the registry
+        # answers "duplicate" and the exact-signed-fields match
+        # below decides, so only the recorded frame re-floods.
         result = self.key_registry.apply_rotation(announcement)
         if result not in ("applied", "duplicate"):
             return
@@ -2825,8 +2854,9 @@ class Node:
             # the registry keeps the first, and this node does not
             # forward a rotation it did not apply — a downstream
             # node that never saw the first would apply the second
-            # and the mesh would diverge.
-            self._remember_rotation(key)
+            # and the mesh would diverge. Remembered at the
+            # maximum TTL, so no healthier copy re-opens it.
+            self._remember_rotation(key, MAX_KEY_FRAME_TTL)
             return
         if result == "duplicate":
             # The registry answers "duplicate" before verifying, and
@@ -2889,7 +2919,7 @@ class Node:
             return
         if not self._reserve_control_frame():
             return  # applied locally, not forwarded, not seen
-        self._remember_rotation(key)
+        self._remember_rotation(key, announcement.ttl)
         self._broadcast_raw(
             announcement.forwarded().to_bytes(),
             f"rotation:{announcement.old_node_id}:{announcement.new_node_id}",
@@ -2928,8 +2958,12 @@ class Node:
             revocation = Revocation.from_bytes(raw)
         except ValueError:
             return
-        if revocation.node_id in self._seen_revocations:
-            return
+        if revocation.ttl <= self._seen_revocations.get(
+            revocation.node_id, -1
+        ):
+            return  # forwarded already with as many hops left
+        # A strictly healthier copy falls through to the registry
+        # duplicate and exact-signed-fields match below.
         result = self.key_registry.apply_revocation(
             revocation, self.trusted_official_keys
         )
@@ -2985,7 +3019,7 @@ class Node:
             return
         if not self._reserve_control_frame():
             return  # applied locally, not forwarded, not seen
-        self._remember_revocation(revocation.node_id)
+        self._remember_revocation(revocation.node_id, revocation.ttl)
         self._broadcast_raw(
             revocation.forwarded().to_bytes(),
             f"revocation:{revocation.node_id}",
@@ -3036,9 +3070,11 @@ class Node:
                 )
         return reached
 
-    def _remember_ack(self, key: tuple[str, bytes, bytes]) -> None:
-        """Remember a forwarded ACK (bounded flood deduplication)."""
-        self._seen_acks[key] = None
+    def _remember_ack(self, key: tuple[str, bytes, bytes], ttl: int) -> None:
+        """Remember a forwarded ACK and the TTL it was forwarded
+        at (bounded flood deduplication). Updating an existing
+        entry keeps its eviction place."""
+        self._seen_acks[key] = ttl
         while len(self._seen_acks) > self.max_seen_acks:
             self._seen_acks.pop(next(iter(self._seen_acks)))
 
@@ -3099,7 +3135,9 @@ class Node:
         if not self._reserve_control_frame():
             return False
         ack = ack.sign(self.identity.sign, self.identity.public_key_bytes)
-        self._remember_ack((ack.packet_id, ack.bitmap(), ack.signer_pubkey))
+        self._remember_ack(
+            (ack.packet_id, ack.bitmap(), ack.signer_pubkey), ack.ttl
+        )
         raw = encode_ack(ack)
         if next_hop is not None:
             if self._transmit_raw_to(raw, ack.packet_id, next_hop):
@@ -3151,6 +3189,12 @@ class Node:
         with no emission and no budget charge. The final recipient
         is unaffected: a tracked packet's ACK is recorded, and a
         self-originated packet's ends here, whatever the TTL.
+        The same deflation one step up -- a TTL-2 copy forwarded
+        at TTL 1 -- no longer blocks the healthy copy either:
+        deduplication remembers the best TTL forwarded at and a
+        strictly healthier verified copy forwards again,
+        budget-charged, at most four forwards per frame per node
+        (see `_handle_rotation`).
 
         Routed ACKs (v0.7): when this node relayed fragments of the
         packet, its breadcrumb says which neighbor sent them, and the
@@ -3192,8 +3236,8 @@ class Node:
         if not ack.verify_signer():
             return  # forged signature: neither remembered nor forwarded
         key = (ack.packet_id, ack.bitmap(), ack.signer_pubkey)
-        if key in self._seen_acks:
-            return  # already forwarded this exact ACK
+        if ack.ttl <= self._seen_acks.get(key, -1):
+            return  # forwarded already with as many hops left
         if ack.ttl <= 1:
             # Spent TTL: not forwarded, NOT remembered as seen
             # (see the docstring) — the TTL is unsigned, so this
@@ -3208,7 +3252,7 @@ class Node:
         # attempts the forward again once the window slides.
         if not self._reserve_control_frame():
             return
-        self._remember_ack(key)
+        self._remember_ack(key, ack.ttl)
         forwarded = encode_ack(ack.forwarded())
         next_hop = self._ack_breadcrumbs.get((ack.packet_id, signer_id))
         if next_hop is not None:

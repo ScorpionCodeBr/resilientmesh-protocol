@@ -65,7 +65,7 @@ internal fun sameFilePath(a: Path, b: Path): Boolean {
 /** How many completed fragmented packets a node remembers (to answer a late duplicate fragment with a full ACK). Each entry holds one SHA-256 per fragment chunk, so the table costs at most 256 x 128 x 32 bytes of hashes in the worst case. */
 const val MAX_COMPLETED_FRAGMENTS = 256
 
-/** How many distinct rotation announcements a node remembers (to forward each one once). */
+/** How many distinct rotation announcements a node remembers (with the best TTL forwarded, for flood deduplication). */
 const val MAX_SEEN_ROTATIONS = 256
 
 /** How many distinct revocations a node remembers (same purpose). */
@@ -1191,11 +1191,23 @@ class MeshNode(
     private val ackTracker = AckTracker(maxTracked = maxTrackedPackets)
 
     // ACK frames already seen, as (packet_id, bitmap hex, signer
-    // pubkey hex) — a node forwards each distinct ACK once (flood
-    // deduplication). The signer is part of the key, so a forged ACK
+    // pubkey hex) -> the best (highest) TTL at which the ACK was
+    // forwarded or remembered here (flood deduplication). A copy
+    // at or below that TTL is a duplicate; a strictly higher-TTL
+    // copy is forwarded again, because the unsigned TTL lets a
+    // deflated-but-not-spent copy arrive first (re-emitted at
+    // TTL 2 by anyone who heard the genuine ACK, or delivered by
+    // a long honest detour) — marking it plainly seen made the
+    // later healthy TTL-5 exact copy read as a duplicate of a
+    // frame that only ever went one more hop, so nodes beyond the
+    // next hop never got it. The bounded price is at most 4
+    // forwards per frame per node (the TTL 2, 3, 4, 5 staircase),
+    // each charged to the control-frame budget; inflating the
+    // unsigned TTL straight to 5 in one shot was already
+    // possible. The signer is part of the key, so a forged ACK
     // signed with an attacker's own key cannot deduplicate-block
     // the genuine ACK (see handleAck).
-    private val seenAcks = LinkedHashMap<Triple<String, String, String>, Unit>()
+    private val seenAcks = LinkedHashMap<Triple<String, String, String>, Int>()
 
     // Fragmented packets already completed and delivered here, as
     // (packet_id, total) -> the SHA-256 of each chunk, in index
@@ -1272,10 +1284,17 @@ class MeshNode(
     private val rotationHistoryBacking = ArrayList<RotationAnnouncement>()
 
     // Rotation/revocation frames already seen, as
-    // (old_node_id, new_node_id) / node_id — a node forwards each
-    // distinct frame once (flood deduplication, like ACKs).
-    private val seenRotations = LinkedHashMap<Pair<String, String>, Unit>()
-    private val seenRevocations = LinkedHashMap<String, Unit>()
+    // (old_node_id, new_node_id) / node_id -> the best (highest)
+    // TTL at which the frame was forwarded or remembered here
+    // (flood deduplication, like ACKs above, with the same
+    // better-TTL exception and the same bounded price: at most 4
+    // budget-charged forwards per frame per node, the TTL 2, 3,
+    // 4, 5 staircase, when inflating straight to 5 in one shot
+    // was already possible). A deflated TTL-2 copy first must not
+    // make the healthy TTL-5 exact copy a duplicate, or nodes
+    // beyond the next hop never learn the rotation or revocation.
+    private val seenRotations = LinkedHashMap<Pair<String, String>, Int>()
+    private val seenRevocations = LinkedHashMap<String, Int>()
 
     // Emission times (presence monotonic clock, millis) of the
     // control frames counted against `controlFrameBudget`,
@@ -1504,7 +1523,12 @@ class MeshNode(
             identityPath?.let { newIdentity.save(it) }
             beaconCounter = 0
             rotationHistoryBacking.add(announcement)
-            rememberRotation(announcement.oldNodeId to announcement.newNodeId)
+            // Originated here at full TTL: remembered at that TTL,
+            // so a returning copy never re-forwards.
+            rememberRotation(
+                announcement.oldNodeId to announcement.newNodeId,
+                announcement.ttl,
+            )
             broadcastRaw(announcement.toBytes())
             return announcement
         }
@@ -1527,7 +1551,8 @@ class MeshNode(
             }
             trustedOfficialKeys.remove(identity.publicKeyBytes.toHex())
             revokedSelf = true
-            rememberRevocation(revocation.nodeId)
+            // Originated here at full TTL (see rotateIdentity).
+            rememberRevocation(revocation.nodeId, revocation.ttl)
             broadcastRaw(revocation.toBytes())
             return revocation
         }
@@ -1572,7 +1597,8 @@ class MeshNode(
                 routes.removeVia(revocation.nodeId)
                 trustedOfficialKeys.remove(revokedPubkey.toHex())
             }
-            rememberRevocation(revocation.nodeId)
+            // Originated here at full TTL (see rotateIdentity).
+            rememberRevocation(revocation.nodeId, revocation.ttl)
             broadcastRaw(revocation.toBytes())
             return revocation
         }
@@ -2721,15 +2747,20 @@ class MeshNode(
 
     // -- key rotation and revocation (v0.7, SPEC section 4.6) -------------
 
-    private fun rememberRotation(key: Pair<String, String>) {
-        seenRotations[key] = Unit
+    /** Remember a rotation at the best TTL forwarded/remembered
+     * here. The map is insertion-ordered, so updating an existing
+     * entry to a better TTL does not refresh its eviction order. */
+    private fun rememberRotation(key: Pair<String, String>, ttl: Int) {
+        seenRotations[key] = ttl
         while (seenRotations.size > maxSeenRotations) {
             seenRotations.remove(seenRotations.keys.first())
         }
     }
 
-    private fun rememberRevocation(nodeId: String) {
-        seenRevocations[nodeId] = Unit
+    /** Revocation twin of [rememberRotation]: best TTL stored,
+     * eviction order not refreshed by an update. */
+    private fun rememberRevocation(nodeId: String, ttl: Int) {
+        seenRevocations[nodeId] = ttl
         while (seenRevocations.size > maxSeenRevocations) {
             seenRevocations.remove(seenRevocations.keys.first())
         }
@@ -2740,8 +2771,10 @@ class MeshNode(
 
     /**
      * A rotation frame arrived: verify it, record it, and flood it
-     * onward once — unless this node already saw it or its TTL is
-     * spent. A malformed or forged rotation is ignored silently.
+     * onward — unless a copy at least as healthy already went out
+     * here, or its TTL is spent. A strictly higher-TTL exact copy
+     * re-floods (see `seenRotations`). A malformed or forged
+     * rotation is ignored silently.
      * When applied, the learned X25519 key moves to the new address
      * (the announcement carries the new key, so automatic E2EE keeps
      * working), and a rotated *official* key moves the trust with it.
@@ -2753,7 +2786,13 @@ class MeshNode(
             return
         }
         val key = announcement.oldNodeId to announcement.newNodeId
-        if (key in seenRotations) return
+        val bestSeenTtl = seenRotations[key]
+        if (bestSeenTtl != null && announcement.ttl <= bestSeenTtl) return
+        // Unseen, or strictly healthier than anything forwarded
+        // here: either way the copy runs the normal path below —
+        // the registry apply and, for a duplicate, the
+        // exact-signed-fields match — so a higher TTL never
+        // forwards a frame those checks reject.
         // Remembered for flood deduplication only once the registry
         // accepts it (applied, or a duplicate already recorded):
         // remembering first let a forged copy racing ahead of the
@@ -2771,7 +2810,9 @@ class MeshNode(
             // not forward a rotation it did not apply — a
             // downstream node that never saw the first would
             // apply the second and the mesh would diverge.
-            rememberRotation(key)
+            // Remembered at the maximum TTL, though never
+            // forwarded, so no later copy at any TTL re-opens it.
+            rememberRotation(key, MAX_KEY_FRAME_TTL)
             return
         }
         if (result == "duplicate") {
@@ -2818,11 +2859,12 @@ class MeshNode(
                 trustedOfficialKeys.add(announcement.newPubkey.toHex())
             }
         }
-        // A registry duplicate that is not in the seen set is a
-        // copy whose earlier forwarding was suppressed by the
-        // control-frame budget (or whose seen entry was evicted):
-        // it attempts forwarding again, exactly like the first
-        // copy did.
+        // A registry duplicate that reaches here is a copy whose
+        // earlier forwarding was suppressed by the control-frame
+        // budget, whose seen entry was evicted, or a strictly
+        // higher-TTL exact copy than the best forwarded here (the
+        // deflated-first case): it attempts forwarding again,
+        // exactly like the first copy did.
         if (announcement.ttl <= 1) {
             // Spent TTL: applied locally, NOT remembered as seen.
             // The TTL is unsigned, so anyone who heard the genuine
@@ -2835,20 +2877,23 @@ class MeshNode(
             return
         }
         if (!tryConsumeControlFrameBudget()) {
-            // Suppressed: not marked seen, so a later duplicate
-            // copy retries the forwarding once the budget allows.
+            // Suppressed: no seen entry created and no stored best
+            // TTL raised, so a later copy retries the forwarding
+            // once the budget window slides.
             return
         }
-        rememberRotation(key)
+        rememberRotation(key, announcement.ttl)
         broadcastRaw(announcement.forwarded().toBytes())
     }
 
     /**
      * A revocation frame arrived: verify it (self-signed or by a
      * trusted official key), record it permanently, drop the node
-     * locally, and flood it onward once — unless already seen or its
-     * TTL is spent. A malformed, forged, or untrusted revocation is
-     * ignored silently. A revocation of this node's own key stops
+     * locally, and flood it onward — unless a copy at least as
+     * healthy already went out here, or its TTL is spent. A
+     * strictly higher-TTL exact copy re-floods (see
+     * `seenRevocations`). A malformed, forged, or untrusted
+     * revocation is ignored silently. A revocation of this node's own key stops
      * this node from sending, like [revokeSelf].
      */
     private fun handleRevocation(raw: ByteArray) {
@@ -2857,7 +2902,13 @@ class MeshNode(
         } catch (e: IllegalArgumentException) {
             return
         }
-        if (revocation.nodeId in seenRevocations) return
+        val bestSeenTtl = seenRevocations[revocation.nodeId]
+        if (bestSeenTtl != null && revocation.ttl <= bestSeenTtl) return
+        // Unseen, or strictly healthier than anything forwarded
+        // here: the copy runs the normal path below — the registry
+        // apply and, for a duplicate, the exact-signed-fields
+        // match — so a higher TTL never forwards a frame those
+        // checks reject.
         // Remembered only once the registry accepts it, like
         // rotations above: the revoked nodeId is public, so
         // remembering first let anyone pre-poison the seen set with
@@ -2904,11 +2955,12 @@ class MeshNode(
                 revokedSelf = true
             }
         }
-        // A registry duplicate that is not in the seen set is a
-        // copy whose earlier forwarding was suppressed by the
-        // control-frame budget (or whose seen entry was evicted):
-        // it attempts forwarding again, exactly like the first
-        // copy did.
+        // A registry duplicate that reaches here is a copy whose
+        // earlier forwarding was suppressed by the control-frame
+        // budget, whose seen entry was evicted, or a strictly
+        // higher-TTL exact copy than the best forwarded here (the
+        // deflated-first case): it attempts forwarding again,
+        // exactly like the first copy did.
         if (revocation.ttl <= 1) {
             // Spent TTL: applied locally, NOT remembered, like
             // rotations above -- sharper here, since the unsigned
@@ -2918,11 +2970,12 @@ class MeshNode(
             return
         }
         if (!tryConsumeControlFrameBudget()) {
-            // Suppressed: not marked seen, so a later duplicate
-            // copy retries the forwarding once the budget allows.
+            // Suppressed: no seen entry created and no stored best
+            // TTL raised, so a later copy retries the forwarding
+            // once the budget window slides.
             return
         }
-        rememberRevocation(revocation.nodeId)
+        rememberRevocation(revocation.nodeId, revocation.ttl)
         broadcastRaw(revocation.forwarded().toBytes())
     }
 
@@ -3083,8 +3136,11 @@ class MeshNode(
         return reached
     }
 
-    private fun rememberAck(key: Triple<String, String, String>) {
-        seenAcks[key] = Unit
+    /** Remember an ACK at the best TTL forwarded/remembered here
+     * (see [rememberRotation]: an update does not refresh the
+     * insertion-ordered eviction order). */
+    private fun rememberAck(key: Triple<String, String, String>, ttl: Int) {
+        seenAcks[key] = ttl
         while (seenAcks.size > maxSeenAcks) {
             seenAcks.remove(seenAcks.keys.first())
         }
@@ -3132,7 +3188,12 @@ class MeshNode(
         // The ACK is signed with this node's identity key (v0.7):
         // only the destination can produce an ACK the sender trusts.
         val signed = ack.sign(identity.signingKeyPair.private, identity.publicKeyBytes)
-        rememberAck(Triple(signed.packetId, signed.bitmap().toHex(), signed.signerPubkey.toHex()))
+        // Originated here at full TTL: remembered at that TTL, so
+        // a returning copy never re-forwards.
+        rememberAck(
+            Triple(signed.packetId, signed.bitmap().toHex(), signed.signerPubkey.toHex()),
+            signed.ttl,
+        )
         // Routed ACKs (v0.7): when `nextHop` is given — the neighbor
         // that delivered the fragment this ACK answers — the ACK is
         // unicast to that neighbor instead of broadcast, and each
@@ -3200,7 +3261,12 @@ class MeshNode(
         }
         if (!ack.verifySigner()) return // forged signature: neither remembered nor forwarded
         val key = Triple(ack.packetId, ack.bitmap().toHex(), ack.signerPubkey.toHex())
-        if (key in seenAcks) return // already forwarded this exact ACK
+        // The signature was verified above, before this check, so
+        // a strictly higher-TTL copy that falls through here is
+        // already known genuine under its signer; a copy at or
+        // below the best TTL forwarded here is a duplicate.
+        val bestSeenTtl = seenAcks[key]
+        if (bestSeenTtl != null && ack.ttl <= bestSeenTtl) return
         if (ack.ttl <= 1) {
             // Spent TTL: not forwarded, NOT remembered, like
             // rotations and revocations above. The TTL is unsigned,
@@ -3218,12 +3284,13 @@ class MeshNode(
             return
         }
         if (!tryConsumeControlFrameBudget()) {
-            // Suppressed by the control-frame budget: not
-            // remembered, so a later copy of this ACK retries
-            // the forwarding once the budget allows.
+            // Suppressed by the control-frame budget: no seen
+            // entry created and no stored best TTL raised, so a
+            // later copy of this ACK retries the forwarding once
+            // the budget window slides.
             return
         }
-        rememberAck(key)
+        rememberAck(key, ack.ttl)
         // Routed ACKs (v0.7): when this node relayed fragments of
         // the packet, its breadcrumb says which neighbor sent them,
         // and the ACK is unicast to that neighbor — back along the

@@ -103,9 +103,9 @@ intents) intent deduplication and expiry; neighbor learning from a
 full-TTL copy additionally requires a fresh timestamp (section 4.2),
 so an old capture cannot renew a false presence. The ACK, rotation
 and revocation frames still carry an unsigned TTL of their own: they
-are forwarded at most once per node under the control-frame budget,
-so inflating one buys at most one extended flood per node of an
-idempotent frame — a recorded residue, bounded by the 200-byte
+are forwarded under the control-frame budget, at most once per
+TTL level per node, so inflating one buys at most one extended
+flood per node of an idempotent frame — a recorded residue, bounded by the 200-byte
 control-frame cap that a chain proof would break. Deflating is the
 other direction: a rotation or revocation copy at a spent TTL
 (1 or less) applies locally but is never remembered as seen, so it
@@ -115,7 +115,15 @@ the healthy flood (section 4.6). The ACK follows the same rule
 so a deflated copy cannot cost a relay its forwarding of the
 healthy ACK — which matters most for the empty-bitmap reset,
 where the retransmission itself, not just the confirmation, is
-at stake.
+at stake. One step up, a deflated-but-not-spent copy
+(TTL 2, forwarded at TTL 1) must not block the healthy copy
+either: control-frame deduplication remembers the best TTL
+forwarded at and a strictly healthier exact copy floods again,
+the router's better-TTL packet exception for control frames
+(sections 4.6 and 6.6). Every control TTL is rejected outside
+0..5 at decode or receipt in all four implementations, so the
+staircase price is at most four budget-charged forwards per
+frame per node.
 
 ### 2.2 CBOR encoding (v0.2) — the compact form
 
@@ -992,6 +1000,31 @@ Rules:
   does not change: if no healthy-TTL copy ever reaches the relay,
   nothing floods from it — the frame must still arrive with hops
   left, and TTL 5 still caps reach.
+* **A healthier copy re-floods past a deflated forward.**
+  Deduplication remembers the best TTL a rotation or revocation
+  was forwarded at, not just the frame. The spent rule above
+  left the same deflation one step up open: an exact copy at
+  TTL 2 — re-emitted by anyone who heard the genuine frame, or
+  delivered first by a long honest detour — was forwarded at
+  TTL 1 and remembered flat, so the later healthy TTL-5 copy
+  read as a duplicate and nodes beyond the next hop never
+  learned the rotation or kept accepting the revoked key. A
+  strictly healthier copy now floods again, through the same
+  registry-duplicate and exact-signed-fields match (a thief's
+  same-pair variant or a different genuine revocation at a
+  better TTL still never forwards), still budget-charged; a
+  budget-suppressed healthier copy leaves the stored best
+  unchanged, so a later copy retries, and an equal or worse
+  copy stays a duplicate. Frames a node originates are
+  remembered at their originated TTL and a conflicting second
+  rotation at the maximum, so neither re-opens. The price is
+  bounded: TTLs outside 0..5 are rejected in all four
+  implementations, so at most four forwards per frame per node
+  (the TTL 2, 3, 4, 5 staircase), each charged — and inflating
+  straight to 5 was already possible. Pinned in all four
+  implementations (one behavioral-matrix case covering
+  rotation, revocation and ACK), with the relay's actual
+  emissions and the far node's state as oracles.
 * **What it does NOT solve:** a stolen key can be rotated by the
   thief before the owner revokes it — the race is decided by arrival
   order, and the honest defense is to revoke a stolen key, not to
@@ -1685,7 +1718,12 @@ fits a LoRa frame:
   with no state, no emission and no control-frame budget charge.
   What this does not change: if no healthy-TTL copy ever reaches
   the relay, nothing forwards from it, and inflating the unsigned
-  TTL still buys at most one extended flood per node (section 2).
+  TTL still buys at most one extended flood per node (section 2). The deflated-but-not-spent mirror follows
+  section 4.6: deduplication remembers the best TTL forwarded
+  at, so a TTL-2 copy forwarded at TTL 1 does not block the
+  healthy exact copy — a strictly healthier verified copy
+  forwards again, budget-charged, at most four forwards per
+  frame per node.
 
 ### How it flows
 
@@ -2602,9 +2640,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 391 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 75 vector/negative checks, 107 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 178 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 392 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 76 vector/negative checks, 108 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 179 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

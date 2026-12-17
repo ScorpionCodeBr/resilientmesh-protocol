@@ -323,7 +323,8 @@ pub const DEFAULT_MAX_REVOCATIONS: usize = 1_024;
 /// cycle or an absurd chain resolves to the last id reached).
 pub const MAX_RESOLVE_HOPS: usize = 16;
 /// Distinct rotation announcements remembered for flood
-/// deduplication (each distinct frame is forwarded once).
+/// deduplication (a copy is forwarded only at a TTL better
+/// than the best already forwarded for that frame).
 pub const MAX_SEEN_ROTATIONS: usize = 256;
 /// Distinct revocations remembered for flood deduplication.
 pub const MAX_SEEN_REVOCATIONS: usize = 256;
@@ -2185,11 +2186,14 @@ pub struct MeshNode {
     // MAX_TRACKED_PACKETS; an evicted send's packet is queued for
     // store-and-forward instead of vanishing).
     ack_tracker: Vec<ReliableState>,
-    // ACKs already forwarded, as (packet_id, bitmap, signer key):
-    // the signer is part of the key, so a forged ACK signed with
-    // an attacker's own key cannot deduplicate-block the genuine
-    // ACK. Oldest first, bounded by MAX_SEEN_ACKS.
-    seen_acks: VecDeque<(String, Vec<u8>, Vec<u8>)>,
+    // ACKs already forwarded, as ((packet_id, bitmap, signer
+    // key), best TTL forwarded): the signer is part of the key,
+    // so a forged ACK signed with an attacker's own key cannot
+    // deduplicate-block the genuine ACK, and the best TTL lets a
+    // strictly better copy re-flood past a deflated forward (see
+    // control_frame_is_duplicate). Oldest first, bounded by
+    // MAX_SEEN_ACKS.
+    seen_acks: VecDeque<((String, Vec<u8>, Vec<u8>), i32)>,
     // Fragment return paths for routed ACKs: (packet_id,
     // destination) -> the neighbor that delivered the completing
     // fragment of the first verified reassembly. Bounded by
@@ -2243,13 +2247,15 @@ pub struct MeshNode {
     // it can prove the chain if asked).
     rotation_history: Vec<Rotation>,
     // Rotation/revocation frames already seen, as
-    // (old_node_id, new_node_id) / node_id: each distinct frame
-    // is forwarded once (flood deduplication, like ACKs).
-    // Written only once the registry accepts a frame, so a
-    // forged copy racing ahead of the genuine one cannot poison
-    // the set and eat it.
-    seen_rotations: VecDeque<(String, String)>,
-    seen_revocations: VecDeque<String>,
+    // ((old_node_id, new_node_id), best TTL) / (node_id, best
+    // TTL): a copy is a duplicate only at or below the best TTL
+    // already forwarded, so a strictly better copy re-floods
+    // past a deflated forward (flood deduplication, like ACKs;
+    // see control_frame_is_duplicate). Written only once the
+    // registry accepts a frame, so a forged copy racing ahead
+    // of the genuine one cannot poison the set and eat it.
+    seen_rotations: VecDeque<((String, String), i32)>,
+    seen_revocations: VecDeque<(String, i32)>,
     // Timestamps (node clock, ms) of the attacker-triggerable
     // control frames actually emitted inside the current
     // sliding window, oldest first: generated ACKs, forwarded
@@ -2840,24 +2846,73 @@ impl MeshNode {
         }
     }
 
-    fn remember_seen_rotation(&mut self, key: (String, String)) {
-        if self.seen_rotations.contains(&key) {
+    // Control-frame flood deduplication, better-TTL aware (the
+    // same exception packets already have in the router). A
+    // rotation/revocation/ACK TTL is unsigned and capped at 5,
+    // decreased by forwarders, so anyone who heard a genuine
+    // frame can re-emit its exact signed fields deflated but
+    // not spent -- TTL 2, say -- and a long honest detour
+    // delivers such a copy too. Marking that copy simply seen
+    // made the later healthy TTL-5 exact copy read as a
+    // duplicate, so nodes beyond the next hop never got the
+    // frame. Instead each seen entry carries the best
+    // (highest) TTL at which the frame was forwarded or
+    // remembered, and a copy is a duplicate only at or below
+    // that best. A strictly higher-TTL copy falls through the
+    // handler's normal path -- registry apply and the
+    // exact-signed-fields match for rotations/revocations,
+    // signature verification for ACKs -- so a better TTL never
+    // forwards a frame that fails those checks. The bounded
+    // price is at most 4 forwards per frame per node (the TTL
+    // 2, 3, 4, 5 staircase), each charged to the control-frame
+    // budget; inflating a copy to 5 in one shot was already
+    // possible before this exception.
+    fn control_frame_is_duplicate<K: PartialEq>(
+        seen: &VecDeque<(K, i32)>,
+        key: &K,
+        ttl: i32,
+    ) -> bool {
+        seen.iter()
+            .find(|(known, _)| known == key)
+            .is_some_and(|(_, best)| ttl <= *best)
+    }
+
+    // Store or raise one seen entry's best TTL. Updating an
+    // existing entry does NOT refresh its eviction order: the
+    // entry keeps its original place, so replaying a frame at
+    // ever-better TTLs cannot keep it alive past the bound.
+    fn remember_control_frame<K: PartialEq>(
+        seen: &mut VecDeque<(K, i32)>,
+        key: K,
+        ttl: i32,
+        max_entries: usize,
+    ) {
+        if let Some((_, best)) = seen.iter_mut().find(|(known, _)| *known == key) {
+            *best = (*best).max(ttl);
             return;
         }
-        self.seen_rotations.push_back(key);
-        while self.seen_rotations.len() > self.max_seen_rotations {
-            self.seen_rotations.pop_front();
+        seen.push_back((key, ttl));
+        while seen.len() > max_entries {
+            seen.pop_front();
         }
     }
 
-    fn remember_seen_revocation(&mut self, node_id: String) {
-        if self.seen_revocations.contains(&node_id) {
-            return;
-        }
-        self.seen_revocations.push_back(node_id);
-        while self.seen_revocations.len() > self.max_seen_revocations {
-            self.seen_revocations.pop_front();
-        }
+    fn remember_seen_rotation(&mut self, key: (String, String), ttl: i32) {
+        Self::remember_control_frame(
+            &mut self.seen_rotations,
+            key,
+            ttl,
+            self.max_seen_rotations,
+        );
+    }
+
+    fn remember_seen_revocation(&mut self, node_id: String, ttl: i32) {
+        Self::remember_control_frame(
+            &mut self.seen_revocations,
+            node_id,
+            ttl,
+            self.max_seen_revocations,
+        );
     }
 
     /// Retire this node's key and move to a fresh one (SPEC
@@ -2943,10 +2998,15 @@ impl MeshNode {
         }
         self.beacon_counter = 0;
         self.rotation_history.push(announcement.clone());
-        self.remember_seen_rotation((
-            announcement.old_node_id.clone(),
-            announcement.new_node_id.clone(),
-        ));
+        // Originated here at the frame's own TTL (the cap), so a
+        // copy coming back through the flood never re-forwards.
+        self.remember_seen_rotation(
+            (
+                announcement.old_node_id.clone(),
+                announcement.new_node_id.clone(),
+            ),
+            announcement.ttl,
+        );
         let frame = encode_rotation(&announcement).map_err(|e| NodeError(e.to_string()))?;
         self.transmit_key_frame(&frame);
         Ok(announcement)
@@ -3012,7 +3072,9 @@ impl MeshNode {
         self.trusted_official_keys
             .retain(|key| key != &self.identity.signing_pubkey());
         self.revoked_self = true;
-        self.remember_seen_revocation(revocation.node_id.clone());
+        // Originated here at the frame's own TTL (the cap), so a
+        // copy coming back through the flood never re-forwards.
+        self.remember_seen_revocation(revocation.node_id.clone(), revocation.ttl);
         let frame = encode_revocation(&revocation).map_err(|e| NodeError(e.to_string()))?;
         self.transmit_key_frame(&frame);
         Ok(revocation)
@@ -3058,7 +3120,9 @@ impl MeshNode {
             RevocationOutcome::Duplicate => {}
             _ => return fail("own revocation was rejected by the registry"),
         }
-        self.remember_seen_revocation(revocation.node_id.clone());
+        // Originated here at the frame's own TTL (the cap), so a
+        // copy coming back through the flood never re-forwards.
+        self.remember_seen_revocation(revocation.node_id.clone(), revocation.ttl);
         let frame = encode_revocation(&revocation).map_err(|e| NodeError(e.to_string()))?;
         self.transmit_key_frame(&frame);
         Ok(revocation)
@@ -4611,9 +4675,9 @@ impl MeshNode {
     // -- key rotation and revocation (SPEC section 4.6) ---------------
 
     // A rotation frame arrived: verify it, record it, and flood
-    // it onward once — unless this node already saw it or its
-    // TTL is spent. A malformed or forged rotation is ignored
-    // silently. When applied, the learned X25519 key moves from
+    // it onward — unless this node already forwarded a copy at
+    // this TTL or better, or its TTL is spent. A malformed or
+    // forged rotation is ignored silently. When applied, the learned X25519 key moves from
     // the old address to the new one (so automatic E2EE keeps
     // working), and a rotated official key moves the trust with
     // it: the old official key stops being official, the new
@@ -4646,7 +4710,12 @@ impl MeshNode {
             announcement.old_node_id.clone(),
             announcement.new_node_id.clone(),
         );
-        if self.seen_rotations.contains(&key) {
+        // A duplicate only at or below the best TTL already
+        // forwarded: a strictly better copy falls through the
+        // registry and the exact-signed-fields match below, so
+        // a deflated first forward cannot strand the healthy
+        // flood (see control_frame_is_duplicate).
+        if Self::control_frame_is_duplicate(&self.seen_rotations, &key, announcement.ttl) {
             return ReceiveStatus::Rotation;
         }
         let now_ms = self.now_ms();
@@ -4665,8 +4734,11 @@ impl MeshNode {
             // rotated elsewhere: first valid wins, this one is
             // ignored and never flooded. Only a duplicate copy
             // of the recorded rotation itself falls through, as
-            // the retry of a budget-suppressed forwarding.
-            self.remember_seen_rotation(key);
+            // the retry of a budget-suppressed forwarding or a
+            // better-TTL copy. Remembered at the maximum TTL,
+            // so no later copy of the conflicting frame, however
+            // healthy, re-opens it.
+            self.remember_seen_rotation(key, MAX_KEY_FRAME_TTL);
             return ReceiveStatus::Rotation;
         }
         if result == RotationOutcome::Duplicate {
@@ -4723,14 +4795,19 @@ impl MeshNode {
                 }
             }
         }
-        // Forward once, charged to the control-frame budget. A
+        // Forward, charged to the control-frame budget. A
         // registry duplicate reaches here too when an earlier
         // copy's forwarding was suppressed (applied locally,
-        // never marked seen): that duplicate is the retry, and
-        // it forwards once the budget allows. When the budget
-        // is exhausted the frame is NOT marked seen, so the
-        // next copy retries again instead of reading as a
-        // duplicate of a frame this node never emitted.
+        // never marked seen) -- that duplicate is the retry,
+        // and it forwards once the budget allows -- or when
+        // this copy's TTL is strictly better than the best
+        // already forwarded, which re-floods past a deflated
+        // first forward. When the budget is exhausted the frame
+        // is NOT marked seen and the stored best TTL is NOT
+        // raised, so the next copy retries again once the
+        // window slides instead of reading as a duplicate of a
+        // frame this node never emitted at that TTL. On an
+        // actual forward the best becomes this copy's TTL.
         if announcement.ttl <= 1 {
             // Spent TTL: applied locally, NOT remembered as seen.
             // The TTL is unsigned, so anyone who heard the genuine
@@ -4748,21 +4825,24 @@ impl MeshNode {
                     if !self.consume_control_frame_budget() {
                         return ReceiveStatus::Rotation;
                     }
-                    self.remember_seen_rotation(key);
+                    self.remember_seen_rotation(key, announcement.ttl);
                     self.transmit_frame(&raw);
                     return ReceiveStatus::Rotation;
                 }
             }
         }
-        self.remember_seen_rotation(key);
+        // Unencodable or over the frame cap: never emitted, but
+        // remembered at this copy's TTL, as before.
+        self.remember_seen_rotation(key, announcement.ttl);
         ReceiveStatus::Rotation
     }
 
     // A revocation frame arrived: verify it (self-signed or by a
     // trusted official key), record it permanently, drop the
-    // node locally, and flood it onward once — unless already
-    // seen or its TTL is spent. A malformed, forged, or
-    // untrusted revocation is ignored silently. A revocation of
+    // node locally, and flood it onward — unless a copy at
+    // this TTL or better was already forwarded, or its TTL is
+    // spent. A malformed, forged, or untrusted revocation is
+    // ignored silently. A revocation of
     // this node's own key (only possible if the signer holds
     // this node's private key, or an official key revoked it)
     // stops this node from sending, like revoke_self.
@@ -4789,7 +4869,16 @@ impl MeshNode {
         {
             return ReceiveStatus::Revocation;
         }
-        if self.seen_revocations.contains(&revocation.node_id) {
+        // A duplicate only at or below the best TTL already
+        // forwarded: a strictly better copy falls through the
+        // registry and the exact-signed-fields match below, so
+        // a deflated first forward cannot strand the healthy
+        // flood (see control_frame_is_duplicate).
+        if Self::control_frame_is_duplicate(
+            &self.seen_revocations,
+            &revocation.node_id,
+            revocation.ttl,
+        ) {
             return ReceiveStatus::Revocation;
         }
         let now_ms = self.now_ms();
@@ -4839,12 +4928,15 @@ impl MeshNode {
                 self.revoked_self = true;
             }
         }
-        // Forward once, charged to the control-frame budget,
-        // like rotations above: a registry duplicate whose
-        // earlier forwarding was suppressed (applied locally,
-        // never marked seen) is the retry, and a suppressed
-        // forwarding is not marked seen, so the next copy
-        // retries once the budget allows.
+        // Forward, charged to the control-frame budget, like
+        // rotations above: a registry duplicate whose earlier
+        // forwarding was suppressed (applied locally, never
+        // marked seen) is the retry, a strictly better-TTL
+        // copy re-floods past a deflated first forward, and a
+        // suppressed forwarding is not marked seen nor raises
+        // the stored best TTL, so the next copy retries once
+        // the budget allows. On an actual forward the best
+        // becomes this copy's TTL.
         if revocation.ttl <= 1 {
             // Spent TTL: applied locally, NOT remembered, like
             // rotations above -- sharper here, since the unsigned
@@ -4859,23 +4951,22 @@ impl MeshNode {
                     if !self.consume_control_frame_budget() {
                         return ReceiveStatus::Revocation;
                     }
-                    self.remember_seen_revocation(revocation.node_id.clone());
+                    self.remember_seen_revocation(revocation.node_id.clone(), revocation.ttl);
                     self.transmit_frame(&raw);
                     return ReceiveStatus::Revocation;
                 }
             }
         }
-        self.remember_seen_revocation(revocation.node_id.clone());
+        // Unencodable or over the frame cap: never emitted, but
+        // remembered at this copy's TTL, as before.
+        self.remember_seen_revocation(revocation.node_id.clone(), revocation.ttl);
         ReceiveStatus::Revocation
     }
 
     // -- fragment ACKs (SPEC section 6.6) ------------------------------
 
-    fn remember_seen_ack(&mut self, key: (String, Vec<u8>, Vec<u8>)) {
-        self.seen_acks.push_back(key);
-        while self.seen_acks.len() > self.max_seen_acks {
-            self.seen_acks.pop_front();
-        }
+    fn remember_seen_ack(&mut self, key: (String, Vec<u8>, Vec<u8>), ttl: i32) {
+        Self::remember_control_frame(&mut self.seen_acks, key, ttl, self.max_seen_acks);
     }
 
     // Remember the return path for one fragmented packet:
@@ -4978,11 +5069,17 @@ impl MeshNode {
         if !self.consume_control_frame_budget() {
             return false;
         }
-        self.remember_seen_ack((
-            ack.packet_id.clone(),
-            ack.bitmap.clone(),
-            ack.signer_pubkey.clone(),
-        ));
+        // Originated here at the frame's own TTL (the cap), so
+        // the copy coming back through the flood never
+        // re-forwards, however healthy it looks.
+        self.remember_seen_ack(
+            (
+                ack.packet_id.clone(),
+                ack.bitmap.clone(),
+                ack.signer_pubkey.clone(),
+            ),
+            ack.ttl,
+        );
         self.transmit_ack_frame(&raw, next_hop);
         true
     }
@@ -5029,9 +5126,10 @@ impl MeshNode {
     }
 
     // An ACK frame arrived: record it if it answers a packet this
-    // node sent reliably, then forward it onward once — unless
-    // this node is its final recipient (it originated the packet)
-    // or its TTL is spent. Verification happens before the ACK is
+    // node sent reliably, then forward it onward — unless this
+    // node is its final recipient (it originated the packet), a
+    // copy at this TTL or better was already forwarded, or its
+    // TTL is spent. Verification happens before the ACK is
     // remembered: a relay verifies the signature against the
     // signer key in the frame and deduplicates per signer, so a
     // forged ACK injected mid-path — garbage signature under the
@@ -5079,8 +5177,14 @@ impl MeshNode {
             ack.bitmap.clone(),
             ack.signer_pubkey.clone(),
         );
-        if self.seen_acks.contains(&key) {
-            return; // already forwarded this exact ACK
+        // A duplicate only at or below the best TTL already
+        // forwarded: a strictly better copy re-floods past a
+        // deflated first forward (see
+        // control_frame_is_duplicate). The signature was
+        // verified above, before this check, so a better TTL
+        // never forwards a forged ACK.
+        if Self::control_frame_is_duplicate(&self.seen_acks, &key, ack.ttl) {
+            return; // already forwarded this ACK at this TTL or better
         }
         if ack.ttl <= 1 {
             // Spent TTL: not forwarded, and NOT remembered as seen,
@@ -5100,23 +5204,25 @@ impl MeshNode {
             return;
         }
         let Ok(forwarded) = encode_ack(&ack.forwarded()) else {
-            self.remember_seen_ack(key);
+            self.remember_seen_ack(key, ack.ttl);
             return;
         };
         if forwarded.len() > self.max_frame_bytes {
-            self.remember_seen_ack(key);
+            self.remember_seen_ack(key, ack.ttl);
             return; // the transport cannot carry it: not emitted
         }
         // Charged to the control-frame budget as one logical
         // frame however it is transported (unicast with a flood
         // fallback counts once). When the budget is exhausted
-        // the ACK is NOT remembered as seen, so a later copy
-        // retries the forwarding once the budget allows instead
-        // of reading as a duplicate of a frame never emitted.
+        // the ACK is NOT remembered as seen and the stored best
+        // TTL is NOT raised, so a later copy retries the
+        // forwarding once the budget allows instead of reading
+        // as a duplicate of a frame never emitted at that TTL.
+        // On an actual forward the best becomes this copy's TTL.
         if !self.consume_control_frame_budget() {
             return;
         }
-        self.remember_seen_ack(key);
+        self.remember_seen_ack(key, ack.ttl);
         let next_hop = self
             .ack_breadcrumbs
             .iter()
@@ -9090,6 +9196,217 @@ mod tests {
     }
 
     #[test]
+    fn better_ttl_control_copy_re_floods_past_a_deflated_forward() {
+        // The control-frame TTL is unsigned, so anyone who heard
+        // a genuine rotation, revocation or ACK can re-emit its
+        // exact signed fields deflated but not spent -- TTL 2 --
+        // and a long honest detour delivers such a copy first
+        // too. The relay forwarded it at TTL 1 and marked it
+        // simply seen, so the later healthy TTL-5 exact copy read
+        // as a duplicate and nodes beyond the next hop never got
+        // the frame. A copy is now a duplicate only at or below
+        // the best TTL already forwarded; a strictly better copy
+        // falls through the normal checks and re-floods. Chain:
+        // relay B, next hop C, far node D (the sender itself for
+        // the ACK). Oracles are the captured emissions and the
+        // far node's observable state. Simulation only: frames
+        // are captured and handed on, no radio.
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (mut c, c_frames, _) = capturing_node("C", 3);
+        let (mut d, d_frames, _) = capturing_node("D", 4);
+
+        // Rotation: the deflated copy first. B emits it once at
+        // TTL 1, C applies it locally and can carry it no
+        // further, so D still knows nothing.
+        let old = plain_node("old", 7);
+        let new = plain_node("new", 8);
+        let genuine = make_rotation(&old, &new);
+        assert_eq!(genuine.ttl, 5);
+        let mut deflated = genuine.clone();
+        deflated.ttl = 2;
+        assert_eq!(
+            b.receive(&encode_rotation(&deflated).unwrap()),
+            ReceiveStatus::Rotation
+        );
+        let emitted = drain(&b_frames);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(decode_rotation(&emitted[0]).unwrap().ttl, 1);
+        c.receive(&emitted[0]);
+        assert_eq!(c.rotation_for(&old.node_id), Some(new.node_id.as_str()));
+        assert!(drain(&c_frames).is_empty());
+        assert_eq!(d.rotation_for(&old.node_id), None);
+        // A better TTL alone forwards nothing: a second valid
+        // rotation for the same pair carrying a thief's X25519
+        // key, at TTL 5, fails the exact-signed-fields match.
+        let thief = plain_node("thief", 13);
+        let mut evil = genuine.clone();
+        evil.new_enc_pubkey = thief.encryption_pubkey().to_vec();
+        evil.signature = old.identity.sign(&evil.signing_bytes().unwrap()).to_vec();
+        assert!(evil.verify());
+        b.receive(&encode_rotation(&evil).unwrap());
+        assert!(drain(&b_frames).is_empty());
+        assert_eq!(d.rotation_for(&old.node_id), None);
+        // The healthy exact copy behind it re-floods: B emits at
+        // TTL 4, C at TTL 3, and D finally learns the move.
+        b.receive(&encode_rotation(&genuine).unwrap());
+        let emitted = drain(&b_frames);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(decode_rotation(&emitted[0]).unwrap().ttl, 4);
+        c.receive(&emitted[0]);
+        let emitted = drain(&c_frames);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(decode_rotation(&emitted[0]).unwrap().ttl, 3);
+        d.receive(&emitted[0]);
+        assert_eq!(d.rotation_for(&old.node_id), Some(new.node_id.as_str()));
+        assert_eq!(
+            d.known_encryption_key(&new.node_id),
+            Some(new.encryption_pubkey())
+        );
+        drain(&d_frames);
+        // Neither a repeat at TTL 5 nor a lower copy emits again.
+        b.receive(&encode_rotation(&genuine).unwrap());
+        let mut lower = genuine.clone();
+        lower.ttl = 4;
+        b.receive(&encode_rotation(&lower).unwrap());
+        assert!(drain(&b_frames).is_empty());
+
+        // Revocation, the sharper mirror: the thief deflates a
+        // stolen key's genuine revocation to TTL 2 ahead of the
+        // healthy flood, and D kept accepting the stolen key.
+        let victim = plain_node("V", 14);
+        let genuine = make_revocation(&victim, &victim);
+        assert_eq!(genuine.ttl, 5);
+        let mut deflated = genuine.clone();
+        deflated.ttl = 2;
+        assert_eq!(
+            b.receive(&encode_revocation(&deflated).unwrap()),
+            ReceiveStatus::Revocation
+        );
+        let emitted = drain(&b_frames);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(decode_revocation(&emitted[0]).unwrap().ttl, 1);
+        c.receive(&emitted[0]);
+        assert!(c.is_revoked(&victim.node_id));
+        assert!(drain(&c_frames).is_empty());
+        assert!(!d.is_revoked(&victim.node_id));
+        // A different genuine revocation of the same key at
+        // TTL 5 is not the recorded frame and floods nothing.
+        let mut variant = genuine.clone();
+        variant.reason = "lost".to_string();
+        variant.signature = victim
+            .identity
+            .sign(&variant.signing_bytes().unwrap())
+            .to_vec();
+        b.receive(&encode_revocation(&variant).unwrap());
+        assert!(drain(&b_frames).is_empty());
+        assert!(!d.is_revoked(&victim.node_id));
+        b.receive(&encode_revocation(&genuine).unwrap());
+        let emitted = drain(&b_frames);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(decode_revocation(&emitted[0]).unwrap().ttl, 4);
+        c.receive(&emitted[0]);
+        let emitted = drain(&c_frames);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(decode_revocation(&emitted[0]).unwrap().ttl, 3);
+        d.receive(&emitted[0]);
+        assert!(d.is_revoked(&victim.node_id));
+        drain(&d_frames);
+        b.receive(&encode_revocation(&genuine).unwrap());
+        let mut lower = genuine.clone();
+        lower.ttl = 4;
+        b.receive(&encode_revocation(&lower).unwrap());
+        assert!(drain(&b_frames).is_empty());
+
+        // ACK: a real reliable send from A, really delivered at
+        // X, whose complete ACK must travel B then C back to A.
+        // B and C never saw the fragments, so a forwarded ACK
+        // floods.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut x, _, _) = capturing_node("X", 9);
+        let (x_directed, _) = directed_capture(&mut x);
+        let waiting = ReliableOptions {
+            max_attempts: 3,
+            ack_wait_ms: 60_000,
+        };
+        let (packet, _) = a
+            .send_text_reliable(&x.node_id.clone(), &long_text(), Encryption::Plain, waiting)
+            .unwrap();
+        let fragments = drain(&a_frames);
+        let total = fragments.len();
+        assert!(total > 1);
+        for frame in &fragments {
+            x.receive_from(frame, Some(&a.node_id.clone()));
+        }
+        assert_eq!(x.inbox().len(), 1);
+        let healthy = drain_directed(&x_directed).pop().unwrap().1;
+        let genuine = decode_ack(&healthy).unwrap();
+        assert!(genuine.is_complete());
+        assert_eq!(genuine.ttl, 5);
+        let mut deflated = genuine.clone();
+        deflated.ttl = 2;
+        assert_eq!(
+            b.receive(&crate::encode_ack(&deflated).unwrap()),
+            ReceiveStatus::Ack
+        );
+        let emitted = drain(&b_frames);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(decode_ack(&emitted[0]).unwrap().ttl, 1);
+        c.receive(&emitted[0]);
+        assert!(drain(&c_frames).is_empty());
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.missing, (0..total).collect::<Vec<_>>());
+        // The same seen key at TTL 5 with a broken signature
+        // floods nothing: verification runs before dedup.
+        let mut forged = genuine.clone();
+        forged.signature[0] ^= 0x01;
+        b.receive(&crate::encode_ack(&forged).unwrap());
+        assert!(drain(&b_frames).is_empty());
+        b.receive(&healthy);
+        let emitted = drain(&b_frames);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(decode_ack(&emitted[0]).unwrap().ttl, 4);
+        c.receive(&emitted[0]);
+        let emitted = drain(&c_frames);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(decode_ack(&emitted[0]).unwrap().ttl, 3);
+        a.receive_from(&emitted[0], Some(&c.node_id.clone()));
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 1);
+        b.receive(&healthy);
+        let mut lower = genuine.clone();
+        lower.ttl = 4;
+        b.receive(&crate::encode_ack(&lower).unwrap());
+        assert!(drain(&b_frames).is_empty());
+
+        // A budget-suppressed better copy does not raise the
+        // stored best: with the budget spent on the deflated
+        // forward, the healthy copy emits nothing, and the same
+        // copy retries successfully once the window slides.
+        let options = NodeOptions {
+            control_frame_budget: 1,
+            control_frame_window_ms: 10_000,
+            ..NodeOptions::named("E")
+        };
+        let (mut e, e_frames, e_clock) = capturing_node_with(options, 5);
+        let genuine = make_rotation(&plain_node("old2", 15), &plain_node("new2", 16));
+        let mut deflated = genuine.clone();
+        deflated.ttl = 2;
+        e.receive(&encode_rotation(&deflated).unwrap());
+        let emitted = drain(&e_frames);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(decode_rotation(&emitted[0]).unwrap().ttl, 1);
+        e.receive(&encode_rotation(&genuine).unwrap());
+        assert!(drain(&e_frames).is_empty()); // suppressed, best not raised
+        e_clock.set(T0 + 10_001);
+        e.receive(&encode_rotation(&genuine).unwrap());
+        let emitted = drain(&e_frames);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(decode_rotation(&emitted[0]).unwrap().ttl, 4);
+    }
+
+    #[test]
     fn control_frames_over_200_bytes_or_extra_keys_are_rejected() {
         // SPEC 6.3: every control frame (beacon, ACK, rotation,
         // revocation, route update, fragment) fits one 200-byte
@@ -10968,7 +11285,7 @@ mod tests {
         assert_eq!(node.completed_fragments.len(), MAX_COMPLETED_FRAGMENTS);
         assert_eq!(node.last_ack_sent.len(), MAX_LAST_ACK_SENT);
         for i in 0..1_100 {
-            node.remember_seen_ack((format!("{i:032x}"), vec![1], vec![2; 32]));
+            node.remember_seen_ack((format!("{i:032x}"), vec![1], vec![2; 32]), MAX_ACK_TTL);
             node.note_sent(&format!("{i:032x}"), &destination);
         }
         assert_eq!(node.seen_acks.len(), MAX_SEEN_ACKS);
@@ -11239,8 +11556,8 @@ mod tests {
         // The flood seen-sets are bounded the same way.
         let mut node = plain_node("N", 30);
         for i in 0..300 {
-            node.remember_seen_rotation((format!("{i:064x}"), "new".to_string()));
-            node.remember_seen_revocation(format!("{i:064x}"));
+            node.remember_seen_rotation((format!("{i:064x}"), "new".to_string()), MAX_KEY_FRAME_TTL);
+            node.remember_seen_revocation(format!("{i:064x}"), MAX_KEY_FRAME_TTL);
         }
         assert_eq!(node.seen_rotations.len(), MAX_SEEN_ROTATIONS);
         assert_eq!(node.seen_revocations.len(), MAX_SEEN_REVOCATIONS);

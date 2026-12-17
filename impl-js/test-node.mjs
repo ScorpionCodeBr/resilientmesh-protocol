@@ -1810,6 +1810,205 @@ await checkAsync("spent-TTL ACK copy does not block the healthy forward", async 
   assert.deepEqual(result.missing, []);
 });
 
+await checkAsync("better-TTL control copy re-floods past a deflated forward (rotation, revocation, ACK)", async () => {
+  // The deflated-but-not-spent mirror of the spent-TTL checks
+  // above. The control TTL is unsigned, so a genuine frame can
+  // arrive at a relay at TTL 2 first -- re-emitted by anyone who
+  // heard it, or delivered by a long honest detour. The relay
+  // forwards it at TTL 1, the next hop applies it and emits
+  // nothing, and plain seen-set dedup then made the later
+  // healthy TTL-5 exact copy read as a duplicate: nodes beyond
+  // the next hop never got the rotation, revocation or ACK. The
+  // seen tables now store the best TTL forwarded, so only a
+  // copy at or below that best is a duplicate. Oracles are the
+  // nodes' actual emissions and the far node's own state (the
+  // sender's reliable-send result for the ACK), all in
+  // simulation over captured in-memory frames, no radio.
+  let nowMs = 1_700_000_000_000;
+  const tsUs = nowMs * 1000;
+  const signed = (marker, fields, signer) =>
+    signer.sign(encodeCbor(new Map([[1, marker], ...fields])));
+  const rotationFrame = (oldId, fresh, ttl = 5, enc = fresh.encryptionPubkey) => {
+    const fields = {
+      old_pubkey: oldId.signingPubkey,
+      new_pubkey: fresh.signingPubkey,
+      new_enc_pubkey: enc,
+      timestamp_us: tsUs,
+      ttl,
+    };
+    return encodeRotation({
+      ...fields,
+      signature: signed(
+        "RMP-ROTATE",
+        [[2, fields.old_pubkey], [3, fields.new_pubkey],
+         [4, fields.new_enc_pubkey], [5, fields.timestamp_us]],
+        oldId,
+      ),
+    });
+  };
+  const revocationFrame = (victim, ttl = 5, reason = "compromised") => {
+    const fields = {
+      pubkey: victim.signingPubkey,
+      revoker_pubkey: victim.signingPubkey,
+      reason,
+      timestamp_us: tsUs,
+      ttl,
+    };
+    return encodeRevocation({
+      ...fields,
+      signature: signed(
+        "RMP-REVOKE",
+        [[2, fields.pubkey], [3, fields.revoker_pubkey],
+         [4, fields.reason], [5, fields.timestamp_us]],
+        victim,
+      ),
+    });
+  };
+
+  // Rotation, with a one-frame budget so the same chain also
+  // pins that a budget-suppressed better copy does not raise
+  // the stored best TTL.
+  {
+    const { node: relay, frames: relayOut } = capturingNode({
+      name: "R",
+      now: () => nowMs,
+      controlFrameBudget: 1,
+      controlFrameWindowMs: 10_000,
+    });
+    const { node: next, frames: nextOut } = capturingNode({
+      name: "N",
+      now: () => nowMs,
+    });
+    const { node: far } = capturingNode({ name: "F", now: () => nowMs });
+    const old = Identity.generate("D");
+    const fresh = Identity.generate("D");
+    // Deflated exact copy first: forwarded once, one hop only.
+    assert.equal(relay.receive(rotationFrame(old, fresh, 2)), "rotation");
+    assert.equal(relayOut.length, 1);
+    assert.equal(decodeRotation(relayOut[0]).ttl, 1);
+    assert.equal(next.receive(relayOut[0]), "rotation");
+    assert.equal(next.rotationFor(old.nodeId), fresh.nodeId);
+    assert.equal(nextOut.length, 0); // spent there: nothing onward
+    assert.equal(far.rotationFor(old.nodeId), null);
+    // A higher-TTL copy that is not the recorded signed fields
+    // (same pair, a thief's X25519 key) is never forwarded.
+    assert.equal(
+      relay.receive(
+        rotationFrame(old, fresh, 5, Identity.generate("T").encryptionPubkey),
+      ),
+      "invalid",
+    );
+    assert.equal(relayOut.length, 1);
+    // The healthy copy while the budget window is full: no
+    // emission, and the stored best stays deflated, so the same
+    // copy retries once the window slides.
+    assert.equal(relay.receive(rotationFrame(old, fresh, 5)), "rotation");
+    assert.equal(relayOut.length, 1);
+    nowMs += 10_001;
+    assert.equal(relay.receive(rotationFrame(old, fresh, 5)), "rotation");
+    assert.equal(relayOut.length, 2);
+    assert.equal(decodeRotation(relayOut[1]).ttl, 4);
+    assert.equal(next.receive(relayOut[1]), "rotation");
+    assert.equal(nextOut.length, 1);
+    assert.equal(decodeRotation(nextOut[0]).ttl, 3);
+    assert.equal(far.receive(nextOut[0]), "rotation");
+    assert.equal(far.rotationFor(old.nodeId), fresh.nodeId);
+    // At or below the best is a duplicate again, fresh budget
+    // or not.
+    nowMs += 10_001;
+    assert.equal(relay.receive(rotationFrame(old, fresh, 5)), "rotation");
+    assert.equal(relay.receive(rotationFrame(old, fresh, 3)), "rotation");
+    assert.equal(relayOut.length, 2);
+  }
+
+  // Revocation: the thief's deflated re-emission must not
+  // strand the stolen key's revocation one hop out.
+  {
+    const { node: relay, frames: relayOut } = capturingNode({
+      name: "R",
+      now: () => nowMs,
+    });
+    const { node: next, frames: nextOut } = capturingNode({
+      name: "N",
+      now: () => nowMs,
+    });
+    const { node: far } = capturingNode({ name: "F", now: () => nowMs });
+    const victim = Identity.generate("V");
+    assert.equal(relay.receive(revocationFrame(victim, 2)), "revocation");
+    assert.equal(relayOut.length, 1);
+    assert.equal(decodeRevocation(relayOut[0]).ttl, 1);
+    assert.equal(next.receive(relayOut[0]), "revocation");
+    assert.equal(next.isRevoked(victim.nodeId), true);
+    assert.equal(nextOut.length, 0);
+    assert.equal(far.isRevoked(victim.nodeId), false);
+    // A different genuine revocation of the same key at a higher
+    // TTL is not the recorded copy: never forwarded, and it does
+    // not block the recorded copy's better-TTL retry.
+    assert.equal(
+      relay.receive(revocationFrame(victim, 5, "another reason")),
+      "revocation",
+    );
+    assert.equal(relayOut.length, 1);
+    assert.equal(relay.receive(revocationFrame(victim, 5)), "revocation");
+    assert.equal(relayOut.length, 2);
+    assert.equal(decodeRevocation(relayOut[1]).ttl, 4);
+    assert.equal(next.receive(relayOut[1]), "revocation");
+    assert.equal(nextOut.length, 1);
+    assert.equal(decodeRevocation(nextOut[0]).ttl, 3);
+    assert.equal(far.receive(nextOut[0]), "revocation");
+    assert.equal(far.isRevoked(victim.nodeId), true);
+    assert.equal(relay.receive(revocationFrame(victim, 5)), "revocation");
+    assert.equal(relay.receive(revocationFrame(victim, 4)), "revocation");
+    assert.equal(relayOut.length, 2);
+  }
+
+  // ACK: a deflated forward dies at the next hop, so the sender
+  // beyond it never learns of the delivery unless the healthy
+  // copy is forwarded again.
+  {
+    const { node: a, frames: aOut } = capturingNode({ name: "A" });
+    const { node: b, frames: bOut } = capturingNode({ name: "B" });
+    const { node: relay, frames: relayOut } = capturingNode({ name: "R" });
+    const { node: next, frames: nextOut } = capturingNode({ name: "N" });
+    const promise = a.sendTextReliable(b.nodeId, LONG_TEXT, {
+      ackWaitMs: 50,
+      maxAttempts: 2,
+    });
+    for (const frame of aOut) b.receive(frame);
+    assert.equal(b.inbox[0].text, LONG_TEXT);
+    const ack = decodeAck(bOut.at(-1));
+    assert.equal(ack.received.length, ack.total); // complete ACK
+    assert.equal(relay.receive(encodeAck({ ...ack, ttl: 2 })), "ack");
+    assert.equal(relayOut.length, 1);
+    assert.equal(decodeAck(relayOut[0]).ttl, 1);
+    assert.equal(next.receive(relayOut[0]), "dropped"); // spent there
+    assert.equal(nextOut.length, 0);
+    // A higher-TTL copy whose signature does not verify is never
+    // forwarded and does not raise the stored best.
+    assert.equal(
+      relay.receive(
+        encodeAck({ ...ack, ttl: 5, signature: Buffer.alloc(64, 9) }),
+      ),
+      "dropped",
+    );
+    assert.equal(relayOut.length, 1);
+    assert.equal(relay.receive(encodeAck({ ...ack, ttl: 5 })), "ack");
+    assert.equal(relayOut.length, 2);
+    assert.equal(decodeAck(relayOut[1]).ttl, 4);
+    assert.equal(next.receive(relayOut[1]), "ack");
+    assert.equal(nextOut.length, 1);
+    assert.equal(decodeAck(nextOut[0]).ttl, 3);
+    assert.equal(a.receive(nextOut[0]), "ack");
+    assert.equal(relay.receive(encodeAck({ ...ack, ttl: 5 })), "dropped");
+    assert.equal(relay.receive(encodeAck({ ...ack, ttl: 4 })), "dropped");
+    assert.equal(relayOut.length, 2);
+    const { result } = await promise;
+    assert.equal(result.delivered, true);
+    assert.equal(result.attempts, 1);
+    assert.deepEqual(result.missing, []);
+  }
+});
+
 // -- routed ACKs (SPEC section 6.6): breadcrumbs carry ACKs back
 // along the fragments' return path instead of flooding them,
 // mirroring tests/test_ack.py. Simulation only: frames cross

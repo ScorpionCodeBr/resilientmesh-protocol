@@ -1047,8 +1047,9 @@ export class MeshNode {
     this._contactKeys = new Map(); // nodeId -> X25519 public key
     this._aliases = new Set();
     this._rotationHistory = []; // own announced rotations, oldest first
-    this._seenRotations = new Set();
-    this._seenRevocations = new Set();
+    // Key -> best TTL forwarded/remembered (see _rememberSeen).
+    this._seenRotations = new Map();
+    this._seenRevocations = new Map();
     this._revokedSelf = false;
     // Fragment ACK state (SPEC section 6.6): packets sent reliably
     // and what their destination confirmed, ACKs already forwarded,
@@ -1063,7 +1064,7 @@ export class MeshNode {
     // an ACK travels back along the fragments' actual path
     // instead of flooding).
     this._ackTracker = new Map(); // packet_id -> {total, received:Set, destination, complete}
-    this._seenAcks = new Set(); // "packet_id:bitmapHex:signerHex"
+    this._seenAcks = new Map(); // "packet_id:bitmapHex:signerHex" -> best TTL
     this._completedFragments = new Map(); // "packet_id:total" -> [chunk hashes]
     this._lastAckSent = new Map(); // "packet_id:total" -> received key
     this._sentPacketIds = new Map(); // packet_id -> Set of destinations
@@ -1316,7 +1317,12 @@ export class MeshNode {
     if (this.identityPath !== null) newIdentity.save(this.identityPath);
     this._rotationHistory.push(announcement);
     this._beaconCounter = 0;
-    this._rememberSeen(this._seenRotations, `${oldNodeId}:${this.nodeId}`, this.maxSeenRotations);
+    this._rememberSeen(
+      this._seenRotations,
+      `${oldNodeId}:${this.nodeId}`,
+      this.maxSeenRotations,
+      announcement.ttl,
+    );
     this._transmitFrame(frame);
     return frame;
   }
@@ -1355,11 +1361,17 @@ export class MeshNode {
   revokeSelf(reason = "compromised") {
     if (this._revokedSelf) throw new Error("identity already revoked");
     const frame = this._createRevocation(this.signingPubkey, reason);
-    if (this._applyRevocation(decodeRevocation(frame)) !== "applied")
+    const revocation = decodeRevocation(frame);
+    if (this._applyRevocation(revocation) !== "applied")
       throw new Error("own revocation was rejected by the registry");
     this.trustedOfficialKeys.delete(this.signingPubkey.toString("hex"));
     this._revokedSelf = true;
-    this._rememberSeen(this._seenRevocations, this.nodeId, this.maxSeenRevocations);
+    this._rememberSeen(
+      this._seenRevocations,
+      this.nodeId,
+      this.maxSeenRevocations,
+      revocation.ttl,
+    );
     this._transmitFrame(frame);
     return frame;
   }
@@ -1391,15 +1403,55 @@ export class MeshNode {
       this.routes.removeVia(revocation.node_id);
       this.trustedOfficialKeys.delete(target.toString("hex"));
     }
-    this._rememberSeen(this._seenRevocations, revocation.node_id, this.maxSeenRevocations);
+    this._rememberSeen(
+      this._seenRevocations,
+      revocation.node_id,
+      this.maxSeenRevocations,
+      revocation.ttl,
+    );
     this._transmitFrame(frame);
     return frame;
   }
 
-  _rememberSeen(set, key, cap) {
-    set.delete(key);
-    set.add(key);
-    while (set.size > cap) set.delete(set.keys().next().value);
+  // Control-frame seen tables (rotations, revocations, ACKs)
+  // store the best (highest) TTL at which a frame was forwarded
+  // or remembered, like the packet router's better-TTL dedup.
+  // The TTL is unsigned and decreased by forwarders, so a
+  // deflated-but-not-spent copy can arrive first -- re-emitted
+  // by anyone who heard the genuine frame, or delivered by a
+  // long honest detour -- be forwarded one last hop, and, under
+  // plain seen-set dedup, make the later healthy exact copy
+  // read as a duplicate, so nodes beyond the next hop never got
+  // the frame. A copy is therefore a duplicate only when its
+  // TTL is at or below the stored best; a strictly higher-TTL
+  // copy falls through the handler's normal path (registry
+  // apply plus the exact-signed-fields match for rotations and
+  // revocations, signature verification for ACKs), so a
+  // higher-TTL copy that fails those checks is never forwarded.
+  // Spent-TTL (<= 1) copies are still never remembered, and a
+  // budget-suppressed forward neither adds an entry nor raises
+  // the stored best, so a later copy retries when the window
+  // slides. The bounded price: at most 4 forwards per frame per
+  // node (the TTL 2, 3, 4, 5 staircase), each charged to the
+  // control-frame budget -- decode rejects any ACK, rotation or
+  // revocation TTL outside 0..5 (rmp.mjs), so no inflated copy
+  // extends the staircase or floods past the TTL-5 radius;
+  // inflating a copy to 5 in one shot was already possible.
+  _seenDuplicate(table, key, ttl) {
+    return table.has(key) && ttl <= table.get(key);
+  }
+
+  _rememberSeen(table, key, cap, ttl) {
+    if (table.has(key)) {
+      // Raise the stored best without refreshing the entry's
+      // eviction order: setting an existing Map key keeps its
+      // place, so a replayed staircase cannot keep an old entry
+      // alive past the cap.
+      if (ttl > table.get(key)) table.set(key, ttl);
+      return;
+    }
+    table.set(key, ttl);
+    while (table.size > cap) table.delete(table.keys().next().value);
   }
 
   // Spend one unit of the global control-frame budget for one
@@ -1460,7 +1512,8 @@ export class MeshNode {
       return "invalid";
     }
     const key = `${announcement.old_node_id}:${announcement.new_node_id}`;
-    if (this._seenRotations.has(key)) return "rotation";
+    if (this._seenDuplicate(this._seenRotations, key, announcement.ttl))
+      return "rotation";
     const result = this._applyRotation(announcement);
     // Remembered for flood deduplication only once accepted, so a
     // forged copy racing ahead cannot poison the seen set and block
@@ -1475,8 +1528,14 @@ export class MeshNode {
       // registry keeps the first, and this node does not forward
       // a rotation it did not apply — a downstream node that
       // never saw the first would apply the second and the mesh
-      // would diverge.
-      this._rememberSeen(this._seenRotations, key, this.maxSeenRotations);
+      // would diverge. Remembered at the maximum TTL, and decode
+      // rejects anything higher, so no later copy re-opens it.
+      this._rememberSeen(
+        this._seenRotations,
+        key,
+        this.maxSeenRotations,
+        DEFAULT_TTL,
+      );
       return "rotation";
     }
     if (result === "duplicate") {
@@ -1523,11 +1582,17 @@ export class MeshNode {
       return "rotation";
     }
     // Forwarding is a covered control emission. When the budget
-    // is exhausted, emit nothing and do not mark the announcement
-    // seen: a later duplicate copy (a registry duplicate, not
-    // seen) attempts forwarding again once the budget allows.
+    // is exhausted, emit nothing, do not mark the announcement
+    // seen and do not raise a stored best TTL: a later copy (a
+    // registry duplicate, not seen at this TTL) attempts
+    // forwarding again once the budget allows.
     if (!this._spendControlFrameBudget()) return "rotation";
-    this._rememberSeen(this._seenRotations, key, this.maxSeenRotations);
+    this._rememberSeen(
+      this._seenRotations,
+      key,
+      this.maxSeenRotations,
+      announcement.ttl,
+    );
     this._transmitFrame(encodeRotation({ ...announcement, ttl: announcement.ttl - 1 }));
     return "rotation";
   }
@@ -1539,7 +1604,14 @@ export class MeshNode {
     } catch {
       return "invalid";
     }
-    if (this._seenRevocations.has(revocation.node_id)) return "revocation";
+    if (
+      this._seenDuplicate(
+        this._seenRevocations,
+        revocation.node_id,
+        revocation.ttl,
+      )
+    )
+      return "revocation";
     const result = this._applyRevocation(revocation);
     if (result !== "applied" && result !== "duplicate") return "invalid";
     if (result === "duplicate") {
@@ -1584,11 +1656,17 @@ export class MeshNode {
       return "revocation";
     }
     // Forwarding is a covered control emission. When the budget
-    // is exhausted, emit nothing and do not mark the revocation
-    // seen: a later duplicate copy (a registry duplicate, not
-    // seen) attempts forwarding again once the budget allows.
+    // is exhausted, emit nothing, do not mark the revocation
+    // seen and do not raise a stored best TTL: a later copy (a
+    // registry duplicate, not seen at this TTL) attempts
+    // forwarding again once the budget allows.
     if (!this._spendControlFrameBudget()) return "revocation";
-    this._rememberSeen(this._seenRevocations, revocation.node_id, this.maxSeenRevocations);
+    this._rememberSeen(
+      this._seenRevocations,
+      revocation.node_id,
+      this.maxSeenRevocations,
+      revocation.ttl,
+    );
     this._transmitFrame(encodeRevocation({ ...revocation, ttl: revocation.ttl - 1 }));
     return "revocation";
   }
@@ -2765,6 +2843,7 @@ export class MeshNode {
       this._seenAcks,
       `${packetId}:${bitmap.toString("hex")}:${this.signingPubkey.toString("hex")}`,
       this.maxSeenAcks,
+      ack.ttl,
     );
     const meta = { packetId };
     if (nextHop !== null && this._transmitFrameTo(frame, nextHop, meta) > 0)
@@ -2807,11 +2886,13 @@ export class MeshNode {
   // empty bitmap is the destination's reset, clearing every
   // confirmation. Forwarding is a covered control emission
   // (one count, unicast-with-flood-fallback included); a
-  // budget-suppressed forward emits nothing and is not
-  // remembered in the seen set, so a later duplicate copy can
+  // budget-suppressed forward emits nothing, is not remembered
+  // and does not raise a stored best TTL, so a later copy can
   // still be forwarded once the budget allows; a spent-TTL copy
-  // is likewise unremembered, so it cannot block the healthy
-  // copy of the same signed fields. Returns "ack"
+  // is likewise unremembered, and a strictly higher-TTL copy
+  // past a deflated forward is forwarded again (see
+  // _rememberSeen), so neither can block the healthy copy of
+  // the same signed fields. Returns "ack"
   // when recorded or relayed, "dropped" for a
   // duplicate/forged/spent/budget-suppressed ACK, "invalid"
   // when malformed.
@@ -2843,7 +2924,7 @@ export class MeshNode {
     if (this._sentPacketIds.get(ack.packet_id)?.has(signerId)) return "ack";
     if (!ack.verifySigner()) return "dropped"; // forged: unremembered
     const key = `${ack.packet_id}:${ack.bitmap.toString("hex")}:${ack.signer_pubkey.toString("hex")}`;
-    if (this._seenAcks.has(key)) return "dropped";
+    if (this._seenDuplicate(this._seenAcks, key, ack.ttl)) return "dropped";
     if (ack.ttl <= 1) {
       // Spent TTL: no emission and NOT remembered, like rotations
       // and revocations. The TTL is unsigned, so anyone who heard
@@ -2859,8 +2940,8 @@ export class MeshNode {
       // emits nothing, so it cannot amplify.
       return "dropped"; // last hop: no emission, nothing spent
     }
-    if (!this._spendControlFrameBudget()) return "dropped"; // unremembered
-    this._rememberSeen(this._seenAcks, key, this.maxSeenAcks);
+    if (!this._spendControlFrameBudget()) return "dropped"; // best TTL unraised
+    this._rememberSeen(this._seenAcks, key, this.maxSeenAcks, ack.ttl);
     const forwarded = encodeAck({ ...ack, ttl: ack.ttl - 1 });
     const meta = { packetId: ack.packet_id };
     // The ACK's signer is the destination it answers for, which

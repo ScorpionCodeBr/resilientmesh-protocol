@@ -5198,6 +5198,131 @@ class MeshNodeTest {
         down.stop()
     }
     @Test
+    fun `better-TTL control copy re-floods past a deflated forward`() {
+        // The control-frame TTL is unsigned and capped at 5, and a
+        // spent copy is never remembered -- but a deflated-but-not-
+        // spent copy first still poisoned the flood: anyone who
+        // heard the genuine frame re-emits its exact signed fields
+        // at TTL 2 (a long honest detour delivers such a copy
+        // too), the relay forwards it at TTL 1 and marked it seen,
+        // and the later healthy TTL-5 exact copy read as a
+        // duplicate and was never forwarded, so nodes beyond the
+        // next hop never got the rotation, revocation or ACK. The
+        // seen tables now store the best TTL forwarded, like the
+        // packet router's better-TTL exception: at or below it is
+        // a duplicate, strictly above it re-floods through the
+        // normal registry/signature checks. Oracles are the real
+        // emissions of a relay -- near -- far chain and the far
+        // node's own state (for the ACK, which leaves no registry
+        // state, the far node's own forward proves it arrived).
+        // Simulation only.
+        fun chain(): Triple<MeshNode, MeshNode, MeshNode> {
+            val medium = FakeMedium()
+            fun node(name: String) = MeshNode(
+                identity = Identity.generate(name),
+                transports = listOf(
+                    FakeTransport("wifi-direct", 1_000_000, medium, name),
+                ),
+            )
+            val relay = node("relay")
+            val near = node("near")
+            val far = node("far")
+            medium.link("relay", "near")
+            medium.link("near", "far")
+            return Triple(relay, near, far)
+        }
+        fun transport(node: MeshNode) = node.transports[0] as FakeTransport
+
+        // Rotation: the deflated copy reaches the next hop spent,
+        // so the far node keeps encrypting to the retired key
+        // until the healthy copy re-floods.
+        run {
+            val (relay, near, far) = chain()
+            val old = Identity.generate("old")
+            val new = Identity.generate("new")
+            val genuine = RotationAnnouncement.create(old, new)
+            assertTrue(genuine.verify())
+            assertEquals(5, genuine.ttl)
+            assertEquals("rotation", relay.receive(genuine.copy(ttl = 2).toBytes()))
+            assertEquals(1, transport(relay).broadcastCalls)
+            assertEquals(new.nodeId, near.rotationFor(old.nodeId))
+            assertEquals(0, transport(near).broadcastCalls)
+            assertEquals(null, far.rotationFor(old.nodeId))
+            assertEquals(0, transport(far).broadcastCalls)
+            assertEquals("rotation", relay.receive(genuine.toBytes()))
+            assertEquals(2, transport(relay).broadcastCalls)
+            assertEquals(new.nodeId, far.rotationFor(old.nodeId))
+            assertEquals(1, transport(near).broadcastCalls)
+            assertEquals(1, transport(far).broadcastCalls)
+            // A repeat at the best TTL, and a lower copy, emit
+            // nothing anywhere on the chain.
+            relay.receive(genuine.toBytes())
+            relay.receive(genuine.copy(ttl = 4).toBytes())
+            assertEquals(2, transport(relay).broadcastCalls)
+            assertEquals(1, transport(near).broadcastCalls)
+            assertEquals(1, transport(far).broadcastCalls)
+            relay.stop(); near.stop(); far.stop()
+        }
+
+        // Revocation, the sharper mirror: one deflated frame from
+        // the thief must not leave the far node accepting the
+        // stolen key once the healthy flood arrives.
+        run {
+            val (relay, near, far) = chain()
+            val victim = Identity.generate("victim")
+            val genuine = Revocation.create(victim, victim.publicKeyBytes, "compromised")
+            assertTrue(genuine.verify())
+            assertEquals(5, genuine.ttl)
+            assertEquals("revocation", relay.receive(genuine.copy(ttl = 2).toBytes()))
+            assertEquals(1, transport(relay).broadcastCalls)
+            assertEquals(true, near.isRevoked(victim.nodeId))
+            assertEquals(0, transport(near).broadcastCalls)
+            assertEquals(false, far.isRevoked(victim.nodeId))
+            assertEquals(0, transport(far).broadcastCalls)
+            assertEquals("revocation", relay.receive(genuine.toBytes()))
+            assertEquals(2, transport(relay).broadcastCalls)
+            assertEquals(true, far.isRevoked(victim.nodeId))
+            assertEquals(1, transport(near).broadcastCalls)
+            assertEquals(1, transport(far).broadcastCalls)
+            relay.receive(genuine.toBytes())
+            relay.receive(genuine.copy(ttl = 4).toBytes())
+            assertEquals(2, transport(relay).broadcastCalls)
+            assertEquals(1, transport(near).broadcastCalls)
+            assertEquals(1, transport(far).broadcastCalls)
+            relay.stop(); near.stop(); far.stop()
+        }
+
+        // ACK: no node on the chain sent the packet or holds a
+        // breadcrumb for it, so the genuine complete ACK floods;
+        // the far node's own forward is the proof it got past the
+        // next hop.
+        run {
+            val (relay, near, far) = chain()
+            val destination = Identity.generate("destination")
+            val genuine = Ack("ee".repeat(16), 6, (0 until 6).toSet()).sign(
+                destination.signingKeyPair.private,
+                destination.publicKeyBytes,
+            )
+            assertTrue(genuine.verify(destination.nodeId))
+            assertEquals(5, genuine.ttl)
+            assertEquals("ack", relay.receive(encodeAck(genuine.copy(ttl = 2))))
+            assertEquals(1, transport(relay).ackBroadcastCalls)
+            assertEquals(0, transport(near).ackBroadcastCalls)
+            assertEquals(0, transport(far).ackBroadcastCalls)
+            assertEquals("ack", relay.receive(encodeAck(genuine)))
+            assertEquals(2, transport(relay).ackBroadcastCalls)
+            assertEquals(1, transport(near).ackBroadcastCalls)
+            assertEquals(1, transport(far).ackBroadcastCalls)
+            relay.receive(encodeAck(genuine))
+            relay.receive(encodeAck(genuine.copy(ttl = 4)))
+            assertEquals(2, transport(relay).ackBroadcastCalls)
+            assertEquals(1, transport(near).ackBroadcastCalls)
+            assertEquals(1, transport(far).ackBroadcastCalls)
+            assertEquals(0, transport(relay).ackUnicastCalls)
+            relay.stop(); near.stop(); far.stop()
+        }
+    }
+    @Test
     fun `control frames over 200 bytes or with extra keys are rejected`() {
         // SPEC 6.3: a control frame is at most 200 bytes and its
         // map keys are exactly the keys the encoder writes. The

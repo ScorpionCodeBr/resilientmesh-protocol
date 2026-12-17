@@ -1460,6 +1460,16 @@ export function decodeRotation(buf) {
   const timestamp_us = Number(requireInt(mapField(map, 5, "rotation"), "rotation timestamp_us"));
   const ttl = requireInt32(mapField(map, 6, "rotation"), "rotation ttl");
   const signature = requireBytes(mapField(map, 7, "rotation"), 64, "rotation signature");
+  // The same 0..5 cap the other three implementations enforce
+  // (Python rmp/rotation.py MAX_KEY_FRAME_TTL, Kotlin
+  // Rotation.kt, the Rust node.rs handler) and the ACK decode
+  // above. The TTL is unsigned, so without it an inflated copy
+  // would flood past the TTL-5 radius and break the bounded
+  // price of the node's better-TTL control-frame dedup (at most
+  // 4 budget-charged forwards per frame per node, the TTL 2..5
+  // staircase). TTL 0 still decodes: spent, applied locally,
+  // never forwarded.
+  if (ttl < 0 || ttl > 5) fail("rotation ttl out of range");
   return {
     old_node_id: nodeIdFromPublicKey(old_pubkey),
     new_node_id: nodeIdFromPublicKey(new_pubkey),
@@ -1505,6 +1515,11 @@ export function decodeRevocation(buf) {
   const timestamp_us = Number(requireInt(mapField(map, 5, "revocation"), "revocation timestamp_us"));
   const ttl = requireInt32(mapField(map, 6, "revocation"), "revocation ttl");
   const signature = requireBytes(mapField(map, 7, "revocation"), 64, "revocation signature");
+  // The same 0..5 cap as the rotation decode above, for the same
+  // reason: parity with Python, Kotlin and Rust, no flooding
+  // past the TTL-5 radius, and the better-TTL dedup staircase
+  // stays bounded. TTL 0 still decodes.
+  if (ttl < 0 || ttl > 5) fail("revocation ttl out of range");
   return {
     node_id: nodeIdFromPublicKey(pubkey),
     pubkey,

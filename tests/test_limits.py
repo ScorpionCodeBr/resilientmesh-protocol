@@ -1050,3 +1050,137 @@ def test_control_frames_over_200_bytes_or_extra_keys_rejected():
     assert frames == 2
     assert all(len(raw) <= 200 for raw in sent_frames)
     assert all(len(decode_route_update(raw).entries) == 1 for raw in sent_frames)
+
+
+def test_better_ttl_control_copy_re_floods_past_a_deflated_forward():
+    """Control-frame deduplication remembers the best TTL forwarded
+    at, not just the frame (SPEC sections 4.6 and 6.6). The TTL is
+    unsigned, so anyone who heard a genuine rotation, revocation or
+    ACK can re-emit the exact signed fields at TTL 2 -- and a long
+    honest detour delivers such a copy first too. The relay
+    forwards it at TTL 1, and remembering the frame flat used to
+    make the later healthy TTL-5 exact copy read as a duplicate:
+    nodes beyond the next hop never learned the rotation, kept
+    accepting the revoked key, or never confirmed the delivery.
+    The spent-TTL rule closed TTL 1 and below; this is the same
+    deflation one step up, and the router's better-TTL packet
+    exception is the fix: a strictly healthier exact copy floods
+    again, budget-charged, while an equal or worse copy stays a
+    duplicate and a budget-suppressed healthier copy leaves the
+    stored best unchanged so a later copy retries. Oracles are the
+    relay's actual emissions and the far node's observable state.
+    Simulation only."""
+    from dataclasses import replace
+
+    from rmp.ack import Ack, decode_ack, encode_ack, is_ack
+    from rmp.presence import NeighborTable
+    from rmp.rotation import (
+        Revocation,
+        RotationAnnouncement,
+        is_revocation,
+        is_rotation,
+    )
+    from rmp.transports import SimulatedMedium
+
+    class CountingMedium(SimulatedMedium):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.emissions = []
+
+        def transmit(self, sender_id, profile, data, packet_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit(sender_id, profile, data, packet_id)
+
+        def transmit_to(self, sender_id, profile, data, packet_id, target_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit_to(
+                sender_id, profile, data, packet_id, target_id
+            )
+
+    medium = CountingMedium(seed=17)
+    relay = make_node("R", medium=medium)
+    near = make_node("N", medium=medium)
+    far = make_node("F", medium=medium)
+    for node, x in ((relay, 0), (near, 60), (far, 120)):
+        medium.set_position(node.node_id, x, 0)
+
+    def by_relay(predicate):
+        return [
+            raw for sender, raw in medium.emissions
+            if sender == relay.node_id and predicate(raw)
+        ]
+
+    # Revocation: deflated first reaches only the next hop.
+    victim = Identity.generate("V")
+    revocation = Revocation.create(
+        victim, victim.public_key_bytes, "compromised"
+    )
+    assert relay.receive(replace(revocation, ttl=2).to_bytes()) == "revocation"
+    assert len(by_relay(is_revocation)) == 1
+    assert near.key_registry.is_revoked(victim.node_id)
+    assert not far.key_registry.is_revoked(victim.node_id)
+    # The healthy exact copy floods again, all the way.
+    assert relay.receive(revocation.to_bytes()) == "revocation"
+    assert len(by_relay(is_revocation)) == 2
+    assert far.key_registry.is_revoked(victim.node_id)
+    # Equal and worse copies stay duplicates.
+    assert relay.receive(revocation.to_bytes()) == "revocation"
+    assert relay.receive(replace(revocation, ttl=3).to_bytes()) == "revocation"
+    assert len(by_relay(is_revocation)) == 2
+
+    # Rotation: same shape, far node learns the new address.
+    old = Identity.generate("O")
+    new = Identity.generate("O2")
+    rotation = RotationAnnouncement.create(old, new)
+    assert relay.receive(replace(rotation, ttl=2).to_bytes()) == "rotation"
+    assert len(by_relay(is_rotation)) == 1
+    assert far.key_registry.rotation_for(old.node_id) is None
+    assert relay.receive(rotation.to_bytes()) == "rotation"
+    assert len(by_relay(is_rotation)) == 2
+    assert far.key_registry.rotation_for(old.node_id) == new.node_id
+    assert relay.receive(rotation.to_bytes()) == "rotation"
+    assert len(by_relay(is_rotation)) == 2
+
+    # ACK: the far sender confirms only once the healthy copy floods.
+    dest = Identity.generate("C")
+    packet_id = "aa" * 16
+    far._ack_tracker.expect(packet_id, 6, dest.node_id)
+    ack = Ack(packet_id, 6, frozenset(range(6))).sign(
+        dest.sign, dest.public_key_bytes
+    )
+    assert relay.receive(encode_ack(replace(ack, ttl=2))) == "ack"
+    assert [decode_ack(raw).ttl for raw in by_relay(is_ack)] == [1]
+    assert not far._ack_tracker.is_complete(packet_id)
+    assert relay.receive(encode_ack(ack)) == "ack"
+    assert [decode_ack(raw).ttl for raw in by_relay(is_ack)] == [1, 4]
+    assert far._ack_tracker.is_complete(packet_id)
+    assert relay.receive(encode_ack(ack)) == "ack"
+    assert len(by_relay(is_ack)) == 2
+
+    # A budget-suppressed healthier copy does not raise the stored
+    # best: once the window slides, the same copy still floods.
+    clock = FakeClock()
+    medium2 = CountingMedium(seed=19)
+    tight = make_node(
+        "T",
+        medium=medium2,
+        presence=NeighborTable(clock=clock),
+        control_frame_budget=1,
+        control_frame_window_s=60.0,
+    )
+    beyond = make_node("B", medium=medium2)
+    medium2.set_position(tight.node_id, 0, 0)
+    medium2.set_position(beyond.node_id, 60, 0)
+    victim2 = Identity.generate("W")
+    revocation2 = Revocation.create(victim2, victim2.public_key_bytes, "lost")
+    assert tight.receive(replace(revocation2, ttl=2).to_bytes()) == "revocation"
+    sent = lambda: sum(  # noqa: E731
+        1 for sender, raw in medium2.emissions
+        if sender == tight.node_id and is_revocation(raw)
+    )
+    assert sent() == 1  # the single budget unit is spent
+    assert tight.receive(revocation2.to_bytes()) == "revocation"
+    assert sent() == 1  # healthier, but budget-suppressed
+    clock.advance(61)
+    assert tight.receive(revocation2.to_bytes()) == "revocation"
+    assert sent() == 2  # the stored best never rose, so it retries

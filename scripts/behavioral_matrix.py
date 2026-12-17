@@ -279,6 +279,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "spent-TTL ACK copy does not block the healthy forward"),
         "Rust": (f"{RS}/node.rs", "spent_ttl_ack_copy_does_not_block_the_healthy_forward"),
     },
+    "better-TTL control copy re-floods past a deflated forward": {
+        "Python": (f"{PY}/test_limits.py", "test_better_ttl_control_copy_re_floods_past_a_deflated_forward"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "better-TTL control copy re-floods past a deflated forward"),
+        "JavaScript": (f"{JS}/test-node.mjs", "better-TTL control copy re-floods past a deflated forward"),
+        "Rust": (f"{RS}/node.rs", "better_ttl_control_copy_re_floods_past_a_deflated_forward"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]
