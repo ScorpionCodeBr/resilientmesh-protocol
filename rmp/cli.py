@@ -104,6 +104,18 @@ _COMMANDS = (
     "/help | /quit"
 )
 
+# Commands that need arguments, for the bare-command usage reply.
+_BARE_USAGE = {
+    "/msg": "/msg <node_id|prefix|name> <text>",
+    "/sos": "/sos <text>",
+    "/broadcast": "/broadcast <text>",
+    "/official": "/official <text>",
+    "/pay": "/pay <node_id> <cents> <currency> [memo]",
+    "/revoke-other": "/revoke-other <pubkey_hex> [reason]",
+    "/block": "/block <node_id> [reason]",
+    "/location": "/location <node_id> <lat> <lon> [note]",
+}
+
 
 def _resolve_dest(node: Node, token: str) -> str | None:
     """Expand a full node_id, a unique id prefix, or a neighbor name."""
@@ -657,6 +669,11 @@ def cmd_node(args) -> int:
                             node, packet,
                             subject=f"message to {_clean(dest[:8])}...",
                             peer_count=len(args.peer or [])))
+            elif line in _BARE_USAGE:
+                # A known command typed without its arguments is not
+                # "unknown" — say what it needs (a hurried /sos with
+                # no text must not read as a typo'd command).
+                print(f"usage: {_BARE_USAGE[line]}")
             else:
                 print("unknown command — to send a message, use "
                       "/msg <name> <text> (name or node_id prefix from "

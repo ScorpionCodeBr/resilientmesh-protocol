@@ -113,6 +113,28 @@ def test_cli_block_and_location_and_store(tmp_path, monkeypatch, capsys):
     assert queued.destinations() == {dest}
 
 
+def test_cli_bare_command_shows_usage_not_unknown(
+    tmp_path, monkeypatch, capsys
+):
+    # A known command typed without arguments (hurried /sos) is not
+    # an unknown command: reply with that command's usage.
+    identity_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(identity_path)
+    out = _run_cli(
+        monkeypatch,
+        capsys,
+        identity_path,
+        ["/sos", "/msg", "/pay", "/block", "/location", "/bogus"],
+    )
+    assert "usage: /sos <text>" in out
+    assert "usage: /msg <node_id|prefix|name> <text>" in out
+    assert "usage: /pay <node_id> <cents> <currency> [memo]" in out
+    assert "usage: /block <node_id> [reason]" in out
+    assert "usage: /location <node_id> <lat> <lon> [note]" in out
+    # Only the truly unknown command gets the unknown reply.
+    assert out.count("unknown command") == 1
+
+
 def test_keygen_refuses_to_overwrite_identity(tmp_path, capsys):
     import argparse as _ap
 
