@@ -500,6 +500,16 @@ neighbor sent something (discovery) or via an explicit attempt
   `PacketStore`). The original storage time and retry count are kept,
   so the expiry still runs from the first store. See
   `docs/ROUTING_AT_SCALE.md`.
+* Fixed (Dec/2026): a packet queued at its origin keeps its full
+  TTL radius on retry. It was stored before any successful
+  transmission, but the Python and Kotlin retries spent a hop
+  unconditionally, as a relay would, so a node at exactly the TTL
+  limit never got it (and the queued SOS copy was deleted after the
+  short retry). Own and retired-alias copies now go out at their
+  stored TTL and proof, relay copies forwarded, and a dead relay
+  copy (TTL at or below 0, which only a hand-edited store file can
+  hold) is dropped instead of retried until expiry — mirroring the
+  JavaScript and Rust nodes.
 
 Implementation: `rmp/router.py`, `rmp/store.py`.
 
@@ -589,6 +599,14 @@ frame (`rmp/presence.py`).
   refused), with the effective value readable on the node.
 * **Bounded table.** At most 256 neighbors; when full, new nodes are
   ignored (existing neighbors are never evicted for a stranger).
+* Fixed (Dec/2026): the character caps are code points in every
+  implementation. The Kotlin beacon and revocation decoders counted
+  UTF-16 units while the sender and the other three implementations
+  count code points, so a valid 32-character beacon name or
+  revocation reason carrying one astral emoji was rejected —
+  including frames the Kotlin sender had just emitted. Both decoders
+  now count code points, and the local-block reason truncates by
+  whole characters instead of splitting a surrogate pair.
 
 #### Automatic E2EE
 
