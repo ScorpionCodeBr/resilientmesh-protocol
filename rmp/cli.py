@@ -58,7 +58,7 @@ import threading
 import time
 
 from rmp import __version__
-from rmp.identity import Identity
+from rmp.identity import Identity, identity_file_permissions_warning
 from rmp.node import Node
 from rmp.packet import Packet, PacketType
 from rmp.payment import format_amount
@@ -366,6 +366,12 @@ def cmd_demo(_args) -> int:
 
 def cmd_node(args) -> int:
     identity = Identity.load(args.identity, name=getattr(args, "name", "") or "")
+    permissions_warning = identity_file_permissions_warning(args.identity)
+    if permissions_warning:
+        # keygen writes the identity 0600, but a hand-made copy often
+        # lands world-readable; say so instead of starting silently
+        # with private keys anyone on the machine can read.
+        print(f"warning: {_clean(permissions_warning)}", file=sys.stderr)
     # identity_path: /rotate re-saves the new identity over the file
     # this one was loaded from, so a restart comes back as the
     # current address instead of resurrecting the retired key.

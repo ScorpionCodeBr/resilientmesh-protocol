@@ -567,3 +567,39 @@ def test_cli_corrupt_store_warns_at_startup(tmp_path, monkeypatch, capsys):
     assert "empty queue" in captured.err
     assert "queue.json.corrupt" in captured.err
     assert (tmp_path / "queue.json.corrupt").read_bytes() == b"{not json"
+
+
+def test_cli_world_readable_identity_warns_at_startup(
+        tmp_path, monkeypatch, capsys):
+    """keygen writes the identity 0600, but a hand-made copy often
+    lands 0644 — whoever reads it holds both private keys. Starting
+    must warn (not refuse: the file may live where POSIX modes do
+    not apply), and a 0600 identity must start without the warning."""
+    import os
+
+    import pytest
+
+    if os.name != "posix":
+        pytest.skip("POSIX permission bits only")
+    identity_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(identity_path)
+    os.chmod(identity_path, 0o644)
+    lines = iter(["/quit"])
+    monkeypatch.setattr("builtins.input", lambda: next(lines))
+    args = argparse.Namespace(
+        identity=str(identity_path), port=_free_port(), peer=[],
+        official_key=[], store=None, name="",
+    )
+    assert cmd_node(args) == 0
+    captured = capsys.readouterr()
+    assert "warning:" in captured.err
+    assert "0644" in captured.err
+    assert "chmod 600" in captured.err
+    assert "online" in captured.out
+
+    os.chmod(identity_path, 0o600)
+    lines = iter(["/quit"])
+    monkeypatch.setattr("builtins.input", lambda: next(lines))
+    args.port = _free_port()
+    assert cmd_node(args) == 0
+    assert "permissions" not in capsys.readouterr().err

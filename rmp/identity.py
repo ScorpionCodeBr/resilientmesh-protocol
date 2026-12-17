@@ -168,3 +168,34 @@ class Identity:
     def __repr__(self) -> str:  # pragma: no cover - debugging
         label = f" {self.name!r}" if self.name else ""
         return f"Identity({self.short_id}...{label})"
+
+
+def identity_file_permissions_warning(path: str | Path) -> str | None:
+    """Warn if the identity file is readable beyond its owner.
+
+    `save()` writes 0600, but a copy made by hand (cp, a backup, a
+    shared folder) often lands 0644 — and whoever can read the file
+    holds both private keys and IS the node. Loading it silently
+    would keep that exposure invisible, so callers that face a human
+    should surface this. It is a warning, not a refusal: the file may
+    live on a filesystem where POSIX modes do not apply (FAT, some
+    network mounts), and refusing would lock the owner out of their
+    own identity. Returns None on non-POSIX systems, where mode bits
+    do not describe access, and when the file cannot be stat'ed (the
+    load itself reports that error).
+    """
+    if os.name != "posix":
+        return None
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError:
+        return None
+    if not mode & 0o077:
+        return None
+    return (
+        f"identity file {path} has permissions {mode:04o} — anyone who "
+        "can read it holds your private keys and can impersonate this "
+        "node; restrict it to yourself (chmod 600) or rotate the "
+        "identity if it may already have been copied"
+    )
+
