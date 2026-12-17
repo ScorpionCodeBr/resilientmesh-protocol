@@ -470,6 +470,31 @@ def cmd_node(args) -> int:
             if not line:
                 print("rmp> ", end="", flush=True)
                 continue
+            # Hurried typing must not defeat a command: the command
+            # word is case-insensitive (/SOS with caps lock on is
+            # still an SOS) and any whitespace run — tab, double
+            # space — separates it from its arguments. Only the
+            # command word is folded; argument text keeps its case
+            # and inner spacing. Commands that take no arguments
+            # ignore trailing words (/quit now still quits);
+            # /rotate is the exception — it changes the node's
+            # identity, so stray words get its usage, not action.
+            head, _, rest = line.partition(" ")
+            if "\t" in head:
+                head, _, rest = line.partition("\t")
+            command = head.lower()
+            rest = rest.strip()
+            if command == "/rotate" and rest:
+                print("usage: /rotate (no arguments — it retires "
+                      "this key and moves to a fresh one)")
+                print("rmp> ", end="", flush=True)
+                continue
+            if command in ("/quit", "/sair", "/exit", "/help",
+                           "/commands", "?", "/whoami", "/inbox",
+                           "/peers", "/routes", "/trust", "/pending"):
+                line = command
+            else:
+                line = command + (" " + rest if rest else "")
             if line in ("/quit", "/sair", "/exit"):
                 break
             if line in ("/help", "/commands", "?"):
@@ -559,7 +584,7 @@ def cmd_node(args) -> int:
                         extra="; delivered as official only where this "
                               "key is trusted"))
             elif line.startswith("/pay "):
-                parts = line[5:].split(" ", 3)
+                parts = line[5:].split(None, 3)
                 # ASCII digits only, bounded before int(): str.isdigit
                 # accepts characters int() rejects (e.g. superscripts)
                 # and an unbounded digit string trips Python's int
@@ -593,7 +618,7 @@ def cmd_node(args) -> int:
                             extra="; signed promise, not money or "
                                   "settlement"))
             elif line.startswith("/revoke-other "):
-                parts = line[14:].split(" ", 1)
+                parts = line[14:].split(None, 1)
                 try:
                     pubkey = bytes.fromhex(parts[0])
                 except ValueError:
@@ -634,7 +659,7 @@ def cmd_node(args) -> int:
                           "longer sends and peers drop its packets. "
                           "Generate a fresh identity to rejoin.)")
             elif line.startswith("/block "):
-                parts = line[7:].split(" ", 1)
+                parts = line[7:].split(None, 1)
                 reason = parts[1] if len(parts) > 1 else "blocked"
                 # Resolve like /msg: blocking the literal string
                 # "Bia" would claim success while the neighbor
@@ -648,7 +673,7 @@ def cmd_node(args) -> int:
                       if blocked else
                       f"({_clean(dest[:8])}... was already blocked here)")
             elif line.startswith("/location "):
-                parts = line[10:].split(" ", 3)
+                parts = line[10:].split(None, 3)
                 try:
                     lat, lon = float(parts[1]), float(parts[2])
                 except (IndexError, ValueError):
@@ -669,7 +694,7 @@ def cmd_node(args) -> int:
                             subject=f"location to {_clean(dest[:8])}...",
                             peer_count=len(args.peer or [])))
             elif line.startswith("/msg "):
-                parts = line[5:].split(" ", 1)
+                parts = line[5:].split(None, 1)
                 if len(parts) != 2:
                     print("usage: /msg <node_id|prefix|name> <text>")
                 else:

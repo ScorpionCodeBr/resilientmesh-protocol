@@ -135,6 +135,32 @@ def test_cli_bare_command_shows_usage_not_unknown(
     assert out.count("unknown command") == 1
 
 
+def test_cli_hurried_typing_still_runs_commands(
+    tmp_path, monkeypatch, capsys
+):
+    # Caps lock, a tab, or double spaces must not defeat a command —
+    # least of all /SOS in an emergency. Argument text keeps its
+    # case; /rotate with stray words shows usage instead of acting.
+    identity_path = tmp_path / "ana.pem"
+    identity = Identity.generate("Ana")
+    identity.save(identity_path)
+    out = _run_cli(
+        monkeypatch,
+        capsys,
+        identity_path,
+        ["/SOS Socorro AQUI", "/sos\tajuda", "/MSG  Bia oi",
+         "/pay  Bia  100  BRL", "/INBOX", "/rotate later",
+         "/quit now"],
+    )
+    assert out.count("(SOS queued for retry") == 2
+    assert "unknown neighbor 'Bia'" in out
+    assert "unknown neighbor ''" not in out
+    assert "(inbox empty)" in out
+    assert "usage: /rotate" in out
+    assert Identity.load(identity_path).node_id == identity.node_id
+    assert "unknown command" not in out
+
+
 def test_keygen_refuses_to_overwrite_identity(tmp_path, capsys):
     import argparse as _ap
 
