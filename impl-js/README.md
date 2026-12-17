@@ -15,6 +15,9 @@ node impl-js/test-transport.mjs  # emulated medium + real loopback TCP
 
 ## Quickstart (two nodes, in memory)
 
+Save this as `quickstart.mjs` in the repository root (the import path
+is relative to the root) and run `node quickstart.mjs`:
+
 ```js
 import { MeshNode, linkNodes } from "./impl-js/node.mjs";
 

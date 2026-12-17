@@ -2551,6 +2551,22 @@ limiting against DoS; no PKI/automatic key exchange.
   67 JS wire checks + 88 node checks + 13 transport checks, 367
   Kotlin `:core` tests, 160 Rust tests incl. conformance vectors,
   demo ALL SCENARIOS PASSED).
+* **Inbox byte budget + authenticated TTL (Dec/2026):** the delivered
+  inbox is capped at 8,000,000 encoded bytes (oldest evicted, counted)
+  in all four implementations (31st behavioral-matrix case), and TTL
+  is authenticated by a hash chain (signed `packet_id` commitment,
+  16-byte proof) so a captured copy cannot be re-inflated; the
+  flood-fallback TTL restart was removed (32nd case, 128/128 cells).
+  Simulation only — no radio claim.
+* **Hidden-clients persona re-run (Dec/2026):** common user 6/10,
+  hurried user 8/10, rigorous-technician grade withheld (its attack
+  script could not execute in its sandbox; candidates checked
+  against the SPEC and now stated as bounded residues in SPEC
+  section 10). Persona findings fixed: README prerequisites and
+  two-terminal guidance, JS quickstart save/run instructions, CLI
+  port-in-use hint and `/peers` beacon-timing hint, stale test
+  counts and version banners corrected. Full record:
+  `docs/ACCEPTANCE.md`. Simulation/loopback only.
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

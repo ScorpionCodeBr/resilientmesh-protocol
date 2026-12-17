@@ -418,7 +418,9 @@ def cmd_node(args) -> int:
                 for info in infos:
                     print(_peer_line(info, node.link_quality(info.node_id)))
                 for neighbor in heard_only:
-                    print(f"  {_clean(neighbor)} (heard, no beacon yet)")
+                    print(f"  {_clean(neighbor)} (heard, no beacon yet — "
+                          "the name appears when its beacon arrives, "
+                          "within 30 s)")
             elif line == "/routes":
                 routes = node.all_routes()
                 print(f"(own seqno {node.own_seqno}, advertised at "
@@ -644,7 +646,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--port must be between 1 and 65535")
     try:
         return args.func(args)
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        hint = (" — that port is already in use; pick another "
+                "--port (and update the other node's --peer)"
+                if exc.errno == 98 else "")
+        print(f"error: {_clean(exc)}{hint}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
         print(f"error: {_clean(exc)}", file=sys.stderr)
         return 1
 

@@ -1924,6 +1924,16 @@ Honest list — each item is a real limitation, not a detail:
    beacon's rate-limit clock only advances on an accepted beacon, so
    neither flood can block the genuine frame (sections 4.4, 6.6);
    both can only delay delivery or discovery, never fake either.
+   Two bounded residues of the same kind: copies of one packet
+   captured at several TTLs, replayed in increasing-TTL order, are
+   each re-relayed once (the better-TTL rule of section 4) without a
+   new rate-limit charge — at most six relays per node per packet,
+   delivery to the application only on the first copy; and fragment
+   chunks are unauthenticated (CRC32 only, section 6.5), so a junk
+   chunk planted before the genuine one for the same slot makes that
+   reassembly complete invalid — recovery is the destination's reset
+   ACK / sender retransmission, and a relay that only forwarded
+   fragments has no recovery of its own.
 4. **No delivery guarantee for small packets and broadcasts.** Without
    mandatory ACK, the sender does not know if they arrived.
    Fragmented unicast packets sent with `send_text_reliable` are the
@@ -2386,9 +2396,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 360 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 67 vector/negative checks, 85 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 157 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 374 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 75 vector/negative checks, 95 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 165 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

@@ -1,4 +1,4 @@
-# RMP v0.6 — Field test script (2–3 phones)
+# RMP — Field test script (Android app, 1.0.0-rc.1) (2–3 phones)
 
 > **Status: not run yet.** No real phone has run this app. Everything
 > so far is simulation in Python/Kotlin. This script is the first real

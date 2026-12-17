@@ -62,15 +62,19 @@ This is an **open-source** project focused on the specification, architecture, a
 
 ## 🚀 How to run
 
-You need Python 3.11+ and internet for the first `pip install`
-(on Windows, replace `.venv/bin/` with `.venv\Scripts\`):
+You need a terminal, git, Python 3.11+ and internet for the first
+`pip install` (on Windows, replace `.venv/bin/` with
+`.venv\Scripts\`, and `python3` is usually `python` or `py`).
+There is no installable phone app yet — what runs today is this
+developer quickstart on a computer (see the status block above):
 
 ```bash
 git clone https://github.com/ScorpionCodeBr/resilientmesh-protocol.git
 cd resilientmesh-protocol
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python scripts/demo_mesh.py   # demo first: ~3 s, 11 scenarios
-.venv/bin/python -m pytest -q -rs       # full suite: expect several
+.venv/bin/python -m pytest -q -rs       # optional, for developers:
+                                        # full suite, expect several
                                         # minutes (longer on the first
                                         # run, while Rust/Kotlin interop
                                         # harnesses build)
@@ -115,7 +119,8 @@ relayed back by B and discards the duplicate. What matters is that C
 received it and A never delivered to C directly.)
 </details>
 
-Two **real** nodes talking over TCP (two terminals):
+Two nodes talking over TCP on this same computer (two terminals,
+both opened in the cloned folder — terminal 2 must `cd` there too):
 
 ```bash
 # terminal 1

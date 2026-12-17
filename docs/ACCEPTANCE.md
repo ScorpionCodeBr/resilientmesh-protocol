@@ -296,3 +296,39 @@ adversarial fixes have since landed with 4-implementation parity
 (the authenticated-TTL round above was the last), so the remaining
 closing gates are a persona re-run against the now-fixed tree and
 the formal spec freeze.
+
+## Persona re-run against the authenticated-TTL tree (2026-12-17, commit `4e2239b`)
+
+The three personas were re-run from clean copies after the last
+recorded adversarial fixes (inbox byte budget, authenticated TTL).
+Grades: common user **6/10** (every documented command ran first try;
+the grade is low because there is still no installable phone app —
+honestly disclosed, a post-v1.0 limit — and the path assumes git, a
+terminal and protocol jargon), hurried user **8/10** (understand 8,
+demo 9, actually use 7; clone to delivered message in minutes), and
+the rigorous-technician persona could not execute its attack script
+in its sandbox, so its grade is **withheld** rather than invented;
+its code-reading candidates were checked against the SPEC instead:
+verbatim/TTL-ladder replay and unauthenticated fragment-chunk
+poisoning are now stated explicitly as bounded residues in SPEC
+section 10 item 3 (at most six relays per node per packet, delivery
+only on the first copy; chunk recovery via reset ACK/retransmission),
+joining the already-documented old-packet replay bound. No new
+protocol flaw was confirmed. Simulation/loopback only — no radio or
+field claim.
+
+Fixed in this round from the personas' findings: README now states
+the real prerequisites (terminal, git, Windows `python`/`py`), that
+both terminals must be in the cloned folder, that the full pytest
+suite is optional/for developers, and that no installable phone app
+exists yet; the JS quickstart says where to save the file and how to
+run it; a port already in use now suggests picking another `--port`
+(pinned by a CLI test); `/peers` explains a heard-but-unbeaconed
+neighbor's name arrives within 30 s; stale counts corrected
+(Kotlin 334 → 374 tests in `android/BUILD.md` and
+`android/core/README.md`; SPEC section 14.1 matrix to 374 Kotlin,
+75 JS wire + 95 node + 13 transport checks); demo banner and
+`docs/FIELD_TEST.md` title no longer claim v0.5/v0.6/v0.7. Recorded,
+not fixed (honest limits, not v1.0 gates): no delivery confirmation
+for small packets (SPEC section 10 item 4), no installable APK,
+external peer review and a real pilot (SPEC section 14.4).

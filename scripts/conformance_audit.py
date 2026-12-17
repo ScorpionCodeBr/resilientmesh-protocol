@@ -208,20 +208,20 @@ def kotlin_check() -> Check:
     script = os.environ.get("RMP_BUILD_SCRIPT") or str(
         Path.home() / "workspace/.toolchain/build-rmp.sh")
     if not Path(script).exists():
-        return Check("Kotlin :core suite (328 tests, VectorsTest)",
+        return Check("Kotlin :core suite (374 tests, VectorsTest)",
                      "SKIP",
                      "no local Android build script; set "
                      "RMP_BUILD_SCRIPT to a `gradle :core:test` runner")
-    return run_suite("Kotlin :core suite (328 tests, VectorsTest)",
+    return run_suite("Kotlin :core suite (374 tests, VectorsTest)",
                      [script, ":core:test"], timeout=1800)
 
 
 def rust_check() -> Check:
     cargo = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
     if not Path(cargo).exists():
-        return Check("Rust suite (141 tests, vectors + node + transports)",
+        return Check("Rust suite (165 tests, vectors + node + transports)",
                      "SKIP", "cargo not found")
-    return run_suite("Rust suite (141 tests, vectors + node + transports)",
+    return run_suite("Rust suite (165 tests, vectors + node + transports)",
                      [cargo, "test", "--quiet"], timeout=1800,
                      cwd=ROOT / "impl-rs")
 
@@ -255,13 +255,13 @@ def main(argv: list[str] | None = None) -> int:
         node = shutil.which("node")
         if node:
             checks.append(run_suite(
-                "JavaScript wire vectors (66 checks)",
+                "JavaScript wire vectors (75 checks)",
                 [node, "impl-js/test.mjs"], timeout=300))
             checks.append(run_suite(
-                "JavaScript node behavior (71 checks)",
+                "JavaScript node behavior (95 checks)",
                 [node, "impl-js/test-node.mjs"], timeout=300))
             checks.append(run_suite(
-                "JavaScript transports (8 checks, emulated medium + "
+                "JavaScript transports (13 checks, emulated medium + "
                 "real loopback TCP)",
                 [node, "impl-js/test-transport.mjs"], timeout=300))
         else:

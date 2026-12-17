@@ -476,3 +476,19 @@ def test_cli_msg_reached_neighbor_feedback(
     assert "sent to 1 known neighbor(s) — delivery not confirmed yet" in out
     assert "also queued for retry" in out
     assert bia.inbox and bia.decrypt_text(bia.inbox[-1]) == "hello from Ana"
+
+
+def test_cli_port_in_use_suggests_another_port(tmp_path, capsys):
+    from rmp.cli import main
+
+    identity_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(identity_path)
+    with socket.socket() as blocker:
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        port = blocker.getsockname()[1]
+        rc = main(["node", "--identity", str(identity_path),
+                   "--port", str(port)])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "already in use" in err and "pick another --port" in err
