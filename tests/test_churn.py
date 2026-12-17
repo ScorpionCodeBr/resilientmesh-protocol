@@ -3,8 +3,11 @@
 The v0.7 scale simulation was a static grid: all nodes online, no
 one joins or leaves. These tests pin the churn behavior down: a
 relay dies and the mesh must notice, retract, and route around the
-hole — and a newcomer must join the routing — with delivery intact
-throughout (the flood fallback covers the gap).
+hole — and a newcomer must join the routing. In the gap the flood
+fallback covers the pairs whose live detour fits in the TTL that
+remains (the hash chain cannot rewind the budget; at these sizes
+the detours fit, at N=50 seed 23 one does not — see
+tests/test_gap_diagnosis.py).
 """
 
 from collections import deque
@@ -60,9 +63,10 @@ def test_kill_relay_is_detected_and_routed_around():
 
 
 def test_gap_delivery_survives_the_kill():
-    """Messages sent the moment the relay dies still arrive: the
-    directed send to the dead next hop fails and the packet falls
-    back to flooding. Delivery within TTL is complete in the gap;
+    """Messages sent the moment the relay dies still arrive when the
+    detour fits: the directed send to the dead next hop fails and
+    the packet falls back to flooding at the TTL that remains.
+    Delivery within TTL is complete in the gap at this size;
     the cost never drops below the route's (a flood instead of a
     route) — it can tie the oracle when the routed leg already
     covered the mesh and the flood adds no extra transmissions

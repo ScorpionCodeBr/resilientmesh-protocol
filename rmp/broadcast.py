@@ -54,6 +54,8 @@ class OfficialChannel:
         that key, so any node can verify it without knowing the channel
         beforehand.
         """
+        # Construction draws the TTL hash-chain seed and sets the
+        # signed commitment (packet_id) and proof before signing.
         packet = Packet(
             type=PacketType.BROADCAST,
             origin=self.identity.node_id,

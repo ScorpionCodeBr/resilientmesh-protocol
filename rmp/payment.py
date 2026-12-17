@@ -215,6 +215,8 @@ class PaymentIntent:
         the intent's proves the commitment to pay)."""
         if self.signature is None:
             self.sign(identity)
+        # Construction draws the TTL hash-chain seed and sets the
+        # signed commitment (packet_id) and proof before signing.
         packet = Packet(
             type=PacketType.PAYMENT_INTENT,
             origin=identity.node_id,

@@ -7,11 +7,11 @@ RMP v0.1 protects against these attacks — and the tests prove it:
 | Threat | Protection | Where |
 |---|---|---|
 | Forging a message (claiming to be another node) | Ed25519 signature + `node_id` = hash of the public key | `rmp/packet.py`, `rmp/router.py` |
-| Altering a message in transit | Signature covers all content (except TTL) | `rmp/packet.py` |
+| Altering a message in transit | Signature covers all content; the TTL is authenticated by a hash chain against the signed `packet_id` commitment (SPEC section 2), so a captured copy cannot be re-inflated to a higher TTL | `rmp/packet.py` |
 | Forging an official announcement (e.g. Civil Defense) | Signature by the official key + trust list | `rmp/broadcast.py` |
 | Altering the value of a payment intent | Intent signature covers value, payer, and payee | `rmp/payment.py` |
 | Reading an encrypted message in transit | E2EE X25519 + ChaCha20-Poly1305 (only the recipient decrypts) | `rmp/crypto.py` |
-| Replaying a packet to flood the network | Deduplication by `packet_id` + TTL | `rmp/router.py` |
+| Replaying a packet to flood the network | Deduplication by (`packet_id`, `origin`) + authenticated TTL (replay is bounded to the captured radius; verbatim full-TTL replay remains, SPEC section 10) | `rmp/router.py` |
 | Forging a presence beacon (claiming to be another node) | Ed25519 signature + counter (must strictly increase) | `rmp/presence.py` |
 | Replaying a beacon to fake presence | Counter check + rate limiting (0.5 s per node) | `rmp/presence.py` |
 

@@ -74,9 +74,11 @@
 // retractions (damped); a lost neighbor drops its routes and
 // retracts them once; a unicast packet (or fragment) with a known
 // route goes directed to the next hop through transmitTo, and a
-// failed directed send falls back to flooding with the TTL
-// restarted to DEFAULT_TTL. Link cost is ETX-like from the beacon
-// reception ratio. A broadcast-only transport (no transmitTo)
+// failed directed send falls back to flooding with the packet's
+// remaining TTL and ttl_proof unchanged — the hash chain makes
+// the TTL unforgeable, so hops already spent stay spent. Link
+// cost is ETX-like from the beacon reception ratio. A
+// broadcast-only transport (no transmitTo)
 // cannot send directed, so its unicast floods even with a route
 // known.
 //
@@ -130,12 +132,13 @@ import {
   encodeAck,
   encodeBeacon,
   encodeCbor,
-  encodeFragment,
   encodeRevocation,
   encodeRotation,
   fragmentBytes,
   microsToIso,
   nodeIdFromPublicKey,
+  ttlChainFromSeed,
+  ttlProofValid,
   verifySignature,
 } from "./rmp.mjs";
 
@@ -344,9 +347,15 @@ function paymentMemoValid(memo) {
 // revocation, neighbor noting, deduplication, the rate limit,
 // delivery, relay and store, so a malformed packet is simply
 // "invalid": not delivered, not stored, not relayed, not
-// remembered, not charged to the origin's budget. It mirrors
-// what the send APIs create — including the bare {"text": ...}
-// TEXT payload older senders use alongside
+// remembered, not charged to the origin's budget. The gate
+// also authenticates the TTL: the ttl_proof hash chain must
+// check out against the signed packet_id (ttlProofValid), so a
+// copy whose TTL was inflated past the hops it really has left
+// is "invalid" here too — before deduplication, delivery,
+// relay, store, neighbor noting and the rate budget, and never
+// remembered, so the genuine copy still arrives after it. It
+// mirrors what the send APIs create — including the bare
+// {"text": ...} TEXT payload older senders use alongside
 // {"encrypted": false, "text": ...} — and extra payload fields
 // are tolerated, as a newer sender may add some.
 const PACKET_ID_RE = /^[0-9a-f]{32}$/;
@@ -552,6 +561,10 @@ function packetSchemaValid(packet) {
     return false;
   }
   if (!timestampValid(packet.timestamp)) return false;
+  // The TTL is authenticated, not merely in range: an inflated
+  // or out-of-range TTL has no valid proof (see above).
+  if (!ttlProofValid(packet.packet_id, packet.ttl, packet.ttl_proof))
+    return false;
   return payloadSchemaValid(packet);
 }
 
@@ -1538,8 +1551,7 @@ export class MeshNode {
   // directed callback, with the same reached-count contract. No
   // directed callback reaches 0 — but callers only attempt a
   // directed send when one exists, so a broadcast-only transport
-  // floods with the packet's TTL untouched instead of restarting
-  // it at every relay.
+  // floods with the packet's TTL untouched.
   _transmitFrameTo(frame, targetNodeId, meta = null) {
     if (typeof this.transmitTo !== "function") return 0;
     let result;
@@ -1576,24 +1588,6 @@ export class MeshNode {
     return this._routeTo(packet.destination);
   }
 
-  // Record that this node relayed packetId (from origin) with ttl
-  // hops left, raising the recorded best TTL (never lowering it,
-  // and never for a packet originated here). A flood fallback
-  // restarts the TTL (SPEC section 4.7), so the relayed copy can
-  // carry MORE hops than the copy this node received — the
-  // recorded best TTL must follow the relayed copy, or a copy of
-  // this node's own flood coming back would look better than what
-  // it received and be relayed a second time. Recorded BEFORE
-  // transmitting: the medium delivers synchronously, so a
-  // neighbor's copy of the flood can come back while the send is
-  // still in progress, and it must look like a duplicate.
-  _noteRelayedTtl(origin, packetId, ttl) {
-    const key = `${origin}:${packetId}`;
-    const best = this._seen.get(key);
-    if (best !== undefined && best !== null && ttl > best)
-      this._seen.set(key, ttl);
-  }
-
   // Transmit a packet, fragmenting it when it exceeds the frame cap
   // (SPEC section 6.5): the CBOR form is split, every fragment
   // carries the destination (unicast) and this version's TTL, and
@@ -1607,14 +1601,13 @@ export class MeshNode {
   // the next hop, and a relay reassembles, then re-fragments and
   // routes onward. When the directed transmission reaches nobody —
   // the next hop is out of range, offline, or the frame was lost —
-  // the packet (or that fragment) falls back to flooding, with the
-  // TTL RESTARTED to DEFAULT_TTL: hops spent walking toward a dead
-  // next hop must not count against the flood that routes around
-  // it. The restart is narrow: only a failed directed send
-  // restarts the TTL. A packet that floods because no route is
-  // known keeps what TTL it has left, so TTL 5 still caps how far
-  // a flood can reach from the origin. Broadcasts, SOS and packets
-  // with no known route flood exactly as before.
+  // the packet (or that fragment) falls back to flooding with its
+  // TTL and ttl_proof unchanged: the proof chain cannot be
+  // rewound, so hops spent walking toward a dead next hop stay
+  // spent and the flood routes around it with what is left. TTL 5
+  // still caps how far a packet can travel from its origin.
+  // Broadcasts, SOS and packets with no known route flood exactly
+  // as before.
   _transmitPacket(packet) {
     const raw = encodePacket(packet);
     const meta = { packetId: packet.packet_id };
@@ -1623,10 +1616,8 @@ export class MeshNode {
       if (route) {
         const reached = this._transmitFrameTo(raw, route.nextHop, meta);
         if (reached > 0) return reached;
-        // Next hop unreachable: flood with a restarted TTL.
-        this._noteRelayedTtl(packet.origin, packet.packet_id, DEFAULT_TTL);
-        const restarted = new Packet({ ...packet, ttl: DEFAULT_TTL });
-        return this._transmitFrame(encodePacket(restarted), meta);
+        // Next hop unreachable: flood the same copy, TTL and
+        // proof exactly as they are.
       }
       return this._transmitFrame(raw, meta);
     }
@@ -1655,28 +1646,25 @@ export class MeshNode {
   // Transmit the selected fragments of packet, routing each one
   // (SPEC sections 4.7/6.5): with a known route each fragment is
   // unicast to the next hop; a fragment whose next hop is
-  // unreachable floods with its TTL version restarted to
-  // DEFAULT_TTL (a new fragment version — the reassembler keys on
-  // the TTL, so it never mixes with the directed version).
-  // Without a route the fragments flood as before. Returns the
-  // best reached count over the fragments sent.
+  // unreachable floods exactly as it is — the fragment header
+  // TTL is the packet version's TTL and is never rewritten, so
+  // the flooded copy is the same reassembly version as the
+  // directed one. Without a route the fragments flood as
+  // before. Returns the best reached count over the fragments
+  // sent.
   _transmitFragments(packet, fragments, indices) {
     const route = this._routeFor(packet);
     const meta = { packetId: packet.packet_id };
     let reached = 0;
     for (const index of indices) {
-      let fragment = fragments[index];
+      const fragment = fragments[index];
       if (route) {
         const directed = this._transmitFrameTo(fragment, route.nextHop, meta);
         if (directed > 0) {
           reached = Math.max(reached, directed);
           continue;
         }
-        this._noteRelayedTtl(packet.origin, packet.packet_id, DEFAULT_TTL);
-        fragment = encodeFragment({
-          ...decodeFragment(fragment),
-          ttl: DEFAULT_TTL,
-        });
+        // Next hop unreachable: flood the same fragment.
       }
       reached = Math.max(reached, this._transmitFrame(fragment, meta));
     }
@@ -2186,9 +2174,13 @@ export class MeshNode {
   _createPacket(type, destination, payload) {
     if (this._revokedSelf)
       throw new Error("cannot send: this identity was revoked");
+    // The TTL chain is drawn before signing: the seed's sixth
+    // step becomes the signed packet_id commitment, and the
+    // seed itself rides unsigned as the TTL-5 ttl_proof.
+    const { packet_id, ttl_proof } = ttlChainFromSeed(randomBytes(16));
     const packet = new Packet({
       type,
-      packet_id: randomBytes(16).toString("hex"),
+      packet_id,
       origin: this.nodeId,
       origin_pubkey: this.signingPubkey,
       destination: this.resolve(destination),
@@ -2196,6 +2188,7 @@ export class MeshNode {
       timestamp: microsToIso(Math.floor(this._now()) * 1000),
       payload,
       signature: null,
+      ttl_proof,
     });
     packet.signature = cryptoSign(
       null,
@@ -2454,7 +2447,7 @@ export class MeshNode {
         if (missing.length === 0) break;
         // Routed fragments (SPEC section 4.7): each missing
         // fragment is unicast to the next hop when a route is
-        // known, flooding (TTL restarted) when it is unreachable.
+        // known, flooding unchanged when it is unreachable.
         this._transmitFragments(packet, fragments, missing);
         fragmentsSent += missing.length;
         if (tracker.complete) break;
@@ -2839,6 +2832,28 @@ export class MeshNode {
       if (mine) this._sendResetAck(fragment, fromNode);
       return "invalid";
     }
+    // The fragment header TTL names the packet version being
+    // reassembled and is never rewritten in transit, so a
+    // completed packet whose own TTL differs from the header's
+    // is not the version the fragments claimed: invalid, with
+    // no delivery, relay, store or breadcrumb — the header
+    // is unauthenticated and must not lend the packet a version
+    // it does not carry. A header without a TTL (the legacy
+    // shape) mismatches too, as in the other implementations.
+    // Addressed here with hops left, it draws the same
+    // empty-bitmap reset as a poisoned reassembly, so the
+    // sender retransmits the genuine version; a TTL-0 mismatch
+    // is a dead copy and draws nothing. An invalid ttl_proof
+    // is the same: "invalid" before any of that, exactly as
+    // the schema gate answers a whole packet.
+    if (
+      fragment.ttl !== packet.ttl ||
+      !ttlProofValid(packet.packet_id, packet.ttl, packet.ttl_proof)
+    ) {
+      if (packet.destination === this.nodeId && packet.ttl > 0)
+        this._sendResetAck(fragment, fromNode);
+      return "invalid";
+    }
     // Routed ACKs: remember the return path, but only now — the
     // reassembly completed, so the packet itself can be verified.
     // fromNode delivered the completing fragment of a packet that
@@ -2969,7 +2984,8 @@ export class MeshNode {
   // the packet remembered.
   _handlePacket(packet, fromNode = null) {
     // A packet whose canonical fields or payload schema are
-    // malformed is "invalid" before any of that (see
+    // malformed, or whose ttl_proof does not authenticate its
+    // TTL, is "invalid" before any of that (see
     // packetSchemaValid): before revocation and the router, so
     // it is never remembered by deduplication and cannot poison
     // a later genuine packet reusing its id, never charged to
@@ -3010,7 +3026,7 @@ export class MeshNode {
       return "duplicate";
     if (packet.ttl === 0) return "dropped";
     if (packet.ttl < 0 || packet.ttl > DEFAULT_TTL) return "invalid";
-    if (!packet.verify()) return "invalid"; // origin/key mismatch or bad signature
+    if (!packet.verify()) return "invalid"; // origin/key mismatch, bad signature or bad ttl_proof
     // Only validly signed packets count against an origin's budget,
     // and a better-TTL copy of an already-processed packet is not
     // charged again: the origin already paid for it once.
@@ -3025,10 +3041,11 @@ export class MeshNode {
     if ((isMine || isBroadcast) && !alreadySeen) this._deliver(packet);
     if (isMine) return "delivered"; // reached its destination; no relay
 
-    // Relay the flooded copy with one hop spent. With TTL 1 the
-    // relayed copy carries TTL 0 and the next node drops it
-    // unremembered, exactly as the Python router forwards it.
-    const forwarded = new Packet({ ...packet, ttl: packet.ttl - 1 });
+    // Relay the flooded copy with one hop spent and the proof
+    // advanced one step. With TTL 1 the relayed copy carries
+    // TTL 0 and the next node drops it unremembered, exactly as
+    // the Python router forwards it.
+    const forwarded = packet.forwarded();
     const reached = this._transmitPacket(forwarded);
     // Store-and-forward: a unicast relay that reached nobody is
     // kept for the next neighbor. (The transmit contract reports
@@ -3319,9 +3336,7 @@ export class MeshNode {
           this.store.remove(packet.packet_id, packet.origin);
           continue;
         }
-        const outgoing = relay
-          ? new Packet({ ...packet, ttl: packet.ttl - 1 })
-          : packet;
+        const outgoing = relay ? packet.forwarded() : packet;
         this.store.markAttempt(packet.packet_id, packet.origin);
         if (this._transmitPacket(outgoing) > 0) {
           this.store.remove(packet.packet_id, packet.origin);

@@ -141,11 +141,11 @@ were at the edges:
   malformed test suite), pinned by the 24th behavioral-matrix case
   (96/96 cells).
 
-Remaining adversarial findings, recorded not yet fixed (next
-rounds, in order): TTL is unsigned and inflatable on a captured
-copy. (Payment-intent rewrap replay, TCP drip slowloris, timestamp
-freshness and the inbox byte budget were fixed in the following
-rounds below.)
+Remaining adversarial findings at that point, recorded not yet
+fixed (next rounds, in order): TTL is unsigned and inflatable on a
+captured copy. (Payment-intent rewrap replay, TCP drip slowloris,
+timestamp freshness, the inbox byte budget and finally the TTL
+itself were fixed in the following rounds below.)
 
 **Store-entry hardening (following round):** malformed entries
 inside a valid-JSON store file are dropped at load in all four
@@ -261,9 +261,38 @@ kept even alone over a tiny configured cap, and the message
 callback still fires for every delivery. Pinned by the 31st
 behavioral-matrix case (124/124 cells).
 
+**Authenticated TTL (following round):** the last recorded finding
+closed. The TTL was unsigned, and the old justification — inflating
+it buys nothing because of deduplication and the cap of 5 — no
+longer held: a captured spent copy could be re-inflated to TTL 5
+and re-injected in another region forever, re-flooding through the
+better-TTL dedup exception uncharged to the origin's budget,
+resurrecting into store-and-forward, and teaching a false direct
+neighbor at full TTL. All four implementations now authenticate
+the TTL with a hash chain whose commitment is the already-signed
+`packet_id` (SPEC section 2): originator seed 16 bytes,
+`packet_id = hex(step^6(seed))`, unsigned `ttl_proof` advanced one
+step per hop, decoders reject a mismatched proof, and the node
+answers `invalid` before dedup/neighbor/budget/delivery/relay/store,
+remembering nothing. The v0.8 flood-fallback TTL restart was
+removed — a legitimate restart is indistinguishable from the
+attack — so the fallback floods with the honest remaining TTL
+(gap probe 4/5 within TTL at N=50 seed 23, churn at 25 complete;
+SPEC section 4.7). Neighbor learning from a full-TTL copy now also
+requires a fresh timestamp. Honest residue: verbatim replay at the
+captured TTL remains (bounded by dedup/budget/intent expiry), and
+ACK/rotation/revocation TTLs stay unsigned under simple dedup and
+the control-frame budget. Wire change: pre-chain packets and store
+entries are rejected/dropped, vectors regenerated (11 packets
+including a TTL-4 vector, 28 negative cases), packets grew
+41 bytes JSON / 18 bytes CBOR and a unicast LOCATION now fragments
+over LoRa. Pinned by the 32nd behavioral-matrix case (128/128
+cells).
+
 Verdict: the gate again **found real flaws; the user-blocking and
 relay-crashing ones are fixed and tested**, the rest are recorded
-above. v1.0 is **not** closed by this round: remaining closing
-gates are the recorded adversarial fixes (with 4-implementation
-parity), a persona re-run against the then-fixed tree, and the
-formal spec freeze.
+above. v1.0 is **not** closed by this round: the recorded
+adversarial fixes have since landed with 4-implementation parity
+(the authenticated-TTL round above was the last), so the remaining
+closing gates are a persona re-run against the now-fixed tree and
+the formal spec freeze.

@@ -1,8 +1,8 @@
 """RMP fragmentation with reassembly (see docs/SPEC.md, section 6.5).
 
 Why fragmentation exists: the CBOR encoding (v0.2, ``rmp/codec.py``)
-shrinks a short signed packet to ~175 bytes, so it fits a 200-byte
-LoRa frame — but a 500-character text is 676 bytes even as CBOR. A
+shrinks a short signed packet to ~195 bytes, so it fits a 200-byte
+LoRa frame — but a 500-character text is 694 bytes even as CBOR. A
 radio frame cannot grow, so the packet must be split: the sender cuts
 the encoded packet into small fragments, each one a valid CBOR packet
 of its own that fits the frame, and the receiver puts the pieces back
@@ -30,9 +30,10 @@ Design decisions (read before changing this file):
 
 * **v0.8: fragments carry the TTL of their packet version.** The
   TTL is not signed (a relay must be able to decrement it — see
-  SPEC section 6.1), so one packet exists in several versions on
-  the wire at once: TTL 5 from the originator, TTL 4 from a relay,
-  and so on, differing in exactly one byte. Before v0.8 the
+  SPEC section 6.1; the hash-chain proof authenticates it instead),
+  so one packet exists in several versions on the wire at once:
+  TTL 5 from the originator, TTL 4 from a relay, and so on,
+  differing in the TTL byte and the 16 proof bytes. Before v0.8 the
   reassembler collected fragments by packet_id only and mixed the
   versions — the reassembled packet's TTL was whichever version
   supplied the TTL chunk, not the hop count actually traveled, and
@@ -48,12 +49,16 @@ Design decisions (read before changing this file):
   version then re-fragments the forwarded packet with the
   decremented TTL (``Node._transmit`` passes ``packet.ttl``), so
   the next hop's fragments carry the next version. Fragments
-  without key 8 (older implementations) still reassemble, keyed
-  under TTL ``None`` — they never mix with versioned fragments of
-  the same packet. The TTL is not covered by the packet signature
-  (it never was), and it is not covered by the fragment CRC either:
-  a tampered TTL only moves a fragment to another version's
-  partial. That bounds the damage only for tampered TTLs: a forged
+  without key 8 (older implementations) still reassemble in the
+  reassembler, keyed under TTL ``None`` — they never mix with
+  versioned fragments of the same packet — but a node rejects a
+  completed reassembly whose fragment header TTL differs from the
+  packet's TTL (``None`` included), on poisoned-reassembly terms:
+  the header is never rewritten in transit, so a mismatch is a
+  relabeled or mixed version. The header TTL is not covered by the
+  packet signature or the fragment CRC either: a tampered header
+  TTL only moves a fragment to another version's partial, whose
+  completion the mismatch check then refuses. That bounds the damage only for tampered TTLs: a forged
   fragment carrying the *same* TTL and total as the genuine version
   wins a slot in the real partial (first writer wins per index),
   and the reassembled packet then fails signature verification.

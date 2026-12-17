@@ -52,40 +52,79 @@ same in both encodings, and the signature verifies in both.
 |---|---|---|
 | `version` | int | Wire version. `1` = JSON, `2` = CBOR. Any other version → packet rejected. |
 | `type` | string | `TEXT`, `LOCATION`, `SOS`, `BROADCAST`, `PAYMENT_INTENT`, `ACK` |
-| `packet_id` | string | UUID (32 hex). Identifies the packet together with `origin` — an id is only unique per origin, so deduplication and store-and-forward key on the (`packet_id`, `origin`) pair (section 4). |
+| `packet_id` | string | 32 hex: the signed TTL hash-chain commitment (see below), not a freely chosen UUID. Identifies the packet together with `origin` — an id is only unique per origin, so deduplication and store-and-forward key on the (`packet_id`, `origin`) pair (section 4). |
 | `origin` | string | `node_id` of the sender (SHA-256 of the public key, section 3). |
 | `origin_pubkey` | string | Sender's Ed25519 public key, in base64. It travels along so any node can verify the signature without a key server. |
 | `destination` | string | `node_id` of the recipient, or `"*"` (broadcast — everyone receives). |
-| `ttl` | int | Remaining hops (default 5, maximum 5). Each retransmission decreases it by 1. At 0, the packet is discarded. |
+| `ttl` | int | Remaining hops (default 5, maximum 5). Each retransmission decreases it by 1 and advances `ttl_proof` one hash step. At 0, the packet is discarded. |
+| `ttl_proof` | string | Base64 of 16 bytes: the hash-chain proof authenticating `ttl` against the signed `packet_id` commitment (see below). Not signed, like `ttl` itself. |
 | `timestamp` | string | ISO 8601 in UTC, creation time. |
 | `payload` | object | Content, according to the type (section 2.1). |
-| `signature` | string | Ed25519 signature (base64) over the fields above **except `ttl`, the version and the signature itself**, in canonical form (JSON with sorted keys, no spaces). The version is left out since v0.2 so the same signature verifies in JSON and in CBOR (section 2.2). |
+| `signature` | string | Ed25519 signature (base64) over the fields above **except `ttl`, `ttl_proof`, the version and the signature itself**, in canonical form (JSON with sorted keys, no spaces). The version is left out since v0.2 so the same signature verifies in JSON and in CBOR (section 2.2). |
 
-### Why is the TTL left out of the signature?
+### Why is the TTL left out of the signature — and how is it authenticated?
 
 Each retransmission decreases the TTL. If it were signed, the original
 signature would stop being valid at the first hop. TTL is not content — it
-is a hop counter — and inflating it gives the attacker no advantage: each
-node retransmits the same (`packet_id`, `origin`) only once
-(deduplication, section 4),
-and the receiver rejects a TTL above the maximum (5).
+is a hop counter — but leaving it merely unsigned was a real flaw, not a
+free choice: a captured copy could be **inflated** back to TTL 5 and
+re-injected in another region, resetting its radius forever (packets have
+no age limit, section 10), re-flooding nodes through the better-TTL
+dedup exception without charging the origin's budget, resurrecting a
+spent copy into store-and-forward, and — at full TTL — teaching the
+origin as a direct neighbor on transports that cannot name the sender.
+Deduplication and the maximum of 5 bound each injection; they do not
+make the radius enforceable.
+
+The TTL is therefore authenticated by a **hash chain** whose commitment
+is the already-signed `packet_id`. Let `step(x)` be the first 16 bytes
+of SHA-256(x). The originator draws a random 16-byte seed, sets
+`packet_id = hex(step^6(seed))`, and sends the packet at TTL 5 with
+`ttl_proof = seed`. A relay spending one hop sends TTL−1 with
+`ttl_proof` advanced one step, so at TTL `t` the proof is
+`step^(5-t)(seed)` and any receiver can check
+`step^(t+1)(ttl_proof) == bytes(packet_id)`. Claiming a higher TTL than
+the captured copy held requires an earlier chain value — a 128-bit
+preimage that was never disclosed; hashing only runs forward. Spending
+hops is the only direction the chain allows, so no relay can restart
+or raise a TTL either (the v0.8 flood-fallback TTL restart was removed
+for exactly this reason — a legitimate restart is indistinguishable
+from the attack; section 4.7 records the measured cost). A packet whose
+proof does not authenticate its TTL is malformed: decoders reject it,
+and the node answers `invalid` before deduplication, neighbor
+learning, the origin's budget, delivery, relay or store, remembering
+nothing — an inflated copy cannot poison the genuine one.
+
+Honest residue: replaying a captured copy **verbatim, at the TTL it
+was captured with**, remains possible — whoever heard the originator
+holds the seed and can re-inject that copy at TTL 5. That is replay,
+bounded by deduplication, the per-origin budget and (for payment
+intents) intent deduplication and expiry; neighbor learning from a
+full-TTL copy additionally requires a fresh timestamp (section 4.2),
+so an old capture cannot renew a false presence. The ACK, rotation
+and revocation frames still carry an unsigned TTL of their own: they
+are applied or forwarded once per node under simple deduplication
+(no better-TTL exception) and the control-frame budget, so inflating
+one buys at most one extended flood per node of an idempotent frame —
+a recorded residue, bounded by the 200-byte control-frame cap that a
+chain proof would break.
 
 ### 2.2 CBOR encoding (v0.2) — the compact form
 
-The JSON packet is ~515 bytes with its signature — too big for a
+The JSON packet is ~557 bytes with its signature — too big for a
 200-byte LoRa frame. The CBOR encoding (``rmp/codec.py``) carries the
-same logical packet in ~175 bytes. Measured sizes (signed packets,
+same logical packet in ~194 bytes. Measured sizes (signed packets,
 Ed25519 signature included):
 
 | Packet | JSON (v1) | CBOR (v2) | Fits LoRa (200 B)? |
 |---|---|---|---|
-| TEXT `"hi"` (unicast) | 516 B | 176 B | ✅ yes |
-| SOS `"help"` (broadcast) | 434 B | 146 B | ✅ yes |
-| LOCATION (unicast, no note) | 539 B | 196 B | ✅ yes |
-| BROADCAST (official) | 480 B | 158 B | ✅ yes |
-| TEXT, 500 characters | 1,014 B | 676 B | ✅ yes — 6 fragments of at most 200 B each (section 6.5) |
+| TEXT `"hi"` (unicast) | 557 B | 194 B | ✅ yes |
+| SOS `"help"` (broadcast) | 475 B | 164 B | ✅ yes |
+| LOCATION (unicast, no note) | 580 B | 214 B | ❌ no — 2 fragments (section 6.5) |
+| BROADCAST (official) | 521 B | 176 B | ✅ yes |
+| TEXT, 500 characters | 1,055 B | 694 B | ✅ yes — 6 fragments of at most 200 B each (section 6.5) |
 
-How the size is achieved (a CBOR map with integer keys 1–9):
+How the size is achieved (a CBOR map with integer keys 1–10):
 
 | Key | Content |
 |---|---|
@@ -98,6 +137,7 @@ How the size is achieved (a CBOR map with integer keys 1–9):
 | `7` | timestamp, int — microseconds since the Unix epoch (integer, not float, so the round-trip is exact) |
 | `8` | payload, encoded per type (TEXT: the bare string; encrypted TEXT: `[ephemeral_pubkey, nonce, ciphertext]`; LOCATION/SOS/BROADCAST: small maps with integer keys; anything else: the dict as-is) |
 | `9` | signature, 64 raw bytes (or null when unsigned) |
+| `10` | ttl_proof, 16 raw bytes (the TTL hash-chain proof, section 2) |
 
 Two things are deliberately NOT in the CBOR map:
 
@@ -137,7 +177,7 @@ construction-order spelling, so frames written before canonical
 encoding verify and relay (and come out canonical). The conformance
 vectors both implementations are pinned to are described in
 `docs/INTEROP.md`.
-Base64 fields (`origin_pubkey`, `signature`, the encrypted-text
+Base64 fields (`origin_pubkey`, `signature`, `ttl_proof`, the encrypted-text
 envelope, a payment intent's signature) must be in canonical form —
 the exact spelling the encoder produces. Junk characters, excess
 padding and non-zero trailing bits are a second spelling of the same
@@ -145,7 +185,11 @@ signed bytes, and decoders disagree on them (one discards junk, the
 other rejects the packet), so a non-canonical spelling is malformed
 and must be rejected.
 The packet field set is exact in both encodings: CBOR keys are
-exactly 1–9 and JSON carries exactly the ten v1 fields. An unknown
+exactly 1–10 and JSON carries exactly the eleven v1 fields. A missing
+`ttl_proof`, or one that does not authenticate the TTL against the
+signed `packet_id` commitment, is malformed in both encodings — a
+packet from before authenticated TTL is rejected, not relayed as a
+second spelling. An unknown
 key/field or a missing signature field is malformed, not an extension
 one implementation relays while another drops it. The shared
 `negative_cases` conformance vectors pin these and the other
@@ -288,12 +332,16 @@ order:
    (relayed further) — a node that first heard the packet via a long
    detour must not let that stale copy starve the nodes behind it
    (section 4.1, `docs/ROUTING_AT_SCALE.md`).
-2. **Valid TTL?** → `ttl < 0` or `ttl > 5` → discard. `ttl == 0` →
-   discard (hops exhausted) — and a TTL-0 copy is dropped WITHOUT
-   being remembered, so a later live copy of the same packet is still
-   processed. Invalid packets (steps 3–4) are likewise not remembered,
-   so a forged copy cannot make the genuine packet look like a
-   duplicate.
+2. **Valid TTL and proof?** → `ttl < 0` or `ttl > 5`, or a
+   `ttl_proof` that does not authenticate the TTL against the signed
+   `packet_id` commitment (section 2) → `invalid`, remembered
+   nowhere: an inflated copy cannot poison the genuine one, teach a
+   neighbor, or charge the origin's budget. `ttl == 0` with a genuine
+   proof → discard (hops exhausted) — and a TTL-0 copy is dropped
+   WITHOUT being remembered, so a later live copy of the same packet
+   is still processed. Invalid packets (steps 3–4) are likewise not
+   remembered, so a forged copy cannot make the genuine packet look
+   like a duplicate.
 3. **Coherent origin?** → `SHA-256(origin_pubkey) != origin` → discard.
 4. **Valid signature?** → No → discard, without replying to the sender
    (no information is given to attackers).
@@ -302,7 +350,7 @@ order:
    not relayed, not stored — and no reply is sent.
 6. **Is it for me (or broadcast)?** → Deliver to the application (inbox).
 7. **Is it for another node and is there TTL left?** → Retransmit to all
-   neighbors with TTL−1.
+   neighbors with TTL−1 and the `ttl_proof` advanced one hash step.
 8. **Specific destination not reached by anyone?** → Store in
    store-and-forward (section 4.3) to try again later.
 
@@ -356,7 +404,10 @@ the origin of an unverified packet may be forged, so neither makes
 the origin a neighbor. Where the transport reports who handed over
 the frame, that sender is the neighbor (the Python reference); where
 it cannot (the Android radios today), only an unrelayed packet
-(full TTL) whose signature verifies teaches the origin as a neighbor.
+(full TTL, proof genuine) whose signature verifies **and whose signed
+timestamp is fresh** (within 300 s, the beacon window) teaches the
+origin as a neighbor — an old captured full-TTL copy still delivers,
+but it no longer renews a false presence.
 Beacons are how
 a node finds out who is in direct radio range *before* anyone sends a
 message, and how it learns their X25519 keys for automatic encryption.
@@ -932,33 +983,33 @@ intermittent (about half the runs with the same seed): at the node
 where the detour diverges, the via-victim route and the detour tie
 exactly, and the route table keeps the first-arrived — so the pair
 delivers when the route avoids the victim and is lost when it goes
-via it. Fixed in v0.8: the flood fallback **restarts the TTL to
-`DEFAULT_TTL`** (5). Hops spent walking toward a dead next hop no
-longer count against the flood that routes around it, so the
-diagnosed pair delivers deterministically (the gap probe is 5/5
-within TTL at N=50 seed 23 — `tests/test_gap_diagnosis.py` — and
-19/19 within TTL at 50 nodes across the 3-seed churn table in
-`docs/ROUTING_AT_SCALE.md`, at 8.2 transmissions per delivered
-message, up from 4.5). The restart is
-narrow on purpose: only a **failed directed send** restarts the
-TTL. A packet that floods because no route is known keeps what TTL
-it has left, so TTL 5 still caps how far a flood can reach from the
-origin, and the flood itself is still capped at 5 hops from the
-fallback node. The two other candidates were set aside, not
-rejected: TTL applying only to floods would lift routed reach to
-the whole mesh but removes TTL as the safety net against transient
-routing loops during convergence — the diagnosis itself shows stale
-routes pointing back through the dead relay, so that option needs a
-loop-safety proof first — and keeping alternate routes reduces how
-often the fallback triggers but does not fix the case where no
-valid alternate exists (a distance-vector node cannot see whether
-its alternate traverses the dead relay). One subtlety the fix
-needs: the fallback node records the relayed TTL 5 **before**
-transmitting (`Router.note_relayed_ttl` / `noteRelayedTtl`). The
-medium delivers synchronously, so a neighbor's copy of the flood
-coming back — a stale route points back through the fallback node —
-must look like a duplicate, not a second flood. Convergence
-rounds should scale with the network diameter, or metric
+via it. v0.8 briefly fixed this by restarting the flood fallback's
+TTL to `DEFAULT_TTL` (5), and the gap probe delivered 5/5 within TTL
+at N=50 seed 23 — at 8.2 transmissions per delivered message, up
+from 4.5. That restart was then **removed** when the TTL became
+hash-chain authenticated (section 2): a relay that can raise a TTL
+is indistinguishable from an attacker inflating a captured copy, and
+the chain makes raising impossible by construction. The fallback
+flood now carries the packet (or fragment) with its honest remaining
+TTL and proof, unchanged. Measured cost of the trade: the gap probe
+is back to **4/5** within TTL at N=50 seed 23
+(`tests/test_gap_diagnosis.py` — the fixed-topology pair dies at TTL 0
+on the 3-hop detour with 2 hops left, and delivers whenever the
+detour fits what remains), churn at 25 nodes stays complete, and
+delivery after reconvergence is still complete at every size. The
+loss window is narrow — messages sent in the ~120 s before a dead
+relay is detected, whose live detour is longer than the TTL the
+routed leg left — and store-and-forward plus reliable retransmission
+recover the fragmented unicast case late rather than never. What the
+trade buys is that TTL 5 is an enforceable radius again: no captured
+copy can be re-inflated into a fresh flood. The two other candidates
+remain set aside, not rejected: TTL applying only to floods would
+lift routed reach to the whole mesh but removes TTL as the safety
+net against transient routing loops during convergence, and keeping
+alternate routes reduces how often the fallback triggers but does
+not fix the case where no valid alternate exists (a distance-vector
+node cannot see whether its alternate traverses the dead relay).
+Convergence rounds should scale with the network diameter, or metric
 improvements should trigger updates too — the next routing step,
 now with the churn numbers to weigh it against.
 
@@ -1015,7 +1066,7 @@ wiring (`Routing.kt`, `MeshNode.kt`); the JavaScript node mirrors
 it too (`impl-js/routing.mjs`, `impl-js/node.mjs`: feasibility
 condition, source table, ETX link costs from beacon gaps, damped
 triggered updates, retractions, routed unicast and fragments with
-the TTL-restart flood fallback — in simulation over the emulated
+the honest-remaining-TTL flood fallback — in simulation over the emulated
 medium and live against the Python reference, never a radio
 result). Its transport is the caller's: a directed send needs a
 `transmitTo` callback naming the next hop (the emulated medium
@@ -1170,17 +1221,19 @@ a JavaScript run, not a Python or Rust one.
 ### 6.3 LoRa and packet size — fixed for short messages in v0.2
 
 **What v0.1 found (still true for JSON):** an RMP packet in JSON with
-an Ed25519 signature is **~515 bytes** — it does not fit in a 200-byte
+an Ed25519 signature is **~557 bytes** — it does not fit in a 200-byte
 LoRa frame, even with short text. Raw JSON bytes sent over simulated
 LoRa are still rejected (the test
 `test_lora_pacote_json_nao_cabe_na_v01` proves it).
 
 **What v0.2 fixed:** the CBOR encoding (section 2.2) shrinks the same
-packet to **~175 bytes**, so short TEXT, SOS, LOCATION and BROADCAST
-packets now travel over (simulated) LoRa. Nodes send CBOR on LoRa and
+packet to **~194 bytes**, so short TEXT, SOS and BROADCAST packets
+travel over (simulated) LoRa in one frame; a unicast LOCATION
+(214 bytes since the TTL proof joined the packet) travels as two
+fragments. Nodes send CBOR on LoRa and
 keep JSON on the other transports when it fits their frame cap; when
-JSON does not fit but CBOR does — an encrypted unicast is ~648 bytes
-as JSON, over BLE's 512-byte cap, and ~245 as CBOR — the node sends
+JSON does not fit but CBOR does — an encrypted unicast is ~689 bytes
+as JSON, over BLE's 512-byte cap, and ~263 as CBOR — the node sends
 CBOR on that transport too, so an encrypted text can ride BLE instead
 of depending entirely on Wi-Fi Direct. `Packet.from_bytes` accepts
 both, and the signature verifies in either encoding.
@@ -1203,7 +1256,9 @@ least one TCP peer **and** has already received something from that
 destination via TCP before. It is an honest heuristic, documented in the
 code (`rmp/node.py`). Only a genuine, unrelayed packet counts as
 "received from that destination": signature valid, origin consistent
-with its key, not revoked, full TTL. The claimed origin used to be
+with its key, not revoked, full TTL with a genuine proof, and a fresh
+signed timestamp (within 300 s) — an old captured copy cannot renew
+the heuristic. The claimed origin used to be
 recorded before any verification, so a forged packet naming any victim
 taught the heuristic (and the neighbor table) and a later send to that
 victim left store-and-forward without reaching anyone. The heard set is
@@ -1231,7 +1286,7 @@ router sees it.
 (v0.4, so the destination can ACK a partial reassembly), omitted for
 broadcasts |
 | `8` | TTL of the packet version this fragment belongs to (v0.8,
-fragment versioning — see below), omitted for legacy fragments |
+fragment versioning — see below); a fragment without it no longer completes a packet at a node (see below) |
 
 Rules:
 
@@ -1249,8 +1304,8 @@ Rules:
 * **TTL counts hops, not fragments.** A relay reassembles, then
   routes the packet once, decreasing the TTL by 1 — not once per
   fragment.
-* **Fragment versioning (v0.8).** The TTL is not signed (section
-  6.1), so one packet exists in several versions on the wire at
+* **Fragment versioning (v0.8).** The TTL decreases per hop (section
+  2), so one packet exists in several versions on the wire at
   once (TTL 5 from the originator, TTL 4 from a relay, and so on),
   differing in one byte. Before v0.8 the reassembler collected
   fragments by packet_id only and mixed the versions — the
@@ -1274,13 +1329,17 @@ Rules:
   lent by a same-id packet addressed elsewhere that it was
   relaying. The snapshot a destination ACKs from names its own
   destination for the same reason. A relay that reassembles a version then
-  re-fragments the forwarded packet with the decremented TTL, so
-  the next hop's fragments carry the next version. Fragments
-  without key 8 (older implementations) still reassemble, keyed
-  under their own version, and never mix with versioned fragments
-  of the same packet. The TTL is not covered by the packet
-  signature (it never was) or by the fragment CRC: a tampered TTL
-  only moves a fragment to another version's partial. That bounds
+  re-fragments the forwarded packet with the decremented TTL and
+  the advanced proof, so the next hop's fragments carry the next
+  version. The header TTL is unauthenticated and is never rewritten
+  in transit — the flood fallback carries fragments unchanged, like
+  whole packets — so a completed reassembly whose header TTL differs
+  from the reassembled packet's own TTL (including a legacy fragment
+  with no key 8) is invalid at the node: no delivery, relay, store
+  or ACK breadcrumb, and the same empty-bitmap reset as a poisoned
+  reassembly when it was addressed here with hops left. A tampered
+  header TTL therefore only moves a fragment to another version's
+  partial, whose completion then fails that check. That bounds
   tampered TTLs only: a forged fragment with the *same* TTL and
   total as the genuine version wins a slot in the real partial
   (fragments are unauthenticated -- CRC32 is not a MAC), and the
@@ -1896,7 +1955,10 @@ Honest list — each item is a real limitation, not a detail:
    packet (including an old official announcement) still delivers,
    and replay of old packets is bounded only by deduplication
    (10,000 ids) and, for payment intents, by intent deduplication
-   and expiry. Beacons are stricter because they prove presence
+   and expiry. The TTL hash chain (section 2) bounds replay to the
+   radius the copy was captured with — a spent copy cannot be
+   re-inflated — but a verbatim full-TTL capture replays at full
+   radius; only neighbor learning is freshness-gated. Beacons are stricter because they prove presence
    now: counter plus a ±5-minute freshness window (section 4.4).
    A node whose clock is wrong by more than 5 minutes can still
    have its packets and beacons rejected by correctly clocked
@@ -1975,14 +2037,31 @@ docs/SPEC.md           this document
 
 ### v1.0 freeze candidate (Dec/2026) — internal spec review
 
+* **Authenticated TTL (hash chain).** The last recorded adversarial
+  finding — TTL unsigned and inflatable on a captured copy — is
+  closed by the hash-chain proof of section 2: `packet_id` is
+  redefined as the signed chain commitment (no longer a freely
+  chosen UUID), a mandatory unsigned `ttl_proof` (JSON field, CBOR
+  key 10) authenticates each copy's TTL, decoders reject a
+  mismatched proof, and the v0.8 flood-fallback TTL restart is
+  removed (fallback floods with the honest remaining TTL; the gap
+  probe measures 4/5 within TTL at N=50 seed 23, section 4.7).
+  Neighbor learning from a full-TTL copy now also requires a fresh
+  timestamp. This is a wire change: packets and store entries from
+  before it are rejected/dropped, the conformance vectors were
+  regenerated deliberately (11 packets including a TTL-4 vector, 28
+  negative cases), and the behavioral matrix gained its 32nd case
+  (128/128 cells) in all four implementations. Packet sizes grew by
+  41 bytes JSON / 18 bytes CBOR; a unicast LOCATION no longer fits
+  one LoRa frame and fragments. ACK/rotation/revocation TTLs remain
+  unsigned as a bounded, recorded residue (section 2).
 * This document was reviewed internally against the four
   implementations (Python, Kotlin, JavaScript, Rust): stale status
   claims were corrected (the Android app compiles into a debug APK;
   routing is distance-vector with a flooding fallback, not flooding
   only; the limits in section 10 are current, not v0.1's), and
   section 14 now states the implementation matrix, what conformance
-  means, the freeze rules and the post-v1.0 limits. No wire format
-  changed in this review; the conformance vectors are untouched.
+  means, the freeze rules and the post-v1.0 limits.
   External peer review, a community pilot and real-radio results
   remain post-v1.0 limits (section 14.4) — recorded, not claimed.
 
@@ -2343,8 +2422,10 @@ An implementation conforms to this specification when it:
   implementation updated or explicitly left behind with its scope
   restated.
 * Decoders keep accepting the older spellings this document names
-  (for example pre-canonical CBOR map order and fragments without
-  the TTL key); encoders write only the canonical spelling.
+  (for example pre-canonical CBOR map order); encoders write only
+  the canonical spelling. Spellings this document retires — a packet
+  without `ttl_proof`, a fragment completion without the TTL key —
+  are rejected, as section 2 and 6.5 state.
 * Editorial fixes that change no behavior are welcome and need no
   vector regeneration — but a correction to a claim about behavior
   is not editorial.

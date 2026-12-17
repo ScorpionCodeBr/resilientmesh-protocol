@@ -1,28 +1,78 @@
 package br.dev.scorpioncode.rmp
 
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Base64
-import java.util.UUID
 
 // ---------------------------------------------------------------------------
 // RMP packet format (see docs/SPEC.md, section 2).
 //
 // A packet is the same logical object in two encodings: JSON (v1, the
-// original) and CBOR (v2, about half the size, fits a 200-byte LoRa
-// frame). The Ed25519 signature covers the semantic content only —
+// original) and CBOR (v2, about half the size; a short text still
+// fits a 200-byte LoRa frame, larger packets fragment). The Ed25519
+// signature covers the semantic content only —
 // type, ids, origin, destination, timestamp, payload — as canonical
 // JSON, so the same signature verifies in both encodings and a relay
-// can transcode without the sender's private key. TTL and version are
-// NOT signed (the TTL must change at every hop).
+// can transcode without the sender's private key. TTL, ttl_proof and
+// version are NOT signed (the TTL must change at every hop); the TTL
+// is authenticated instead by the hash chain below, whose commitment
+// is the signed packet_id.
 // ---------------------------------------------------------------------------
 
 const val PROTOCOL_VERSION = 1
 const val CBOR_VERSION = 2
 const val DEFAULT_TTL = 5
 const val BROADCAST_DESTINATION = "*"
+
+/** Length of a TTL hash-chain value (seed, proof and packet_id alike). */
+const val TTL_PROOF_BYTES = 16
+
+/**
+ * One step of the TTL hash chain: the first 16 bytes of SHA-256.
+ *
+ * The originator picks a random 16-byte seed. The signed packet_id
+ * is the commitment `step^6(seed)` (32 hex chars) and the unsigned
+ * ttl_proof carried at TTL `t` is `step^(5-t)(seed)`, so a receiver
+ * checks `step^(ttl+1)(ttl_proof)` against the packet_id. A relay
+ * can only advance the proof one step while spending one hop; it
+ * cannot run the chain backwards to inflate the TTL, and nobody
+ * can restart a spent hop budget without the originator's seed
+ * preimage. At TTL 5 the proof is the seed itself.
+ */
+fun ttlChainStep(value: ByteArray): ByteArray =
+    MessageDigest.getInstance("SHA-256").digest(value).copyOf(TTL_PROOF_BYTES)
+
+/** [ttlChainStep] applied [times] times (a fresh array every call). */
+fun ttlChainSteps(value: ByteArray, times: Int): ByteArray {
+    var current = value.copyOf()
+    repeat(times) { current = ttlChainStep(current) }
+    return current
+}
+
+/**
+ * True when [ttlProof] proves [ttl] against the signed [packetId]
+ * commitment: TTL within `0..DEFAULT_TTL`, proof exactly
+ * [TTL_PROOF_BYTES] bytes, and `step^(ttl+1)(proof)` equal to the
+ * packet_id bytes. A packet_id that is not 32 hex chars proves
+ * nothing.
+ */
+fun ttlProofValid(ttl: Int, ttlProof: ByteArray, packetId: String): Boolean {
+    if (ttl !in 0..DEFAULT_TTL) return false
+    if (ttlProof.size != TTL_PROOF_BYTES) return false
+    // hexToBytes does not reject non-hex characters, so check the
+    // spelling first: only 32 hex chars name a commitment.
+    if (packetId.length != TTL_PROOF_BYTES * 2 ||
+        !packetId.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    ) {
+        return false
+    }
+    val commitment = packetId.hexToBytes()
+    return MessageDigest.isEqual(ttlChainSteps(ttlProof, ttl + 1), commitment)
+}
 
 /** Receiver cap on one encoded packet frame, in bytes (SPEC 2.2).
  * Aligned with the fragment-reassembly cap ([MAX_REASSEMBLED_BYTES]):
@@ -91,6 +141,17 @@ fun microsToTimestamp(micros: Long): String {
 /**
  * An RMP packet. Treat as immutable in practice: to relay, create a
  * copy with a smaller TTL ([forwarded]), never edit the received packet.
+ *
+ * Origination: with neither [packetId] nor [ttlProof] given, a fresh
+ * random 16-byte seed is drawn before signing — the packet_id is its
+ * hash-chain commitment `step^6(seed)` and [ttlProof] is
+ * `step^(5-ttl)(seed)` (the seed itself at the default TTL 5), so the
+ * signature covers the commitment. With only [ttlProof] given, the
+ * packet_id is derived from it at this TTL. With only [packetId]
+ * given, no proof can be derived for it — the packet carries a zero
+ * proof and does not verify; that form exists for malformed-packet
+ * tests and decoders that supply both fields. Decoders always pass
+ * both, exactly as they arrived on the wire.
  */
 class RmpPacket(
     val type: PacketType,
@@ -99,13 +160,55 @@ class RmpPacket(
     val destination: String,
     val payload: Map<String, JsonValue>,
     val ttl: Int = DEFAULT_TTL,
-    val packetId: String = UUID.randomUUID().toString().replace("-", ""),
+    packetId: String? = null,
     val timestamp: String = nowTimestamp(),
     val signature: ByteArray? = null,
+    ttlProof: ByteArray? = null,
 ) {
+    /** The signed hash-chain commitment: `step^6(seed)`, 32 hex chars. */
+    val packetId: String
+
+    /** Unsigned TTL proof for this hop: `step^(5-ttl)(seed)`, 16 bytes. */
+    val ttlProof: ByteArray
+
+    init {
+        when {
+            packetId != null && ttlProof != null -> {
+                this.packetId = packetId
+                this.ttlProof = ttlProof.copyOf()
+            }
+            ttlProof != null -> {
+                this.ttlProof = ttlProof.copyOf()
+                this.packetId = if (ttl in 0..DEFAULT_TTL) {
+                    ttlChainSteps(this.ttlProof, ttl + 1).toHex()
+                } else {
+                    // No commitment exists for an out-of-range TTL;
+                    // derive the full-chain value so the packet is
+                    // still well-formed enough to be rejected as
+                    // invalid, never to verify.
+                    ttlChainSteps(this.ttlProof, DEFAULT_TTL + 1).toHex()
+                }
+            }
+            packetId != null -> {
+                this.packetId = packetId
+                this.ttlProof = ByteArray(TTL_PROOF_BYTES)
+            }
+            else -> {
+                val seed = ByteArray(TTL_PROOF_BYTES).also {
+                    SecureRandom().nextBytes(it)
+                }
+                this.packetId = ttlChainSteps(seed, DEFAULT_TTL + 1).toHex()
+                this.ttlProof = if (ttl in 0..DEFAULT_TTL) {
+                    ttlChainSteps(seed, DEFAULT_TTL - ttl)
+                } else {
+                    seed
+                }
+            }
+        }
+    }
     // -- construction ------------------------------------------------------
 
-    /** All fields that go into the signature (everything except it and the TTL). */
+    /** All fields that go into the signature (everything except it, the TTL and the ttl_proof; the packet_id commitment is signed). */
     fun fieldsForSigning(): Map<String, JsonValue> {
         val fields = LinkedHashMap<String, JsonValue>()
         fields["type"] = type.wireName
@@ -126,13 +229,23 @@ class RmpPacket(
     fun sign(signFn: (ByteArray) -> ByteArray): RmpPacket =
         copy(signature = signFn(canonicalSigningBytes()))
 
-    /** True when the signature is present and valid for these fields. */
+    /** True when the signature is present and valid for these fields
+     * AND the ttl_proof proves this TTL against the signed packet_id
+     * commitment. Either half alone is not verification: a genuine
+     * signature with an inflated TTL (proof not advanced with it)
+     * does not verify. */
     fun verify(): Boolean {
         val sig = signature ?: return false
-        return Crypto.verifySignatureQuiet(originPubkey, sig, canonicalSigningBytes())
+        return ttlProofValid(ttl, ttlProof, packetId) &&
+            Crypto.verifySignatureQuiet(originPubkey, sig, canonicalSigningBytes())
     }
 
-    /** Copy of this packet with the given fields replaced. */
+    /** True when the ttl_proof alone proves this TTL (see [ttlProofValid]). */
+    fun ttlProofValid(): Boolean = ttlProofValid(ttl, ttlProof, packetId)
+
+    /** Copy of this packet with the given fields replaced. The proof
+     * is copied, never shared: mutating one packet's proof array must
+     * not rewrite another's. */
     fun copy(
         type: PacketType = this.type,
         origin: String = this.origin,
@@ -143,24 +256,30 @@ class RmpPacket(
         packetId: String = this.packetId,
         timestamp: String = this.timestamp,
         signature: ByteArray? = this.signature,
-    ): RmpPacket = RmpPacket(type, origin, originPubkey, destination, payload, ttl, packetId, timestamp, signature)
+        ttlProof: ByteArray = this.ttlProof,
+    ): RmpPacket = RmpPacket(
+        type, origin, originPubkey, destination, payload, ttl, packetId,
+        timestamp, signature, ttlProof.copyOf(),
+    )
 
-    /** Copy with TTL decreased by 1, ready to relay (signature kept: TTL is not signed). */
-    fun forwarded(): RmpPacket = copy(ttl = ttl - 1)
-
-    /** Copy with `ttl` hops left, signature kept (TTL is not signed).
-     * Used by the flood fallback (SPEC section 4.7): when a directed
-     * send fails, the fallback flood restarts the hop budget instead
-     * of spending what the routed leg already used up. */
-    fun withTtl(ttl: Int): RmpPacket = copy(ttl = ttl)
+    /** Copy ready to relay: TTL decreased by 1 and the proof advanced
+     * one chain step (a fresh array), signature kept — neither TTL
+     * nor proof is signed, the packet_id commitment is. There is no
+     * way to raise the TTL again: that would need a chain preimage. */
+    fun forwarded(): RmpPacket =
+        copy(ttl = ttl - 1, ttlProof = ttlChainStep(ttlProof))
 
     // -- JSON (v1) ---------------------------------------------------------
 
     /** Dictionary ready for JSON (bytes become base64). */
     fun toDict(): Map<String, JsonValue> {
+        require(ttlProof.size == TTL_PROOF_BYTES) {
+            "packet has no ttl_proof to encode"
+        }
         val data = LinkedHashMap<String, JsonValue>(fieldsForSigning())
         data["version"] = PROTOCOL_VERSION
         data["ttl"] = ttl
+        data["ttl_proof"] = ttlProof.toBase64()
         data["signature"] = signature?.toBase64()
         return data
     }
@@ -181,6 +300,7 @@ class RmpPacket(
             originPubkey.contentEquals(other.originPubkey) &&
             destination == other.destination && payload == other.payload &&
             ttl == other.ttl && packetId == other.packetId &&
+            ttlProof.contentEquals(other.ttlProof) &&
             timestamp == other.timestamp &&
             (signature == null) == (other.signature == null) &&
             (signature == null || signature.contentEquals(other.signature))
@@ -194,6 +314,7 @@ class RmpPacket(
         result = 31 * result + payload.hashCode()
         result = 31 * result + ttl
         result = 31 * result + packetId.hashCode()
+        result = 31 * result + ttlProof.contentHashCode()
         result = 31 * result + timestamp.hashCode()
         result = 31 * result + (signature?.contentHashCode() ?: 0)
         return result
@@ -234,7 +355,8 @@ class RmpPacket(
         fun fromDict(data: Map<String, JsonValue>): RmpPacket {
             val expected = setOf(
                 "version", "type", "packet_id", "origin", "origin_pubkey",
-                "destination", "ttl", "timestamp", "payload", "signature",
+                "destination", "ttl", "ttl_proof", "timestamp", "payload",
+                "signature",
             )
             if (data.keys != expected) {
                 // JS/Rust require this exact field set. An unknown
@@ -263,6 +385,28 @@ class RmpPacket(
                         }
                     else -> throw IllegalArgumentException("signature is not a base64 string or null")
                 }
+                // ttl_proof is required, canonical base64 (the
+                // re-encode check in base64ToBytes) of exactly 16
+                // bytes — a missing, mistyped or wrong-length proof
+                // is malformed, never an unproven packet. An old
+                // store entry without it is dropped on load by the
+                // exact field set above.
+                val ttlProof = (data["ttl_proof"] as? String
+                    ?: throw IllegalArgumentException("missing ttl_proof")).base64ToBytes()
+                if (ttlProof.size != TTL_PROOF_BYTES) {
+                    throw IllegalArgumentException("ttl_proof must be $TTL_PROOF_BYTES raw bytes")
+                }
+                // The proof must authenticate the TTL against the
+                // signed packet_id commitment at decode time, like
+                // the other implementations: an inflated TTL is
+                // malformed on the wire, not a packet to relay.
+                val ttl = (data["ttl"] as? Number)?.toIntExact("ttl")
+                    ?: throw IllegalArgumentException("missing ttl")
+                val packetId = data["packet_id"] as? String
+                    ?: throw IllegalArgumentException("missing packet_id")
+                if (!ttlProofValid(ttl, ttlProof, packetId)) {
+                    throw IllegalArgumentException("ttl_proof does not authenticate the ttl")
+                }
                 return RmpPacket(
                     type = pktType,
                     origin = data["origin"] as? String ?: throw IllegalArgumentException("missing origin"),
@@ -272,10 +416,11 @@ class RmpPacket(
                         @Suppress("UNCHECKED_CAST")
                         LinkedHashMap(raw as Map<String, JsonValue>)
                     } ?: throw IllegalArgumentException("missing payload"),
-                    ttl = (data["ttl"] as? Number)?.toIntExact("ttl") ?: throw IllegalArgumentException("missing ttl"),
-                    packetId = data["packet_id"] as? String ?: throw IllegalArgumentException("missing packet_id"),
+                    ttl = ttl,
+                    packetId = packetId,
                     timestamp = data["timestamp"] as? String ?: throw IllegalArgumentException("missing timestamp"),
                     signature = signature,
+                    ttlProof = ttlProof,
                 )
             } catch (e: IllegalArgumentException) {
                 throw e
@@ -301,6 +446,7 @@ object PacketCodec {
     private const val KEY_TIMESTAMP = 7L
     private const val KEY_PAYLOAD = 8L
     private const val KEY_SIGNATURE = 9L
+    private const val KEY_TTL_PROOF = 10L
 
     // Payload map keys. LOCATION: 1 latitude, 2 longitude, 3 note.
     // SOS with location: 1 text, 2 latitude, 3 longitude.
@@ -335,6 +481,9 @@ object PacketCodec {
         }
 
     fun encodePacket(packet: RmpPacket): ByteArray {
+        require(packet.ttlProof.size == TTL_PROOF_BYTES) {
+            "packet has no ttl_proof to encode"
+        }
         val map = cborMapOf(
             CborValue.IntVal(KEY_VERSION) to CborValue.IntVal(CBOR_VERSION.toLong()),
             CborValue.IntVal(KEY_TYPE) to CborValue.IntVal(packet.type.code.toLong()),
@@ -345,6 +494,7 @@ object PacketCodec {
             CborValue.IntVal(KEY_TIMESTAMP) to CborValue.IntVal(timestampToMicros(packet.timestamp)),
             CborValue.IntVal(KEY_PAYLOAD) to encodePayload(packet.type, packet.payload),
             CborValue.IntVal(KEY_SIGNATURE) to (packet.signature?.let { CborValue.Bytes(it) } ?: CborValue.Null),
+            CborValue.IntVal(KEY_TTL_PROOF) to CborValue.Bytes(packet.ttlProof),
         )
         // Canonical: wire bytes depend on the logical packet alone,
         // not on the payload map's construction/decode order.
@@ -359,11 +509,12 @@ object PacketCodec {
         }
         if (data !is CborValue.Map) throw IllegalArgumentException("CBOR packet is not a map")
         val keys = data.entries.map { (it.first as? CborValue.IntVal)?.value }.toSet()
-        if (keys != (1L..9L).toSet()) {
+        if (keys != (1L..10L).toSet()) {
             // JS/Rust already reject unknown packet keys. Accepting
             // one here would relay a second, unsigned spelling of
-            // the packet that those nodes drop (SPEC 2.2).
-            throw IllegalArgumentException("CBOR packet keys must be exactly 1 through 9")
+            // the packet that those nodes drop (SPEC 2.2). Key 10
+            // (ttl_proof) is required like the rest.
+            throw IllegalArgumentException("CBOR packet keys must be exactly 1 through 10")
         }
         try {
             val version = (data.getInt(KEY_VERSION) as? CborValue.IntVal)?.value
@@ -400,6 +551,19 @@ object PacketCodec {
                 }
                 else -> throw IllegalArgumentException("signature must be 64 raw bytes or null")
             }
+            // Key 10 is the ttl_proof: exactly 16 raw bytes, like
+            // the JSON spelling. A wrong type or length is
+            // malformed, never an unproven packet.
+            val ttlProof = (data.getInt(KEY_TTL_PROOF) as? CborValue.Bytes)?.value
+                ?: throw IllegalArgumentException("ttl_proof must be bytes")
+            if (ttlProof.size != TTL_PROOF_BYTES) {
+                throw IllegalArgumentException("ttl_proof must be $TTL_PROOF_BYTES raw bytes")
+            }
+            // As in JSON: the proof must authenticate the TTL
+            // against the packet_id commitment at decode time.
+            if (!ttlProofValid(ttl, ttlProof, packetId)) {
+                throw IllegalArgumentException("ttl_proof does not authenticate the ttl")
+            }
             val origin = Crypto.nodeIdFromPublicKey(originPubkey)
             return RmpPacket(
                 type = pktType,
@@ -411,6 +575,7 @@ object PacketCodec {
                 packetId = packetId,
                 timestamp = timestamp,
                 signature = signature,
+                ttlProof = ttlProof,
             )
         } catch (e: IllegalArgumentException) {
             throw e

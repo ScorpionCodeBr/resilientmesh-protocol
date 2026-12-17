@@ -41,13 +41,13 @@ VECTORS = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
 
 def test_vectors_file_shape():
     assert VECTORS["version"] == 1
-    assert len(VECTORS["packets"]) == 10
+    assert len(VECTORS["packets"]) == 11
     assert len(VECTORS["acks"]) == 2
     assert len(VECTORS["beacons"]) == 2
     assert len(VECTORS["rotations"]) == 1
     assert len(VECTORS["revocations"]) == 2
     assert len(VECTORS["route_updates"]) == 2
-    assert len(VECTORS["negative_cases"]) == 21
+    assert len(VECTORS["negative_cases"]) == 28
 
 
 def test_vector_keys_derive_the_vector_node_ids():
@@ -71,6 +71,7 @@ def test_every_vector_packet_decodes_verifies_and_reencodes_identically():
         ), name
         assert packet.destination == vector["destination"], name
         assert packet.ttl == vector["ttl"], name
+        assert packet.ttl_proof.hex() == vector["ttl_proof_hex"], name
         assert packet.timestamp == vector["timestamp"], name
         assert packet.payload == vector["payload"], name
         assert packet.signature.hex() == vector["signature_hex"], name
@@ -116,6 +117,8 @@ def test_vector_fragments_reassemble_out_of_order_to_the_pinned_packet():
     assert len(reassembled) == fragments["cbor_len"]
     packet = Packet.from_bytes(reassembled)
     assert packet.packet_id == fragments["packet_id"]
+    assert packet.ttl == fragments["ttl"]
+    assert packet.ttl_proof.hex() == fragments["ttl_proof_hex"]
     assert packet.verify(crypto.verify_signature)
 
 

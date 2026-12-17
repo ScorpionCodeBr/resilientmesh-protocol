@@ -25,11 +25,15 @@ class TimestampFreshnessTest {
 
     private val sender = Identity.generate("sender")
 
+    // One fixed seed: the packet_id is its hash-chain commitment,
+    // so a later packet reusing the id carries the same proof.
+    private val seed = ByteArray(TTL_PROOF_BYTES) { it.toByte() }
+
     /** A signed TEXT packet to [destination], timestamped [offsetS] seconds from now. */
     private fun signedText(
         destination: String,
         offsetS: Long,
-        packetId: String = "0123456789abcdef0123456789abcdef",
+        packetId: String? = null,
     ): RmpPacket = RmpPacket(
         type = PacketType.TEXT,
         origin = sender.nodeId,
@@ -37,6 +41,7 @@ class TimestampFreshnessTest {
         destination = destination,
         payload = linkedMapOf("text" to "hi"),
         packetId = packetId,
+        ttlProof = seed,
         timestamp = microsToTimestamp(
             System.currentTimeMillis() * 1000L + offsetS * 1_000_000L,
         ),
@@ -93,7 +98,7 @@ class TimestampFreshnessTest {
             payload = linkedMapOf(
                 "text" to "alert", "category" to "alert", "official" to true,
             ),
-            packetId = "fedcba9876543210fedcba9876543210",
+            ttlProof = seed,
             timestamp = microsToTimestamp(
                 System.currentTimeMillis() * 1000L + offsetS * 1_000_000L,
             ),

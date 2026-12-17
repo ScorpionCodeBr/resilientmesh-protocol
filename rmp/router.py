@@ -4,6 +4,11 @@ Since there is no central server or routing table, the RMP uses the
 simplest strategy that works in an emergency network: **controlled
 flooding**. Each node that receives a packet does the following:
 
+0. Does the hash-chain proof authenticate the TTL against the signed
+   `packet_id` commitment (see `rmp/packet.py`)? → If not, discard as
+   invalid BEFORE anything is remembered: a captured copy inflated to
+   a higher TTL must not poison deduplication against the genuine
+   copy that arrives later.
 1. Have I seen this (`packet_id`, `origin`) before? → Discard (it is a
    copy; prevents an infinite storm). The origin is part of the key:
    a `packet_id` is only unique per origin (the origin chooses it), so
@@ -43,7 +48,7 @@ from typing import Callable
 
 from rmp import crypto
 from rmp.limits import RateLimiter
-from rmp.packet import BROADCAST_DESTINATION, DEFAULT_TTL, Packet
+from rmp.packet import BROADCAST_DESTINATION, Packet, ttl_proof_valid
 
 # How many (packet_id, origin) pairs we remember for deduplication
 # by default (the node's `max_seen_packets` option). When it fills
@@ -130,6 +135,18 @@ class Router:
             copy is dropped without being remembered, so a later live
             copy of the same packet is still processed).
         """
+        # 0. TTL proof gate, before deduplication: an unauthenticated
+        # hop count (a captured copy inflated past the TTL its proof
+        # can show, or a TTL outside 0..5) is invalid and is NOT
+        # remembered — otherwise the inflated copy would poison the
+        # dedup table and the genuine copy behind it would read as a
+        # duplicate and never relay. The wire decoders already reject
+        # this; the gate here covers packets handed to the router
+        # in-process. A genuine TTL-0 copy passes the gate and is
+        # dropped unremembered below, as before.
+        if not ttl_proof_valid(packet.packet_id, packet.ttl, packet.ttl_proof):
+            return "invalid"
+
         # 1. Deduplication: a packet is processed once per TTL level.
         # A copy with no more hops left than the best copy already
         # processed is a duplicate. A copy with MORE hops left is
@@ -153,9 +170,8 @@ class Router:
         if packet.ttl == 0:
             return "dropped"
 
-        # 2. Basic validity: TTL within limits and origin consistent.
-        if packet.ttl < 0 or packet.ttl > DEFAULT_TTL:
-            return "invalid"
+        # 2. Basic validity: origin consistent with the key. (The TTL
+        # range and proof were checked at step 0.)
         if crypto.node_id_from_public_key(packet.origin_pubkey) != packet.origin:
             return "invalid"  # origin does not match the key: forgery
         if not packet.verify(crypto.verify_signature):
@@ -243,21 +259,6 @@ class Router:
         originated packet's origin; the deduplication key is the
         (packet_id, origin) pair, like in `handle`."""
         self._remember((packet_id, origin or self.node_id))
-
-    def note_relayed_ttl(self, packet_id: str, origin: str, ttl: int) -> None:
-        """Record that this node relayed `packet_id` (from `origin`)
-        with `ttl` hops
-        left. A flood fallback restarts the TTL (SPEC section 4.7),
-        so the relayed copy can carry MORE hops than the copy this
-        node received — the recorded best TTL must follow the relayed
-        copy, or a copy of the node's own flood coming back would look
-        better than what it received and be relayed a second time.
-        Only raises the recorded best TTL, never lowers it, and only
-        for packets already processed (originated packets have no best
-        TTL and need nothing — their flood already starts at TTL 5)."""
-        key = (packet_id, origin)
-        if key in self._best_ttl:
-            self._best_ttl[key] = max(self._best_ttl[key], ttl)
 
     def _remember(self, key: tuple[str, str]) -> None:
         """Mark a (packet_id, origin) pair as seen, forgetting the

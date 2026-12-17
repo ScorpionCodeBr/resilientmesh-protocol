@@ -112,14 +112,8 @@ def test_retry_automatico_quando_vizinho_reaparece():
     assert pkt.packet_id not in b.store
 
 
-def _packet_with_ttl(ident, dest, ttl, packet_id=None, timestamp=None):
-    """Same logical packet at a given TTL (copies of one packet differ
-    only in TTL: the packet_id, payload and signature stay the same)."""
-    kwargs: dict = {}
-    if packet_id is not None:
-        kwargs["packet_id"] = packet_id
-    if timestamp is not None:
-        kwargs["timestamp"] = timestamp
+def _packet_with_ttl(ident, dest, ttl):
+    """A signed packet created at `ttl` (its hash chain proves it)."""
     pkt = Packet(
         type=PacketType.TEXT,
         origin=ident.node_id,
@@ -127,10 +121,21 @@ def _packet_with_ttl(ident, dest, ttl, packet_id=None, timestamp=None):
         destination=dest,
         payload={"text": "stored"},
         ttl=ttl,
-        **kwargs,
     )
     pkt.sign(ident.sign)
     return pkt
+
+
+def _copy_at_ttl(packet, ttl):
+    """The same packet after relays spent hops down to `ttl` (same id,
+    payload and signature; the proof advanced one step per hop). A
+    copy can only be derived downward — nobody can rewind the chain
+    to a higher TTL."""
+    copy = packet
+    while copy.ttl > ttl:
+        copy = copy.forwarded()
+    assert copy.ttl == ttl
+    return copy
 
 
 def test_store_replaces_with_better_ttl_copy():
@@ -138,12 +143,9 @@ def test_store_replaces_with_better_ttl_copy():
     store = PacketStore()
     a = Identity.generate("A")
     b = Identity.generate("B")
-    stale = _packet_with_ttl(a, b.node_id, ttl=1)
+    live = _packet_with_ttl(a, b.node_id, ttl=5)
+    stale = _copy_at_ttl(live, 1)
     assert store.add(stale) is True
-    live = _packet_with_ttl(
-        a, b.node_id, ttl=5,
-        packet_id=stale.packet_id, timestamp=stale.timestamp,
-    )
     assert store.add(live) is True  # the store changed: better copy in
     assert len(store) == 1  # still one packet, not two
     assert store.pending_for(b.node_id)[0].ttl == 5
@@ -156,18 +158,11 @@ def test_store_ignores_worse_ttl_copy():
     b = Identity.generate("B")
     live = _packet_with_ttl(a, b.node_id, ttl=5)
     assert store.add(live) is True
-    stale = _packet_with_ttl(
-        a, b.node_id, ttl=1,
-        packet_id=live.packet_id, timestamp=live.timestamp,
-    )
+    stale = _copy_at_ttl(live, 1)
     assert store.add(stale) is False  # nothing changed
     assert store.pending_for(b.node_id)[0].ttl == 5
     # An equal-TTL copy changes nothing either.
-    same = _packet_with_ttl(
-        a, b.node_id, ttl=5,
-        packet_id=live.packet_id, timestamp=live.timestamp,
-    )
-    assert store.add(same) is False
+    assert store.add(live) is False
     assert len(store) == 1
 
 
@@ -176,14 +171,11 @@ def test_store_replacement_keeps_storage_time_and_attempts():
     store = PacketStore()
     a = Identity.generate("A")
     b = Identity.generate("B")
-    stale = _packet_with_ttl(a, b.node_id, ttl=1)
+    live = _packet_with_ttl(a, b.node_id, ttl=5)
+    stale = _copy_at_ttl(live, 1)
     store.add(stale)
     store.mark_attempt(stale.packet_id)
     stored_at = store._entries[f"{a.node_id}:{stale.packet_id}"]["stored_at"]
-    live = _packet_with_ttl(
-        a, b.node_id, ttl=5,
-        packet_id=stale.packet_id, timestamp=stale.timestamp,
-    )
     assert store.add(live) is True
     entry = store._entries[f"{a.node_id}:{stale.packet_id}"]
     assert entry["stored_at"] == stored_at  # expiry still from first store
@@ -207,13 +199,10 @@ def test_router_stores_best_ttl_copy():
     medium.set_position(c.node_id, 120, 0)
     medium.set_position(d.node_id, 180, 0)
 
-    stale = _packet_with_ttl(a.identity, d.node_id, ttl=1)
+    live = _packet_with_ttl(a.identity, d.node_id, ttl=5)
+    stale = _copy_at_ttl(live, 1)
     assert b.receive(stale.to_bytes()) == "stored"
     assert b.store.pending_for(d.node_id)[0].ttl == 1
-    live = _packet_with_ttl(
-        a.identity, d.node_id, ttl=5,
-        packet_id=stale.packet_id, timestamp=stale.timestamp,
-    )
     assert b.receive(live.to_bytes()) == "stored"
     assert len(b.store.pending_for(d.node_id)) == 1
     assert b.store.pending_for(d.node_id)[0].ttl == 5
@@ -354,6 +343,7 @@ def test_store_packet_id_reused_by_another_origin():
     genuine = _packet(a, b.node_id)
     reused = _packet(attacker, b.node_id)
     reused.packet_id = genuine.packet_id
+    reused.ttl_proof = genuine.ttl_proof  # id+proof travel in cleartext
     reused.ttl = genuine.ttl  # same TTL: used to block the genuine one
     reused.sign(attacker.sign)
     assert store.add(reused) is True
@@ -594,3 +584,35 @@ def test_malformed_store_entries_dropped_load_capped_and_clamped(tmp_path):
     assert all(e["stored_at"] <= time.time() for e in saved.values())
     if os.name == "posix":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_store_entry_without_ttl_proof_dropped_on_load(tmp_path):
+    """A store file written before the TTL hash chain (packet dict
+    without `ttl_proof`) does not resurrect: the exact field set in
+    `Packet.from_dict` rejects it at load, the entry is dropped, and
+    a current entry beside it loads normally."""
+    path = tmp_path / "store.json"
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    legacy = _packet(a, b.node_id)
+    current = _packet(a, b.node_id)
+    legacy_dict = legacy.to_dict()
+    del legacy_dict["ttl_proof"]
+    now = time.time()
+    data = {
+        "legacy": {
+            "destination": b.node_id,
+            "packet": legacy_dict,
+            "stored_at": now,
+            "attempts": 0,
+        },
+        "current": {
+            "destination": b.node_id,
+            "packet": current.to_dict(),
+            "stored_at": now,
+            "attempts": 0,
+        },
+    }
+    path.write_text(json.dumps(data), encoding="utf-8")
+    store = PacketStore(path=path)
+    assert [p.packet_id for p in store.all_pending()] == [current.packet_id]

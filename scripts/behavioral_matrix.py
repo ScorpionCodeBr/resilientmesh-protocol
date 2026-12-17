@@ -213,6 +213,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "future-dated packet is invalid and leaves no trace"),
         "Rust": (f"{RS}/node.rs", "future_packet_rejected_without_state_genuine_same_id_delivered"),
     },
+    "captured copy cannot inflate TTL (hash-chain proof)": {
+        "Python": (f"{PY}/test_router.py", "test_inflated_ttl_copy_is_invalid_and_genuine_relays"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "inflated ttl copy is invalid and genuine copy relays"),
+        "JavaScript": (f"{JS}/test-node.mjs", "inflated TTL copy is invalid; genuine copy relays with advanced proof"),
+        "Rust": (f"{RS}/node.rs", "inflated_ttl_copy_is_invalid_and_genuine_relays"),
+    },
     "inbox byte budget evicts oldest past the byte cap, newest kept": {
         "Python": (f"{PY}/test_node.py", "test_inbox_byte_budget_evicts_oldest"),
         "Kotlin": (f"{KT}/MeshNodeTest.kt", "inbox byte budget evicts oldest past the byte cap"),

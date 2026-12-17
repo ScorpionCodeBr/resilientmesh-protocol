@@ -1,5 +1,6 @@
 package br.dev.scorpioncode.rmp
 
+import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -542,6 +543,39 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `old unrelayed packet delivers but does not teach a neighbor`() {
+        // Direct-sender learning needs a fresh timestamp: a replayed
+        // hour-old packet at full TTL proves its origin sent it
+        // once, not that the origin is in range now. Delivery has
+        // no age bound (store-and-forward); neighbor learning does.
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice")
+        val old = RmpPacket(
+            PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes,
+            bob.nodeId,
+            linkedMapOf("encrypted" to false, "text" to "from an hour ago"),
+            timestamp = microsToTimestamp(
+                System.currentTimeMillis() * 1000L - 3600L * 1_000_000L,
+            ),
+        ).sign { alice.identity.sign(it) }
+        assertEquals(DEFAULT_TTL, old.ttl)
+        assertEquals("delivered", bob.receive(old.toJsonBytes()))
+        assertEquals(1, bob.inbox.size)
+        assertFalse(alice.nodeId in bob.neighbors)
+        // A fresh unrelayed packet from the same origin does teach it.
+        val fresh = RmpPacket(
+            PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes,
+            bob.nodeId,
+            linkedMapOf("encrypted" to false, "text" to "from now"),
+        ).sign { alice.identity.sign(it) }
+        assertEquals("delivered", bob.receive(fresh.toJsonBytes()))
+        assertTrue(alice.nodeId in bob.neighbors)
+        alice.stop()
+        bob.stop()
+    }
+
+    @Test
     fun `packet id reused by another origin is not a duplicate`() {
         // A packet_id is only unique per origin: deduplication keyed
         // on the id alone let any node that learned a packet's id
@@ -561,10 +595,14 @@ class MeshNodeTest {
             PacketType.SOS, alice.identity.nodeId, alice.identity.publicKeyBytes,
             BROADCAST_DESTINATION, linkedMapOf("text" to "real SOS"),
         ).sign { alice.identity.sign(it) }
+        // Reusing the id means copying its ttl_proof too: the
+        // packet_id is the hash-chain commitment, so the proof that
+        // validates genuine's id validates the reuse as well.
         val reused = RmpPacket(
             PacketType.SOS, mallory.nodeId, mallory.publicKeyBytes,
             BROADCAST_DESTINATION, linkedMapOf("text" to "fake"),
             packetId = genuine.packetId,
+            ttlProof = genuine.ttlProof,
         ).sign { mallory.sign(it) }
         assertEquals("relayed", bob.receive(reused.toJsonBytes()))
         assertEquals("relayed", bob.receive(genuine.toJsonBytes()))
@@ -598,11 +636,53 @@ class MeshNodeTest {
             PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes, bob.nodeId,
             linkedMapOf("encrypted" to false, "text" to "Hello!"),
         ).sign { alice.identity.sign(it) }
-        assertEquals("dropped", bob.receive(packet.copy(ttl = 0).toJsonBytes()))
+        assertEquals("dropped", bob.receive(packet.forwarded().forwarded().forwarded().forwarded().forwarded().toJsonBytes()))
         assertEquals(0, bob.router.seenCount())
         assertEquals("delivered", bob.receive(packet.toJsonBytes()))
         assertEquals(1, bob.inbox.size)
         assertEquals(1, bob.router.seenCount())
+    }
+
+    @Test
+    fun `inflated ttl copy is invalid and genuine copy relays`() {
+        // The TTL is authenticated by the hash chain: a copy that
+        // spent three hops (TTL 2, proof advanced three steps)
+        // cannot be inflated back to TTL 5, because that needs the
+        // chain preimage. The inflated copy is invalid before
+        // dedup — not remembered, not delivered, not stored — and
+        // the genuine TTL-2 copy still relays onward at TTL 1 with
+        // the proof advanced one more step.
+        val medium = FakeMedium()
+        val alice = wifiNode("alice", medium, "bob")
+        val bob = wifiNode("bob", medium, "alice", "carol")
+        val carol = wifiNode("carol", medium, "bob")
+        // Bob knows Carol is in range, so a relay that reaches her
+        // reports "relayed", not "stored".
+        carol.sendBeacon()
+        val packet = RmpPacket(
+            PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes,
+            carol.nodeId,
+            linkedMapOf("encrypted" to false, "text" to "Hello!"),
+        ).sign { alice.identity.sign(it) }
+        val genuine = packet.forwarded().forwarded().forwarded()
+        assertEquals(2, genuine.ttl)
+        assertTrue(genuine.verify())
+        val inflated = genuine.copy(ttl = DEFAULT_TTL)
+        assertFalse(inflated.verify())
+        assertEquals("invalid", bob.receive(inflated.toJsonBytes()))
+        assertEquals(0, bob.router.seenCount())
+        assertTrue(bob.inbox.isEmpty())
+        assertEquals(0, bob.store.size())
+        assertTrue(carol.inbox.isEmpty())
+        // The genuine copy relays: Carol receives it at TTL 1, its
+        // proof exactly one chain step past the genuine copy's.
+        assertEquals("relayed", bob.receive(genuine.toJsonBytes()))
+        assertEquals(1, bob.router.seenCount())
+        val received = carol.inbox.single()
+        assertEquals(packet.packetId, received.packetId)
+        assertEquals(1, received.ttl)
+        assertArrayEquals(ttlChainStep(genuine.ttlProof), received.ttlProof)
+        assertTrue(received.verify())
     }
 
     @Test
@@ -624,8 +704,9 @@ class MeshNodeTest {
         ).sign { alice.identity.sign(it) }
         // The same packet as a dead TTL-0 version and as a live
         // TTL-4 version (what a relay one hop out would forward).
-        val dead = fragmentBytes(packet.copy(ttl = 0).toCbor(), packet.packetId, ttl = 0)
-        val live = fragmentBytes(packet.copy(ttl = 4).toCbor(), packet.packetId, ttl = 4)
+        val deadPacket = packet.forwarded().forwarded().forwarded().forwarded().forwarded()
+        val dead = fragmentBytes(deadPacket.toCbor(), packet.packetId, ttl = 0)
+        val live = fragmentBytes(packet.forwarded().toCbor(), packet.packetId, ttl = 4)
         assertEquals(6, dead.size)
         assertEquals(6, live.size)
         // The dead version arrives first, complete: nothing is delivered.
@@ -636,6 +717,45 @@ class MeshNodeTest {
             assertEquals("fragment", bob.receive(frag, fromNode = alice.nodeId))
         }
         assertEquals("delivered", bob.receive(live.last(), fromNode = alice.nodeId))
+        assertEquals(1, bob.inbox.size)
+        assertEquals(text, bob.inbox[0].payload["text"])
+    }
+
+    @Test
+    fun `fragment header ttl mismatch is invalid and genuine version delivers`() {
+        // The fragment header TTL is never rewritten in transit, so
+        // fragments claiming TTL 5 around a packet that honestly
+        // spent a hop (TTL 4 inside) reassemble to an invalid
+        // packet: no delivery, no dedup memory, no store. The
+        // genuine TTL-4 version still delivers afterwards.
+        val medium = FakeMedium()
+        val alice = loraNode("alice", medium, "bob")
+        val bob = loraNode("bob", medium, "alice")
+        val text = "x".repeat(500)
+        val packet = RmpPacket(
+            PacketType.TEXT, alice.identity.nodeId, alice.identity.publicKeyBytes, bob.nodeId,
+            linkedMapOf("encrypted" to false, "text" to text),
+        ).sign { alice.identity.sign(it) }
+        val forwarded = packet.forwarded()
+        val mismatched = fragmentBytes(
+            forwarded.toCbor(), packet.packetId,
+            destination = bob.nodeId, ttl = DEFAULT_TTL,
+        )
+        for (frag in mismatched.dropLast(1)) {
+            assertEquals("fragment", bob.receive(frag, fromNode = alice.nodeId))
+        }
+        assertEquals("invalid", bob.receive(mismatched.last(), fromNode = alice.nodeId))
+        assertEquals(0, bob.inbox.size)
+        assertEquals(0, bob.router.seenCount())
+        assertEquals(0, bob.store.size())
+        val genuine = fragmentBytes(
+            forwarded.toCbor(), packet.packetId,
+            destination = bob.nodeId, ttl = forwarded.ttl,
+        )
+        for (frag in genuine.dropLast(1)) {
+            assertEquals("fragment", bob.receive(frag, fromNode = alice.nodeId))
+        }
+        assertEquals("delivered", bob.receive(genuine.last(), fromNode = alice.nodeId))
         assertEquals(1, bob.inbox.size)
         assertEquals(text, bob.inbox[0].payload["text"])
     }
@@ -657,7 +777,7 @@ class MeshNodeTest {
         ).sign { alice.identity.sign(it) }
         // Bob relays a dead copy (TTL 0) and stores the packet: Dave
         // was not reached by anyone.
-        assertEquals("stored", bob.receive(packet.copy(ttl = 1).toJsonBytes()))
+        assertEquals("stored", bob.receive(packet.forwarded().forwarded().forwarded().forwarded().toJsonBytes()))
         assertEquals(0, dave.inbox.size)
         // Bob relays the live copy (TTL 4); Carol relays onward and
         // Dave receives it — once.
@@ -682,7 +802,7 @@ class MeshNodeTest {
             linkedMapOf("encrypted" to false, "text" to "Hello!"),
         ).sign { alice.identity.sign(it) }
         // Bob stores the stale copy (TTL 1 left).
-        assertEquals("stored", bob.receive(packet.copy(ttl = 1).toJsonBytes()))
+        assertEquals("stored", bob.receive(packet.forwarded().forwarded().forwarded().forwarded().toJsonBytes()))
         assertEquals(1, bob.store.pendingFor(dave.nodeId).single().ttl)
         // Bob stores the live copy (TTL 5 left): the stored copy is
         // replaced, not duplicated, and Dave receives the packet once.
@@ -691,7 +811,7 @@ class MeshNodeTest {
         assertEquals(5, bob.store.pendingFor(dave.nodeId).single().ttl)
         assertEquals(1, dave.inbox.size)
         // A worse copy afterwards is a duplicate and changes nothing.
-        assertEquals("duplicate", bob.receive(packet.copy(ttl = 2).toJsonBytes()))
+        assertEquals("duplicate", bob.receive(packet.forwarded().forwarded().forwarded().toJsonBytes()))
         assertEquals(5, bob.store.pendingFor(dave.nodeId).single().ttl)
     }
 
@@ -708,7 +828,8 @@ class MeshNodeTest {
             linkedMapOf("encrypted" to false, "text" to "Second!"),
         ).sign { alice.identity.sign(it) }
         val raw = fresh.toCbor().copyOf()
-        raw[raw.size - 10] = (raw[raw.size - 10].toInt() xor 1).toByte()
+        // Flip a signature byte (the ttl_proof entry follows it).
+        raw[raw.size - 20] = (raw[raw.size - 20].toInt() xor 1).toByte()
         assertEquals("invalid", bob.receive(raw))
         assertEquals(1, bob.inbox.size)
         assertEquals("invalid", bob.receive("garbage".toByteArray(Charsets.UTF_8)))
@@ -853,7 +974,7 @@ class MeshNodeTest {
         val (packet, result) = alice.sendTextReliable(bob.nodeId, text)
         assertTrue(result.delivered)
         assertEquals(1, result.attempts)
-        assertEquals(6, result.fragmentsSent) // 676 bytes as CBOR / 118 per fragment
+        assertEquals(6, result.fragmentsSent) // 694 bytes as CBOR / 118 per fragment
         assertEquals(emptyList<Int>(), result.missing)
         assertEquals(1, bob.inbox.size)
         assertEquals(text, bob.inbox[0].payload["text"])
@@ -1788,9 +1909,10 @@ class MeshNodeTest {
 
         val forgedIntent = LinkedHashMap(genuineIntent)
         forgedIntent["signature"] = ByteArray(64).toBase64()
-        val forged = genuine.copy(
-            payload = linkedMapOf<String, JsonValue>("intent" to forgedIntent),
-            packetId = "0123456789abcdef0123456789abcdef",
+        val forged = RmpPacket(
+            PacketType.PAYMENT_INTENT, alice.identity.nodeId,
+            alice.identity.publicKeyBytes, carol.nodeId,
+            linkedMapOf<String, JsonValue>("intent" to forgedIntent),
         ).sign { alice.identity.sign(it) }
         carol.receive(forged.toJsonBytes())
         assertEquals(0, carol.inbox.size)
@@ -1851,8 +1973,9 @@ class MeshNodeTest {
 
         // Same intent, new packet: genuine, but not a second
         // promise — counted as a duplicate, not as dropped.
-        val rewrapped = genuine.copy(
-            packetId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        val rewrapped = RmpPacket(
+            PacketType.PAYMENT_INTENT, alice.identity.nodeId,
+            alice.identity.publicKeyBytes, bob.nodeId, genuine.payload,
         ).sign { alice.identity.sign(it) }
         bob.receive(rewrapped.toCbor())
         assertEquals(1, bob.inbox.size)
@@ -1867,9 +1990,10 @@ class MeshNodeTest {
         val freshId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         val forgedIntent = LinkedHashMap(genuineIntent)
         forgedIntent["intent_id"] = freshId
-        val forged = genuine.copy(
-            payload = linkedMapOf<String, JsonValue>("intent" to forgedIntent),
-            packetId = "cccccccccccccccccccccccccccccccc",
+        val forged = RmpPacket(
+            PacketType.PAYMENT_INTENT, alice.identity.nodeId,
+            alice.identity.publicKeyBytes, bob.nodeId,
+            linkedMapOf<String, JsonValue>("intent" to forgedIntent),
         ).sign { alice.identity.sign(it) }
         bob.receive(forged.toCbor())
         assertEquals(1, bob.inbox.size)
@@ -2144,17 +2268,19 @@ class MeshNodeTest {
     }
 
     @Test
-    fun `flood fallback restarts ttl and closes the churn gap`() {
-        // The v0.7 churn gap, in miniature: Alice -> R1 -> R2 -> Bob
-        // -> Vic -> Carol is the 5-hop route; Vic dies the moment the
-        // message is sent. The routed leg spends 3 hops walking to
-        // Bob, and the live detour from Bob is 3 hops (Dave, Eve,
-        // Carol) — 3 + 3 > TTL 5, so the old fallback (flood with
-        // what TTL was left, 2) lost the packet at Carol's doorstep
-        // with TTL 0. The fallback now restarts the TTL to 5, so the
-        // detour arrives with TTL 3. Bob's route to Carol goes via
-        // Vic (2 hops) rather than via Dave (3), so the fallback is
-        // forced — no tie to resolve.
+    fun `flood fallback keeps the honest remaining ttl`() {
+        // Alice -> R1 -> R2 -> Bob -> Vic -> Carol is the 5-hop
+        // route; Vic dies the moment the message is sent. The routed
+        // leg spends 3 hops walking to Bob, and the live detour from
+        // Bob is 3 hops (Dave, Eve, Carol) — 3 + 3 > TTL 5. The
+        // fallback flood cannot refund the spent hops: the TTL is
+        // authenticated by the hash chain, so Bob floods with the
+        // honest remaining TTL 2 and the detour copy reaches Carol
+        // with TTL 0 and is dropped. The packet is not lost,
+        // though: Bob stores it and the retry delivers once Vic is
+        // back. Bob's route to Carol goes via Vic (2 hops) rather
+        // than via Dave (3), so the fallback is forced — no tie to
+        // resolve.
         val medium = FakeMedium()
         val clock = FakeClockMs()
         val alice = routedNode("alice", medium, clock, "r1")
@@ -2189,16 +2315,23 @@ class MeshNodeTest {
         medium.setOnline("vic", false)
         (bob.transports[0] as FakeTransport).resetCounters()
         val packet = alice.sendText(carol.nodeId, "via the detour")
-        assertTrue(carol.inbox.any { it.packetId == packet.packetId })
-        // Restarted flood: Bob flooded with TTL 5, so the 3-hop
-        // detour arrives with TTL 3 — without the restart it would
-        // arrive with TTL 0 and be dropped.
-        assertEquals(3, carol.inbox.single { it.packetId == packet.packetId }.ttl)
-        // Bob flooded exactly once: R2's stale route points back
-        // through Bob, so R2 unicasts Bob's own flood back to it
-        // with TTL 4 — a duplicate (the relayed TTL 5 was recorded
-        // before transmitting), not a second flood.
+        // No restart: the flood carried TTL 2, so the 3-hop detour
+        // died at Carol's doorstep with TTL 0.
+        assertFalse(carol.inbox.any { it.packetId == packet.packetId })
         assertEquals(1, (bob.transports[0] as FakeTransport).broadcastCalls)
+        // Bob stored the copy he received (TTL 3 left) instead of
+        // losing it.
+        val stored = bob.store.pendingFor(carol.nodeId)
+            .single { it.packetId == packet.packetId }
+        assertEquals(3, stored.ttl)
+        // Once Vic is back, the stored copy retries over the route
+        // and Carol receives it with the honest TTL 1. The retry
+        // report names only destinations reached directly — Vic is
+        // the next hop, so Carol is not in it; her inbox is the
+        // delivery evidence.
+        medium.setOnline("vic", true)
+        bob.retryPending()
+        assertEquals(1, carol.inbox.single { it.packetId == packet.packetId }.ttl)
     }
 
     // -- convergence under churn (v0.7) ----------------------------------
@@ -2688,12 +2821,14 @@ class MeshNodeTest {
             val alice = routedLoraNode("alice", medium, clock, "dave")
             val carol = routedLoraNode("carol", medium, clock, "dave")
             val dave = routedLoraNode("dave", medium, clock, "alice", "carol")
-            val packetId = "ab".repeat(16)
+            // One shared seed, so both origins' packets carry the
+            // same packet_id commitment and ttl_proof.
+            val sharedSeed = ByteArray(TTL_PROOF_BYTES) { 0xAB.toByte() }
             fun packetFrom(node: MeshNode, body: String) = RmpPacket(
                 PacketType.TEXT, node.nodeId, node.identity.publicKeyBytes,
                 dave.nodeId,
                 linkedMapOf<String, JsonValue>("encrypted" to false, "text" to body),
-                packetId = packetId,
+                ttlProof = sharedSeed,
             ).sign { node.identity.sign(it) }
             val first = packetFrom(alice, text)
             assertTrue(alice.sendReliable(first, ackWaitS = 0.0).delivered)

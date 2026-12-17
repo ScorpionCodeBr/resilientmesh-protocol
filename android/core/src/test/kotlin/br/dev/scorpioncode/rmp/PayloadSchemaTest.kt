@@ -21,11 +21,18 @@ class PayloadSchemaTest {
 
     private val sender = Identity.generate("sender")
 
+    // One fixed seed for every packet below: the packet_id is its
+    // hash-chain commitment and the ttl_proof at TTL 5 is the seed,
+    // so packets verify unless a test deliberately breaks a field.
+    // A caller that overrides packetId breaks the commitment on
+    // purpose (a malformed id can never carry a matching proof).
+    private val seed = ByteArray(TTL_PROOF_BYTES) { it.toByte() }
+
     private fun signed(
         type: PacketType,
         destination: String,
         payload: Map<String, JsonValue>,
-        packetId: String = "0123456789abcdef0123456789abcdef",
+        packetId: String? = null,
         origin: String = sender.nodeId,
         timestamp: String = "2026-12-07T12:00:00+00:00",
     ): RmpPacket = RmpPacket(
@@ -36,6 +43,7 @@ class PayloadSchemaTest {
         payload = payload,
         packetId = packetId,
         timestamp = timestamp,
+        ttlProof = seed,
     ).sign { sender.sign(it) }
 
     private fun receiver(): MeshNode = MeshNode(Identity.generate("receiver"))
@@ -45,8 +53,19 @@ class PayloadSchemaTest {
      * poison a later genuine packet reusing its id), not charged
      * to the origin's rate-limit budget, and its sender is not
      * recorded as a neighbor. */
-    private fun assertInvalid(packet: RmpPacket, receiver: MeshNode = receiver()): MeshNode {
-        assertTrue(packet.verify(), "the signature is valid; the schema gate must reject it")
+    private fun assertInvalid(
+        packet: RmpPacket,
+        receiver: MeshNode = receiver(),
+        verifyExpected: Boolean = true,
+    ): MeshNode {
+        // A malformed packet_id can never carry a matching ttl_proof
+        // (the id is the commitment), so those cases pass
+        // verifyExpected = false; every other case is properly
+        // signed and proven, and the schema gate alone rejects it.
+        assertEquals(
+            verifyExpected, packet.verify(),
+            "the signature/proof validity is as the case intends",
+        )
         assertEquals("invalid", receiver.receive(packet.toJsonBytes()))
         assertTrue(receiver.inbox.isEmpty())
         assertEquals(0, receiver.store.size())
@@ -398,7 +417,7 @@ class PayloadSchemaTest {
     @Test
     fun `non canonical packet fields are invalid`() {
         val receiver = receiver()
-        val packets = listOf(
+        val badIds = listOf(
             signed(
                 PacketType.TEXT, receiver.nodeId, linkedMapOf("text" to "hi"),
                 packetId = "AB".repeat(16), // uppercase
@@ -419,6 +438,12 @@ class PayloadSchemaTest {
                 PacketType.TEXT, receiver.nodeId, linkedMapOf("text" to "hi"),
                 packetId = "",
             ),
+        )
+        // A malformed id is not a hash-chain commitment, so no
+        // ttl_proof can make these verify; they are invalid and
+        // leave no trace all the same.
+        for (packet in badIds) assertInvalid(packet, receiver(), verifyExpected = false)
+        val badOrigins = listOf(
             signed(
                 PacketType.TEXT, receiver.nodeId, linkedMapOf("text" to "hi"),
                 origin = sender.nodeId.uppercase(),
@@ -428,7 +453,7 @@ class PayloadSchemaTest {
                 origin = "ab".repeat(31),
             ),
         )
-        for (packet in packets) assertInvalid(packet, receiver())
+        for (packet in badOrigins) assertInvalid(packet, receiver())
 
         val timestamps = listOf(
             "not a timestamp",

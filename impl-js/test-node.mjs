@@ -16,7 +16,11 @@
 // Run: node impl-js/test-node.mjs   (exit code 0 = all checks passed)
 
 import assert from "node:assert/strict";
-import { createPrivateKey, sign as cryptoSign } from "node:crypto";
+import {
+  createHash,
+  createPrivateKey,
+  sign as cryptoSign,
+} from "node:crypto";
 import {
   existsSync,
   mkdtempSync,
@@ -100,11 +104,32 @@ function capturingNode(options = {}) {
   return { node, frames };
 }
 
-// The same signed packet at a different TTL (TTL is outside the
-// signature, so relays — and these tests — can rewrite it).
+// One ttl_proof chain step, computed here from the contract
+// (first 16 bytes of SHA-256) rather than through the code
+// under test, so the checks below are an independent oracle.
+function ttlStep(value) {
+  return Buffer.from(
+    createHash("sha256").update(value).digest().subarray(0, 16),
+  );
+}
+
+function advanceProof(proof, steps) {
+  let value = Buffer.from(proof);
+  for (let i = 0; i < steps; i++) value = ttlStep(value);
+  return value;
+}
+
+// The same signed packet as a genuine copy at a lower TTL: the
+// proof advances one step per hop spent, as a relay's
+// forwarded() would leave it. Asking for a higher TTL keeps
+// the proof as it is — that is an inflated copy, and invalid.
 function withTtl(frame, ttl) {
   const packet = Packet.fromBytes(frame);
-  return new Packet({ ...packet, ttl }).toCbor();
+  const ttl_proof =
+    ttl < packet.ttl
+      ? advanceProof(packet.ttl_proof, packet.ttl - ttl)
+      : packet.ttl_proof;
+  return new Packet({ ...packet, ttl, ttl_proof }).toCbor();
 }
 
 check("beacon teaches the neighbor and its encryption key; text auto-encrypts", () => {
@@ -181,6 +206,159 @@ check("TTL 0 is dropped unremembered; absurd TTLs are invalid", () => {
   assert.equal(b.receive(withTtl(frames2[0], 6)), "invalid");
   assert.equal(b.receive(withTtl(frames2[0], -1)), "invalid");
   assert.equal(b.inbox.length, 1);
+});
+
+check("inflated TTL copy is invalid; genuine copy relays with advanced proof", () => {
+  const { node: a, frames } = capturingNode({ name: "A" });
+  const { node: b, frames: relayed } = capturingNode({ name: "B" });
+  const elsewhere = new MeshNode({ name: "D" });
+  const sent = a.sendText(elsewhere.nodeId, "for D");
+  // The genuine copy after three hops: TTL 2, proof advanced
+  // three steps from the seed. The inflated copy claims TTL 5
+  // on that same proof — the signature still verifies over the
+  // signed fields, but the chain does not authenticate TTL 5.
+  const genuine = withTtl(frames[0], 2);
+  const genuinePacket = Packet.fromBytes(genuine);
+  assert.deepEqual(
+    genuinePacket.ttl_proof,
+    advanceProof(sent.ttl_proof, 3),
+  );
+  const inflated = new Packet({ ...genuinePacket, ttl: 5 }).toCbor();
+  assert.equal(new Packet({ ...genuinePacket, ttl: 5 }).verify(), false);
+  assert.throws(() => Packet.fromBytes(inflated), /ttl_proof/);
+  // Invalid before everything: not delivered, relayed, stored,
+  // remembered, charged to the origin, or noted as a neighbor.
+  assert.equal(b.receive(inflated, a.nodeId), "invalid");
+  assert.equal(b.inbox.length, 0);
+  assert.equal(relayed.length, 0);
+  assert.equal(b.pending.length, 0);
+  assert.equal(b._seen.size, 0);
+  assert.equal(b._rate.size, 0);
+  assert.deepEqual(b.heardNeighbors, []);
+  // The genuine copy was not poisoned by the inflated one: it
+  // relays at TTL 1 with the proof advanced one more step.
+  assert.equal(b.receive(genuine), "relayed");
+  assert.equal(relayed.length, 1);
+  const relayedPacket = Packet.fromBytes(relayed[0]);
+  assert.equal(relayedPacket.ttl, 1);
+  assert.deepEqual(
+    relayedPacket.ttl_proof,
+    advanceProof(genuinePacket.ttl_proof, 1),
+  );
+  assert.equal(relayedPacket.verify(), true);
+  // forwarded() owns a fresh proof buffer: mutating the
+  // forwarded copy's proof leaves the original untouched.
+  const forwarded = genuinePacket.forwarded();
+  assert.notEqual(forwarded.ttl_proof, genuinePacket.ttl_proof);
+  forwarded.ttl_proof[0] ^= 0xff;
+  assert.deepEqual(
+    genuinePacket.ttl_proof,
+    advanceProof(sent.ttl_proof, 3),
+  );
+});
+
+check("ttl_proof wire form is mandatory and exact in JSON and CBOR", () => {
+  const { node: a, frames } = capturingNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  const packet = a.sendText(b.nodeId, "proof on the wire");
+  // JSON: the exact field set, ttl_proof canonical base64 of
+  // exactly 16 bytes.
+  const dict = packet.toDict();
+  assert.equal(
+    Buffer.from(dict.ttl_proof, "base64").length,
+    16,
+  );
+  assert.deepEqual(
+    Packet.fromBytes(Buffer.from(packet.toJson(), "utf8")).ttl_proof,
+    packet.ttl_proof,
+  );
+  const jsonVariant = (mutate) => {
+    const variant = { ...dict };
+    mutate(variant);
+    return Buffer.from(JSON.stringify(variant), "utf8");
+  };
+  assert.throws(
+    () => Packet.fromBytes(jsonVariant((v) => delete v.ttl_proof)),
+    /missing field ttl_proof/,
+  );
+  assert.throws(
+    () => Packet.fromBytes(jsonVariant((v) => (v.extra = 1))),
+    /unknown field extra/,
+  );
+  assert.throws(
+    () =>
+      Packet.fromBytes(
+        jsonVariant((v) => (v.ttl_proof = `${v.ttl_proof}=`)),
+      ),
+    /not canonical base64/,
+  );
+  assert.throws(
+    () =>
+      Packet.fromBytes(
+        jsonVariant(
+          (v) => (v.ttl_proof = Buffer.alloc(15).toString("base64")),
+        ),
+      ),
+    /ttl_proof is not 16 bytes/,
+  );
+  // CBOR: the exact key set 1..10, key 10 a 16-byte string.
+  const cborVariant = (mutate) => {
+    const map = decodeCbor(frames[0]);
+    mutate(map);
+    return encodeCbor(map);
+  };
+  assert.deepEqual(Packet.fromBytes(frames[0]).ttl_proof, packet.ttl_proof);
+  assert.throws(
+    () => Packet.fromBytes(cborVariant((m) => m.delete(10))),
+    /missing key 10/,
+  );
+  assert.throws(
+    () => Packet.fromBytes(cborVariant((m) => m.set(11, 1))),
+    /unknown key 11/,
+  );
+  assert.throws(
+    () => Packet.fromBytes(cborVariant((m) => m.set(10, "proof"))),
+    /ttl_proof is not a byte string/,
+  );
+  assert.throws(
+    () => Packet.fromBytes(cborVariant((m) => m.set(10, Buffer.alloc(15)))),
+    /ttl_proof is not 16 bytes/,
+  );
+});
+
+check("fragment header TTL mismatch is invalid; matching fragments relay", () => {
+  const { node: a, frames } = capturingNode({ name: "A" });
+  const { node: relay, frames: relayed } = capturingNode({ name: "R" });
+  const elsewhere = new MeshNode({ name: "D" });
+  const packet = a.sendText(elsewhere.nodeId, "fragmented for D");
+  const whole = frames[0];
+  const half = Math.ceil(whole.length / 2);
+  const fragmentsAt = (ttl) =>
+    [0, 1].map((index) =>
+      encodeFragment({
+        packet_id: packet.packet_id,
+        index,
+        total: 2,
+        chunk: whole.subarray(index * half, (index + 1) * half),
+        destination: elsewhere.nodeId,
+        ttl,
+      }),
+    );
+  // Header claims TTL 4, the reassembled packet carries TTL 5:
+  // invalid, with no relay, store, breadcrumb or dedup trace.
+  const mismatched = fragmentsAt(packet.ttl - 1);
+  assert.equal(relay.receive(mismatched[0], a.nodeId), "fragment");
+  assert.equal(relay.receive(mismatched[1], a.nodeId), "invalid");
+  assert.equal(relayed.length, 0);
+  assert.equal(relay.pending.length, 0);
+  assert.equal(relay._seen.size, 0);
+  assert.equal(relay._ackBreadcrumbs.size, 0);
+  // The genuine fragments, header TTL matching the packet,
+  // reassemble and relay (and record the return path).
+  const genuine = fragmentsAt(packet.ttl);
+  assert.equal(relay.receive(genuine[0], a.nodeId), "fragment");
+  assert.equal(relay.receive(genuine[1], a.nodeId), "relayed");
+  assert.equal(relay._ackBreadcrumbs.size, 1);
 });
 
 check("forged, tampered and malformed frames are dropped silently", () => {
@@ -1891,7 +2069,7 @@ check("neighbor loss retracts routes downstream; then flooding delivers", () => 
   assert.ok(d.inbox.some((entry) => entry.packet.packet_id === packet.packet_id));
 });
 
-check("failed directed send floods with TTL restarted; return copy is a duplicate", () => {
+check("failed directed send floods with the honest remaining TTL; return copy is a duplicate", () => {
   const a = new MeshNode({ name: "A" });
   const b = new MeshNode({ name: "B" });
   const c = new MeshNode({ name: "C" });
@@ -1908,30 +2086,45 @@ check("failed directed send floods with TTL restarted; return copy is a duplicat
   assert.equal(a.routes.lookup(c.nodeId).nextHop, b.nodeId);
   assert.equal(a.routes.lookup(c.nodeId).metric, 2 * LINK_COST);
   unlinkNodes(a, b);
-  // A packet that arrives at A with only 2 hops left: the directed
-  // send to B fails, the flood fallback restarts the TTL to 5, and
-  // the 3-hop detour delivers it. Without the restart the flood
-  // would reach F with TTL 1 and die there.
+  // A packet that arrives at A with 4 hops left: A spends one
+  // relaying, the directed send to B fails, and the flood
+  // fallback carries the honest remaining TTL 3 around the
+  // detour — the proof chain cannot be rewound to 5. E and F
+  // spend one hop each, so C receives it at TTL 1 (a restarted
+  // flood would have delivered it at TTL 3).
   const { node: origin, frames } = capturingNode({ name: "O" });
   const sent = origin.sendText(c.nodeId, "around the dead relay");
-  assert.equal(a.receive(withTtl(frames[0], 2)), "relayed");
+  assert.equal(a.receive(withTtl(frames[0], 4)), "relayed");
   const delivered = c.inbox.find(
     (entry) => entry.packet.packet_id === sent.packet_id,
   );
   assert.ok(delivered);
   assert.equal(delivered.text, "around the dead relay");
-  assert.equal(delivered.packet.ttl, 3); // 5 restarted, 2 relays spent
-  // The flood's own copy coming back to A (TTL 4) is a duplicate,
-  // not a second flood: the relayed TTL 5 was recorded before
-  // transmitting.
+  assert.equal(delivered.packet.ttl, 1); // 4 at A, 3 relays spent
+  assert.deepEqual(
+    delivered.packet.ttl_proof,
+    advanceProof(sent.ttl_proof, 4),
+  );
+  // The flood's own copy coming back to A (TTL 3) is a
+  // duplicate, not a second flood: A already processed the
+  // better TTL-4 copy.
   let aTransmissions = 0;
   const transmit = a.transmit;
   a.transmit = (frame, meta) => {
     aTransmissions += 1;
     return transmit(frame, meta);
   };
-  assert.equal(a.receive(withTtl(frames[0], 4)), "duplicate");
+  assert.equal(a.receive(withTtl(frames[0], 3)), "duplicate");
   assert.equal(aTransmissions, 0);
+  // With only 2 hops left at A the same detour is honestly too
+  // long: A relays at TTL 1, E at TTL 0, and the copy dies at F
+  // unremembered instead of being revived by a restarted TTL.
+  const short = origin.sendText(c.nodeId, "not enough hops left");
+  assert.equal(a.receive(withTtl(frames[1], 2)), "relayed");
+  assert.equal(
+    c.inbox.some((entry) => entry.packet.packet_id === short.packet_id),
+    false,
+  );
 });
 
 check("ETX: beacon gaps price the link into the route metric", () => {
@@ -2245,6 +2438,45 @@ check("persistence: store quarantine naming, empty and non-object", () => {
   });
 });
 
+check("store: a pre-ttl_proof entry is dropped on load", () => {
+  withTempDir((dir) => {
+    const { node: a, frames } = capturingNode({ name: "A" });
+    const b = new MeshNode({ name: "B" });
+    const legacy = a.sendText(b.nodeId, "written before the chain");
+    const current = a.sendText(b.nodeId, "written with a proof");
+    const legacyDict = legacy.toDict();
+    delete legacyDict.ttl_proof; // the old on-disk shape
+    const path = join(dir, "store.json");
+    const nowSeconds = Date.now() / 1000;
+    writeFileSync(
+      path,
+      JSON.stringify({
+        [`${a.nodeId}:${legacy.packet_id}`]: {
+          destination: b.nodeId,
+          packet: legacyDict,
+          stored_at: nowSeconds,
+          attempts: 0,
+        },
+        [`${a.nodeId}:${current.packet_id}`]: {
+          destination: b.nodeId,
+          packet: current.toDict(),
+          stored_at: nowSeconds,
+          attempts: 0,
+        },
+      }),
+      "utf8",
+    );
+    const store = new PacketStore({ path });
+    assert.equal(store.size, 1);
+    assert.equal(store.contains(legacy.packet_id, a.nodeId), false);
+    assert.equal(store.contains(current.packet_id, a.nodeId), true);
+    assert.deepEqual(
+      store.allPending()[0].ttl_proof,
+      Packet.fromBytes(frames[1]).ttl_proof,
+    );
+  });
+});
+
 check("store: cap eviction, expiry, attempts, higher-TTL replacement", () => {
   withTempDir((dir) => {
     let nowMs = 1_700_000_000_000;
@@ -2276,7 +2508,7 @@ check("store: cap eviction, expiry, attempts, higher-TTL replacement", () => {
       maxAgeSeconds: 60,
       now,
     });
-    const detour = new Packet({ ...packets[0], ttl: 3 });
+    const detour = packets[0].forwarded().forwarded(); // TTL 3
     assert.equal(store.add(detour), true);
     store.markAttempt(detour.packet_id, detour.origin);
     nowMs += 10_000;
@@ -3172,9 +3404,14 @@ check("maxSeenPackets is a constructor option, as in the other nodes", () => {
 const schemaSender = new MeshNode({ name: "schema sender" });
 
 function signedSchemaPacket(type, destination, payload, overrides = {}) {
+  // A fixed TTL chain: the seed rides as the TTL-5 proof and
+  // its sixth step is the signed packet_id, computed with the
+  // test's own ttlStep so verify() is checked against the
+  // contract, not against the implementation's chain code.
+  const seed = Buffer.alloc(16, 0x5a);
   const packet = new Packet({
     type,
-    packet_id: "ab".repeat(16),
+    packet_id: advanceProof(seed, 6).toString("hex"),
     origin: schemaSender.nodeId,
     origin_pubkey: schemaSender.signingPubkey,
     destination,
@@ -3182,6 +3419,7 @@ function signedSchemaPacket(type, destination, payload, overrides = {}) {
     timestamp: "2026-12-07T12:00:00+00:00",
     payload,
     signature: null,
+    ttl_proof: seed,
     ...overrides,
   });
   packet.signature = cryptoSign(
@@ -3528,7 +3766,11 @@ check("non-canonical packet fields and destinations are invalid", () => {
       { text: "hi" },
       overrides,
     );
-    assertSchemaInvalid(receiver, out, packet, frame);
+    // A replaced packet_id also breaks the ttl_proof chain,
+    // so only the timestamp cases prove the gate rejects a
+    // packet that otherwise verifies.
+    const verifies = !("packet_id" in overrides);
+    assertSchemaInvalid(receiver, out, packet, frame, verifies);
   }
   // A non-canonical origin cannot verify against its key either;
   // the gate still answers "invalid" before verification.
@@ -3647,11 +3889,11 @@ check("malformed packets are not relayed/stored and do not poison dedup", () => 
   const genuine = signedSchemaPacket("TEXT", elsewhere.nodeId, {
     text: "hi",
   });
-  assert.equal(genuine.packet.packet_id, "ab".repeat(16));
+  assert.equal(genuine.packet.packet_id, malformed.packet.packet_id);
   assert.equal(relay.receive(genuine.frame), "stored");
   assert.deepEqual(
     relay.pending.map((entry) => entry.packet.packet_id),
-    ["ab".repeat(16)],
+    [genuine.packet.packet_id],
   );
 
   // Delivery path: the same id delivered after a malformed copy.
@@ -3867,11 +4109,15 @@ check("schema-valid but untranscodable packet relays as JSON, else stored", () =
     ciphertext: "not base64!",
   };
   const { node: relay, frames: out } = capturingNode({ name: "relay" });
-  const { frame } = signedSchemaPacket("TEXT", elsewhere.nodeId, payload);
+  const { packet, frame } = signedSchemaPacket(
+    "TEXT",
+    elsewhere.nodeId,
+    payload,
+  );
   assert.equal(relay.receive(frame), "relayed");
   assert.equal(out.length, 1);
   assert.equal(out[0][0], 0x7b); // "{" — the JSON form
-  assert.equal(Packet.fromBytes(out[0]).packet_id, "ab".repeat(16));
+  assert.equal(Packet.fromBytes(out[0]).packet_id, packet.packet_id);
 
   const { node: smallFrame, frames: smallOut } = capturingNode({
     name: "small frame",
@@ -3881,7 +4127,7 @@ check("schema-valid but untranscodable packet relays as JSON, else stored", () =
   assert.equal(smallOut.length, 0);
   assert.deepEqual(
     smallFrame.pending.map((entry) => entry.packet.packet_id),
-    ["ab".repeat(16)],
+    [packet.packet_id],
   );
   // A retry hits the same transcode failure and still must not
   // raise; the packet stays queued.

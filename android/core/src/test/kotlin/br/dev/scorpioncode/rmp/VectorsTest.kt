@@ -37,13 +37,13 @@ class VectorsTest {
     @Test
     fun `vectors file loads`() {
         assertEquals(1L, vectors["version"])
-        assertEquals(10, packetVectors().size)
+        assertEquals(11, packetVectors().size)
         assertEquals(2, (vectors["acks"] as List<*>).size)
         assertEquals(2, (vectors["beacons"] as List<*>).size)
         assertEquals(1, (vectors["rotations"] as List<*>).size)
         assertEquals(2, (vectors["revocations"] as List<*>).size)
         assertEquals(2, (vectors["route_updates"] as List<*>).size)
-        assertEquals(21, (vectors["negative_cases"] as List<*>).size)
+        assertEquals(28, (vectors["negative_cases"] as List<*>).size)
     }
 
     @Test
@@ -138,7 +138,7 @@ class VectorsTest {
         @Suppress("UNCHECKED_CAST")
         val fragVectors = fragSection["fragments"] as List<Map<String, JsonValue>>
         assertEquals(6, fragVectors.size)
-        assertEquals(676L, fragSection["cbor_len"])
+        assertEquals(694L, fragSection["cbor_len"])
         val reassembler = FragmentReassembler()
         var completed: ByteArray? = null
         // Feed them out of order (reversed).
@@ -338,9 +338,11 @@ class VectorsTest {
 
     @Test
     fun `vector packets cross-check sizes`() {
-        // Short TEXT and SOS fit a LoRa frame as CBOR.
+        // The short TEXT vector ("Hello, Bob!") is 203 bytes as
+        // CBOR since the ttl_proof joined the frame — just over one
+        // LoRa frame, so it travels fragmented; SOS still fits.
         val short = packetVectors().first { it["name"] == "text_plain_short" }
-        assertTrue(hex(short, "cbor_hex").size < 200)
+        assertEquals(203, hex(short, "cbor_hex").size)
         val sos = packetVectors().first { it["name"] == "sos_plain" }
         assertTrue(hex(sos, "cbor_hex").size < 200)
         // Beacons fit a LoRa frame.

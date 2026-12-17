@@ -259,7 +259,7 @@ class CborTest {
             Cbor.decode("a20102180103".hexToBytes())
         }
         // End to end: a real packet with a duplicate TTL entry
-        // appended (map header 0xa9 -> 0xaa, then key 6 = 0).
+        // appended (map header 0xaa -> 0xab, then key 6 = 0).
         val alice = Identity.generate("Alice")
         val bob = Identity.generate("Bob")
         val packet = RmpPacket(
@@ -267,7 +267,7 @@ class CborTest {
             linkedMapOf("encrypted" to false, "text" to "hi"),
         ).sign { alice.sign(it) }
         val raw = packet.toCbor()
-        val dup = byteArrayOf(0xAA.toByte()) + raw.copyOfRange(1, raw.size) +
+        val dup = byteArrayOf(0xAB.toByte()) + raw.copyOfRange(1, raw.size) +
             byteArrayOf(0x06, 0x00)
         assertThrows(IllegalArgumentException::class.java) { RmpPacket.fromBytes(dup) }
     }
@@ -302,7 +302,9 @@ class CborTest {
         }
         // End to end: a real packet whose signature entry is
         // "undefined" instead of the signature bytes is malformed,
-        // not an unsigned packet.
+        // not an unsigned packet. The signature entry (key 9, a
+        // 64-byte string) sits before the ttl_proof entry (key 10,
+        // 18 bytes on the wire).
         val alice = Identity.generate("Alice")
         val bob = Identity.generate("Bob")
         val packet = RmpPacket(
@@ -310,10 +312,9 @@ class CborTest {
             linkedMapOf("encrypted" to false, "text" to "hi"),
         ).sign { alice.sign(it) }
         val raw = packet.toCbor()
-        // The signature is the last entry: key 9, then a 64-byte
-        // string (0x58 0x40 + 64 bytes). Replace it with 0xf7.
-        val undefinedSig = raw.copyOfRange(0, raw.size - 66) +
-            byteArrayOf(0xF7.toByte())
+        val undefinedSig = raw.copyOfRange(0, raw.size - 18 - 67) +
+            byteArrayOf(0xF7.toByte()) +
+            raw.copyOfRange(raw.size - 18, raw.size)
         assertThrows(IllegalArgumentException::class.java) {
             RmpPacket.fromBytes(undefinedSig)
         }

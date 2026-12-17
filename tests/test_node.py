@@ -182,16 +182,20 @@ def test_inbox_byte_budget_rejects_invalid_cap():
         make_node("C", max_inbox_bytes=0)
 
 
-def _tcp_packet(ident, destination, ttl=None):
+def _tcp_packet(ident, destination, ttl=None, timestamp=None):
+    kwargs = {}
+    if ttl is not None:
+        kwargs["ttl"] = ttl
+    if timestamp is not None:
+        kwargs["timestamp"] = timestamp
     pkt = Packet(
         type=PacketType.TEXT,
         origin=ident.node_id,
         origin_pubkey=ident.public_key_bytes,
         destination=destination,
         payload={"text": "hi", "encrypted": False},
+        **kwargs,
     )
-    if ttl is not None:
-        pkt = replace(pkt, ttl=ttl)
     return pkt.sign(ident.sign)
 
 
@@ -952,10 +956,15 @@ def test_oversized_packet_frame_rejected_at_receiver_cap():
 # constant they encode is the 300 s bound itself.
 # ---------------------------------------------------------------------------
 
-def _signed_text_at(sender, destination_id, offset_s, packet_id=None):
+def _signed_text_at(sender, destination_id, offset_s, packet_id=None,
+                    ttl_proof=None):
     """A properly signed TEXT packet whose timestamp is `offset_s`
     seconds from now (negative = in the past)."""
-    overrides = {"packet_id": packet_id} if packet_id is not None else {}
+    overrides = {}
+    if packet_id is not None:
+        overrides["packet_id"] = packet_id
+    if ttl_proof is not None:
+        overrides["ttl_proof"] = ttl_proof
     packet = Packet(
         type=PacketType.TEXT,
         origin=sender.node_id,
@@ -988,7 +997,8 @@ def test_future_packet_invalid_and_genuine_same_id_still_delivered():
     # No dedup poisoning: the genuine packet reusing the same id,
     # signed now, is still delivered.
     genuine = _signed_text_at(
-        sender, receiver.node_id, 0, packet_id=future.packet_id
+        sender, receiver.node_id, 0,
+        packet_id=future.packet_id, ttl_proof=future.ttl_proof,
     )
     assert (
         receiver.receive(genuine.to_bytes(), from_node=sender.node_id)
@@ -1059,3 +1069,37 @@ def test_future_official_broadcast_invalid_like_any_packet():
     assert receiver.official_dropped == 0
     assert receiver.router.seen_count() == 0
     assert official.node_id not in receiver.neighbors
+
+
+def test_tcp_direct_sender_learning_requires_fresh_timestamp():
+    """Direct-sender learning over TCP (full TTL) also requires a
+    fresh signed timestamp: replaying a captured unrelayed packet
+    an hour later (or one dated an hour ahead) must not teach the
+    heard-via-TCP set or the neighbor table — it proves the origin
+    signed once, not that it is on this connection now. The old
+    packet itself is still delivered (store-and-forward)."""
+    from datetime import datetime, timedelta, timezone
+
+    node = Node(Identity.generate("A"))
+    victim = Identity.generate("Victim")
+    now = datetime.now(timezone.utc)
+    stale = _tcp_packet(
+        victim, node.node_id,
+        timestamp=(now - timedelta(seconds=3600)).isoformat(),
+    )
+    node._on_tcp_receive(stale.to_bytes(), via="tcp")
+    assert victim.node_id not in node._tcp_known_ids
+    assert victim.node_id not in node.neighbors
+    assert [p.packet_id for p in node.inbox] == [stale.packet_id]
+    future = _tcp_packet(
+        victim, node.node_id,
+        timestamp=(now + timedelta(seconds=3600)).isoformat(),
+    )
+    node._on_tcp_receive(future.to_bytes(), via="tcp")
+    assert victim.node_id not in node._tcp_known_ids
+    assert victim.node_id not in node.neighbors
+    # A fresh unrelayed packet still teaches both tables.
+    direct = _tcp_packet(victim, node.node_id)
+    node._on_tcp_receive(direct.to_bytes(), via="tcp")
+    assert victim.node_id in node._tcp_known_ids
+    assert victim.node_id in node.neighbors

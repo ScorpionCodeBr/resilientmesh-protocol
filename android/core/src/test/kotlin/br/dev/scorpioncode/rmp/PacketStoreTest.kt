@@ -89,15 +89,19 @@ class PacketStoreTest {
         val dir = Files.createTempDirectory("rmp-store-replace")
         val path = dir.resolve("store.json")
         val store = storeAt(path)
-        val stale = packet(ttl = 2)
+        // The stale copy is the same packet after three honest hops
+        // (TTL 2, proof advanced); the better copy is the original.
+        val fresh = packet(ttl = 5)
+        val stale = fresh.forwarded().forwarded().forwarded()
+        assertEquals(2, stale.ttl)
         assertTrue(store.add(stale))
         store.markAttempt(stale.packetId, stale.origin)
 
         nowMs += 10_000 // the better copy arrives 10 s later
-        assertTrue(store.add(stale.copy(ttl = 5)))
+        assertTrue(store.add(fresh))
         // An equal or worse copy changes nothing.
-        assertFalse(store.add(stale.copy(ttl = 5)))
-        assertFalse(store.add(stale.copy(ttl = 1)))
+        assertFalse(store.add(fresh))
+        assertFalse(store.add(stale.forwarded()))
 
         val entry = fileEntries(path).values.single()
         // Expiry still runs from the first store; retries still count.
@@ -467,6 +471,7 @@ class PacketStoreTest {
                 """"origin": "${packet.origin}", "origin_pubkey": "${alice.publicKeyBytes.toBase64()}", """ +
                 """"destination": "${bob.nodeId}", "timestamp": "${packet.timestamp}", """ +
                 """"payload": {"text": "from python"}, "version": 1, "ttl": 5, """ +
+                """"ttl_proof": "${packet.ttlProof.toBase64()}", """ +
                 """"signature": "$signature"}, "stored_at": 1760000000.123, "attempts": 2}}""",
         )
         val store = storeAt(path)
@@ -476,6 +481,39 @@ class PacketStoreTest {
         val entry = fileEntries(path).values.single()
         assertEquals(3L, entry["attempts"])
         assertEquals(1_760_000_000.123, entry["stored_at"])
+    }
+
+    @Test
+    fun `an old entry without ttl_proof is dropped on load`() {
+        // A queue file from before the TTL hash chain: the stored
+        // packet has no ttl_proof, so its TTL cannot be proven and
+        // the entry is discarded at load — not resurrected, not a
+        // crash, and the store stays usable for new packets.
+        val dir = Files.createTempDirectory("rmp-store-old-entry")
+        val path = dir.resolve("store.json")
+        val packet = packet("from before the chain")
+        val dict = LinkedHashMap(packet.toDict()).apply { remove("ttl_proof") }
+        val entry = linkedMapOf<String, JsonValue>(
+            "destination" to bob.nodeId,
+            "packet" to dict,
+            "stored_at" to 1760000000.123,
+            "attempts" to 0,
+        )
+        Files.writeString(
+            path,
+            CanonicalJson.dumps(
+                linkedMapOf<String, JsonValue>(
+                    "${packet.origin}:${packet.packetId}" to entry,
+                ),
+            ),
+        )
+        val store = storeAt(path)
+        assertEquals(0, store.size())
+        assertTrue(store.allPending().isEmpty())
+        assertNull(store.lastLoadError)
+        val fresh = packet("new")
+        assertTrue(store.add(fresh))
+        assertEquals(listOf(fresh), storeAt(path).allPending())
     }
 
     @Test

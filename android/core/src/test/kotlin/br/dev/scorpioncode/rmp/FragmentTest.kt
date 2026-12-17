@@ -20,7 +20,7 @@ class FragmentTest {
         val packet = RmpPacket(
             PacketType.TEXT, alice.nodeId, alice.publicKeyBytes, bob.nodeId,
             linkedMapOf("encrypted" to false, "text" to "abcdefghij".repeat(50)),
-            packetId = packetId,
+            ttlProof = ByteArray(TTL_PROOF_BYTES) { 0xAA.toByte() },
         ).sign { alice.sign(it) }
         return packet.toCbor()
     }
@@ -28,7 +28,7 @@ class FragmentTest {
     @Test
     fun `a 500-char text splits into 6 fragments`() {
         val data = longCbor()
-        assertEquals(676, data.size)
+        assertEquals(694, data.size)
         assertTrue(needsFragmentation(data))
         val fragments = fragmentBytes(data, packetId, destination = destination)
         assertEquals(6, fragments.size)
@@ -422,11 +422,12 @@ class FragmentTest {
     // -- fragment versioning (v0.8, SPEC 6.5): the TTL-mixing fix ----
 
     /**
-     * The same packet as two TTL versions (TTL 5 and TTL 4). The TTL
-     * is not signed, so the two CBOR encodings differ in exactly the
-     * TTL byte — the same packet on the wire in two versions, exactly
-     * what a flood produces. Returns (packetId, cborTtl5, cborTtl4,
-     * ttlByteIndex).
+     * The same packet as two TTL versions (TTL 5 and the forwarded
+     * TTL 4). Neither TTL nor ttl_proof is signed, so the two CBOR
+     * encodings differ only in the TTL byte and the proof bytes —
+     * the same packet on the wire in two versions, exactly what a
+     * flood produces. Returns (packetId, cborTtl5, cborTtl4, the
+     * fragment indices whose chunks carry a differing byte).
      */
     private fun twoVersions(): TwoVersions {
         val alice = Identity.generate("Alice")
@@ -434,20 +435,24 @@ class FragmentTest {
         val packet = RmpPacket(
             PacketType.TEXT, alice.nodeId, alice.publicKeyBytes, bob.nodeId,
             linkedMapOf("encrypted" to false, "text" to "x".repeat(500)),
-            packetId = packetId,
+            ttlProof = ByteArray(TTL_PROOF_BYTES) { 0xAA.toByte() },
         ).sign { alice.sign(it) }
         val cbor5 = packet.toCbor()
-        val cbor4 = packet.copy(ttl = 4).toCbor()
-        val diff = cbor5.indices.filter { cbor5[it] != cbor4[it] }
-        assertEquals(1, diff.size, "versions must differ in one byte")
-        return TwoVersions(packetId, cbor5, cbor4, diff[0])
+        val cbor4 = packet.forwarded().toCbor()
+        assertEquals(cbor5.size, cbor4.size)
+        val diffChunks = cbor5.indices
+            .filter { cbor5[it] != cbor4[it] }
+            .map { it / FRAGMENT_PAYLOAD_BYTES }
+            .toSet()
+        assertTrue(diffChunks.isNotEmpty(), "versions must differ somewhere")
+        return TwoVersions(packet.packetId, cbor5, cbor4, diffChunks)
     }
 
     private data class TwoVersions(
         val packetId: String,
         val cbor5: ByteArray,
         val cbor4: ByteArray,
-        val ttlByte: Int,
+        val diffChunks: Set<Int>,
     )
 
     @Test
@@ -497,29 +502,32 @@ class FragmentTest {
 
     @Test
     fun `versions do not mix`() {
-        val (id, cbor5, cbor4, ttlByte) = twoVersions()
+        val (id, cbor5, cbor4, diffChunks) = twoVersions()
         val frags5 = fragmentBytes(cbor5, id, ttl = 5)
         val frags4 = fragmentBytes(cbor4, id, ttl = 4)
         assertEquals(6, frags5.size)
         assertEquals(6, frags4.size)
-        val ttlChunk = ttlByte / FRAGMENT_PAYLOAD_BYTES
         val reassembler = FragmentReassembler()
         // Interleave the versions, fragment by fragment — the flood's
-        // order — but hold back the TTL chunk of each version.
+        // order — but hold back every chunk that carries a byte the
+        // versions disagree on (the TTL and ttl_proof chunks).
         for (i in 0 until 6) {
-            if (i != ttlChunk) {
+            if (i !in diffChunks) {
                 assertNull(reassembler.add(frags5[i]))
                 assertNull(reassembler.add(frags4[i]))
             }
         }
         assertEquals(2, reassembler.pendingCount())
-        // Version 4's TTL chunk completes version 4 — with TTL 4 —
-        // and leaves version 5 open. (A mixing reassembler would
+        // Version 4's held chunks complete version 4 — with TTL 4 —
+        // and leave version 5 open. (A mixing reassembler would
         // have completed the packet here and freed everything.)
-        assertArrayEquals(cbor4, reassembler.add(frags4[ttlChunk]))
+        val held4 = diffChunks.sorted()
+        for (i in held4.dropLast(1)) assertNull(reassembler.add(frags4[i]))
+        assertArrayEquals(cbor4, reassembler.add(frags4[held4.last()]))
         assertEquals(1, reassembler.pendingCount())
-        // Version 5's own TTL chunk completes version 5 — with TTL 5.
-        assertArrayEquals(cbor5, reassembler.add(frags5[ttlChunk]))
+        // Version 5's own held chunks complete version 5 — with TTL 5.
+        for (i in held4.dropLast(1)) assertNull(reassembler.add(frags5[i]))
+        assertArrayEquals(cbor5, reassembler.add(frags5[held4.last()]))
         assertEquals(0, reassembler.pendingCount())
     }
 

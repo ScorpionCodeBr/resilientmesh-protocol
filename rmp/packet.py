@@ -4,7 +4,8 @@ A packet is a JSON object with the following fields:
 
     version      int    — protocol version (1 in this version)
     type         str    — TEXT, LOCATION, SOS, BROADCAST, PAYMENT_INTENT, ACK
-    packet_id    str    — unique UUID; it is what prevents infinite resending
+    packet_id    str    — hash-chain commitment (see below); it is what
+                         prevents infinite resending
     origin       str    — node_id of the sender (hash of the public key)
     origin_pubkey str   — sender's Ed25519 public key (base64), included
                          so any node can verify the signature without
@@ -13,6 +14,8 @@ A packet is a JSON object with the following fields:
     ttl          int    — "time to live": how many more hops the packet
                          can take; each relay decreases it by 1; at 0,
                          it is discarded
+    ttl_proof    str    — base64 hash-chain proof for the current TTL
+                         (see below); not signed, like the TTL itself
     timestamp    str    — ISO 8601 in UTC, packet creation time
     payload      dict   — content, depends on the type (see SPEC)
     signature    str    — Ed25519 signature (base64) over all the fields
@@ -21,6 +24,18 @@ A packet is a JSON object with the following fields:
 
 Serialization: canonical JSON (sorted keys, no spaces) so the signature
 is verifiable by any implementation, in any language.
+
+The TTL is authenticated by a hash chain, not by the signature (a relay
+must be able to spend a hop without the originator's key). The
+originator draws a random 16-byte seed and signs the commitment
+``packet_id = hex(step^6(seed))``, where ``step(x)`` is the first 16
+bytes of SHA-256(x). At TTL ``t`` the packet carries the unsigned proof
+``step^(5-t)(seed)`` (16 bytes): a relay spending one hop advances the
+proof by one step, and anyone can check
+``step^(t+1)(proof) == bytes.fromhex(packet_id)``. A captured copy
+therefore cannot be inflated to a higher TTL — the earlier chain values
+that would prove it were never disclosed, and hashing only runs
+forward. Spending hops is the only direction the chain allows.
 
 Since v0.2 there is a second encoding: CBOR (see ``rmp/codec.py``).
 The CBOR packet is version 2 and is ~half the size, so it fits a
@@ -34,8 +49,9 @@ version. ``from_bytes`` tells the encodings apart by the first byte
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
-import uuid
+import secrets
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -95,6 +111,55 @@ def canonical_bytes(fields: dict[str, Any]) -> bytes:
     return json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def ttl_chain_step(value: bytes) -> bytes:
+    """One hash-chain step: the first 16 bytes of SHA-256(value)."""
+    return hashlib.sha256(value).digest()[:16]
+
+
+def _ttl_chain_steps(value: bytes, count: int) -> bytes:
+    for _ in range(count):
+        value = ttl_chain_step(value)
+    return value
+
+
+def new_ttl_chain(ttl: int = DEFAULT_TTL) -> tuple[str, bytes]:
+    """A fresh (packet_id, ttl_proof) pair for a packet created at `ttl`.
+
+    The originator's random 16-byte seed is the proof at TTL 5; the
+    signed packet_id is the commitment six steps ahead of the seed, so
+    every TTL in 0..5 has a proof exactly ``ttl + 1`` steps short of
+    the commitment. A TTL outside 0..5 still gets a pair (the proof is
+    the seed, or past the commitment for a negative TTL) so such a
+    packet can be encoded and rejected by the receiver as invalid,
+    instead of failing to construct.
+    """
+    seed = secrets.token_bytes(16)
+    packet_id = _ttl_chain_steps(seed, DEFAULT_TTL + 1).hex()
+    proof = _ttl_chain_steps(seed, max(0, DEFAULT_TTL - ttl))
+    return packet_id, proof
+
+
+def ttl_proof_valid(packet_id: object, ttl: object, proof: object) -> bool:
+    """True when `proof` authenticates `ttl` against `packet_id`.
+
+    Exactly the receiver rule: ``0 <= ttl <= 5``, the proof is 16 raw
+    bytes, and ``step^(ttl+1)(proof)`` is the signed commitment.
+    """
+    if type(ttl) is not int or not 0 <= ttl <= DEFAULT_TTL:
+        return False
+    if not isinstance(proof, bytes) or len(proof) != 16:
+        return False
+    if not isinstance(packet_id, str):
+        return False
+    try:
+        commitment = bytes.fromhex(packet_id)
+    except ValueError:
+        return False
+    if len(commitment) != 16 or commitment.hex() != packet_id:
+        return False
+    return _ttl_chain_steps(proof, ttl + 1) == commitment
+
+
 @dataclass
 class Packet:
     """An RMP packet. Immutable in practice: to relay, create a copy
@@ -106,25 +171,48 @@ class Packet:
     destination: str
     payload: dict[str, Any]
     ttl: int = DEFAULT_TTL
-    packet_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    # None (the default) means "generate a hash chain": __post_init__
+    # fills in the commitment and the proof for this TTL. An explicit
+    # packet_id with no proof is a placeholder the signer replaces
+    # (see `sign`); an explicit id AND proof are kept as given
+    # (decoded packets, copies, conformance vectors).
+    packet_id: str | None = None
     timestamp: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
     signature: bytes | None = None
+    ttl_proof: bytes | None = None
+
+    def __post_init__(self) -> None:
+        if self.packet_id is None:
+            if (
+                isinstance(self.ttl_proof, bytes)
+                and len(self.ttl_proof) == 16
+                and type(self.ttl) is int
+                and 0 <= self.ttl <= DEFAULT_TTL
+            ):
+                # A proof without an id: the commitment is the value
+                # ttl + 1 steps ahead of the proof.
+                self.packet_id = _ttl_chain_steps(
+                    self.ttl_proof, self.ttl + 1
+                ).hex()
+            else:
+                self.packet_id, self.ttl_proof = new_ttl_chain(self.ttl)
 
     # -- construction ------------------------------------------------------
 
     def fields_for_signing(self) -> dict[str, Any]:
         """All fields that go into the signature (everything except it and the TTL).
 
-        The TTL is deliberately LEFT OUT of the signature: each relay
-        decreases the TTL by 1, and if it were signed, the original
-        signature would stop being valid at the first hop. The TTL is not
-        content — it is just a hop counter — and a malicious node that
-        inflated it would gain nothing: each node relays the same
-        `packet_id` only once (deduplication, see router.py), so flooding
-        stays limited. The receiver must reject packets with a TTL above
-        the allowed maximum (DEFAULT_TTL).
+        The TTL (and its hash-chain proof) is deliberately LEFT OUT of
+        the signature: each relay decreases the TTL by 1, and if it were
+        signed, the original signature would stop being valid at the
+        first hop. The hop count is authenticated instead by the chain
+        committed to in the signed `packet_id` (see the module
+        docstring): a relay can advance the proof to spend a hop, but
+        nobody can rewind it to inflate the TTL of a captured copy.
+        The receiver rejects a TTL outside 0..DEFAULT_TTL and any proof
+        that does not hash forward to the commitment.
 
         The protocol version is ALSO left out, since v0.2: the signature
         covers the semantic content only, so the same signature verifies
@@ -148,14 +236,29 @@ class Packet:
         """Sign the packet with `sign_fn(bytes) -> bytes` and store the signature.
 
         `sign_fn` is usually `identity.sign`. Since the TTL is not part
-        of the signature, it stays valid across all relay hops.
+        of the signature, it stays valid across all relay hops. A
+        packet built with an explicit `packet_id` but no `ttl_proof`
+        gets a fresh hash chain here — the id is replaced by the new
+        commitment BEFORE signing, because the commitment is what the
+        signature must cover; the explicit id was only a placeholder.
+        An explicit id with its proof is kept exactly as given.
         """
+        if self.ttl_proof is None:
+            self.packet_id, self.ttl_proof = new_ttl_chain(self.ttl)
         self.signature = sign_fn(canonical_bytes(self.fields_for_signing()))
         return self
 
     def verify(self, verify_fn) -> bool:
-        """Verify the signature with `verify_fn(pubkey, signature, data)`."""
+        """Verify the signature AND the TTL hash-chain proof.
+
+        Both must hold: the signature covers the commitment in
+        `packet_id`, and the proof must authenticate the current TTL
+        against that commitment. A captured copy inflated to a higher
+        TTL fails here even though its signature is genuine.
+        """
         if self.signature is None:
+            return False
+        if not ttl_proof_valid(self.packet_id, self.ttl, self.ttl_proof):
             return False
         try:
             verify_fn(
@@ -175,9 +278,15 @@ class Packet:
         too (it is not part of the signed fields since v0.2 — see
         `fields_for_signing`).
         """
+        if not isinstance(self.ttl_proof, bytes) or len(self.ttl_proof) != 16:
+            # No legacy form: a packet without its proof cannot be
+            # encoded at all, rather than emitting a frame every
+            # receiver must reject.
+            raise ValueError("packet has no ttl_proof to encode")
         data = self.fields_for_signing()
         data["version"] = PROTOCOL_VERSION
         data["ttl"] = self.ttl
+        data["ttl_proof"] = _b64encode(self.ttl_proof)
         data["signature"] = _b64encode(self.signature) if self.signature else None
         return data
 
@@ -235,7 +344,8 @@ class Packet:
 
         expected = {
             "version", "type", "packet_id", "origin", "origin_pubkey",
-            "destination", "ttl", "timestamp", "payload", "signature",
+            "destination", "ttl", "ttl_proof", "timestamp", "payload",
+            "signature",
         }
         if set(data) != expected:
             # JS/Rust require this exact field set. An unknown field
@@ -257,16 +367,27 @@ class Packet:
             payload = data["payload"]
             if not isinstance(payload, dict):
                 raise ValueError("payload is not an object")
+            ttl = _int_field("ttl")
+            packet_id = _str_field("packet_id")
+            ttl_proof = _b64decode(data["ttl_proof"])
+            if not ttl_proof_valid(packet_id, ttl, ttl_proof):
+                # The proof is part of the wire form, not an optional
+                # extra: a missing/mismatched proof (an inflated TTL
+                # on a captured copy is exactly that) is malformed,
+                # rejected here before dedup or neighbor learning can
+                # record anything about the packet.
+                raise ValueError("ttl_proof does not authenticate the ttl")
             return cls(
                 type=pkt_type,
                 origin=_str_field("origin"),
                 origin_pubkey=_b64decode(data["origin_pubkey"]),
                 destination=_str_field("destination"),
                 payload=dict(payload),
-                ttl=_int_field("ttl"),
-                packet_id=_str_field("packet_id"),
+                ttl=ttl,
+                packet_id=packet_id,
                 timestamp=_str_field("timestamp"),
                 signature=signature,
+                ttl_proof=ttl_proof,
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"invalid packet: {exc}") from exc
@@ -341,13 +462,21 @@ class Packet:
     # -- relaying ---------------------------------------------------
 
     def forwarded(self) -> "Packet":
-        """Copy of the packet with TTL decreased by 1, ready to relay.
+        """Copy of the packet with one hop spent, ready to relay.
 
-        The original signature is KEPT: since the TTL is not part of the
-        signature, it stays valid across all hops. The `packet_id` is
-        also kept — it is what lets other nodes recognize they have
-        already seen this packet and not relay it again.
+        The TTL decreases by 1 AND the hash-chain proof advances by one
+        step, so the copy proves its smaller TTL against the same
+        signed commitment. The original signature is KEPT: since the
+        TTL and proof are not part of the signature, it stays valid
+        across all hops. The `packet_id` is also kept — it is what
+        lets other nodes recognize they have already seen this packet
+        and not relay it again. There is deliberately no way to copy a
+        packet to a HIGHER TTL: the earlier chain values were never
+        disclosed, so nobody — relay, fallback flood, or attacker with
+        a captured copy — can rewind the hop budget.
         """
+        if not isinstance(self.ttl_proof, bytes) or len(self.ttl_proof) != 16:
+            raise ValueError("packet has no ttl_proof to advance")
         return Packet(
             type=self.type,
             origin=self.origin,
@@ -358,25 +487,5 @@ class Packet:
             packet_id=self.packet_id,
             timestamp=self.timestamp,
             signature=self.signature,
-        )
-
-    def with_ttl(self, ttl: int) -> "Packet":
-        """Copy of the packet with `ttl` hops left, signature kept.
-
-        The TTL is not part of the signature, so changing it never
-        invalidates the packet. Used by the flood fallback (see
-        SPEC section 4.7): when a directed send fails, the fallback
-        flood restarts the hop budget instead of spending what the
-        routed leg already used up.
-        """
-        return Packet(
-            type=self.type,
-            origin=self.origin,
-            origin_pubkey=self.origin_pubkey,
-            destination=self.destination,
-            payload=self.payload,
-            ttl=ttl,
-            packet_id=self.packet_id,
-            timestamp=self.timestamp,
-            signature=self.signature,
+            ttl_proof=ttl_chain_step(self.ttl_proof),
         )

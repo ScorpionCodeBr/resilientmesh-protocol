@@ -26,12 +26,17 @@ The analysis then answers, for the lost pair:
   dropped the packet for another reason (duplicate, TTL-0, rate
   limit) instead of relaying it.
 
-FIXED in v0.8 (SPEC section 4.7): the flood fallback restarts the
-TTL to DEFAULT_TTL, so the diagnosed pair now delivers (the gap
-probe is 5/5 within TTL at N=50 seed 23 — see
-``tests/test_gap_diagnosis.py``). The script still traces the same
-probe: it is now the regression check that the fallback restarts
-the TTL and the pair delivers, rather than a diagnosis of a loss.
+History: v0.8 made the flood fallback restart the TTL to
+DEFAULT_TTL, which closed this gap (5/5 within TTL) — by rewinding
+the hop budget. The TTL hash chain removed that option: the earlier
+chain values that would prove a higher TTL were never disclosed, so
+neither an attacker nor an honest fallback can rewind a packet. The
+fallback now floods with the TTL that remains, and delivery happens
+only when the live detour fits in it. The diagnosed pair is lost
+again, honestly: the gap probe is 4/5 within TTL at N=50 seed 23,
+the one loss mechanism "ttl-exhausted" with the fallback flooding
+at TTL 2 against a 3-hop detour (see ``tests/test_gap_diagnosis.py``).
+This script is the regression check for that arithmetic.
 
 Method notes (read before quoting the numbers):
 

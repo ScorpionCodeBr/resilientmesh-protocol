@@ -79,7 +79,7 @@ SF12 to ~8.5 s — both match the published tables.
 | Route update (2 entries) | 192 B | 0.31 s | 0.96 s | 7.05 s | [DATASHEET formula] |
 | Fragment (max) | 200 B | 0.32 s | 1.00 s | 7.22 s | [DATASHEET formula] |
 | ACK (~128 fragments) | 153 B | 0.25 s | 0.80 s | 5.74 s | [DATASHEET formula] |
-| Short text packet | 176 B | 0.28 s | 0.90 s | 6.56 s | [DATASHEET formula] |
+| Short text packet | 194 B | 0.31 s | 0.98 s | 7.05 s | [DATASHEET formula] |
 
 Energy per 200-byte frame at 3.3 V (current × airtime ×
 voltage): at SF9, ~153 mJ (SX1262, +14 dBm) or ~93 mJ (SX1276,

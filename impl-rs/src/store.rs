@@ -36,7 +36,9 @@
 //! a well-formed stored packet is dropped on load rather than
 //! crashing a later retry — the one place this
 //! is stricter than the reference, which keeps such an entry
-//! until it is touched (the JavaScript store does the same). The
+//! until it is touched (the JavaScript store does the same); a
+//! packet stored before authenticated TTL, with no `ttl_proof`
+//! field, is such an entry and is dropped on load. The
 //! stored `destination` is likewise taken from the packet itself
 //! on load and on a higher-TTL replacement, where the reference
 //! keeps the entry's original field. Saves are atomic (temp file
@@ -670,14 +672,28 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    fn packet(origin: &str, packet_id: &str, ttl: i32) -> Packet {
+    // The label seeds a real TTL hash chain: packet_id is the
+    // signed commitment and ttl_proof authenticates `ttl`, so a
+    // stored packet survives the load-time proof check exactly
+    // like a packet a node originated.
+    fn id_for(label: &str) -> String {
+        crate::ttl_chain_packet_id(&crate::ttl_chain_step(label.as_bytes()))
+    }
+
+    fn packet(origin: &str, label: &str, ttl: i32) -> Packet {
+        let seed = crate::ttl_chain_step(label.as_bytes());
+        let mut ttl_proof = seed;
+        for _ in 0..(5 - ttl) {
+            ttl_proof = crate::ttl_chain_step(&ttl_proof);
+        }
         Packet {
             packet_type: "TEXT".to_string(),
-            packet_id: packet_id.to_string(),
+            packet_id: crate::ttl_chain_packet_id(&seed),
             origin: origin.to_string(),
             origin_pubkey: vec![1; 32],
             destination: "dest".to_string(),
             ttl,
+            ttl_proof: ttl_proof.to_vec(),
             timestamp: "2026-12-15T00:00:00+00:00".to_string(),
             payload: Value::Map(vec![(
                 Value::Text("text".to_string()),
@@ -715,8 +731,8 @@ mod tests {
         }
         assert_eq!(capped.len().unwrap(), 2);
         assert_eq!(capped.evicted, 1);
-        assert!(!capped.contains("id-0", Some("origin-a")));
-        assert!(capped.contains("id-2", Some("origin-a")));
+        assert!(!capped.contains(&id_for("id-0"), Some("origin-a")));
+        assert!(capped.contains(&id_for("id-2"), Some("origin-a")));
 
         // A better-TTL copy replaces the stored one, keeping the
         // original stored_at and attempt count; an equal or worse
@@ -727,13 +743,13 @@ mod tests {
         store.set_clock(clock);
         let detour = packet("origin-a", "id-0", 3);
         assert!(store.add(detour.clone()).unwrap());
-        store.mark_attempt("id-0", Some("origin-a")).unwrap();
+        store.mark_attempt(&id_for("id-0"), Some("origin-a")).unwrap();
         now_ms.set(now_ms.get() + 10_000);
         assert!(store.add(packets[0].clone()).unwrap()); // TTL 5 beats TTL 3
         assert!(!store.add(packets[0].clone()).unwrap()); // equal: no change
         assert!(!store.add(detour).unwrap()); // worse: no change
         let on_disk: Value = parse_json_strict(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let entry = on_disk.get_text_key("origin-a:id-0").unwrap();
+        let entry = on_disk.get_text_key(&format!("origin-a:{}", id_for("id-0"))).unwrap();
         assert_eq!(
             entry.get_text_key("packet").unwrap().get_text_key("ttl"),
             Some(&Value::Int(5))
@@ -747,13 +763,13 @@ mod tests {
         let impostor = packet("origin-b", "id-0", 5);
         assert!(store.add(impostor).unwrap());
         assert_eq!(store.len().unwrap(), 2);
-        assert!(store.remove("id-0", Some("origin-a")).unwrap());
-        assert!(store.contains("id-0", Some("origin-b")));
+        assert!(store.remove(&id_for("id-0"), Some("origin-a")).unwrap());
+        assert!(store.contains(&id_for("id-0"), Some("origin-b")));
         // Expiry runs from stored_at on the store's clock: past
         // max_age_seconds the packet is pruned, file included.
         // (contains does not prune, as in the reference.)
         now_ms.set(now_ms.get() + 61_000);
-        assert!(store.contains("id-0", Some("origin-b")));
+        assert!(store.contains(&id_for("id-0"), Some("origin-b")));
         assert_eq!(store.len().unwrap(), 0);
         assert_eq!(store.all_pending().unwrap(), Vec::<Packet>::new());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
@@ -793,8 +809,20 @@ mod tests {
 
         // Malformed entries are dropped on load, a legacy bare
         // packet_id key is rekeyed from the stored packet, and the
-        // attempt count survives.
+        // attempt count survives. A packet stored before
+        // authenticated TTL (no ttl_proof field) is dropped too,
+        // never resurrected without a proof.
         let stored = packet("origin-a", "id-1", 5);
+        let pre_proof = packet("origin-a", "id-old", 5);
+        let Value::Map(pre_proof_entries) = pre_proof.to_dict() else {
+            panic!("packet dict is a map")
+        };
+        let pre_proof_dict = Value::Map(
+            pre_proof_entries
+                .into_iter()
+                .filter(|(key, _)| key != &Value::Text("ttl_proof".to_string()))
+                .collect(),
+        );
         let now_seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -816,6 +844,21 @@ mod tests {
                 ]),
             ),
             (Value::Text("junk".to_string()), Value::Int(42)),
+            (
+                Value::Text("origin-a:id-old".to_string()),
+                Value::Map(vec![
+                    (
+                        Value::Text("destination".to_string()),
+                        Value::Text("dest".to_string()),
+                    ),
+                    (Value::Text("packet".to_string()), pre_proof_dict),
+                    (
+                        Value::Text("stored_at".to_string()),
+                        Value::Float(now_seconds),
+                    ),
+                    (Value::Text("attempts".to_string()), Value::Int(0)),
+                ]),
+            ),
             (
                 Value::Text("broken".to_string()),
                 Value::Map(vec![
@@ -854,10 +897,11 @@ mod tests {
         assert_eq!(reloaded.quarantined_path(), None);
         assert_eq!(reloaded.last_load_error(), None);
         assert!(!dir.join("store.json.corrupt.1").exists());
-        assert!(reloaded.contains("id-1", Some("origin-a")));
-        reloaded.mark_attempt("id-1", Some("origin-a")).unwrap();
+        assert!(reloaded.contains(&id_for("id-1"), Some("origin-a")));
+        assert!(!reloaded.contains(&id_for("id-old"), Some("origin-a")));
+        reloaded.mark_attempt(&id_for("id-1"), Some("origin-a")).unwrap();
         let on_disk: Value = parse_json_strict(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let entry = on_disk.get_text_key("origin-a:id-1").unwrap();
+        let entry = on_disk.get_text_key(&format!("origin-a:{}", id_for("id-1"))).unwrap();
         assert_eq!(entry.get_text_key("attempts"), Some(&Value::Int(3)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -935,14 +979,10 @@ mod tests {
                 (Value::Text("attempts".to_string()), Value::Int(attempts)),
             ])
         };
-        let valid = |packet_id: &str, stored_at: f64| {
+        let valid = |label: &str, stored_at: f64| {
             (
-                Value::Text(format!("origin-a:{packet_id}")),
-                entry(
-                    &packet("origin-a", packet_id, 5),
-                    Value::Float(stored_at),
-                    0,
-                ),
+                Value::Text(format!("origin-a:{}", id_for(label))),
+                entry(&packet("origin-a", label, 5), Value::Float(stored_at), 0),
             )
         };
         let file = Value::Map(vec![
@@ -1001,28 +1041,28 @@ mod tests {
         // (expired and malformed drops are not evictions).
         assert_eq!(store.len().unwrap(), 3);
         assert_eq!(store.evicted, 1);
-        assert!(!store.contains("id-old", Some("origin-a")));
-        assert!(store.contains("id-mid", Some("origin-a")));
-        assert!(store.contains("id-new", Some("origin-a")));
-        assert!(store.contains("id-future", Some("origin-a")));
-        assert!(!store.contains("id-expired", Some("origin-a")));
-        assert!(!store.contains("id-string", Some("origin-a")));
-        assert!(!store.contains("id-negative", Some("origin-a")));
+        assert!(!store.contains(&id_for("id-old"), Some("origin-a")));
+        assert!(store.contains(&id_for("id-mid"), Some("origin-a")));
+        assert!(store.contains(&id_for("id-new"), Some("origin-a")));
+        assert!(store.contains(&id_for("id-future"), Some("origin-a")));
+        assert!(!store.contains(&id_for("id-expired"), Some("origin-a")));
+        assert!(!store.contains(&id_for("id-string"), Some("origin-a")));
+        assert!(!store.contains(&id_for("id-negative"), Some("origin-a")));
         assert_eq!(store.quarantined_path(), None);
         assert_eq!(store.last_load_error(), None);
 
         // Force a save and check what landed on disk: only the
         // three kept entries, the future stored_at clamped to load
         // time, and the file tightened to 0600 on Unix.
-        store.mark_attempt("id-future", Some("origin-a")).unwrap();
+        store.mark_attempt(&id_for("id-future"), Some("origin-a")).unwrap();
         let on_disk: Value = parse_json_strict(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let Value::Map(on_disk_entries) = &on_disk else {
             panic!("saved store is not a JSON object");
         };
         assert_eq!(on_disk_entries.len(), 3);
-        assert!(on_disk.get_text_key("origin-a:id-old").is_none());
-        assert!(on_disk.get_text_key("origin-a:id-expired").is_none());
-        let future = on_disk.get_text_key("origin-a:id-future").unwrap();
+        assert!(on_disk.get_text_key(&format!("origin-a:{}", id_for("id-old"))).is_none());
+        assert!(on_disk.get_text_key(&format!("origin-a:{}", id_for("id-expired"))).is_none());
+        let future = on_disk.get_text_key(&format!("origin-a:{}", id_for("id-future"))).unwrap();
         let Some(Value::Float(clamped)) = future.get_text_key("stored_at") else {
             panic!("clamped stored_at is not a float");
         };

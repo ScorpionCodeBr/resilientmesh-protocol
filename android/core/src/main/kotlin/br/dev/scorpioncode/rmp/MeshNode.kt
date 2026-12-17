@@ -400,11 +400,17 @@ private fun payloadSchemaValid(packet: RmpPacket): Boolean {
     }
 }
 
-/** Canonical packet fields, type/destination consistency and
- * payload schema for a received packet (see the block comment
- * above). */
+/** Canonical packet fields, type/destination consistency, payload
+ * schema and TTL proof for a received packet (see the block comment
+ * above). The ttl_proof is part of this gate: a copy whose TTL was
+ * inflated without advancing the hash chain (or whose proof is the
+ * wrong length, or whose TTL is out of range) is "invalid" here —
+ * before dedup, delivery, relay, store, neighbor recording and the
+ * rate-limit budget — and is not remembered, so the genuine copy
+ * still processes when it arrives. */
 private fun packetSchemaValid(packet: RmpPacket): Boolean {
     if (!PACKET_ID_REGEX.matches(packet.packetId)) return false
+    if (!packet.ttlProofValid()) return false
     // The origin is a node id, like a unicast destination.
     if (!UNICAST_DESTINATION_REGEX.matches(packet.origin)) return false
     if (packet.destination != BROADCAST_DESTINATION &&
@@ -441,7 +447,9 @@ private fun packetSchemaValid(packet: RmpPacket): Boolean {
  * fractional part is normalized to microseconds, the precision
  * every implementation signs).
  */
-private fun packetTimestampTooFarFuture(packet: RmpPacket): Boolean {
+/** [packet]'s signed timestamp in epoch microseconds. Call only
+ * after [packetSchemaValid] (see [packetTimestampTooFarFuture]). */
+private fun packetTimestampMicros(packet: RmpPacket): Long {
     val timestamp = packet.timestamp
     val fraction = if (timestamp[19] == '.') {
         timestamp.substring(20).takeWhile { it.isDigit() }
@@ -450,10 +458,31 @@ private fun packetTimestampTooFarFuture(packet: RmpPacket): Boolean {
     }
     val normalized = timestamp.substring(0, 19) +
         "." + fraction.padEnd(6, '0').take(6) + "+00:00"
-    val packetMicros = timestampToMicros(normalized)
+    return timestampToMicros(normalized)
+}
+
+private fun packetTimestampTooFarFuture(packet: RmpPacket): Boolean {
     val limitMicros =
         (System.currentTimeMillis() + (MAX_FUTURE_SKEW_S * 1000).toLong()) * 1000L
-    return packetMicros > limitMicros
+    return packetTimestampMicros(packet) > limitMicros
+}
+
+/**
+ * True when [packet]'s signed timestamp is fresh: at most
+ * [MAX_FUTURE_SKEW_S] seconds old and at most that far in the
+ * future. Freshness is not a delivery condition — an old packet
+ * still delivers (store-and-forward) — it only gates learning the
+ * origin as a direct neighbor from an unrelayed copy: a replayed
+ * old packet at full TTL proves its origin sent it once, not that
+ * the origin is in radio range now. Call only after
+ * [packetSchemaValid].
+ */
+private fun packetTimestampFresh(packet: RmpPacket): Boolean {
+    val skewMicros = (MAX_FUTURE_SKEW_S * 1_000_000).toLong()
+    val nowMicros = System.currentTimeMillis() * 1000L
+    val packetMicros = packetTimestampMicros(packet)
+    return packetMicros >= nowMicros - skewMicros &&
+        packetMicros <= nowMicros + skewMicros
 }
 
 /**
@@ -1666,12 +1695,20 @@ class MeshNode(
         // destination follows the rotation chain first (v0.7): a
         // message to an old address goes to the current one.
         check(!revokedSelf) { "cannot send: this identity was revoked" }
+        // The TTL hash-chain seed is drawn before signing: at TTL 5
+        // the ttl_proof is the seed, and the packet_id the signature
+        // covers is its commitment step^6(seed), derived by the
+        // constructor from the proof.
+        val seed = ByteArray(TTL_PROOF_BYTES).also {
+            java.security.SecureRandom().nextBytes(it)
+        }
         val packet = RmpPacket(
             type = type,
             origin = nodeId,
             originPubkey = identity.publicKeyBytes,
             destination = keyRegistry.resolve(destination),
             payload = payload,
+            ttlProof = seed,
         )
         return packet.sign { identity.sign(it) }
     }
@@ -2231,15 +2268,18 @@ class MeshNode(
         // reports (the Python reference's rule — on Android, the
         // node_id a verified beacon bound to the radio handle the
         // frame arrived on); where no sender is known, only an
-        // unrelayed packet — full TTL, signature verified,
-        // origin consistent with its key — proves its origin is the
-        // direct sender. A flood-fallback copy with a restarted TTL
-        // can still pass that check for a relayed origin; it is at
-        // least a genuine packet from a real node, and beacons
-        // remain the neighbor source the field test reads.
-        // Inference from the code, not a phone measurement.
+        // unrelayed packet — full TTL with a valid ttl_proof (the
+        // proof cannot be inflated back to TTL 5), signature
+        // verified, origin consistent with its key, and a fresh
+        // timestamp (age and future skew both within
+        // MAX_FUTURE_SKEW_S, so a replayed old packet does not
+        // teach a neighbor that is no longer in range) — proves
+        // its origin is the direct sender. Beacons remain the
+        // neighbor source the field test reads. Inference from the
+        // code, not a phone measurement.
         val directSender = fromNode ?: packet.origin.takeIf {
             packet.ttl == DEFAULT_TTL &&
+                packetTimestampFresh(packet) &&
                 Crypto.nodeIdFromPublicKey(packet.originPubkey) == packet.origin &&
                 packet.verify()
         }
@@ -3228,6 +3268,20 @@ class MeshNode(
             if (fragment.destination == nodeId) sendResetAck(fragment, fromNode)
             return "invalid"
         }
+        // The fragment header's TTL is never rewritten in transit,
+        // so a completed reassembly whose header TTL disagrees with
+        // the packet's own TTL is not the version it claims to be:
+        // invalid, with the poisoned-reassembly treatment — no
+        // delivery, relay, store or breadcrumb, and a signed
+        // empty-bitmap reset when it was addressed here with hops
+        // left. A legacy fragment (no header TTL) disagrees too:
+        // null is not the packet's TTL.
+        if (fragment.ttl != packet.ttl) {
+            if (packet.destination == nodeId && packet.ttl > 0) {
+                sendResetAck(fragment, fromNode)
+            }
+            return "invalid"
+        }
         // Routed ACKs (v0.7): remember the return path, but only
         // now — the reassembly completed, so the packet itself can
         // be verified. `fromNode` delivered the completing fragment
@@ -3570,7 +3624,7 @@ class MeshNode(
      * transports (200 bytes or less) always get CBOR. The others
      * keep JSON when it fits their cap, and fall back to CBOR when
      * JSON does not fit but CBOR does: an encrypted unicast is
-     * ~648 bytes as JSON — over BLE's 512-byte cap — and ~245 as
+     * ~687 bytes as JSON — over BLE's 512-byte cap — and ~263 as
      * CBOR, so with JSON-or-nothing it could never ride BLE and
      * depended entirely on Wi-Fi Direct group formation, the field
      * test's flakiest step. The receiver auto-detects the encoding
@@ -3603,16 +3657,14 @@ class MeshNode(
      * reassembles, then re-fragments and routes onward. When the
      * directed transmission fails — the next hop is unreachable —
      * the packet (or that fragment) falls back to flooding on that
-     * transport. The fallback flood RESTARTS the TTL to
-     * DEFAULT_TTL (v0.8, SPEC section 4.7): hops spent walking
-     * toward a dead next hop must not count against the flood that
-     * routes around it — otherwise a packet sent the moment a
-     * relay dies is lost at the destination's doorstep with TTL 0
-     * even though a live detour exists (the v0.7 churn gap,
-     * docs/ROUTING_AT_SCALE.md). The restart is narrow: only a
-     * failed directed send restarts the TTL. A packet that floods
-     * because no route is known keeps what TTL it has left, so
-     * TTL 5 still caps how far a flood can reach from the origin.
+     * transport with its TTL and ttl_proof UNCHANGED: the hop
+     * budget is authenticated by the hash chain, so hops spent
+     * walking toward a dead next hop cannot be refunded — no relay
+     * can restart the TTL, and inflating it would fail proof
+     * verification at every receiver. A detour longer than the
+     * remaining TTL therefore does not deliver on this attempt;
+     * the stored copy retries when a path exists again. TTL 5
+     * caps how far any flood can reach from the origin.
      * Broadcasts, SOS and packets with no known route
      * flood exactly as before. A transport without directed
      * transmission broadcasts, and `reached` is the neighbors as
@@ -3636,7 +3688,7 @@ class MeshNode(
         val route = routeFor(packet)
         for ((transportIndex, transport) in transports.withIndex()) {
             val isLoraLike = transport.maxPayloadBytes <= MAX_FRAGMENT_BYTES
-            var raw = encodeForTransport(packet, transport)
+            val raw = encodeForTransport(packet, transport)
             val fragmented = isLoraLike && raw.size > transport.maxPayloadBytes
             var fallbackNextHop: String? = null
             if (route != null && !fragmented && canDirect(transport)) {
@@ -3645,16 +3697,9 @@ class MeshNode(
                     continue // delivered to the next hop: next transport
                 }
                 // Next hop unreachable: fall back to flooding below
-                // with a restarted TTL (v0.8, SPEC section 4.7) —
-                // but do not count the next hop as reached (see the
-                // docstring above). Record the relayed TTL BEFORE
-                // broadcasting: the medium delivers synchronously,
-                // so a neighbor's copy of this flood can come back
-                // while this send is still in progress — and it must
-                // look like a duplicate, not a second flood.
-                val restarted = packet.withTtl(DEFAULT_TTL)
-                raw = encodeForTransport(restarted, transport)
-                router.noteRelayedTtl(packet.packetId, packet.origin, DEFAULT_TTL)
+                // with the TTL and ttl_proof unchanged (the hop
+                // budget cannot be restarted) — but do not count
+                // the next hop as reached (see the docstring above).
                 fallbackNextHop = route.nextHop
             }
             if (raw.size <= transport.maxPayloadBytes) {
@@ -3682,12 +3727,10 @@ class MeshNode(
                             continue
                         }
                         // Next hop unreachable: broadcast this
-                        // fragment with a restarted TTL (v0.8, SPEC
-                        // section 4.7 — a new fragment version; the
-                        // reassembler keys on (packet_id, TTL)).
-                        // Record the relayed TTL before broadcasting.
-                        router.noteRelayedTtl(packet.packetId, packet.origin, DEFAULT_TTL)
-                        if (broadcastSafely(transport, encodeFragment(decodeFragment(frag).copy(ttl = DEFAULT_TTL)))) anyBroadcastOk = true
+                        // fragment exactly as it is — the header
+                        // TTL is never rewritten, and the packet
+                        // inside keeps its remaining TTL and proof.
+                        if (broadcastSafely(transport, frag)) anyBroadcastOk = true
                         continue
                     }
                     if (broadcastSafely(transport, frag)) anyBroadcastOk = true
@@ -3887,6 +3930,15 @@ class Router(
      */
     @Synchronized
     fun handle(packet: RmpPacket): String {
+        // 0. TTL proof: an inflated TTL (or an out-of-range TTL, or
+        // a wrong-length proof) is invalid before deduplication —
+        // not remembered, so it cannot poison the genuine copy, and
+        // never delivered, relayed, stored or charged to the
+        // origin's budget. `handlePacket`'s schema gate already
+        // checks this; the router stands on its own for direct
+        // callers. A genuine TTL-0 copy passes here and is dropped
+        // unremembered below.
+        if (!packet.ttlProofValid()) return "invalid"
         // 1. Deduplication: a packet is processed once per TTL level.
         // A copy with no more hops left than the best copy already
         // processed is a duplicate. A copy with MORE hops left is
@@ -3979,25 +4031,6 @@ class Router(
     @Synchronized
     fun markSeen(packetId: String, origin: String = nodeId) =
         remember(packetId to origin)
-
-    /**
-     * Record that this node relayed `packetId` (from `origin`) with
-     * `ttl` hops left.
-     * A flood fallback restarts the TTL (SPEC section 4.7), so the
-     * relayed copy can carry MORE hops than the copy this node
-     * received — the recorded best TTL must follow the relayed copy,
-     * or a copy of the node's own flood coming back would look
-     * better than what it received and be relayed a second time.
-     * Only raises the recorded best TTL, never lowers it, and only
-     * for packets already processed (originated packets have no best
-     * TTL and need nothing — their flood already starts at TTL 5).
-     */
-    @Synchronized
-    fun noteRelayedTtl(packetId: String, origin: String, ttl: Int) {
-        val key = packetId to origin
-        val best = bestTtl[key] ?: return
-        if (ttl > best) bestTtl[key] = ttl
-    }
 
     private fun remember(key: Pair<String, String>) {
         if (key in seenSet) return // already recorded (better-TTL re-processing)
@@ -4388,9 +4421,9 @@ class PacketStore(
      * packet that dies on the first hop. The original storage time
      * and the attempt count are kept: the expiry still runs from
      * when the packet was first stored, and retries already made
-     * still count. Copies of one packet differ only in TTL (the
-     * packetId, origin, payload and signature are the same), so
-     * replacing the payload is safe. A packet from a DIFFERENT
+     * still count. Copies of one packet differ only in TTL and
+     * ttl_proof (the packetId, origin, payload and signature are
+     * the same), so replacing the payload is safe. A packet from a DIFFERENT
      * origin reusing the same packetId is a different packet: it
      * gets its own entry and can neither replace nor block this one
      * (the id travels in cleartext, so anyone can reuse it).

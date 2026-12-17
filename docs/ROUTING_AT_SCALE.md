@@ -480,7 +480,14 @@ Reading:
    delivered at 50 nodes, including 3 whose live distance is
    more than 5 hops from the origin (the routed leg plus a fresh
    5-hop flood covers them). After reconvergence, delivery within
-   TTL is complete again (24/24, 19/19).
+   TTL is complete again (24/24, 19/19). **Superseded:** the TTL
+   restart was removed when the TTL became hash-chain authenticated
+   (SPEC sections 2 and 4.7) — a relay raising a TTL is
+   indistinguishable from an attacker inflating a captured copy.
+   The fallback now floods with the honest remaining TTL; the gap
+   probe measures 4/5 within TTL at N=50 seed 23 and churn at 25
+   stays complete (`tests/test_gap_diagnosis.py`). The numbers above
+   are the historical measurement that priced the trade.
 5. **A newcomer joins in 3.0–6.0 rounds (~2–3 minutes).** The
    join time is set by the same one-hop-per-round metric settling:
    the newcomer's routes must propagate inward and the mesh's
@@ -605,11 +612,14 @@ Reading:
   dropped. The loss was intermittent (~half the runs with the same
   seed) because the via-victim route and the detour tie exactly
   at the divergence node and the route table keeps the
-  first-arrived. Fixed: the flood fallback restarts the TTL to 5
-  (SPEC section 4.7) — the gap probe is now 19/19 within TTL at
-  50 nodes (24/24 at 25), at 8.2 transmissions per delivered
-  message at 50 (up from 4.5 — the full 5-hop flood costs more
-  than the dying one). Mobility (nodes moving, not just dying
+  first-arrived. Fixed in v0.8 by restarting the flood fallback's
+  TTL to 5 — then **unfixed on purpose** when the TTL became
+  hash-chain authenticated (SPEC sections 2 and 4.7): the restart
+  is indistinguishable from inflating a captured copy, so the
+  fallback floods with the honest remaining TTL and the gap probe
+  measures 4/5 within TTL at N=50 seed 23 (churn at 25 complete),
+  against the restart's 19/19 at 8.2 transmissions per delivered
+  message (up from 4.5). Mobility (nodes moving, not just dying
   and joining)
   is still not modeled.
 * **Store staleness (corner case, fixed Dec/2026):** when a packet is stored

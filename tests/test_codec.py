@@ -1,8 +1,8 @@
 """Tests for the compact CBOR packet encoding (rmp/codec.py, v0.2).
 
-The point of CBOR: the JSON packet (~515 bytes with signature) does
-not fit a 200-byte LoRa frame; the CBOR packet (~175 bytes) does — same
-logical packet, same signature.
+The point of CBOR: the JSON packet (~550 bytes with signature) does
+not fit a 200-byte LoRa frame; the CBOR packet (~195 bytes, TTL
+hash-chain proof included) does — same logical packet, same signature.
 """
 
 import cbor2
@@ -44,6 +44,7 @@ def test_cbor_round_trip_texto():
     assert restored.destination == pkt.destination
     assert restored.payload == pkt.payload
     assert restored.ttl == pkt.ttl
+    assert restored.ttl_proof == pkt.ttl_proof
     assert restored.timestamp == pkt.timestamp
     assert restored.signature == pkt.signature
     assert restored.verify(crypto.verify_signature)
@@ -126,13 +127,14 @@ def test_cbor_round_trip_pagamento():
 
 
 def test_cbor_texto_curto_cabe_no_lora():
-    """Short TEXT (unicast): CBOR < 200 bytes (target < 180), JSON does not fit."""
+    """Short TEXT (unicast): CBOR is 194 bytes — proof included, still
+    inside one 200-byte LoRa frame; JSON does not fit."""
     _, pkt = _signed_packet(
         destination=_real_destination(), payload={"encrypted": False, "text": "hi"}
     )
     assert len(pkt.to_bytes()) > 200
+    assert len(pkt.to_cbor()) == 194
     assert len(pkt.to_cbor()) < 200
-    assert len(pkt.to_cbor()) < 180
 
 
 def test_cbor_sos_cabe_no_lora():
@@ -144,14 +146,18 @@ def test_cbor_sos_cabe_no_lora():
     assert len(pkt.to_cbor()) < 200
 
 
-def test_cbor_localizacao_curta_cabe_no_lora():
-    """Short LOCATION (unicast, no note): CBOR < 200 bytes."""
+def test_cbor_localizacao_curta_excede_um_frame_lora():
+    """Short LOCATION (unicast, no note): CBOR is 208 bytes since the
+    16-byte TTL proof joined the frame — over one 200-byte LoRa frame,
+    so a LOCATION now travels fragmented (two fragments), like a long
+    text. It used to fit whole at 190 bytes."""
     _, pkt = _signed_packet(
         PacketType.LOCATION,
         _real_destination(),
         {"latitude": -16.68, "longitude": -49.25, "note": ""},
     )
-    assert len(pkt.to_cbor()) < 200
+    assert len(pkt.to_cbor()) == 208
+    assert len(pkt.to_cbor()) > 200
 
 
 def test_cbor_usa_versao_2():
@@ -198,9 +204,11 @@ def test_cbor_adulterar_payload_invalida_assinatura():
 def test_cbor_adulterar_assinatura_invalida_assinatura():
     """Flipping one byte of the CBOR signature invalidates it."""
     _, pkt = _signed_packet()
-    raw = bytearray(pkt.to_cbor())
-    raw[-1] ^= 0xFF
-    restored = Packet.from_bytes(bytes(raw))
+    data = cbor2.loads(pkt.to_cbor())
+    signature = bytearray(data[9])
+    signature[0] ^= 0xFF
+    data[9] = bytes(signature)
+    restored = Packet.from_bytes(cbor2.dumps(data, canonical=True))
     assert restored.verify(crypto.verify_signature) is False
 
 
@@ -272,8 +280,8 @@ def test_cbor_chave_duplicada_e_rejeitada():
         destination=_real_destination(), payload={"encrypted": False, "text": "hi"}
     )
     raw = pkt.to_cbor()
-    assert raw[0] == 0xA9  # 9-entry map
-    dup = bytes([0xAA]) + raw[1:] + bytes([0x06, 0x00])  # second TTL = 0
+    assert raw[0] == 0xAA  # 10-entry map
+    dup = bytes([0xAB]) + raw[1:] + bytes([0x06, 0x00])  # second TTL = 0
     with pytest.raises(ValueError):
         Packet.from_cbor(dup)
 
@@ -311,6 +319,11 @@ def test_cbor_rejects_coerced_field_types():
         (8, [b"x"]),         # short encrypted envelope (was IndexError)
         (8, [b"a", b"b", b"c", b"d"]),  # envelope with an extra item
         (8, ["a", "b", "c"]),           # envelope items not bytes
+        (10, "proof"),                  # ttl_proof as text
+        (10, b"short"),                 # ttl_proof not 16 bytes
+        (10, 123),                      # ttl_proof as int
+        (10, bytes(16)),                # ttl_proof not chaining to the id
+        (11, 1),                        # unknown packet key
     ]
     for key, value in mutations:
         data = dict(base)
@@ -318,11 +331,14 @@ def test_cbor_rejects_coerced_field_types():
         with pytest.raises(ValueError):
             decode_packet(cbor2.dumps(data))
     # A missing signature key is malformed, not unsigned: the
-    # encoder always writes key 9 (null when unsigned).
-    data = dict(base)
-    del data[9]
-    with pytest.raises(ValueError):
-        decode_packet(cbor2.dumps(data))
+    # encoder always writes key 9 (null when unsigned). A missing
+    # ttl_proof key (10) is malformed the same way: there is no
+    # legacy form without the proof.
+    for missing_key in (9, 10):
+        data = dict(base)
+        del data[missing_key]
+        with pytest.raises(ValueError):
+            decode_packet(cbor2.dumps(data))
 
     _, bc = _signed_packet(
         PacketType.BROADCAST,

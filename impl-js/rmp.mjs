@@ -7,9 +7,11 @@
 //
 // Scope, honestly: this is the wire layer — canonical CBOR, the JSON
 // packet encoding, packet/fragment/ACK/beacon/rotation/revocation/
-// route-update frames, signature verification and byte-identical
-// re-encoding. It is NOT a node: no routing, no store-and-forward, no
-// E2EE, no transports, no radio. Those remain Python/Kotlin only.
+// route-update frames, signature verification, the hash-chain
+// ttl_proof authenticating each packet copy's TTL against its
+// signed packet_id, and byte-identical re-encoding. It is NOT a
+// node: no routing, no store-and-forward, no E2EE, no transports,
+// no radio. Those remain Python/Kotlin only.
 
 import { createHash, createPublicKey, verify as cryptoVerify } from "node:crypto";
 
@@ -726,9 +728,72 @@ function payloadToCbor(type, payload) {
   }
 }
 
+// Authenticated TTL (hash chain): step(x) is the first 16 bytes
+// of SHA-256(x). The originator draws a random 16-byte seed;
+// packet_id is hex(step^6(seed)) and is covered by the signature,
+// so it is a commitment to the chain, not a free UUID. The copy
+// at TTL t carries ttl_proof = step^(5-t)(seed) — the seed itself
+// at TTL 5 — in an unsigned field, and each relay advances the
+// proof one step as it spends one hop (Packet.forwarded). A
+// receiver checks step^(ttl+1)(ttl_proof) == bytes(packet_id):
+// inflating the TTL would need a preimage of the proof, so a
+// relay can only ever spend hops, never mint them.
+export const MAX_PACKET_TTL = 5;
+export const TTL_PROOF_BYTES = 16;
+
+export function ttlProofStep(value) {
+  return Buffer.from(
+    createHash("sha256").update(value).digest().subarray(0, TTL_PROOF_BYTES),
+  );
+}
+
+// The packet_id commitment and the TTL-5 proof for a fresh
+// originator seed (16 random bytes; the caller draws them).
+export function ttlChainFromSeed(seed) {
+  if (!(seed instanceof Uint8Array) || seed.length !== TTL_PROOF_BYTES)
+    fail("TTL chain seed is not 16 bytes");
+  let value = Buffer.from(seed);
+  for (let i = 0; i <= MAX_PACKET_TTL; i++) value = ttlProofStep(value);
+  return { packet_id: value.toString("hex"), ttl_proof: Buffer.from(seed) };
+}
+
+// Whether ttl_proof authenticates ttl against the signed
+// packet_id commitment: 0 <= ttl <= 5, a 16-byte proof, and
+// step^(ttl+1)(proof) equal to the packet_id bytes.
+export function ttlProofValid(packetId, ttl, ttlProof) {
+  if (!Number.isInteger(ttl) || ttl < 0 || ttl > MAX_PACKET_TTL)
+    return false;
+  if (!(ttlProof instanceof Uint8Array) || ttlProof.length !== TTL_PROOF_BYTES)
+    return false;
+  if (typeof packetId !== "string" || !/^[0-9a-fA-F]{32}$/.test(packetId))
+    return false;
+  let value = Buffer.from(ttlProof);
+  for (let i = 0; i <= ttl; i++) value = ttlProofStep(value);
+  return value.equals(Buffer.from(packetId, "hex"));
+}
+
 export class Packet {
   constructor(fields) {
     Object.assign(this, fields);
+    // Own the proof buffer: a shallow spread of a packet must
+    // never share it, or advancing one copy would rewrite the
+    // other's proof in place.
+    if (this.ttl_proof instanceof Uint8Array)
+      this.ttl_proof = Buffer.from(this.ttl_proof);
+  }
+
+  // The relayed copy: one hop spent, the proof advanced one
+  // step into a fresh buffer. The signature is untouched — it
+  // covers neither ttl nor ttl_proof, and the proof is what
+  // authenticates the new TTL against the signed packet_id.
+  forwarded() {
+    if (!Number.isInteger(this.ttl) || this.ttl < 1)
+      throw new RangeError("cannot forward a packet with no hops left");
+    return new Packet({
+      ...this,
+      ttl: this.ttl - 1,
+      ttl_proof: ttlProofStep(this.ttl_proof),
+    });
   }
 
   static fromBytes(buf) {
@@ -738,7 +803,7 @@ export class Packet {
 
   static fromCborBytes(buf) {
     const map = requireMap(decodeCbor(buf), "packet");
-    requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7, 8, 9], "packet");
+    requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], "packet");
     const version = requireInt(mapField(map, 1, "packet"), "packet version");
     if (version !== 2) fail(`unsupported CBOR packet version ${version}`);
     const typeCode = requireInt(mapField(map, 2, "packet"), "packet type code");
@@ -768,6 +833,13 @@ export class Packet {
       signatureRaw === null
         ? null
         : requireBytes(signatureRaw, 64, "signature");
+    const ttl_proof = requireBytes(
+      mapField(map, 10, "packet"),
+      TTL_PROOF_BYTES,
+      "ttl_proof",
+    );
+    if (!ttlProofValid(packet_id, ttl, ttl_proof))
+      fail("ttl_proof does not authenticate the ttl");
     return new Packet({
       type,
       packet_id,
@@ -778,6 +850,7 @@ export class Packet {
       timestamp: microsToIso(Number(timestampUs)),
       payload,
       signature,
+      ttl_proof,
     });
   }
 
@@ -801,6 +874,7 @@ export class Packet {
     const allowed = [
       "version", "type", "packet_id", "origin", "origin_pubkey",
       "destination", "ttl", "timestamp", "payload", "signature",
+      "ttl_proof",
     ];
     for (const key of Object.keys(obj))
       if (!allowed.includes(key)) fail(`JSON packet carries unknown field ${key}`);
@@ -816,8 +890,19 @@ export class Packet {
         : decodeBase64Canonical(obj.signature, "signature");
     if (signature !== null && signature.length !== 64)
       fail("signature is not 64 bytes");
+    const ttl_proof = decodeBase64Canonical(obj.ttl_proof, "ttl_proof");
+    if (ttl_proof.length !== TTL_PROOF_BYTES)
+      fail(`ttl_proof is not ${TTL_PROOF_BYTES} bytes`);
     if (!isPlainObject(obj.payload) || Array.isArray(obj.payload))
       fail("payload is not an object");
+    if (
+      !ttlProofValid(
+        requireText(obj.packet_id, "packet_id"),
+        requireInt32(obj.ttl, "ttl"),
+        ttl_proof,
+      )
+    )
+      fail("ttl_proof does not authenticate the ttl");
     return new Packet({
       type: obj.type,
       packet_id: requireText(obj.packet_id, "packet_id"),
@@ -828,6 +913,7 @@ export class Packet {
       timestamp: requireText(obj.timestamp, "timestamp"),
       payload: obj.payload,
       signature,
+      ttl_proof,
     });
   }
 
@@ -847,8 +933,13 @@ export class Packet {
     return Buffer.from(canonicalJson(this.fieldsForSigning()), "utf8");
   }
 
+  // Both halves: the signature over the signed fields (the
+  // packet_id commitment included) and the ttl_proof chain
+  // authenticating this copy's TTL against that commitment.
   verify() {
     if (this.signature === null) return false;
+    if (!ttlProofValid(this.packet_id, this.ttl, this.ttl_proof))
+      return false;
     if (nodeIdFromPublicKey(this.origin_pubkey) !== this.origin) return false;
     return verifySignature(this.origin_pubkey, this.signingBytes(), this.signature);
   }
@@ -869,6 +960,10 @@ export class Packet {
       [7, isoToMicros(this.timestamp)],
       [8, payloadToCbor(this.type, this.payload)],
       [9, this.signature],
+      [
+        10,
+        requireBytes(this.ttl_proof, TTL_PROOF_BYTES, "ttl_proof"),
+      ],
     ]);
     return encodeCbor(map);
   }
@@ -893,6 +988,11 @@ export class Packet {
       ttl: this.ttl,
       signature:
         this.signature === null ? null : this.signature.toString("base64"),
+      ttl_proof: requireBytes(
+        this.ttl_proof,
+        TTL_PROOF_BYTES,
+        "ttl_proof",
+      ).toString("base64"),
     };
   }
 

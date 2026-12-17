@@ -37,6 +37,13 @@ console.log(bia.inbox.at(-1).text); // "hello"
 - Packets in both encodings (JSON v1 and CBOR v2): exact field
   types, canonical base64, canonical-JSON signing bytes, Ed25519
   verification, byte-identical re-encoding in both encodings.
+  The TTL is authenticated by a hash chain: the signed
+  `packet_id` is the sixth truncated-SHA-256 step of a random
+  originator seed, each copy carries the unsigned `ttl_proof`
+  for its TTL (JSON field, CBOR key 10, 16 bytes), and
+  `verify()` requires the signature and the proof — a relay
+  spends a hop by advancing the proof (`packet.forwarded()`),
+  and no copy can claim more hops than its proof authenticates.
 - Link-layer frames: fragments (CRC32-checked reassembly with the
   reference's DoS limits: 16 concurrent partials, 1 MB held, 60 s
   expiry),
@@ -98,7 +105,10 @@ in simulation, mirroring the reference node's core behavior
   to one node. Received packets signed more than 300 s in the
   future are `invalid` before deduplication, neighbor noting,
   store, relay or inbox (exactly +300 s is accepted; old packets
-  still deliver — store-and-forward), and are otherwise
+  still deliver — store-and-forward); a copy whose `ttl_proof`
+  does not authenticate its TTL is likewise `invalid` before
+  deduplication, neighbor noting, store, relay, inbox or the
+  rate budget, and is not remembered. Packets are otherwise
   signature-checked, deduplicated by (origin, packet_id) with the
   better-TTL re-relay rule — the table holds 10,000 pairs by
   default, past which the oldest is forgotten; the
@@ -109,7 +119,7 @@ in simulation, mirroring the reference node's core behavior
   options tune the budget, window, block and tracked-origins
   cap, validated as in `rmp/limits.py`),
   delivered to a capped inbox (readable text exposed, decrypted
-  when addressed to this node), relayed flooded with TTL-1, and a
+  when addressed to this node), relayed flooded with TTL-1 and the proof advanced, and a
   TTL-0 copy is dropped unremembered so a later live copy still
   arrives — the Python router's semantics.
 - A global control-frame emission budget caps the
@@ -204,9 +214,9 @@ in simulation, mirroring the reference node's core behavior
   a lossy direct link can cost more than a clean two-hop path. A
   unicast packet — or each fragment of one — with a known route
   goes directed to the next hop; a failed directed send falls
-  back to flooding with the TTL restarted to 5 (only then), and
-  the relayed TTL is recorded first so the flood's own copy coming
-  back is a duplicate. The destination follows the rotation
+  back to flooding with the packet's remaining TTL and proof
+  unchanged (the chain cannot be rewound, so hops spent toward
+  a dead next hop stay spent). The destination follows the rotation
   chain, rotation moves the table to the new address, and
   revocation (announced or local) drops routes via the dead node
   silently. All of it is exercised in simulation — the emulated

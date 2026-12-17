@@ -1,6 +1,6 @@
 """Tests for fragmentation with reassembly (rmp/fragment.py, SPEC 6.5).
 
-The point: a 500-character text is 676 bytes as CBOR — it does not fit
+The point: a 500-character text is 694 bytes as CBOR — it does not fit
 a 200-byte LoRa frame. Split it into fragments, send them, put them
 back together, and the original signed packet must arrive intact.
 """
@@ -56,12 +56,12 @@ def _signed_long_packet(text_len=500, destination=None):
 # ---------------------------------------------------------------------------
 
 def test_fragmentacao_texto_500_caracteres():
-    """A 500-character text (676 bytes as CBOR) splits and reassembles exactly."""
+    """A 500-character text (694 bytes as CBOR) splits and reassembles exactly."""
     _ident, pkt, cbor = _signed_long_packet(500)
-    assert len(cbor) == 676  # the measurement that motivated fragmentation
+    assert len(cbor) == 694  # the measurement that motivated fragmentation
     assert needs_fragmentation(cbor)
-    frags = fragment_bytes(cbor, pkt.packet_id)
-    assert len(frags) == 6  # 676 bytes / 118 bytes per fragment (v0.4)
+    frags = fragment_bytes(cbor, pkt.packet_id, ttl=pkt.ttl)
+    assert len(frags) == 6  # 694 bytes / 118 bytes per fragment (v0.4)
     assert all(len(f) <= MAX_FRAGMENT_BYTES for f in frags)
     assert all(is_fragment(f) for f in frags)
     assert not is_fragment(cbor)  # a whole packet is not a fragment
@@ -190,7 +190,7 @@ def test_remontagem_incompleta_expira():
 def test_limite_de_tamanho_total():
     """A packet whose fragments would exceed the memory budget is rejected."""
     reassembler = FragmentReassembler(max_total_bytes=300)
-    _ident, pkt, cbor = _signed_long_packet(500)  # 676 bytes, 6 fragments
+    _ident, pkt, cbor = _signed_long_packet(500)  # 694 bytes, 6 fragments
     frags = fragment_bytes(cbor, pkt.packet_id)
     assert reassembler.add(frags[0]) is None
     assert reassembler.add(frags[1]) is None  # 300 bytes held now
@@ -388,7 +388,7 @@ def test_texto_longo_atravessa_lora_fragmentado():
     text = "Emergency: we are stranded at the central square. " * 10
     assert len(text) == 500  # 50 chars x 10, plain ASCII like "x" * 500
     pkt = a.send_text(b.node_id, text)
-    assert len(pkt.to_cbor()) == 676
+    assert len(pkt.to_cbor()) == 694
     received = [p for p in b.inbox if p.packet_id == pkt.packet_id]
     assert len(received) == 1
     assert received[0].payload["text"] == text
@@ -400,11 +400,11 @@ def test_texto_longo_atravessa_lora_fragmentado():
 
 
 def test_texto_muito_longo_5000_caracteres():
-    """A 5,000-character text (5,176 bytes as CBOR, 44 fragments) also crosses LoRa."""
+    """A 5,000-character text (5,194 bytes as CBOR, 45 fragments) also crosses LoRa."""
     _medium, a, b = _lora_nodes()
     text = "z" * 5000
     pkt = a.send_text(b.node_id, text)
-    assert len(pkt.to_cbor()) == 5176
+    assert len(pkt.to_cbor()) == 5194
     received = [p for p in b.inbox if p.packet_id == pkt.packet_id]
     assert len(received) == 1
     assert received[0].payload["text"] == text
@@ -460,7 +460,7 @@ def test_remontagem_incompleta_nao_entrega():
     """While a fragment is missing, nothing is delivered to the router."""
     _medium, a, b = _lora_nodes()
     _ident, pkt, cbor = _signed_long_packet(500, destination=b.node_id)
-    frags = fragment_bytes(cbor, pkt.packet_id)
+    frags = fragment_bytes(cbor, pkt.packet_id, ttl=pkt.ttl)
     # Feed all fragments except one directly to B's receive path.
     for frag in frags[:-1]:
         assert b.receive(frag, via="lora", from_node=a.node_id) == "fragment"
@@ -476,11 +476,11 @@ def test_remontagem_incompleta_nao_entrega():
 def _two_versions(text_len=500):
     """The same packet as two TTL versions (TTL 5 and TTL 4).
 
-    The TTL is not signed, so the two CBOR encodings differ in
-    exactly the TTL byte — the same packet on the wire in two
-    versions, exactly what a flood produces (originator's TTL-5
-    version, a relay's TTL-4 version). Returns
-    ``(packet_id, cbor_ttl5, cbor_ttl4)``.
+    The TTL and its hash-chain proof are not signed, so the two CBOR
+    encodings differ in the TTL byte and the 16 proof bytes — the
+    same packet on the wire in two versions, exactly what a flood
+    produces (originator's TTL-5 version, a relay's TTL-4 version).
+    Returns ``(packet_id, cbor_ttl5, cbor_ttl4, ttl_byte_offset)``.
     """
     ident = Identity.generate("sender")
     dest = Identity.generate("dest").node_id
@@ -493,20 +493,14 @@ def _two_versions(text_len=500):
         ttl=5,
     )
     pkt5.sign(ident.sign)
-    pkt4 = Packet(
-        type=PacketType.TEXT,
-        origin=ident.node_id,
-        origin_pubkey=ident.public_key_bytes,
-        destination=dest,
-        payload={"encrypted": False, "text": "x" * text_len},
-        ttl=4,
-        packet_id=pkt5.packet_id,
-        timestamp=pkt5.timestamp,
-    )
-    pkt4.sign(ident.sign)
+    pkt4 = pkt5.forwarded()  # one relay hop: TTL 4, proof advanced
     cbor5, cbor4 = pkt5.to_cbor(), pkt4.to_cbor()
+    assert len(cbor5) == len(cbor4)
     diff = [i for i in range(len(cbor5)) if cbor5[i] != cbor4[i]]
-    assert len(diff) == 1, f"versions must differ in one byte, got {diff}"
+    # The first differing byte is the TTL; the rest are the proof
+    # bytes at the end of the frame (key 10, the last entry).
+    assert diff and diff[0] < len(cbor5) - 16, diff
+    assert all(i >= len(cbor5) - 16 for i in diff[1:]), diff
     return pkt5.packet_id, cbor5, cbor4, diff[0]
 
 
@@ -649,31 +643,13 @@ def test_dead_version_does_not_poison_live_version():
     _medium, a, b = _lora_nodes()
     text = "x" * 500
     _ident, pkt, _cbor5 = _signed_long_packet(500, destination=b.node_id)
-    # The same packet as a dead TTL-0 version (same packet_id, same
-    # signature — the TTL is not signed) and as a live TTL-4 version
-    # (what a relay one hop out would forward).
-    pkt0 = Packet(
-        type=PacketType.TEXT,
-        origin=pkt.origin,
-        origin_pubkey=pkt.origin_pubkey,
-        destination=pkt.destination,
-        payload=pkt.payload,
-        ttl=0,
-        packet_id=pkt.packet_id,
-        timestamp=pkt.timestamp,
-    )
-    pkt0.sign(_ident.sign)
-    pkt4 = Packet(
-        type=PacketType.TEXT,
-        origin=pkt.origin,
-        origin_pubkey=pkt.origin_pubkey,
-        destination=pkt.destination,
-        payload=pkt.payload,
-        ttl=4,
-        packet_id=pkt.packet_id,
-        timestamp=pkt.timestamp,
-    )
-    pkt4.sign(_ident.sign)
+    # The same packet as a dead TTL-0 version and as a live TTL-4
+    # version (what relays five and one hops out would forward: same
+    # packet_id and signature, proof advanced per hop).
+    pkt0 = pkt
+    for _ in range(5):
+        pkt0 = pkt0.forwarded()
+    pkt4 = pkt.forwarded()
     cbor0, cbor4 = pkt0.to_cbor(), pkt4.to_cbor()
     dead = fragment_bytes(cbor0, pkt.packet_id, ttl=0)
     live = fragment_bytes(cbor4, pkt.packet_id, ttl=4)
@@ -772,3 +748,34 @@ def test_fragment_coerced_field_types_rejected():
         forged[key] = bad
         with pytest.raises(ValueError):
             decode_fragment(cbor2.dumps(forged))
+
+
+def test_fragment_header_ttl_mismatch_is_invalid():
+    """A complete reassembly whose fragment header TTL differs from
+    the packet's TTL is invalid — the header is never rewritten in
+    transit, so a mismatch is a relabeled/mixed version. Same terms
+    as a poisoned reassembly: no delivery, relay, store or
+    breadcrumb, and the genuine version behind it still delivers."""
+    _medium, a, b = _lora_nodes()
+    _ident, pkt, cbor = _signed_long_packet(500, destination=b.node_id)
+    # Genuine TTL-5 packet bytes carried in fragments claiming TTL 4.
+    relabeled = fragment_bytes(
+        cbor, pkt.packet_id, destination=b.node_id, ttl=4
+    )
+    results = [
+        b.receive(frag, via="lora", from_node=a.node_id)
+        for frag in relabeled
+    ]
+    assert results[-1] == "invalid"
+    assert b.inbox == []
+    assert len(b.store) == 0
+    assert b.router.seen_count() == 0
+    assert all(key[0] != pkt.packet_id for key in b._completed_fragments)
+    # The genuine version (header TTL == packet TTL) still delivers.
+    genuine = fragment_bytes(
+        cbor, pkt.packet_id, destination=b.node_id, ttl=pkt.ttl
+    )
+    for frag in genuine[:-1]:
+        assert b.receive(frag, via="lora", from_node=a.node_id) == "fragment"
+    assert b.receive(genuine[-1], via="lora", from_node=a.node_id) == "delivered"
+    assert len(b.inbox) == 1

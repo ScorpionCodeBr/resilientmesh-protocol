@@ -101,8 +101,9 @@ class PacketTest {
         val alice = alice()
         val packet = textPacket(alice, bob().nodeId, "Hi")
         assertTrue(packet.toJsonBytes().size > 200, "JSON should not fit LoRa")
+        // With the 16-byte ttl_proof in the frame a short unicast
+        // text is just inside one LoRa frame.
         assertTrue(packet.toCbor().size < 200, "CBOR should fit LoRa")
-        assertTrue(packet.toCbor().size < 180, "CBOR should be under 180 bytes")
     }
 
     @Test
@@ -116,13 +117,16 @@ class PacketTest {
     }
 
     @Test
-    fun `short location cbor fits lora`() {
+    fun `short location cbor exceeds one lora frame`() {
         val alice = alice()
         val packet = RmpPacket(
             PacketType.LOCATION, alice.nodeId, alice.publicKeyBytes, bob().nodeId,
             linkedMapOf("latitude" to -15.7801, "longitude" to -47.9292, "note" to ""),
         ).sign { alice.sign(it) }
-        assertTrue(packet.toCbor().size < 200)
+        // Since the 16-byte ttl_proof joined the frame, a unicast
+        // LOCATION no longer fits one LoRa frame whole; it travels
+        // fragmented, like a long text.
+        assertTrue(packet.toCbor().size > 200)
     }
 
     @Test
@@ -133,7 +137,8 @@ class PacketTest {
         assertFalse(tampered.verify())
         // Tampering the CBOR bytes also breaks verification.
         val raw = packet.toCbor().copyOf()
-        raw[raw.size - 10] = (raw[raw.size - 10].toInt() xor 1).toByte()
+        // Flip a signature byte (the ttl_proof entry follows it).
+        raw[raw.size - 20] = (raw[raw.size - 20].toInt() xor 1).toByte()
         val decoded = RmpPacket.fromBytes(raw)
         assertFalse(decoded.verify())
     }
@@ -172,7 +177,13 @@ class PacketTest {
         assertEquals(packet.ttl - 1, forwarded.ttl)
         assertEquals(packet.packetId, forwarded.packetId)
         assertArrayEquals(packet.signature, forwarded.signature)
+        // The proof advanced one chain step, in a fresh array, and
+        // the forwarded copy still verifies end to end.
+        assertArrayEquals(ttlChainStep(packet.ttlProof), forwarded.ttlProof)
+        assertTrue(forwarded.ttlProof !== packet.ttlProof)
         assertTrue(forwarded.verify())
+        // Inflating the TTL back without the preimage does not.
+        assertFalse(forwarded.copy(ttl = packet.ttl).verify())
     }
 
     @Test
@@ -251,6 +262,9 @@ class PacketTest {
         dict["type"] = "TEXT"
         dict.remove("packet_id")
         assertThrows(IllegalArgumentException::class.java) { RmpPacket.fromDict(dict) }
+        val noProof = packet.toDict().toMutableMap()
+        noProof.remove("ttl_proof")
+        assertThrows(IllegalArgumentException::class.java) { RmpPacket.fromDict(noProof) }
     }
 
     @Test
@@ -277,6 +291,11 @@ class PacketTest {
             "version" to 1.0,
             "signature" to 123L,
             "signature" to "",
+            "ttl_proof" to 123L,
+            "ttl_proof" to "",
+            "ttl_proof" to ByteArray(15).toBase64(),
+            "ttl_proof" to ByteArray(17).toBase64(),
+            "ttl_proof" to "not canonical base64!!",
         )
         for ((field, value) in mutations) {
             val dict = packet.toDict().toMutableMap()
@@ -290,8 +309,8 @@ class PacketTest {
         val alice = alice()
         val packet = textPacket(alice, bob().nodeId, "Hello!")
         val raw = packet.toCbor().copyOf()
-        // The version is key 1, value 2, at the start of the map: a9 01 02 ...
-        assertEquals(0xa9.toByte(), raw[0])
+        // The version is key 1, value 2, at the start of the map: aa 01 02 ...
+        assertEquals(0xaa.toByte(), raw[0])
         raw[2] = 3 // version 3: a valid int, but unsupported
         assertThrows(IllegalArgumentException::class.java) { RmpPacket.fromBytes(raw) }
     }
@@ -401,6 +420,10 @@ class PacketTest {
                 ),
             ),
             9L to null, // missing signature key is not unsigned
+            10L to null, // missing ttl_proof key is not unproven
+            10L to CborValue.Text("proof"),
+            10L to CborValue.Bytes(ByteArray(15)),
+            10L to CborValue.Bytes(ByteArray(17)),
         )
         for ((key, value) in mutations) {
             assertThrows(IllegalArgumentException::class.java) {

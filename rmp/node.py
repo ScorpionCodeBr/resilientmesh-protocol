@@ -49,7 +49,6 @@ from rmp.fragment import (
     DEFAULT_TIMEOUT_SECONDS as DEFAULT_REASSEMBLY_TIMEOUT_S,
     FragmentReassembler,
     decode_fragment,
-    encode_fragment,
     fragment_bytes,
     is_fragment,
     needs_fragmentation,
@@ -69,6 +68,7 @@ from rmp.packet import (
     Packet,
     PacketType,
     _b64decode,
+    ttl_proof_valid,
 )
 from rmp.payment import (
     create_intent,
@@ -434,6 +434,15 @@ def _packet_schema_valid(packet: Packet) -> bool:
         _PACKET_ID_PATTERN.fullmatch(packet.packet_id)
     ):
         return False
+    if not ttl_proof_valid(packet.packet_id, packet.ttl, packet.ttl_proof):
+        # The hash-chain proof is part of the schema gate: an
+        # unauthenticated TTL (a captured copy inflated past what its
+        # proof can show, or a TTL outside 0..5) is "invalid" before
+        # dedup, delivery, relay, store, neighbor learning and the
+        # rate-limit budget — and is not remembered, so the genuine
+        # copy behind it still relays. The wire decoders reject this
+        # too; this gate covers packets built in-process.
+        return False
     if not isinstance(packet.origin, str) or not (
         _NODE_ID_PATTERN.fullmatch(packet.origin)
     ):
@@ -482,6 +491,31 @@ def _packet_timestamp_too_far_future(packet: Packet) -> bool:
     simply far in the future instead of an overflow."""
     signed_at = datetime.fromisoformat(packet.timestamp)
     return signed_at > datetime.now(timezone.utc) + timedelta(
+        seconds=MAX_PACKET_FUTURE_SKEW_S
+    )
+
+
+def _packet_timestamp_fresh(packet: Packet) -> bool:
+    """True when the packet's signed timestamp is within
+    ``MAX_PACKET_FUTURE_SKEW_S`` of this node's clock, in either
+    direction (age at most 300 s, and not more than 300 s in the
+    future).
+
+    Direct-sender learning over TCP requires this on top of a full
+    TTL: a captured unrelayed packet replayed later still proves its
+    origin signed it once, not that the origin is on this connection
+    now — without the freshness bound, replaying an old TTL-5 packet
+    taught the heard-via-TCP set and the neighbor table. An
+    unparseable timestamp is not fresh (the packet itself is then
+    judged by the schema gate in `receive`)."""
+    try:
+        signed_at = datetime.fromisoformat(packet.timestamp)
+    except (TypeError, ValueError):
+        return False
+    if signed_at.tzinfo is None:
+        return False
+    age = datetime.now(timezone.utc) - signed_at
+    return -timedelta(seconds=MAX_PACKET_FUTURE_SKEW_S) <= age <= timedelta(
         seconds=MAX_PACKET_FUTURE_SKEW_S
     )
 
@@ -1710,6 +1744,8 @@ class Node:
         """
         if self._revoked_self:
             raise RuntimeError("cannot send: this identity was revoked")
+        # Construction draws the TTL hash-chain seed and sets the
+        # signed commitment (packet_id) and proof before signing.
         packet = Packet(
             type=pkt_type,
             origin=self.node_id,
@@ -3245,6 +3281,14 @@ class Node:
             if fragment.destination == self.node_id:
                 self._send_reset_ack(fragment, from_node)
             return "invalid"
+        # The fragment header's TTL version must be the reassembled
+        # packet's TTL. The header is unauthenticated and is never
+        # rewritten in transit (the fallback flood carries fragments
+        # unchanged, like whole packets), so a mismatch means the
+        # fragments were relabeled or mixed across versions: the
+        # completion is invalid on the same terms as a poisoned
+        # reassembly — no delivery, relay, store or breadcrumb.
+        ttl_version_mismatch = fragment.ttl != packet.ttl
         # Routed ACKs (v0.7): remember the return path, but only
         # now — the reassembly completed, so the packet itself can
         # be verified. `from_node` delivered the completing
@@ -3274,12 +3318,24 @@ class Node:
             and crypto.node_id_from_public_key(packet.origin_pubkey)
             == packet.origin
             and packet.verify(crypto.verify_signature)
+            and not ttl_version_mismatch
             and self._ack_tracker.destination(packet.packet_id)
             != packet.destination
         ):
             self._remember_breadcrumb(
                 packet.packet_id, packet.destination, from_node
             )
+        if ttl_version_mismatch:
+            # Invalid completion (see above): never ACK it as
+            # delivered and never remember it. Addressed here with
+            # hops left, it draws the same empty-bitmap reset as a
+            # poisoned reassembly, so the sender retransmits the
+            # genuine version; a TTL-0 mismatch is a dead copy and
+            # draws nothing. It is not handed to the router at all,
+            # so nothing is delivered, relayed, stored or learned.
+            if packet.destination == self.node_id and packet.ttl > 0:
+                self._send_reset_ack(fragment, from_node)
+            return "invalid"
         if packet.destination == self.node_id and not (
             0 < packet.ttl <= DEFAULT_TTL
             and crypto.node_id_from_public_key(packet.origin_pubkey)
@@ -3462,17 +3518,18 @@ class Node:
         offline, or the frame was lost — the packet (or that
         fragment) falls back to flooding on that transport, so it
         still gets a chance through another path. The fallback flood
-        RESTARTS the TTL to DEFAULT_TTL (v0.8, SPEC section 4.7):
-        hops spent walking toward a dead next hop must not count
-        against the flood that routes around it — otherwise a packet
-        sent the moment a relay dies is lost at the destination's
-        doorstep with TTL 0 even though a live detour exists (the
-        v0.7 churn gap, docs/ROUTING_AT_SCALE.md). The restart is
-        narrow: only a failed directed send restarts the TTL. A
-        packet that floods because no route is known keeps what TTL
-        it has left, so TTL 5 still caps how far a flood can reach
-        from the origin. Broadcasts, SOS and packets with no known
-        route flood exactly as before.
+        carries the packet (or fragment) with its TTL and hash-chain
+        proof UNCHANGED: the hop budget cannot be restarted, because
+        the earlier chain values that would prove a higher TTL were
+        never disclosed (see `rmp/packet.py`) — the same rule that
+        stops an attacker inflating a captured copy stops an honest
+        relay rewinding one. Hops spent walking toward a dead next
+        hop therefore count against the detour, and a packet whose
+        remaining TTL cannot cover the live detour dies honestly
+        instead of arriving on a rewound budget (the v0.7 churn gap
+        is bounded by TTL arithmetic now, not papered over).
+        Broadcasts, SOS and packets with no known route flood exactly
+        as before.
         """
         # A received packet may not re-encode as JSON (a CBOR-origin
         # payload JSON cannot spell) or as CBOR (see
@@ -3492,8 +3549,8 @@ class Node:
                 # LoRa frames are only 200 bytes: packets sent over LoRa
                 # use the compact CBOR encoding (v0.2, see rmp/codec.py).
                 # The other transports keep JSON when it fits — but an
-                # encrypted unicast is ~648 bytes as JSON, over BLE's
-                # 512-byte cap, while its CBOR form is ~245 bytes: with
+                # encrypted unicast is ~689 bytes as JSON, over BLE's
+                # 512-byte cap, while its CBOR form is ~263 bytes: with
                 # JSON-or-nothing, an encrypted text could never ride
                 # BLE at all and depended entirely on Wi-Fi Direct
                 # group formation (the field test's flakiest step).
@@ -3519,28 +3576,12 @@ class Node:
                     if got:
                         reached |= got
                         continue  # delivered to the next hop: next transport
-                    # Next hop unreachable: fall back to flooding below
-                    # with a restarted TTL (see the docstring). Record
-                    # the relayed TTL BEFORE transmitting: the medium
-                    # delivers synchronously, so a neighbor's copy of
-                    # this flood can come back while this send is
-                    # still in progress — and it must look like a
-                    # duplicate, not a second flood.
-                    restarted_packet = packet.with_ttl(DEFAULT_TTL)
-                    try:
-                        restarted_raw: bytes | None = (
-                            restarted_packet.to_bytes()
-                        )
-                    except Exception:
-                        restarted_raw = None
-                    profile_raw = _encode_for_profile(
-                        restarted_packet, profile, restarted_raw
-                    )
-                    if profile_raw is None:
-                        continue  # cannot transcode for this profile
-                    self.router.note_relayed_ttl(
-                        packet.packet_id, packet.origin, DEFAULT_TTL
-                    )
+                    # Next hop unreachable: fall back to flooding
+                    # below with the TTL and proof unchanged (see the
+                    # docstring). The flood copy coming back from a
+                    # neighbor carries at most the TTL this node
+                    # already processed, so dedup reads it as a
+                    # duplicate without any extra record.
                 if fragmented:
                     try:
                         fragments = fragment_bytes(
@@ -3571,23 +3612,12 @@ class Node:
                             if got:
                                 reached |= got
                                 continue
-                            # Next hop unreachable: flood this fragment
-                            # with a restarted TTL (a new fragment
-                            # version — the reassembler keys on
-                            # (packet_id, TTL), so it never mixes with
-                            # the directed version). Record the relayed
-                            # TTL before transmitting (see above).
-                            try:
-                                frag = encode_fragment(
-                                    replace(
-                                        decode_fragment(frag), ttl=DEFAULT_TTL
-                                    )
-                                )
-                            except Exception:
-                                continue  # cannot re-encode this fragment
-                            self.router.note_relayed_ttl(
-                                packet.packet_id, packet.origin, DEFAULT_TTL
-                            )
+                            # Next hop unreachable: flood this
+                            # fragment unchanged — header TTL included
+                            # (see the docstring). It stays the same
+                            # fragment version the directed send used,
+                            # so the reassembler keys it with the
+                            # copies already in flight.
                         reached |= self.medium.transmit(
                             self.node_id, profile, frag, packet.packet_id
                         )
@@ -3731,8 +3761,11 @@ class Node:
         The origin is recorded — as heard via TCP (the
         store-and-forward heuristic, SPEC section 6.4) and as the
         direct sender `receive` notes as a neighbor — only when the
-        packet proves it: signature valid, origin consistent with
-        its key, not revoked, and unrelayed (full TTL). Recording
+        packet proves it: signature and TTL proof valid, origin
+        consistent with its key, not revoked, unrelayed (full TTL)
+        and freshly timestamped (within 300 s either way — a replayed
+        old unrelayed packet proves nothing about this connection).
+        Recording
         the claimed origin before any verification let a forged
         packet naming any victim teach both tables: a later send
         to that victim counted as reached via TCP the moment one
@@ -3761,6 +3794,7 @@ class Node:
         direct_sender = None
         if (
             packet.ttl == DEFAULT_TTL
+            and _packet_timestamp_fresh(packet)
             and packet.origin != self.node_id
             and packet.origin not in self._old_node_ids
             and not self.key_registry.is_revoked(packet.origin)

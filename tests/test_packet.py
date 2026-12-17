@@ -4,7 +4,7 @@ import pytest
 
 from rmp import crypto
 from rmp.identity import Identity
-from rmp.packet import DEFAULT_TTL, Packet, PacketType
+from rmp.packet import DEFAULT_TTL, Packet, PacketType, ttl_chain_step
 
 
 def _signed_packet(**kwargs):
@@ -31,6 +31,7 @@ def test_round_trip_serializacao():
     assert restored.destination == pkt.destination
     assert restored.payload == pkt.payload
     assert restored.ttl == pkt.ttl
+    assert restored.ttl_proof == pkt.ttl_proof
     assert restored.timestamp == pkt.timestamp
     assert restored.verify(crypto.verify_signature)
 
@@ -61,12 +62,60 @@ def test_adulterar_destino_invalida_assinatura():
 
 
 def test_forwarded_diminui_ttl_e_mantem_id_e_assinatura():
-    """Relaying decreases the TTL by 1, keeps the id and the signature valid."""
+    """Relaying decreases the TTL by 1, advances the hash-chain proof
+    by one step, keeps the id and the signature valid."""
     ident, pkt = _signed_packet(ttl=5)
     fwd = pkt.forwarded()
     assert fwd.ttl == 4
     assert fwd.packet_id == pkt.packet_id
+    assert fwd.ttl_proof == ttl_chain_step(pkt.ttl_proof)
     assert fwd.verify(crypto.verify_signature)
+    # All the way down: each version verifies against the commitment.
+    version = pkt
+    for ttl in (4, 3, 2, 1, 0):
+        version = version.forwarded()
+        assert version.ttl == ttl
+        assert version.verify(crypto.verify_signature)
+
+
+def test_inflated_ttl_fails_verification():
+    """A captured copy inflated past its proven TTL does not verify,
+    even though the signature over the commitment is genuine: the
+    earlier chain values were never disclosed."""
+    from dataclasses import replace
+
+    ident, pkt = _signed_packet(ttl=5)
+    captured = pkt.forwarded().forwarded().forwarded()  # TTL 2
+    assert captured.verify(crypto.verify_signature)
+    inflated = replace(captured, ttl=5)
+    assert inflated.verify(crypto.verify_signature) is False
+    with pytest.raises(ValueError):
+        Packet.from_bytes(inflated.to_bytes())
+    with pytest.raises(ValueError):
+        Packet.from_bytes(inflated.to_cbor())
+
+
+def test_explicit_packet_id_without_proof_is_replaced_at_signing():
+    """An explicit id with no proof is a placeholder: sign() draws a
+    fresh chain and signs the new commitment, never the placeholder."""
+    ident = Identity.generate("test")
+    pkt = Packet(
+        type=PacketType.TEXT,
+        origin=ident.node_id,
+        origin_pubkey=ident.public_key_bytes,
+        destination="x",
+        payload={"text": "hi"},
+        packet_id="ab" * 16,
+    )
+    assert pkt.ttl_proof is None
+    with pytest.raises(ValueError):
+        pkt.to_bytes()  # no proof: cannot be encoded at all
+    with pytest.raises(ValueError):
+        pkt.to_cbor()
+    pkt.sign(ident.sign)
+    assert pkt.packet_id != "ab" * 16
+    assert pkt.verify(crypto.verify_signature)
+    assert Packet.from_bytes(pkt.to_bytes()).packet_id == pkt.packet_id
 
 
 def test_from_bytes_rejeita_json_invalido():
@@ -129,7 +178,7 @@ def test_from_bytes_rejects_noncanonical_base64():
 
     ident, pkt = _signed_packet()
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    for field in ("origin_pubkey", "signature"):
+    for field in ("origin_pubkey", "signature", "ttl_proof"):
         value = pkt.to_dict()[field]
         # Flip an unused trailing bit in the char before padding:
         # same decoded bytes, non-canonical spelling.
@@ -172,6 +221,9 @@ def test_from_bytes_rejects_coerced_field_types():
         ("version", 1.0),
         ("signature", 123),
         ("signature", ""),
+        ("ttl_proof", 123),
+        ("ttl_proof", None),
+        ("ttl_proof", ""),
     ]
     for field, value in mutations:
         data = pkt.to_dict()

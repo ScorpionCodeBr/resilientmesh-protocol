@@ -1,20 +1,22 @@
 """RMP v0.2 compact packet encoding: CBOR (see docs/SPEC.md, section 2.2).
 
-Why CBOR exists: the v0.1 JSON packet is ~515 bytes with its Ed25519
+Why CBOR exists: the v0.1 JSON packet is ~550 bytes with its Ed25519
 signature — it does not fit in a 200-byte LoRa frame, even with short
-text. The CBOR encoding of the *same* packet is ~175 bytes, so short
+text. The CBOR encoding of the *same* packet is ~195 bytes, so short
 messages now travel over (simulated) LoRa. Nothing else changes: the
 logical packet — type, ids, origin, destination, timestamp, payload,
 signature — is identical in both encodings.
 
 Design decisions (read before changing this file):
 
-* Short integer keys (1-9) instead of field names. The map is:
+* Short integer keys (1-10) instead of field names. The map is:
   ``1`` version (``2``), ``2`` type (int code, see ``_TYPE_CODES``),
   ``3`` packet_id (16 raw bytes), ``4`` origin_pubkey (32 raw bytes),
   ``5`` destination (32 raw bytes, or ``"*"`` for broadcast),
   ``6`` ttl, ``7`` timestamp (int, microseconds since the Unix epoch),
-  ``8`` payload (depends on the type), ``9`` signature (64 raw bytes).
+  ``8`` payload (depends on the type), ``9`` signature (64 raw bytes),
+  ``10`` ttl_proof (16 raw bytes, the hash-chain proof for the TTL —
+  see ``rmp/packet.py``; unsigned, like the TTL it authenticates).
 * ``origin`` is NOT encoded: it is the SHA-256 of ``origin_pubkey``
   (see ``crypto.node_id_from_public_key``), so the decoder recomputes
   it. That saves 32 bytes and cannot change the meaning — the origin
@@ -44,7 +46,13 @@ from typing import Any
 import cbor2
 
 from rmp.cborframe import loads_frame
-from rmp.packet import BROADCAST_DESTINATION, Packet, PacketType, _b64decode
+from rmp.packet import (
+    BROADCAST_DESTINATION,
+    Packet,
+    PacketType,
+    _b64decode,
+    ttl_proof_valid,
+)
 
 # The CBOR wire format is protocol version 2. JSON stays version 1.
 CBOR_VERSION = 2
@@ -59,6 +67,7 @@ _KEY_TTL = 6
 _KEY_TIMESTAMP = 7
 _KEY_PAYLOAD = 8
 _KEY_SIGNATURE = 9
+_KEY_TTL_PROOF = 10
 
 # Payload map keys. Each message type has its own key space, so the same
 # number means different things in different payloads — never mix them.
@@ -280,7 +289,7 @@ def is_cbor(raw: bytes) -> bool:
     """True if `raw` looks like CBOR rather than JSON.
 
     JSON packets always start with ``{``; a CBOR packet starts with a
-    map header (0xa9 for our 9-field map). One byte is enough to tell
+    map header (0xaa for our 10-field map). One byte is enough to tell
     them apart.
     """
     return bool(raw) and raw[:1] != b"{"
@@ -298,6 +307,10 @@ def encode_packet(packet: Packet) -> bytes:
     the same packet produced different frames. Decoders accept both
     spellings; encoders now write only the canonical one.
     """
+    if not isinstance(packet.ttl_proof, bytes) or len(packet.ttl_proof) != 16:
+        # No legacy form: a packet without its proof cannot be
+        # encoded at all (see Packet.to_dict).
+        raise ValueError("packet has no ttl_proof to encode")
     data = {
         _KEY_VERSION: CBOR_VERSION,
         _KEY_TYPE: _TYPE_CODES[packet.type],
@@ -308,6 +321,7 @@ def encode_packet(packet: Packet) -> bytes:
         _KEY_TIMESTAMP: _timestamp_to_micros(packet.timestamp),
         _KEY_PAYLOAD: _encode_payload(packet.type, packet.payload),
         _KEY_SIGNATURE: packet.signature,
+        _KEY_TTL_PROOF: packet.ttl_proof,
     }
     return cbor2.dumps(data, canonical=True)
 
@@ -320,11 +334,13 @@ def decode_packet(raw: bytes) -> Packet:
         raise ValueError(f"packet is not valid CBOR: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError("CBOR packet is not a map")
-    if set(data) != set(range(1, 10)):
+    if set(data) != set(range(1, 11)):
         # JS/Rust already reject unknown packet keys. Accepting one
         # here would relay a second, unsigned spelling of the packet
-        # that those nodes drop, so the key set is exact (SPEC 2.2).
-        raise ValueError("CBOR packet keys must be exactly 1 through 9")
+        # that those nodes drop, so the key set is exact (SPEC 2.2) —
+        # key 10 (ttl_proof) included: there is no legacy form
+        # without it.
+        raise ValueError("CBOR packet keys must be exactly 1 through 10")
     try:
         version = _exact_int(data[_KEY_VERSION], "version")
         if version != CBOR_VERSION:
@@ -349,6 +365,13 @@ def decode_packet(raw: bytes) -> Packet:
             not isinstance(signature, bytes) or len(signature) != 64
         ):
             raise ValueError("signature must be 64 raw bytes or null")
+        ttl_proof = data[_KEY_TTL_PROOF]
+        if not ttl_proof_valid(packet_id, ttl, ttl_proof):
+            # The proof authenticates the TTL against the signed
+            # commitment; a mismatch is an inflated (or otherwise
+            # unauthenticated) hop count — malformed here, before
+            # dedup or neighbor learning can record the packet.
+            raise ValueError("ttl_proof does not authenticate the ttl")
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
         # OverflowError: a timestamp integer outside the representable
         # date range is malformed input, not a crash for the
@@ -367,4 +390,5 @@ def decode_packet(raw: bytes) -> Packet:
         packet_id=packet_id,
         timestamp=timestamp,
         signature=signature,
+        ttl_proof=ttl_proof,
     )

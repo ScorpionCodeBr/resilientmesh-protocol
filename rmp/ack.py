@@ -11,7 +11,7 @@ missing ones, up to a fixed number of attempts.
 Design decisions (read before changing this file):
 
 * **The ACK is a link-layer frame, not a packet.** A signed packet
-  is ~175 bytes before any payload — a signed ACK carrying a bitmap
+  is ~195 bytes before any payload — a signed ACK carrying a bitmap
   would not fit a 200-byte LoRa frame. The ACK is therefore a small
   CBOR map of its own, signed with Ed25519: the destination's public
   key (32 bytes) rides in the frame, so the sender can check that

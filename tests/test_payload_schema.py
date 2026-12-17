@@ -293,11 +293,14 @@ def test_payment_at_creation_bounds_is_delivered():
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"packet_id": "AB" * 16},  # uppercase
-        {"packet_id": "ab" * 15},  # too short
-        {"packet_id": "ab" * 17},  # too long
-        {"packet_id": "zz" * 16},  # not hex
-        {"packet_id": ""},
+        # A non-canonical id is kept only with an explicit proof
+        # beside it (an id alone is a placeholder sign() replaces
+        # with a fresh commitment — see rmp/packet.py).
+        {"packet_id": "AB" * 16, "ttl_proof": bytes(16)},  # uppercase
+        {"packet_id": "ab" * 15, "ttl_proof": bytes(16)},  # too short
+        {"packet_id": "ab" * 17, "ttl_proof": bytes(16)},  # too long
+        {"packet_id": "zz" * 16, "ttl_proof": bytes(16)},  # not hex
+        {"packet_id": "", "ttl_proof": bytes(16)},
         {"origin": SENDER.node_id.upper()},
         {"origin": "ab" * 31},
         {"timestamp": "not a timestamp"},
@@ -388,6 +391,7 @@ def test_malformed_packet_does_not_poison_dedup():
         receiver.node_id,
         {"text": "hi"},
         packet_id=malformed.packet_id,
+        ttl_proof=malformed.ttl_proof,
         timestamp=malformed.timestamp,
     )
     assert receiver.receive(malformed.to_bytes()) == "invalid"
@@ -408,6 +412,7 @@ def test_non_canonical_packet_does_not_poison_dedup():
         receiver.node_id,
         {"text": "hi"},
         packet_id=malformed.packet_id,
+        ttl_proof=malformed.ttl_proof,
     )
     assert receiver.receive(malformed.to_bytes()) == "invalid"
     assert receiver.receive(genuine.to_bytes()) == "delivered"

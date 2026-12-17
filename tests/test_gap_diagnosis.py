@@ -8,34 +8,38 @@ within TTL exists (18/19 within TTL at N=50 — the one loss is seed
 Two findings, tested separately:
 
 * **The mechanism is TTL exhaustion at the fallback** — a routed
-  leg spends hops walking toward the dead relay, the flood restarts
-  at its neighbor with what TTL is left, and the shortest live
-  detour from there is longer than that, so the copy reaches the
-  destination with TTL 0 and the router drops it at the doorstep.
-  That is tested deterministically on a hand-built 8-node topology
-  that forces the geometry (``test_gap_mechanism_on_fixed_topology``).
+  leg spends hops walking toward the dead relay, the flood fallback
+  at its neighbor carries only the TTL that remains, and when the
+  shortest live detour from there is longer than that, the copy
+  reaches the destination with TTL 0 and the router drops it at the
+  doorstep. That is tested deterministically on a hand-built 8-node
+  topology that forces the geometry
+  (``test_gap_mechanism_on_fixed_topology``).
 * **The loss itself is intermittent** — on the N=50 seed-23 grid it
   happened in about half the runs with the same seed, before the
-  v0.8 fix (see below). The cause is
-  structural: at the node where the live detour diverges from the
-  pre-kill route, the via-victim route and the detour tie exactly
-  (both are 5 hops from the origin), and the route table
-  (``rmp/routing.py``) keeps the first-arrived of two equal-metric
-  routes. Arrival order varies per process — the simulated medium
-  delivers a broadcast in set order (``rmp/transports.py``:
-  ``reached`` is a set), and set order is hash-randomized — so in
-  the runs where the origin's route avoids the victim the pair
-  delivers, and where it goes via the victim it is lost, always by
-  the same mechanism.
+  v0.8 fix (see below). The cause is structural: at the node where
+  the live detour diverges from the pre-kill route, the via-victim
+  route and the detour tie exactly (both are 5 hops from the
+  origin), and the route table (``rmp/routing.py``) keeps the
+  first-arrived of two equal-metric routes. Arrival order varies
+  per process — the simulated medium delivers a broadcast in set
+  order (``rmp/transports.py``: ``reached`` is a set), and set order
+  is hash-randomized — so in the runs where the origin's route
+  avoids the victim the pair delivers, and where it goes via the
+  victim it is lost, always by the same mechanism.
 
-FIXED in v0.8 (SPEC section 4.7): the flood fallback restarts the
-TTL to DEFAULT_TTL. Hops spent walking toward a dead next hop no
-longer count against the flood that routes around it, so the pair
-that was lost now delivers — deterministically, not only when the
-route tie avoids the victim. These tests pin the fix down: the
-fixed-topology pair delivers with the flood restarted at TTL 5
-after a 3-hop routed leg, the fallback node floods exactly once,
-and the N=50 seed-23 gap probe is 5/5 within TTL.
+History: v0.8 closed the gap by restarting the fallback TTL to
+DEFAULT_TTL — rewinding the hop budget. The TTL hash chain removed
+that option for everyone, honest relay and attacker alike: the
+earlier chain values that would prove a higher TTL were never
+disclosed. The fallback now floods with the TTL that remains, so
+the pair delivers only when the detour fits in it: on the fixed
+topology the 3-hop routed leg leaves TTL 2 against a 3-hop detour
+and the packet is lost at the doorstep, and the N=50 seed-23 grid
+probe is 4/5 within TTL, the one loss mechanism "ttl-exhausted".
+That is the honest bound of a 5-hop budget, not a bug to paper
+over; pairs whose detour fits (the route-avoids-victim side of the
+tie, the smaller grids) still deliver.
 """
 
 from rmp.identity import Identity
@@ -155,33 +159,32 @@ def _run_fixed_scenario(want_via_victim: bool, max_tries: int = 12) -> dict:
 
 
 def test_gap_mechanism_on_fixed_topology():
-    """The fix, deterministically: the routed leg spends 3 of the 5
-    TTL hops walking to the dead relay's neighbor — but the flood
-    fallback restarts the TTL to 5 there, so the 3-hop live detour
-    arrives with TTL 2 and the packet delivers, even though the old
-    arithmetic (3 spent + 3 needed > 5) lost it. Before the fix this
-    test asserted the loss (mechanism "ttl-exhausted", flood at
-    TTL 2, destination reached with TTL 0)."""
+    """The honest arithmetic, deterministically: the routed leg
+    spends 3 of the 5 TTL hops walking to the dead relay's neighbor,
+    the flood fallback there carries the 2 hops that remain (the
+    hash chain cannot be rewound to 5), and the 3-hop live detour
+    does not fit — the copy reaches the destination with TTL 0 and
+    is dropped at the doorstep. Delivery only happens when the
+    detour fits in the remaining TTL (see
+    test_gap_delivery_when_route_avoids_victim)."""
     analysis = _run_fixed_scenario(want_via_victim=True)
-    assert analysis["delivered"] is True
+    assert analysis["delivered"] is False
+    assert analysis["mechanism"] == "ttl-exhausted"
     assert analysis["routed_hops"] == 3
     # The fallback tuple is (node, target, ttl_at_flood): the flood
-    # restarts with a full TTL 5, not the 2 hops that were left.
+    # carries the 2 hops that were left, not a restarted TTL 5.
     assert analysis["fallback"] is not None
-    assert analysis["fallback"][2] == 5
+    assert analysis["fallback"][2] == 2
 
 
 def test_fallback_node_does_not_reflood_its_own_flood():
-    """The fallback node floods exactly once. Its own flood comes
-    back: a neighbor whose stale route points back through it
-    unicasts the TTL-5 copy back with TTL 4. That copy must be a
-    duplicate — the node recorded the relayed TTL 5
-    (``Router.note_relayed_ttl``) before transmitting — not a
-    second flood. Without that record the returning copy looks
-    better than the TTL 3 the node received, and the node floods
-    the mesh a second time."""
+    """The fallback node floods exactly once, at the TTL that
+    remains. Its own flood comes back through neighbors with at most
+    that TTL, so dedup reads the returning copies as duplicates —
+    no extra record is needed now that the fallback cannot raise
+    the TTL above what the node itself processed."""
     analysis = _run_fixed_scenario(want_via_victim=True)
-    assert analysis["delivered"] is True
+    assert analysis["delivered"] is False  # detour does not fit (above)
     fallback_node = analysis["fallback"][0]
     floods_from_fallback = [
         entry
@@ -189,7 +192,7 @@ def test_fallback_node_does_not_reflood_its_own_flood():
         if entry[0] == "flood" and entry[1] == fallback_node
     ]
     assert len(floods_from_fallback) == 1
-    assert floods_from_fallback[0][4] == 5
+    assert floods_from_fallback[0][4] == 2
 
 
 def test_gap_delivery_when_route_avoids_victim():
@@ -204,17 +207,22 @@ def test_gap_delivery_when_route_avoids_victim():
     assert analysis["tx"] == 5
 
 
-def test_gap_is_closed_on_the_grid():
+def test_gap_is_bounded_by_remaining_ttl_on_the_grid():
     """On the N=50 seed-23 grid the loss was intermittent (about half
     the runs with the same seed — equal-cost routes tie-break by
     arrival order, see the module docstring): in the runs where the
     route went via the victim the pair was lost by TTL exhaustion.
-    With the fallback restarting the TTL, both sides of the tie
-    deliver, so the gap probe is 5/5 within TTL on every run."""
+    The v0.8 TTL restart hid that by rewinding the budget; with the
+    hash chain the fallback floods at the remaining TTL, so the
+    probe is 4/5 within TTL and the one loss is the diagnosed pair:
+    fallback flood at TTL 2 against a longer detour."""
     result = diagnose_gap(50, 23)
     assert result["gap_within_ttl"] == 5
-    assert result["gap_delivered_within_ttl"] == 5
-    assert result["lost_within_ttl"] == []
+    assert result["gap_delivered_within_ttl"] == 4
+    assert len(result["lost_within_ttl"]) == 1
+    lost = result["lost_within_ttl"][0]
+    assert lost["mechanism"] == "ttl-exhausted"
+    assert lost["fallback"][2] == 2
 
 
 def test_gap_delivery_is_complete_elsewhere():

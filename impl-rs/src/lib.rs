@@ -1522,9 +1522,45 @@ fn payload_to_cbor(packet_type: &str, payload: &Value) -> Result<Value> {
     }
 }
 
+/// Largest TTL a packet may carry. The TTL hash chain below is
+/// built for exactly this bound: an originated packet starts at
+/// `MAX_PACKET_TTL` and each relay spends one hop.
+pub const MAX_PACKET_TTL: i32 = 5;
+
+/// One step of the TTL hash chain: the first 16 bytes of
+/// SHA-256. The originator draws a random 16-byte seed, signs
+/// `packet_id = hex(step^6(seed))` as a commitment to that seed,
+/// and sends the seed itself as the (unsigned) `ttl_proof` at
+/// TTL 5. Each relay forwards `ttl - 1` with
+/// `ttl_proof = step(ttl_proof)`, so at TTL `t` the proof is
+/// `step^(5-t)(seed)` and a receiver checks
+/// `step^(t+1)(proof) == bytes(packet_id)`. A relay can spend
+/// hops but can never mint them back: raising the TTL would
+/// need a preimage of the proof it holds.
+pub fn ttl_chain_step(value: &[u8]) -> [u8; 16] {
+    let digest = Sha256::digest(value);
+    digest[..16].try_into().unwrap()
+}
+
+/// The `packet_id` an originator signs for a TTL-chain `seed`:
+/// `hex(step^(MAX_PACKET_TTL+1)(seed))`, 32 lowercase hex
+/// characters. The seed itself is the TTL-`MAX_PACKET_TTL`
+/// proof; it is never signed and never sent again once relays
+/// have advanced it.
+pub fn ttl_chain_packet_id(seed: &[u8; 16]) -> String {
+    let mut value = *seed;
+    for _ in 0..=MAX_PACKET_TTL {
+        value = ttl_chain_step(&value);
+    }
+    to_hex(&value)
+}
+
 /// A packet in either wire encoding. `payload` is the JSON-shaped
 /// object (a [`Value::Map`] with text keys) in both encodings; the
 /// CBOR per-type payload forms are converted on decode/encode.
+/// `ttl_proof` is the unsigned TTL hash-chain proof for the
+/// packet's current `ttl` (see [`ttl_chain_step`]): 16 bytes,
+/// JSON field `ttl_proof` (canonical base64), CBOR key 10.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Packet {
     pub packet_type: String,
@@ -1533,6 +1569,7 @@ pub struct Packet {
     pub origin_pubkey: Vec<u8>,
     pub destination: String,
     pub ttl: i32,
+    pub ttl_proof: Vec<u8>,
     pub timestamp: String,
     pub payload: Value,
     pub signature: Option<Vec<u8>>,
@@ -1551,7 +1588,7 @@ impl Packet {
     pub fn from_cbor_bytes(buf: &[u8]) -> Result<Packet> {
         let decoded = decode_cbor(buf)?;
         let map = require_map(&decoded, "packet")?;
-        require_only_keys(map, &[1, 2, 3, 4, 5, 6, 7, 8, 9], "packet")?;
+        require_only_keys(map, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], "packet")?;
         let version = require_int(map_field(map, 1, "packet")?, "packet version")?;
         if version != 2 {
             return fail(format!("unsupported CBOR packet version {version}"));
@@ -1588,17 +1625,28 @@ impl Packet {
             Value::Null => None,
             other => Some(require_bytes(other, Some(64), "signature")?.to_vec()),
         };
-        Ok(Packet {
+        // Key 10, the TTL hash-chain proof, is always present and
+        // always exactly 16 bytes; a packet without it predates
+        // authenticated TTL and is malformed, not a second
+        // spelling of a packet with one.
+        let ttl_proof =
+            require_bytes(map_field(map, 10, "packet")?, Some(16), "ttl_proof")?.to_vec();
+        let packet = Packet {
             packet_type: packet_type.to_string(),
             packet_id,
             origin: node_id_from_public_key(&origin_pubkey),
             origin_pubkey,
             destination,
             ttl,
+            ttl_proof,
             timestamp: micros_to_iso(timestamp_us),
             payload,
             signature,
-        })
+        };
+        if !packet.ttl_proof_valid() {
+            return fail("ttl_proof does not authenticate the ttl");
+        }
+        Ok(packet)
     }
 
     pub fn from_json_bytes(buf: &[u8]) -> Result<Packet> {
@@ -1619,7 +1667,7 @@ impl Packet {
             Value::Map(entries) => entries,
             _ => return fail("JSON packet is not an object"),
         };
-        const ALLOWED: [&str; 10] = [
+        const ALLOWED: [&str; 11] = [
             "version",
             "type",
             "packet_id",
@@ -1627,6 +1675,7 @@ impl Packet {
             "origin_pubkey",
             "destination",
             "ttl",
+            "ttl_proof",
             "timestamp",
             "payload",
             "signature",
@@ -1674,17 +1723,30 @@ impl Packet {
         if !matches!(field("payload"), Value::Map(_)) {
             return fail("payload is not an object");
         }
-        Ok(Packet {
+        // Required, canonical base64, exactly 16 bytes — a stored
+        // packet from before authenticated TTL has no ttl_proof
+        // and is dropped on load, never resurrected without one.
+        let ttl_proof =
+            decode_base64_canonical(require_text(field("ttl_proof"), "ttl_proof")?, "ttl_proof")?;
+        if ttl_proof.len() != 16 {
+            return fail("ttl_proof is not 16 bytes");
+        }
+        let packet = Packet {
             packet_type,
             packet_id: require_text(field("packet_id"), "packet_id")?.to_string(),
             origin: require_text(field("origin"), "origin")?.to_string(),
             origin_pubkey,
             destination: require_text(field("destination"), "destination")?.to_string(),
             ttl: require_int32(field("ttl"), "ttl")?,
+            ttl_proof,
             timestamp: require_text(field("timestamp"), "timestamp")?.to_string(),
             payload: field("payload").clone(),
             signature,
-        })
+        };
+        if !packet.ttl_proof_valid() {
+            return fail("ttl_proof does not authenticate the ttl");
+        }
+        Ok(packet)
     }
 
     fn fields_for_signing(&self) -> Value {
@@ -1702,17 +1764,61 @@ impl Packet {
         ])
     }
 
-    /// The canonical-JSON bytes the signature covers (ttl, version
-    /// and the signature itself are left out, SPEC section 2).
+    /// The canonical-JSON bytes the signature covers (ttl,
+    /// ttl_proof, version and the signature itself are left out,
+    /// SPEC section 2): the TTL is authenticated by the hash
+    /// chain against the signed `packet_id` commitment instead,
+    /// so a relay can spend a hop without re-signing.
     pub fn signing_bytes(&self) -> Result<Vec<u8>> {
         Ok(canonical_json(&self.fields_for_signing(), false)?.into_bytes())
     }
 
+    /// True when `ttl_proof` authenticates this packet's `ttl`
+    /// against the signed `packet_id` commitment:
+    /// `0 <= ttl <= MAX_PACKET_TTL`, the proof is 16 bytes, and
+    /// `step^(ttl+1)(proof) == bytes(packet_id)` with `packet_id`
+    /// in its canonical lowercase-hex spelling. An inflated TTL
+    /// fails here — the copy holds only the advanced proof, and
+    /// the earlier chain values are preimages it cannot produce.
+    pub fn ttl_proof_valid(&self) -> bool {
+        if !(0..=MAX_PACKET_TTL).contains(&self.ttl) || self.ttl_proof.len() != 16 {
+            return false;
+        }
+        let Ok(packet_id) = from_hex(&self.packet_id, "packet_id") else {
+            return false;
+        };
+        if packet_id.len() != 16 || to_hex(&packet_id) != self.packet_id {
+            return false;
+        }
+        let mut value: [u8; 16] = self.ttl_proof.as_slice().try_into().unwrap();
+        for _ in 0..=self.ttl {
+            value = ttl_chain_step(&value);
+        }
+        value.as_slice() == packet_id.as_slice()
+    }
+
+    /// The copy a relay forwards: one hop spent (`ttl - 1`) and
+    /// the proof advanced one chain step, so the forwarded copy
+    /// still authenticates its (lower) TTL. There is no inverse:
+    /// no relay can raise a packet's TTL back up.
+    pub fn forwarded(&self) -> Packet {
+        let mut forwarded = self.clone();
+        forwarded.ttl -= 1;
+        forwarded.ttl_proof = ttl_chain_step(&self.ttl_proof).to_vec();
+        forwarded
+    }
+
+    /// True only when the signature verifies AND the TTL proof
+    /// authenticates the TTL: either one alone is not a genuine
+    /// packet copy.
     pub fn verify(&self) -> bool {
         let Some(signature) = &self.signature else {
             return false;
         };
         if node_id_from_public_key(&self.origin_pubkey) != self.origin {
+            return false;
+        }
+        if !self.ttl_proof_valid() {
             return false;
         }
         match self.signing_bytes() {
@@ -1753,6 +1859,7 @@ impl Packet {
                     None => Value::Null,
                 },
             ),
+            (Value::Int(10), Value::Bytes(self.ttl_proof.clone())),
         ]);
         encode_cbor(&map)
     }
@@ -1777,6 +1884,7 @@ impl Packet {
             ("payload", self.payload.clone()),
             ("version", Value::Int(1)),
             ("ttl", Value::Int(self.ttl as i128)),
+            ("ttl_proof", Value::Text(encode_base64(&self.ttl_proof))),
             (
                 "signature",
                 match &self.signature {
@@ -1837,7 +1945,7 @@ pub const MAX_REASSEMBLED_BYTES: usize = 1_000_000;
 pub const MAX_CONCURRENT_REASSEMBLIES: usize = 16;
 pub const REASSEMBLY_TIMEOUT_MS: i64 = 60_000;
 /// Largest TTL a fragment version may carry (the packet TTL bound).
-pub const MAX_FRAGMENT_TTL: i32 = 5;
+pub const MAX_FRAGMENT_TTL: i32 = MAX_PACKET_TTL;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fragment {

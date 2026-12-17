@@ -140,9 +140,9 @@ use crate::store::{PacketStore, DEFAULT_MAX_AGE_SECONDS};
 use crate::{
     canonical_json, decode_ack, decode_base64_canonical, decode_beacon, decode_cbor,
     decode_fragment, decode_revocation, decode_rotation, decode_route_update, encode_ack,
-    encode_base64, encode_beacon, encode_fragment, encode_revocation, encode_rotation,
-    encode_route_update, fragment_bytes, iso_to_micros, micros_to_iso, needs_fragmentation,
-    node_id_from_public_key, to_hex, verify_signature, Ack, Beacon, FragmentReassembler, Packet,
+    encode_base64, encode_beacon, encode_revocation, encode_rotation, encode_route_update,
+    fragment_bytes, iso_to_micros, micros_to_iso, needs_fragmentation, node_id_from_public_key,
+    to_hex, ttl_chain_packet_id, verify_signature, Ack, Beacon, FragmentReassembler, Packet,
     Revocation, Rotation, RouteEntry, RouteUpdate, Value, MAX_ACK_TTL, MAX_CONCURRENT_REASSEMBLIES,
     MAX_FRAGMENT_BYTES, MAX_REASSEMBLED_BYTES, REASSEMBLY_TIMEOUT_MS,
 };
@@ -579,11 +579,20 @@ fn payload_schema_valid(packet: &Packet) -> bool {
     }
 }
 
-/// Canonical packet fields, type/destination consistency and
-/// payload schema for a received packet (see the block comment
-/// above).
+/// Canonical packet fields, type/destination consistency,
+/// payload schema and the TTL hash-chain proof for a received
+/// packet (see the block comment above). The proof check sits
+/// in this gate, before deduplication, neighbor noting, the
+/// rate-limit budget, delivery, relay and store: a copy with an
+/// inflated TTL is simply invalid and is never remembered, so
+/// it cannot poison the genuine copy behind it. A genuine
+/// TTL-0 copy passes here (its proof authenticates TTL 0) and
+/// is dropped unremembered by the router, as before.
 fn packet_schema_valid(packet: &Packet) -> bool {
     if !lower_hex(&packet.packet_id, 32) || !lower_hex(&packet.origin, 64) {
+        return false;
+    }
+    if !packet.ttl_proof_valid() {
         return false;
     }
     if packet.destination != BROADCAST_DESTINATION && !lower_hex(&packet.destination, 64) {
@@ -3214,38 +3223,18 @@ impl MeshNode {
         }
     }
 
-    // Record that this node relayed a packet with `ttl` hops left,
-    // raising the recorded best TTL (never lowering it, and never
-    // for a packet originated here). A flood fallback restarts the
-    // TTL, so the relayed copy can carry more hops than the copy
-    // received; without this, a copy of the node's own flood
-    // coming back would look better than what it received and be
-    // relayed a second time (SPEC section 4.7).
-    fn note_relayed_ttl(&mut self, origin: &str, packet_id: &str, ttl: i32) {
-        if let Some(best) = self
-            .seen
-            .get_mut(&(origin.to_string(), packet_id.to_string()))
-        {
-            if let Some(current) = best {
-                if ttl > *current {
-                    *current = ttl;
-                }
-            }
-        }
-    }
-
     // Transmit only the selected fragments of `packet`, mirroring
     // rmp/node.py Node._transmit_fragments: when a route to the
     // destination is known and a directed callback exists, each
     // fragment is unicast to the next hop; a fragment whose next
-    // hop refuses falls back to flooding with the fragment's TTL
-    // version restarted to DEFAULT_TTL (a new version, so it never
-    // mixes with the directed one at a reassembler), recording
-    // the relayed TTL before transmitting so a copy of the flood
-    // coming back looks like a duplicate. Without a route the
-    // fragments flood. Returns the largest number of neighbors
-    // any one fragment reached (0 = every fragment reached
-    // nobody), which is what the store-and-forward decision reads.
+    // hop refuses falls back to flooding the same fragment
+    // unchanged — the TTL version is authenticated by the hash
+    // chain, so a dead route cannot restart it and the flooded
+    // copy carries exactly the hops the packet honestly has
+    // left. Without a route the fragments flood. Returns the
+    // largest number of neighbors any one fragment reached
+    // (0 = every fragment reached nobody), which is what the
+    // store-and-forward decision reads.
     fn transmit_fragments(
         &mut self,
         packet: &Packet,
@@ -3265,18 +3254,9 @@ impl MeshNode {
                     reached = reached.max(1);
                     continue;
                 }
-                // Next hop unreachable: flood this fragment with a
-                // restarted TTL version, as the Python reference
-                // does per fragment.
-                let flooded = match decode_fragment(fragment) {
-                    Ok(mut decoded) => {
-                        decoded.ttl = Some(DEFAULT_TTL);
-                        encode_fragment(&decoded).unwrap_or_else(|_| fragment.clone())
-                    }
-                    Err(_) => fragment.clone(),
-                };
-                self.note_relayed_ttl(&packet.origin, &packet.packet_id, DEFAULT_TTL);
-                reached = reached.max(self.transmit_frame(&flooded));
+                // Next hop unreachable: flood this fragment as-is,
+                // TTL version and proof unchanged.
+                reached = reached.max(self.transmit_frame(fragment));
             } else {
                 reached = reached.max(self.transmit_frame(fragment));
             }
@@ -3340,21 +3320,12 @@ impl MeshNode {
                     return 1; // handed to the next hop
                 }
                 // The next hop refused (out of range, offline, frame
-                // lost): fall back to flooding with the TTL
-                // restarted to DEFAULT_TTL, so hops spent walking
-                // toward a dead next hop do not count against the
-                // flood that routes around it. The restart is
-                // narrow: only a failed directed send restarts the
-                // TTL. Record the relayed TTL before transmitting,
-                // so a copy of this flood coming back looks like a
-                // duplicate, not a second flood.
-                let mut restarted = packet.clone();
-                restarted.ttl = DEFAULT_TTL;
-                self.note_relayed_ttl(&packet.origin, &packet.packet_id, DEFAULT_TTL);
-                return match encode_packet(&restarted) {
-                    Some(restarted_frame) => self.transmit_frame(&restarted_frame),
-                    None => 0,
-                };
+                // lost): fall back to flooding the same packet
+                // unchanged. The TTL is authenticated by the hash
+                // chain, so hops spent walking toward a dead next
+                // hop honestly count against the flood that routes
+                // around it — no relay can restart the TTL.
+                return self.transmit_frame(&frame);
             }
         }
         self.transmit_frame(&frame)
@@ -3891,13 +3862,20 @@ impl MeshNode {
         if self.revoked_self {
             return fail("cannot send: this identity was revoked");
         }
+        // The TTL hash chain starts here, before signing: a
+        // random 16-byte seed, the signed packet_id is its
+        // step^6 commitment, and the seed itself travels as the
+        // unsigned ttl_proof at DEFAULT_TTL. Every originated
+        // packet type goes through this one constructor.
+        let ttl_seed = random_bytes::<16>()?;
         let mut packet = Packet {
             packet_type: packet_type.to_string(),
-            packet_id: to_hex(&random_bytes::<16>()?),
+            packet_id: ttl_chain_packet_id(&ttl_seed),
             origin: self.node_id.clone(),
             origin_pubkey: self.identity.signing_pubkey().to_vec(),
             destination: self.key_registry.resolve(destination),
             ttl: DEFAULT_TTL,
+            ttl_proof: ttl_seed.to_vec(),
             timestamp: micros_to_iso(self.now_ms() as i128 * 1000),
             payload,
             signature: None,
@@ -5073,6 +5051,26 @@ impl MeshNode {
                 return ReceiveStatus::Invalid;
             }
         };
+        // The fragment header's TTL version must be the
+        // reassembled packet's own TTL: a mismatch (including a
+        // fragment carrying no TTL version) is an invalid
+        // reassembly — not delivered, relayed or stored, and no
+        // ACK breadcrumb is recorded from it. The fragment TTL
+        // is unauthenticated, so it may only ever agree with the
+        // packet, never restate it.
+        if fragment.ttl != Some(packet.ttl) {
+            // Addressed here with hops left, it draws the same
+            // empty-bitmap reset as a poisoned reassembly, so
+            // the sender retransmits the genuine version; a
+            // TTL-0 mismatch is a dead copy and draws nothing.
+            if packet.destination == self.node_id && packet.ttl > 0 {
+                self.send_reset_ack(&fragment.packet_id, total, from);
+            }
+            return ReceiveStatus::Invalid;
+        }
+        // `packet.verify()` requires the signature AND the TTL
+        // hash-chain proof; TTL 0 is genuine but dead, so it
+        // records no breadcrumb either.
         let verified = (0 < packet.ttl && packet.ttl <= DEFAULT_TTL)
             && node_id_from_public_key(&packet.origin_pubkey) == packet.origin
             && packet.verify();
@@ -5150,11 +5148,14 @@ impl MeshNode {
     }
 
     // Controlled flooding, mirroring rmp/router.py Router.handle —
-    // including its order of checks, which is load-bearing:
-    // deduplication first, then the TTL-0 drop WITHOUT remembering
-    // (a dead copy must not poison a later live copy of the same
-    // packet), then validity, then the per-origin rate limit, and
-    // only then is the packet remembered.
+    // including its order of checks, which is load-bearing: the
+    // schema gate (TTL hash-chain proof included) first, so an
+    // inflated-TTL copy is invalid before deduplication and is
+    // never remembered; then deduplication, the genuine TTL-0
+    // drop WITHOUT remembering (a dead copy must not poison a
+    // later live copy of the same packet), signature validity,
+    // the per-origin rate limit, and only then is the packet
+    // remembered.
     // Record that `from_node` spoke to us directly (SPEC section
     // 4.2; `rmp/node.py` _note_neighbor). A neighbor that
     // (re)appears is a chance to deliver what was stored for it.
@@ -5253,7 +5254,10 @@ impl MeshNode {
             return ReceiveStatus::Invalid;
         }
         if !packet.verify() {
-            return ReceiveStatus::Invalid; // origin/key mismatch or bad signature
+            // Origin/key mismatch, bad signature, or a TTL proof
+            // that does not authenticate the TTL (the schema gate
+            // already caught the last; verify requires both).
+            return ReceiveStatus::Invalid;
         }
         // Only validly signed packets count against an origin's
         // budget, and a better-TTL copy of an already-processed
@@ -5278,11 +5282,12 @@ impl MeshNode {
             return ReceiveStatus::Delivered; // reached its destination; no relay
         }
 
-        // Relay the flooded copy with one hop spent. With TTL 1 the
-        // relayed copy carries TTL 0 and the next node drops it
-        // unremembered, exactly as the Python router forwards it.
-        let mut forwarded = packet.clone();
-        forwarded.ttl -= 1;
+        // Relay the flooded copy with one hop spent and the TTL
+        // proof advanced one chain step (`Packet::forwarded`).
+        // With TTL 1 the relayed copy carries TTL 0 and the next
+        // node drops it unremembered, exactly as the Python
+        // router forwards it.
+        let forwarded = packet.forwarded();
         let reached = self.transmit_packet(&forwarded);
         // Store-and-forward: a unicast relay that reached nobody is
         // kept for the next neighbor. (The transmit contract
@@ -5513,8 +5518,9 @@ impl MeshNode {
 
     /// Retry every stored packet (called when a new neighbor's
     /// beacon arrives, and callable directly). Originated packets
-    /// go out at their stored TTL; relayed packets go out with
-    /// one hop spent, as they would have. Each attempt is counted
+    /// go out at their stored TTL and proof; relayed packets go
+    /// out forwarded — one hop spent, proof advanced — as they
+    /// would have. Each attempt is counted
     /// in the store before transmitting (and persisted), as the
     /// reference's router marks it; a packet that reaches at
     /// least one neighbor leaves the store. Returns the
@@ -5552,10 +5558,11 @@ impl MeshNode {
                 let _ = self.store.remove(&packet.packet_id, Some(&packet.origin));
                 continue;
             }
-            let mut outgoing = packet.clone();
-            if relay {
-                outgoing.ttl -= 1;
-            }
+            let outgoing = if relay {
+                packet.forwarded()
+            } else {
+                packet.clone()
+            };
             let _ = self
                 .store
                 .mark_attempt(&packet.packet_id, Some(&packet.origin));
@@ -5619,11 +5626,20 @@ mod tests {
         capturing_node(name, byte).0
     }
 
-    // The same signed packet at a different TTL (TTL is outside the
-    // signature, so relays — and these tests — can rewrite it).
+    // The same signed packet at a different TTL. A lower TTL is
+    // the genuine relay copy, proof advanced by `forwarded()`
+    // once per spent hop; a TTL above the packet's own (or out
+    // of range) keeps the proof unchanged, which is exactly the
+    // inflated copy the hash chain rejects as invalid.
     fn with_ttl(frame: &[u8], ttl: i32) -> Vec<u8> {
         let mut packet = Packet::from_bytes(frame).unwrap();
-        packet.ttl = ttl;
+        if (0..packet.ttl).contains(&ttl) {
+            while packet.ttl > ttl {
+                packet = packet.forwarded();
+            }
+        } else {
+            packet.ttl = ttl;
+        }
         packet.to_cbor().unwrap()
     }
 
@@ -5634,8 +5650,10 @@ mod tests {
     // A packet of any type/destination/payload, properly signed
     // by `sender` — the payload-schema tests' malformed packets
     // are rejected by the schema gate, not by their signature.
-    // The id is a fixed literal per call site so a genuine packet
-    // can deliberately reuse a malformed one's id.
+    // The TTL-chain seed is derived from the fixed id per call
+    // site, so the packet_id commitment is deterministic and a
+    // genuine packet can deliberately reuse a malformed one's id
+    // (same id, same seed, same packet_id) with a valid proof.
     fn signed_schema_packet(
         sender: &MeshNode,
         packet_type: &str,
@@ -5643,13 +5661,15 @@ mod tests {
         payload: Value,
         id: u64,
     ) -> Packet {
+        let ttl_seed = (id as u128).to_be_bytes();
         let mut packet = Packet {
             packet_type: packet_type.to_string(),
-            packet_id: format!("{id:032x}"),
+            packet_id: ttl_chain_packet_id(&ttl_seed),
             origin: sender.node_id.clone(),
             origin_pubkey: sender.signing_pubkey().to_vec(),
             destination: destination.to_string(),
             ttl: DEFAULT_TTL,
+            ttl_proof: ttl_seed.to_vec(),
             timestamp: micros_to_iso(T0 as i128 * 1000),
             payload,
             signature: None,
@@ -5931,6 +5951,51 @@ mod tests {
         assert_eq!(b.receive(&with_ttl(&frame2, 6)), ReceiveStatus::Invalid);
         assert_eq!(b.receive(&with_ttl(&frame2, -1)), ReceiveStatus::Invalid);
         assert_eq!(b.inbox().len(), 1);
+    }
+
+    #[test]
+    fn inflated_ttl_copy_is_invalid_and_genuine_relays() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let elsewhere = plain_node("D", 4);
+        a.send_text(&elsewhere.node_id, "for D", Encryption::Plain)
+            .unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        // The genuine copy after three relays: TTL 2, proof
+        // advanced three chain steps from the originator's seed.
+        let genuine = Packet::from_bytes(&with_ttl(&frame, 2)).unwrap();
+        assert_eq!(genuine.ttl, 2);
+        assert!(genuine.verify());
+        // Inflating that copy back to TTL 5 without the seed
+        // (the earlier chain values are preimages) is invalid:
+        // not delivered, relayed, stored or remembered, so it
+        // cannot poison the genuine copy behind it.
+        let mut inflated = genuine.clone();
+        inflated.ttl = DEFAULT_TTL;
+        assert!(!inflated.verify());
+        assert_eq!(
+            b.receive(&inflated.to_cbor().unwrap()),
+            ReceiveStatus::Invalid
+        );
+        assert!(b.inbox().is_empty());
+        assert!(b_frames.borrow().is_empty());
+        assert!(b.pending().is_empty());
+        assert!(b.seen.is_empty());
+        // The genuine TTL-2 copy relays as TTL 1 with the proof
+        // advanced exactly one more step.
+        assert_eq!(
+            b.receive(&genuine.to_cbor().unwrap()),
+            ReceiveStatus::Relayed
+        );
+        let relayed_frames = b_frames.borrow();
+        assert_eq!(relayed_frames.len(), 1);
+        let relayed = Packet::from_bytes(&relayed_frames[0]).unwrap();
+        assert_eq!(relayed.ttl, 1);
+        assert_eq!(
+            relayed.ttl_proof,
+            crate::ttl_chain_step(&genuine.ttl_proof).to_vec()
+        );
+        assert!(relayed.verify());
     }
 
     #[test]
@@ -7243,12 +7308,15 @@ mod tests {
         // arriving first cannot block the genuine intent.
         let (mut a, a_frames, _) = capturing_node("A", 1);
         let (mut b, _, _) = capturing_node("B", 2);
-        // A fresh packet id for a rewrapped/forged copy: flip one
-        // hex digit so it cannot collide with the genuine packet.
-        let fresh_packet_id = |packet: &Packet, pos: usize| {
-            let mut id: Vec<u8> = packet.packet_id.bytes().collect();
-            id[pos] = if id[pos] == b'0' { b'1' } else { b'0' };
-            String::from_utf8(id).unwrap()
+        // A fresh TTL chain for a rewrapped/forged copy: a new
+        // seed (one proof byte flipped) with its own packet_id
+        // commitment, as a payer re-originating the intent in a
+        // new packet would mint — flipping the packet_id alone
+        // would break the proof against the commitment.
+        let fresh_chain = |packet: &mut Packet| {
+            packet.ttl_proof[0] ^= 0x01;
+            let seed: [u8; 16] = packet.ttl_proof.as_slice().try_into().unwrap();
+            packet.packet_id = ttl_chain_packet_id(&seed);
         };
 
         // Genuine intent delivered once.
@@ -7265,7 +7333,7 @@ mod tests {
         // payer is not delivered again, and is a duplicate, not
         // a dropped (inauthentic) intent.
         let mut rewrapped = genuine.clone();
-        rewrapped.packet_id = fresh_packet_id(&genuine, 0);
+        fresh_chain(&mut rewrapped);
         rewrapped.signature = Some(
             a.identity
                 .sign(&rewrapped.signing_bytes().unwrap())
@@ -7287,7 +7355,7 @@ mod tests {
             .send_payment_intent(&b.node_id.clone(), 2000, "BRL", "milk", 7.0)
             .unwrap();
         let mut forged = second.clone();
-        forged.packet_id = fresh_packet_id(&second, 0);
+        fresh_chain(&mut forged);
         let Value::Map(payload) = &mut forged.payload else {
             panic!("payload is a map")
         };
@@ -9175,7 +9243,7 @@ mod tests {
     }
 
     #[test]
-    fn relay_routes_directed_failed_directed_restarts_ttl() {
+    fn relay_routes_directed_failed_directed_floods_with_remaining_ttl() {
         // A originates to C; R relays with a route to C via N.
         let (mut a, a_frames, _) = capturing_node("A", 1);
         let (mut r, r_frames, _) = capturing_node("R", 6);
@@ -9204,9 +9272,11 @@ mod tests {
         );
         assert!(drain(&r_frames).is_empty());
         // The next packet arrives with TTL 3 and the directed send
-        // is refused: the flood fallback restarts the TTL to 5, so
-        // hops spent toward the dead next hop do not count against
-        // the detour — and the copy coming back is a duplicate.
+        // is refused: the flood fallback carries the honest
+        // remaining TTL — the relayed copy at TTL 2, proof
+        // advanced, never restarted to 5 (the hash chain makes a
+        // restart unforgeable) — and the copy coming back is a
+        // duplicate.
         let captured = directed.clone();
         r.transmit_to = Some(Box::new(move |target, frame| {
             captured
@@ -9220,7 +9290,9 @@ mod tests {
         assert_eq!(r.receive(&with_ttl(&frame, 3)), ReceiveStatus::Relayed);
         let flooded = drain(&r_frames);
         assert_eq!(flooded.len(), 1);
-        assert_eq!(Packet::from_bytes(&flooded[0]).unwrap().ttl, DEFAULT_TTL);
+        let flooded_packet = Packet::from_bytes(&flooded[0]).unwrap();
+        assert_eq!(flooded_packet.ttl, 2);
+        assert!(flooded_packet.verify());
         assert_eq!(r.receive(&flooded[0]), ReceiveStatus::Duplicate);
     }
     // -- fragmentation, signed ACKs, retransmission (SPEC 6.5/6.6) --
@@ -9747,7 +9819,12 @@ mod tests {
         assert_eq!(drain_directed(&a_directed).len(), result.missing.len());
         let flooded = drain(&a_frames);
         assert_eq!(flooded.len(), result.missing.len());
-        assert!(flooded.iter().all(|frame| decode_fragment(frame).is_ok()));
+        // Flooded unchanged: same TTL version the directed send
+        // carried (the originated DEFAULT_TTL here), never a
+        // restarted version.
+        assert!(flooded.iter().all(|frame| {
+            decode_fragment(frame).map_or(false, |fragment| fragment.ttl == Some(DEFAULT_TTL))
+        }));
     }
 
     #[test]
@@ -9763,8 +9840,12 @@ mod tests {
         // The dead TTL-0 version completes first: dropped, not
         // remembered, and its completion is not ACKed (not even
         // with a reset).
+        // The genuine TTL-0 copy: forwarded once per hop, proof
+        // advanced to the last chain value before the commitment.
         let mut dead = packet.clone();
-        dead.ttl = 0;
+        while dead.ttl > 0 {
+            dead = dead.forwarded();
+        }
         let dead_fragments = fragment_bytes(
             &dead.to_cbor().unwrap(),
             &packet.packet_id,
@@ -10067,13 +10148,18 @@ mod tests {
     // test can sign with a key whose node would refuse to send
     // (revoked, or retired by rotation).
     fn signed_text_packet(from: &MeshNode, destination: &str, text: &str, id: u64) -> Vec<u8> {
+        // Deterministic TTL-chain seed from the fixed id, as in
+        // `signed_schema_packet`: a genuine packet_id commitment
+        // with its seed as the TTL-5 proof.
+        let ttl_seed = (id as u128).to_be_bytes();
         let mut packet = Packet {
             packet_type: "TEXT".to_string(),
-            packet_id: format!("{id:032x}"),
+            packet_id: ttl_chain_packet_id(&ttl_seed),
             origin: from.node_id.clone(),
             origin_pubkey: from.signing_pubkey().to_vec(),
             destination: destination.to_string(),
             ttl: DEFAULT_TTL,
+            ttl_proof: ttl_seed.to_vec(),
             timestamp: micros_to_iso(T0 as i128 * 1000),
             payload: text_map(vec![
                 ("encrypted", Value::Bool(false)),

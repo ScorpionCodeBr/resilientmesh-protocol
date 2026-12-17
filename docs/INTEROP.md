@@ -11,8 +11,9 @@ in `impl-rs/`) are held to them.
 
 `android/core/src/test/resources/vectors.json` — one JSON file,
 generated from the Python reference by
-`android/scripts/gen_vectors.py` from **fixed keys, fixed packet ids
-and fixed timestamps**, so regeneration is deterministic: run the
+`android/scripts/gen_vectors.py` from **fixed keys, fixed TTL-chain
+seeds (packet ids are derived commitments, SPEC section 2) and
+fixed timestamps**, so regeneration is deterministic: run the
 generator twice and the file is byte-identical.
 
 It contains, for two fixed identities (Alice, Bob):
@@ -21,14 +22,14 @@ It contains, for two fixed identities (Alice, Bob):
 |---|---|
 | `keys` | Signing/encryption public keys and the derived `node_id`s |
 | `identity_pem_alice` | Alice's identity file exactly as saved (test keys only — the seeds are in the generator) |
-| `packets` | 10 signed packets covering every type: plain/unicode/encrypted TEXT, LOCATION, SOS with and without location, BROADCAST, PAYMENT_INTENT, ACK packet, and a 500-character TEXT |
+| `packets` | 11 signed packets covering every type: plain (TTL 5 and TTL 4)/unicode/encrypted TEXT, LOCATION, SOS with and without location, BROADCAST, PAYMENT_INTENT, ACK packet, and a 500-character TEXT |
 | `fragments` | That long packet's CBOR and its 6 fragments |
 | `acks` | Signed full and partial bitmap ACKs |
 | `beacons` | Two signed presence beacons (counters 1 and 2) |
 | `rotations` | One signed key-rotation announcement |
 | `revocations` | Self-revocation and official revocation |
 | `route_updates` | Signed route advertisement and retraction |
-| `negative_cases` | 21 malformed packet frames (SPEC 2.2) every implementation must reject |
+| `negative_cases` | 28 malformed packet frames (SPEC 2.2) every implementation must reject, including a missing/mismatched `ttl_proof` and an inflated TTL |
 
 Every entry carries both the wire bytes (hex) and the decoded fields,
 including the exact signing bytes and signature, so an implementation
@@ -57,7 +58,7 @@ For every vector, an implementation must:
 4. **Reject** what the SPEC calls malformed: repeated map keys,
    coerced field types, trailing bytes, indefinite lengths, tags,
    non-canonical base64, unknown or missing packet fields, and the
-   rest of SPEC section 2.2. The `negative_cases` section pins 21 of
+   rest of SPEC section 2.2. The `negative_cases` section pins 28 of
    those malformed packet frames as exact shared bytes; each suite
    also keeps its own wider negative tests.
 
@@ -78,10 +79,11 @@ All four implementations consume the same file in their test suites:
 The JavaScript implementation (`impl-js/`, Dec/2026) is the third,
 independent one: written from the SPEC and these vectors rather than
 by transliterating the Python or Kotlin code, it decodes, verifies
-and re-encodes every vector byte-identically — 66 checks, including
+and re-encodes every vector byte-identically — 75 checks, including
 the SPEC 2.2 negative cases (repeated keys, trailing bytes,
 indefinite lengths, tags, `undefined`, invalid UTF-8, coerced field
-types, non-canonical base64).
+types, non-canonical base64, missing/mismatched `ttl_proof`,
+inflated TTL).
 
 The Rust implementation (`impl-rs/`, Dec/2026) is the fourth: a
 wire layer with the same honest scope as `impl-js/rmp.mjs`
@@ -91,10 +93,8 @@ plus a node that started with the same honest scope as
 `impl-js/node.mjs` (below) and now also routes, fragments and
 ACKs reliably, and rotates and revokes keys, depending on
 `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `hkdf`,
-`sha2` and `getrandom` — 141 tests (45 vector and negative-case
-checks mirroring the JavaScript suite, 11 codec unit tests, 74
-node unit tests, 3 identity tests, 2 store tests, 6 transport
-tests), all passing against the
+`sha2` and `getrandom` — 165 tests (46 vector and negative-case
+checks mirroring the JavaScript suite, 119 unit tests), all passing against the
 same vectors. It is the portable reference implementation
 for the v1.0 freeze candidate
 (SPEC section 14): external peer review of the spec is a
@@ -107,8 +107,8 @@ automatic E2EE, controlled-flooding relay, deduplication,
 distance-vector routing (SPEC section 4.7: feasibility condition,
 source table, ETX-like link costs from beacon gaps, signed
 neighbor-only route updates, damped triggered updates,
-retractions, routed unicast and fragments with the TTL-restart
-flood fallback), rate limiting, fragmentation with reliable
+retractions, routed unicast and fragments with the
+honest-remaining-TTL flood fallback), rate limiting, fragmentation with reliable
 signed bitmap ACKs routed back along breadcrumbs (recorded
 only from a verified reassembly, flood fallback when no
 breadcrumb exists or the next hop is unreachable), minimal
@@ -141,8 +141,8 @@ cross both ways (a Python-written identity PEM and store JSON
 load in the JS node and its retry delivers the queued packet; a
 JS-written identity and store, attempt count included, load in
 Python and deliver). The JS node's own
-suites are `impl-js/test-node.mjs` (71 checks) and
-`impl-js/test-transport.mjs` (8 checks: emulated medium plus
+suites are `impl-js/test-node.mjs` (95 checks) and
+`impl-js/test-transport.mjs` (13 checks: emulated medium plus
 loopback TCP between JS nodes). Its limits are stated in
 `impl-js/README.md`: no radio (a broadcast-only transport
 without a directed-send callback floods unicast and ACKs, even
@@ -228,15 +228,15 @@ frozen specification (v1.0) needs.
 ## Behavioral matrix and live pairs
 
 Vectors prove byte agreement; node behavior is held to one list:
-`scripts/behavioral_matrix.py` names 30 behavioral cases (beacon
+`scripts/behavioral_matrix.py` names 32 behavioral cases (beacon
 learning and auto-encryption, multi-hop relay the relay cannot
 read, deduplication, TTL, forged-frame drops, beacon
 replay/restart, neighbor expiry, SOS, official trust, payment
 intents, store-and-forward, reassembly, rate limiting, rotation,
 revocation, route feasibility and retraction, ACK breadcrumbs,
 reliable retransmission, receiver packet-size cap, corrupt-store
-quarantine, local destination/payment validation bounds, signed malformed-payload schema gate, malformed store entries dropped with load cap/clamp, control-frame emission budget, reassembly slot eviction, control-frame 200-byte cap and exact keys, payment-intent replay by rewrap delivered once, timestamp freshness) and pins each case to the test proving it
-in each of the four implementations — 120/120 cells proven, checked
+quarantine, local destination/payment validation bounds, signed malformed-payload schema gate, malformed store entries dropped with load cap/clamp, control-frame emission budget, reassembly slot eviction, control-frame 200-byte cap and exact keys, payment-intent replay by rewrap delivered once, timestamp freshness, inbox byte budget, captured copy cannot inflate TTL) and pins each case to the test proving it
+in each of the four implementations — 128/128 cells proven, checked
 by `tests/test_behavioral_matrix.py`, so deleting or renaming a
 proving test turns the suite red instead of silently shrinking the
 parity claim.

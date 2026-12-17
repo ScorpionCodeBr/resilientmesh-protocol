@@ -4,7 +4,13 @@ import pytest
 
 from rmp import crypto
 from rmp.identity import Identity
-from rmp.packet import BROADCAST_DESTINATION, Packet, PacketType
+from rmp.packet import (
+    BROADCAST_DESTINATION,
+    Packet,
+    PacketType,
+    ttl_chain_step,
+    ttl_proof_valid,
+)
 from tests.conftest import make_chain, make_node
 
 
@@ -48,21 +54,16 @@ def test_ttl_zero_nao_envenena_copia_viva():
     before this fix, pairs 1 hop apart were randomly lost.
     """
     _m, a, b, _c = make_chain()
-    dead = _packet_from(a.identity, b.node_id, ttl=0)
+    # One packet, two versions: the live TTL-5 original and the dead
+    # TTL-0 copy five relays later (same id, signature and commitment;
+    # the proof advanced one step per hop).
+    live = _packet_from(a.identity, b.node_id, ttl=5)
+    dead = live
+    for _ in range(5):
+        dead = dead.forwarded()
+    assert dead.ttl == 0
     assert b.receive(dead.to_bytes()) == "dropped"
     assert b.router.seen_count() == 0  # the dead copy was not remembered
-    # Same packet_id, same signed content (TTL is not signed), TTL left.
-    live = Packet(
-        type=PacketType.TEXT,
-        origin=a.identity.node_id,
-        origin_pubkey=a.identity.public_key_bytes,
-        destination=b.node_id,
-        payload={"text": "hi"},
-        ttl=5,
-        packet_id=dead.packet_id,
-        timestamp=dead.timestamp,
-    )
-    live.sign(a.identity.sign)
     assert live.signature == dead.signature  # TTL is outside the signature
     assert b.receive(live.to_bytes()) == "delivered"
     assert any(p.packet_id == dead.packet_id for p in b.inbox)
@@ -90,22 +91,17 @@ def test_melhor_ttl_retransmite_de_novo():
     medium.set_position(c.node_id, 120, 0)
     medium.set_position(d.node_id, 180, 0)
 
-    stale = _packet_from(a.identity, d.node_id, ttl=1)
+    # One packet, two versions: the live TTL-5 original and the stale
+    # TTL-1 copy four relays later.
+    live = _packet_from(a.identity, d.node_id, ttl=5)
+    stale = live
+    for _ in range(4):
+        stale = stale.forwarded()
+    assert stale.ttl == 1
     # B relays a dead copy (TTL 0) and stores the packet: D was not
     # reached by anyone, so the router keeps it for later.
     assert b.receive(stale.to_bytes()) == "stored"
     assert not any(p.packet_id == stale.packet_id for p in d.inbox)
-    live = Packet(
-        type=PacketType.TEXT,
-        origin=a.identity.node_id,
-        origin_pubkey=a.identity.public_key_bytes,
-        destination=d.node_id,
-        payload={"text": "hi"},
-        ttl=5,
-        packet_id=stale.packet_id,
-        timestamp=stale.timestamp,
-    )
-    live.sign(a.identity.sign)
     # B relays the live copy (TTL 4) and stores it again (D is still
     # not in B's range); C relays onward and D receives it — once.
     assert b.receive(live.to_bytes()) == "stored"
@@ -140,6 +136,7 @@ def test_pacote_invalido_nao_envenena_copia_valida():
     genuine = _packet_from(a.identity, b.node_id)
     forged = _packet_from(a.identity, b.node_id)
     forged.packet_id = genuine.packet_id
+    forged.ttl_proof = genuine.ttl_proof
     forged.timestamp = genuine.timestamp
     forged.sign(a.identity.sign)
     forged.payload["text"] = "tampered after signing"
@@ -254,6 +251,9 @@ def test_packet_id_reused_by_another_origin_is_not_a_duplicate():
     reused = _packet_from(attacker, BROADCAST_DESTINATION, text="fake",
                           pkt_type=PacketType.SOS)
     reused.packet_id = genuine.packet_id
+    # The id and proof travel in cleartext, so the attacker copies
+    # both; the chain authenticates the TTL, not the origin.
+    reused.ttl_proof = genuine.ttl_proof
     reused.sign(attacker.sign)
     assert b.receive(reused.to_bytes()) == "relayed"
     assert b.receive(genuine.to_bytes()) == "relayed"
@@ -262,3 +262,48 @@ def test_packet_id_reused_by_another_origin_is_not_a_duplicate():
     # A true copy of the genuine packet still deduplicates.
     assert b.receive(genuine.to_bytes()) == "duplicate"
     assert len(b.inbox) == 2
+
+
+def test_inflated_ttl_copy_is_invalid_and_genuine_relays():
+    """A captured copy cannot inflate its TTL (hash-chain proof).
+
+    The genuine packet is captured at TTL 2 and replayed claiming
+    TTL 5 with the TTL-2 proof — the only proof the capturer has,
+    since the earlier chain values were never disclosed. The inflated
+    copy is "invalid" before dedup/delivery/relay/store/neighbor
+    learning/rate budget, and is not remembered: the genuine TTL-2
+    copy arriving afterwards still relays, spending one hop to TTL 1
+    with the proof advanced by one step."""
+    _m, a, b, c = make_chain()
+    origin = _packet_from(a.identity, c.node_id, ttl=5)
+    captured = origin.forwarded().forwarded().forwarded()
+    assert captured.ttl == 2
+    inflated = Packet(
+        type=captured.type,
+        origin=captured.origin,
+        origin_pubkey=captured.origin_pubkey,
+        destination=captured.destination,
+        payload=captured.payload,
+        ttl=5,
+        packet_id=captured.packet_id,
+        timestamp=captured.timestamp,
+        signature=captured.signature,
+        ttl_proof=captured.ttl_proof,
+    )
+    stranger = "f" * 64
+    assert b.receive(inflated.to_bytes(), from_node=stranger) == "invalid"
+    assert b.router.seen_count() == 0  # not remembered: no dedup poison
+    assert c.inbox == []  # not relayed
+    assert len(b.store) == 0  # not stored
+    assert stranger not in b.neighbors  # sender not learned
+    assert b.router.rate_limiter.packets_in_window(a.identity.node_id) == 0
+    # The genuine copy still relays: B spends one hop (TTL 2 -> 1)
+    # and advances the proof by exactly one chain step.
+    assert b.receive(captured.to_bytes(), from_node=a.node_id) == "relayed"
+    received = [p for p in c.inbox if p.packet_id == captured.packet_id]
+    assert len(received) == 1
+    assert received[0].ttl == 1
+    assert received[0].ttl_proof == ttl_chain_step(captured.ttl_proof)
+    assert ttl_proof_valid(
+        received[0].packet_id, received[0].ttl, received[0].ttl_proof
+    )

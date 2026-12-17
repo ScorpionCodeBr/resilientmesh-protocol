@@ -341,7 +341,7 @@ def test_entrega_sem_perda_funciona():
     pkt, result = a.send_text_reliable(b.node_id, TEXT_500, ack_wait_s=0.01)
     assert result.delivered
     assert result.attempts == 1
-    assert result.fragments_sent == 6  # 676 bytes as CBOR / 118 per fragment
+    assert result.fragments_sent == 6  # 694 bytes as CBOR / 118 per fragment
     assert result.missing == []
     received = [p for p in b.inbox if p.packet_id == pkt.packet_id]
     assert len(received) == 1

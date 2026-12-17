@@ -3,8 +3,9 @@
 
 Reads the REAL Python implementation (rmp/) and writes
 `android/core/src/test/resources/vectors.json`: packets (JSON + CBOR),
-fragments, ACKs and beacons, all built from FIXED keys, FIXED ids and
-FIXED timestamps, so the output is deterministic — run it twice and
+fragments, ACKs and beacons, all built from FIXED keys, FIXED TTL
+hash-chain seeds (each packet_id is the commitment derived from its
+seed) and FIXED timestamps, so the output is deterministic — run it twice and
 the file is byte-identical (except for nothing: even the encrypted
 envelope uses a fixed ephemeral key and a fixed nonce).
 
@@ -44,7 +45,7 @@ from rmp import crypto
 from rmp.ack import Ack, encode_ack
 from rmp.fragment import fragment_bytes
 from rmp.identity import Identity
-from rmp.packet import Packet, PacketType, canonical_bytes
+from rmp.packet import Packet, PacketType, canonical_bytes, ttl_chain_step
 from rmp.payment import PaymentIntent
 from rmp.presence import Beacon
 from rmp.rotation import Revocation, RotationAnnouncement
@@ -110,6 +111,7 @@ def packet_vector(name: str, packet: Packet) -> dict:
         "origin_pubkey_b64": b64(packet.origin_pubkey),
         "destination": packet.destination,
         "ttl": packet.ttl,
+        "ttl_proof_hex": packet.ttl_proof.hex(),
         "timestamp": packet.timestamp,
         "payload": packet.payload,
         "signature_hex": packet.signature.hex() if packet.signature else None,
@@ -119,28 +121,44 @@ def packet_vector(name: str, packet: Packet) -> dict:
     }
 
 
+def chain_from_seed(seed: bytes, ttl: int) -> tuple[str, bytes]:
+    """(packet_id, ttl_proof) for a fixed seed at `ttl`: the proof is
+    step^(5-ttl)(seed), the signed commitment step^6(seed)."""
+    proof = seed
+    for _ in range(5 - ttl):
+        proof = ttl_chain_step(proof)
+    commitment = seed
+    for _ in range(6):
+        commitment = ttl_chain_step(commitment)
+    return commitment.hex(), proof
+
+
 def build_packet(
     identity: Identity,
     pkt_type: PacketType,
     destination: str,
     payload: dict,
-    packet_id: str,
+    seed: bytes,
     timestamp: str,
+    ttl: int = 5,
 ) -> Packet:
+    packet_id, ttl_proof = chain_from_seed(seed, ttl)
     packet = Packet(
         type=pkt_type,
         origin=identity.node_id,
         origin_pubkey=identity.public_key_bytes,
         destination=destination,
         payload=payload,
+        ttl=ttl,
         packet_id=packet_id,
         timestamp=timestamp,
+        ttl_proof=ttl_proof,
     )
     packet.sign(identity.sign)
     return packet
 
 
-def negative_cases(packet: dict) -> list[dict]:
+def negative_cases(packet: dict, packet_ttl4: dict) -> list[dict]:
     """Shared SPEC 2.2 malformed packet frames.
 
     Every case is derived deterministically from the first positive
@@ -151,6 +169,7 @@ def negative_cases(packet: dict) -> list[dict]:
     raw = bytes.fromhex(packet["cbor_hex"])
     text = packet["json"]
     structure = cbor2.loads(raw)
+    structure_ttl4 = cbor2.loads(bytes.fromhex(packet_ttl4["cbor_hex"]))
 
     def mutated(key: int, value: object) -> bytes:
         data = dict(structure)
@@ -181,10 +200,13 @@ def negative_cases(packet: dict) -> list[dict]:
         }
 
     signature = json.loads(text)["signature"]
+    ttl_proof_b64 = json.loads(text)["ttl_proof"]
+    inflated = dict(structure_ttl4)
+    inflated[6] = 5  # TTL 4 copy claiming TTL 5, proof unchanged
     return [
         cbor(
             "repeated_cbor_map_key",
-            bytes([0xAA]) + raw[1:] + bytes([0x06, 0x00]),
+            bytes([0xAB]) + raw[1:] + bytes([0x06, 0x00]),
             "a repeated CBOR map key is malformed",
         ),
         cbor(
@@ -204,7 +226,12 @@ def negative_cases(packet: dict) -> list[dict]:
         ),
         cbor(
             "undefined_signature",
-            raw[:-67] + b"\x09\xf7",
+            bytes([0xAA]) + b"".join(
+                cbor2.dumps(key)
+                + (b"\xf7" if key == 9 else cbor2.dumps(structure[key],
+                                                        canonical=True))
+                for key in sorted(structure)
+            ),
             "undefined is not a second spelling of null",
         ),
         cbor(
@@ -244,8 +271,33 @@ def negative_cases(packet: dict) -> list[dict]:
         ),
         cbor(
             "unknown_packet_key",
-            mutated(10, 1),
+            mutated(11, 1),
             "unknown packet keys are malformed",
+        ),
+        cbor(
+            "missing_ttl_proof_key",
+            without(10),
+            "a missing ttl_proof key is malformed; there is no legacy form",
+        ),
+        cbor(
+            "ttl_proof_mismatch",
+            mutated(10, bytes(16)),
+            "a ttl_proof that does not hash to the packet_id is malformed",
+        ),
+        cbor(
+            "inflated_ttl",
+            cbor2.dumps(inflated, canonical=True),
+            "a captured copy cannot inflate its TTL past its proof",
+        ),
+        cbor(
+            "ttl_proof_wrong_length",
+            mutated(10, b"short"),
+            "ttl_proof is exactly 16 raw bytes",
+        ),
+        cbor(
+            "ttl_proof_wrong_type",
+            mutated(10, "proof"),
+            "ttl_proof is raw bytes, never text",
         ),
         json_case(
             "repeated_json_key",
@@ -291,6 +343,16 @@ def negative_cases(packet: dict) -> list[dict]:
             text.replace(f'"signature": "{signature}", ', "", 1),
             "a missing JSON signature field is not unsigned",
         ),
+        json_case(
+            "missing_json_ttl_proof",
+            text.replace(f'"ttl_proof": "{ttl_proof_b64}", ', "", 1),
+            "a missing JSON ttl_proof field is malformed; no legacy form",
+        ),
+        json_case(
+            "noncanonical_base64_ttl_proof",
+            text.replace(ttl_proof_b64, ttl_proof_b64 + "=", 1),
+            "ttl_proof uses the canonical base64 spelling only",
+        ),
     ]
 
 
@@ -335,7 +397,22 @@ def main() -> None:
             build_packet(
                 alice, PacketType.TEXT, bob.node_id,
                 {"encrypted": False, "text": "Hello, Bob!"},
-                packet_id="aa" * 16, timestamp=FIXED_TS,
+                seed=bytes.fromhex("aa" * 16), timestamp=FIXED_TS,
+            ),
+        )
+    )
+
+    # -- TEXT, plain, short, one relay hop later (TTL 4) ------------------
+    # The same packet as text_plain_short after one relay: same seed,
+    # same signed commitment and signature, TTL 4 and the proof
+    # advanced by one chain step. Pins the relay form in the vectors.
+    packets.append(
+        packet_vector(
+            "text_plain_short_ttl4",
+            build_packet(
+                alice, PacketType.TEXT, bob.node_id,
+                {"encrypted": False, "text": "Hello, Bob!"},
+                seed=bytes.fromhex("aa" * 16), timestamp=FIXED_TS, ttl=4,
             ),
         )
     )
@@ -347,7 +424,7 @@ def main() -> None:
             build_packet(
                 alice, PacketType.TEXT, bob.node_id,
                 {"encrypted": False, "text": "Olá, mundo! 🎉 Café na praia?"},
-                packet_id="ab" * 16, timestamp=FIXED_TS_MICROS,
+                seed=bytes.fromhex("ab" * 16), timestamp=FIXED_TS_MICROS,
             ),
         )
     )
@@ -367,7 +444,7 @@ def main() -> None:
                     "nonce": b64(envelope["nonce"]),
                     "ciphertext": b64(envelope["ciphertext"]),
                 },
-                packet_id="ac" * 16, timestamp=FIXED_TS,
+                seed=bytes.fromhex("ac" * 16), timestamp=FIXED_TS,
             ),
         )
     )
@@ -379,7 +456,7 @@ def main() -> None:
             build_packet(
                 alice, PacketType.LOCATION, bob.node_id,
                 {"latitude": -15.7801, "longitude": -47.9292, "note": "Goiânia"},
-                packet_id="ad" * 16, timestamp=FIXED_TS,
+                seed=bytes.fromhex("ad" * 16), timestamp=FIXED_TS,
             ),
         )
     )
@@ -391,7 +468,7 @@ def main() -> None:
             build_packet(
                 alice, PacketType.SOS, "*",
                 {"text": "Help! Flood at the bridge.", "latitude": -15.7801, "longitude": -47.9292},
-                packet_id="ae" * 16, timestamp=FIXED_TS,
+                seed=bytes.fromhex("ae" * 16), timestamp=FIXED_TS,
             ),
         )
     )
@@ -403,7 +480,7 @@ def main() -> None:
             build_packet(
                 alice, PacketType.SOS, "*",
                 {"text": "SOS!"},
-                packet_id="af" * 16, timestamp=FIXED_TS_MICROS,
+                seed=bytes.fromhex("af" * 16), timestamp=FIXED_TS_MICROS,
             ),
         )
     )
@@ -415,7 +492,7 @@ def main() -> None:
             build_packet(
                 alice, PacketType.BROADCAST, "*",
                 {"text": "Shelter open at the school.", "category": "alert", "official": True},
-                packet_id="b0" * 16, timestamp=FIXED_TS,
+                seed=bytes.fromhex("b0" * 16), timestamp=FIXED_TS,
             ),
         )
     )
@@ -433,7 +510,9 @@ def main() -> None:
     )
     intent.sign(alice)
     payment_packet = intent.to_packet(alice)
-    payment_packet.packet_id = "b1" * 16
+    payment_packet.packet_id, payment_packet.ttl_proof = chain_from_seed(
+        bytes.fromhex("b1" * 16), payment_packet.ttl
+    )
     payment_packet.timestamp = FIXED_TS
     payment_packet.sign(alice.sign)
     packets.append(packet_vector("payment_intent", payment_packet))
@@ -444,8 +523,8 @@ def main() -> None:
             "ack_packet",
             build_packet(
                 bob, PacketType.ACK, alice.node_id,
-                {"received": True, "packet_id": "aa" * 16},
-                packet_id="b2" * 16, timestamp=FIXED_TS,
+                {"received": True, "packet_id": packets[0]["packet_id"]},
+                seed=bytes.fromhex("b2" * 16), timestamp=FIXED_TS,
             ),
         )
     )
@@ -454,7 +533,7 @@ def main() -> None:
     long_packet = build_packet(
         alice, PacketType.TEXT, bob.node_id,
         {"encrypted": False, "text": TEXT_500},
-        packet_id="c0" * 16, timestamp=FIXED_TS,
+        seed=bytes.fromhex("c0" * 16), timestamp=FIXED_TS,
     )
     long_cbor = long_packet.to_cbor()
     # Fragment versioning (v0.8): the vectors carry the packet's TTL
@@ -468,6 +547,8 @@ def main() -> None:
     vectors["fragments"] = {
         "packet_name": "text_long_500",
         "packet_id": long_packet.packet_id,
+        "ttl": long_packet.ttl,
+        "ttl_proof_hex": long_packet.ttl_proof.hex(),
         "destination": bob.node_id,
         "cbor_hex": long_cbor.hex(),
         "cbor_len": len(long_cbor),
@@ -639,7 +720,7 @@ def main() -> None:
         },
     ]
 
-    vectors["negative_cases"] = negative_cases(packets[0])
+    vectors["negative_cases"] = negative_cases(packets[0], packets[1])
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(vectors, indent=2, sort_keys=True) + "\n", encoding="utf-8")

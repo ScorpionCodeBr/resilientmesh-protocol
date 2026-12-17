@@ -88,7 +88,7 @@ def test_lora_rejeita_pacote_grande():
 
 def test_lora_pacote_json_nao_cabe_na_v01():
     """HONEST LIMITATION (still true in v0.2 for the JSON encoding): an RMP
-    packet in JSON with an Ed25519 signature is ~515 bytes — it doesn't
+    packet in JSON with an Ed25519 signature is ~550 bytes — it doesn't
     fit in a 200-byte LoRa frame, even with short text. Raw JSON bytes
     sent over simulated LoRa are rejected, and the reason is recorded.
     Since v0.2, nodes send CBOR over LoRa instead (see

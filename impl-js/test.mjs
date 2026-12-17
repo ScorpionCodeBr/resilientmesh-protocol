@@ -68,13 +68,13 @@ function unwrap(value) {
 
 check("vectors file shape", () => {
   assert.equal(vectors.version, 1);
-  assert.equal(vectors.packets.length, 10);
+  assert.equal(vectors.packets.length, 11);
   assert.equal(vectors.acks.length, 2);
   assert.equal(vectors.beacons.length, 2);
   assert.equal(vectors.rotations.length, 1);
   assert.equal(vectors.revocations.length, 2);
   assert.equal(vectors.route_updates.length, 2);
-  assert.equal(vectors.negative_cases.length, 21);
+  assert.equal(vectors.negative_cases.length, 28);
 });
 
 check("vector keys derive the vector node ids", () => {
@@ -94,6 +94,9 @@ for (const vector of vectors.packets) {
     assert.equal(packet.origin_pubkey.toString("base64"), vector.origin_pubkey_b64);
     assert.equal(packet.destination, vector.destination);
     assert.equal(packet.ttl, vector.ttl);
+    assert.equal(packet.ttl_proof.length, 16);
+    if (vector.ttl_proof_b64)
+      assert.equal(packet.ttl_proof.toString("base64"), vector.ttl_proof_b64);
     assert.equal(packet.timestamp, vector.timestamp);
     assert.deepEqual(unwrap(packet.payload), vector.payload);
     assert.equal(packet.signature.toString("hex"), vector.signature_hex);
@@ -102,6 +105,7 @@ for (const vector of vectors.packets) {
     assert.deepEqual(packet.toCbor(), cbor);
     assert.equal(packet.toJson(), vector.json);
     const fromJson = Packet.fromBytes(Buffer.from(vector.json, "utf8"));
+    assert.deepEqual(fromJson.ttl_proof, packet.ttl_proof);
     assert.deepEqual(fromJson.toCbor(), cbor);
     assert.equal(fromJson.verify(), true);
   });

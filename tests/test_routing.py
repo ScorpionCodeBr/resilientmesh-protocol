@@ -49,7 +49,7 @@ LORA_LOSSLESS = TransportProfile(
     loss_rate=0.0, max_payload_bytes=200,
 )
 
-# The demo's 500-character text: 676 bytes as CBOR, 6 fragments.
+# The demo's 500-character text: 694 bytes as CBOR, 6 fragments.
 LONG_TEXT = (
     "We are stranded at the central square, need water and shelter. "
     * 8
@@ -863,7 +863,7 @@ def test_routed_fragments_cost_one_transmission_per_fragment_per_hop():
     a, d = nodes["A"], nodes["D"]
     packet = a.send_text(d.node_id, LONG_TEXT)
     n_frags = len(fragment_bytes(packet.to_cbor(), packet.packet_id))
-    assert n_frags == 6  # the demo's 500-character text, 676 bytes CBOR
+    assert n_frags == 6  # the demo's 500-character text, 694 bytes CBOR
     received = next(
         (p for p in d.inbox if p.packet_id == packet.packet_id), None
     )

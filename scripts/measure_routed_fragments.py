@@ -2,7 +2,7 @@
 mesh grows?
 
 Companion to ``scripts/scale_sim.py`` (same jittered grid, same pairs),
-but for long texts over LoRa: a 500-character text is 676 bytes as CBOR
+but for long texts over LoRa: a 500-character text is 694 bytes as CBOR
 in clear (6 fragments) and 7 fragments encrypted — most pairs here
 are not direct neighbors, so most texts are 6 fragments, a few are 7.
 Two modes:
@@ -65,7 +65,7 @@ LORA = TransportProfile(
     loss_rate=0.0, max_payload_bytes=200,
 )
 
-# The demo's 500-character text: 676 bytes as CBOR in clear (6
+# The demo's 500-character text: 694 bytes as CBOR in clear (6
 # fragments); 7 fragments encrypted, which happens when the pair are
 # direct neighbors and automatic E2EE applies (most pairs stay at 6).
 LONG_TEXT = (

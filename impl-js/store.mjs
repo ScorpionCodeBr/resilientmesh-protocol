@@ -173,7 +173,10 @@ export class PacketStore {
       // the packet dict names its origin. The packet is validated
       // with the wire layer's exact-type rules; an entry that is
       // not a stored packet (bad packet, no stored_at, negative
-      // attempts) is dropped here, not left to crash a retry.
+      // attempts) is dropped here, not left to crash a retry. An
+      // entry written before the ttl_proof chain existed has no
+      // ttl_proof field and is dropped the same way: without a
+      // proof its TTL cannot be authenticated or forwarded.
       if (!isPlainObject(entry)) continue;
       const storedAt = asSeconds(entry.stored_at);
       if (storedAt === null) continue;

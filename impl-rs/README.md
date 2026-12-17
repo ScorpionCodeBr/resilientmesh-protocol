@@ -42,9 +42,9 @@ spelling, canonical base64, timestamp conversion, strict JSON),
 unit tests in `src/node.rs` pin the node behavior below, unit
 tests in `src/identity.rs`/`src/store.rs` pin the persistence
 formats and semantics, and unit tests in `src/transport.rs` pin
-the transports — 141 Rust tests in total (45 vector and
-negative-case checks, 11 codec unit tests, 74 node unit tests,
-3 identity tests, 2 store tests, 6 transport tests).
+the transports — 165 Rust tests in total (46 vector and
+negative-case checks, 12 codec unit tests, 92 node unit tests,
+3 identity tests, 4 store tests, 8 transport tests).
 
 ## Wire layer (`src/lib.rs`)
 
@@ -65,7 +65,12 @@ negative-case checks, 11 codec unit tests, 74 node unit tests,
 - Packets in both encodings (JSON v1 and CBOR v2): exact field
   types, canonical base64, canonical-JSON signing bytes, Ed25519
   verification (strict), byte-identical re-encoding in both
-  encodings.
+  encodings. The TTL is authenticated by a hash chain: the
+  signed `packet_id` is the `step^6(seed)` commitment
+  (`step(x) = SHA256(x)[:16]`) and the unsigned `ttl_proof`
+  (JSON field, CBOR key 10, 16 bytes) advances one step per
+  relay, so no relay can inflate a packet's TTL back up;
+  verification requires the signature and the proof.
 - Link-layer frames: fragments (CRC32-checked, created
   byte-identically to the Python reference and reassembled with
   its caps — 16 concurrent partials, 1 MB, 60 s expiry, versioned
@@ -135,14 +140,16 @@ reliably, rotates and revokes keys, and persists:
   better-TTL re-relay rule — the table holds 10,000 pairs by
   default, past which the oldest is forgotten;
   `NodeOptions.max_seen_packets` raises or shrinks it —
-  rate-limited per origin (30/minute,
+  rejected as invalid (unremembered) when the TTL proof does
+  not authenticate the TTL, rate-limited per origin (30/minute,
   then a 5-minute block, by default;
   `NodeOptions.rate_limit_packets`/`rate_limit_window_ms`/
   `rate_limit_block_ms`/`rate_limit_max_tracked_origins` tune
   the budget, window, block and tracked-origins cap, validated
   as in `rmp/limits.py`), delivered to a capped inbox (readable
   text exposed, decrypted when addressed to this node), relayed
-  flooded with TTL-1, and a TTL-0 copy is dropped unremembered so a
+  flooded with TTL-1 and the proof advanced, and a genuine
+  TTL-0 copy is dropped unremembered so a
   later live copy still arrives — the Python router's semantics.
 - Store-and-forward: a send or relay that reaches nobody is
   queued (cap 500, 24 h expiry) and retried by `retry_pending()`
@@ -226,8 +233,8 @@ reliably, rotates and revokes keys, and persists:
   sender). Unicast with a known route whose next hop is a current
   neighbor goes directed through `transmit_to`; no route, no
   directed callback or a refused directed send floods instead —
-  with the TTL restarted to 5 after a failed directed send, as in
-  Python — and broadcasts/SOS always flood. As in Python, an
+  with the TTL and proof unchanged, since the hash chain makes
+  a TTL restart unforgeable — and broadcasts/SOS always flood. As in Python, an
   update is authenticated to the sending neighbor, not the
   route's origin, so a lying neighbor can blackhole routed
   traffic but never forge or read end-to-end-signed packets.
@@ -359,8 +366,8 @@ installed.
 The library depends on `ed25519-dalek` (signing and strict
 verification), `x25519-dalek` (key exchange, `static_secrets`),
 `chacha20poly1305` and `hkdf` (the E2EE envelope), `sha2`
-(`node_id` derivation and HKDF-SHA256), and `getrandom` (identity
-seeds, packet ids, ephemeral secrets, nonces) — no hand-rolled
+(`node_id` derivation, the TTL hash chain and HKDF-SHA256), and `getrandom` (identity
+seeds, TTL-chain seeds, ephemeral secrets, nonces) — no hand-rolled
 cryptography. Everything else — CBOR, JSON, base64, CRC32,
 civil-date conversion, and the fixed-shape PKCS#8 PEM wrapping
 and store JSON of the persistence files — is hand-written

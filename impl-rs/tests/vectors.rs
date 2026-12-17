@@ -76,13 +76,13 @@ fn assert_value_matches_json(value: &Value, json: &Json, what: &str) {
 fn vectors_file_shape() {
     let v = vectors();
     assert_eq!(v["version"], 1);
-    assert_eq!(v["packets"].as_array().unwrap().len(), 10);
+    assert_eq!(v["packets"].as_array().unwrap().len(), 11);
     assert_eq!(v["acks"].as_array().unwrap().len(), 2);
     assert_eq!(v["beacons"].as_array().unwrap().len(), 2);
     assert_eq!(v["rotations"].as_array().unwrap().len(), 1);
     assert_eq!(v["revocations"].as_array().unwrap().len(), 2);
     assert_eq!(v["route_updates"].as_array().unwrap().len(), 2);
-    assert_eq!(v["negative_cases"].as_array().unwrap().len(), 21);
+    assert_eq!(v["negative_cases"].as_array().unwrap().len(), 28);
 }
 
 #[test]
@@ -115,6 +115,8 @@ fn check_packet(index: usize) {
         );
         assert_eq!(packet.destination, str_field(vector, "destination"));
         assert_eq!(packet.ttl as i64, vector["ttl"].as_i64().unwrap());
+        assert_eq!(packet.ttl_proof.len(), 16);
+        assert!(packet.ttl_proof_valid());
         assert_eq!(packet.timestamp, str_field(vector, "timestamp"));
         assert_value_matches_json(&packet.payload, &vector["payload"], "payload");
         assert_eq!(
@@ -548,8 +550,18 @@ fn missing_signature_key_is_not_unsigned() {
 }
 
 #[test]
+fn missing_ttl_proof_key_is_malformed() {
+    // Key 10 is the TTL hash-chain proof: always present, always
+    // 16 bytes. A packet without it predates authenticated TTL.
+    let buf = mutated_packet(|entries| entries.retain(|(k, _)| *k != Value::Int(10)));
+    assert!(Packet::from_bytes(&buf).is_err());
+    let buf = mutated_packet(|entries| set_key(entries, 10, Value::Bytes(vec![0; 15])));
+    assert!(Packet::from_bytes(&buf).is_err());
+}
+
+#[test]
 fn unknown_and_missing_packet_keys_are_malformed() {
-    let buf = mutated_packet(|entries| set_key(entries, 10, Value::Int(1)));
+    let buf = mutated_packet(|entries| set_key(entries, 11, Value::Int(1)));
     assert!(Packet::from_bytes(&buf).is_err());
     let buf = mutated_packet(|entries| set_key(entries, 1, Value::Int(3)));
     assert!(Packet::from_bytes(&buf).is_err());
