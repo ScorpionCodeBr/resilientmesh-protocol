@@ -84,11 +84,28 @@ class PacketStore:
 
     def _load(self) -> None:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            # Corrupted or unreadable file (an empty file counts):
-            # quarantine it and start empty instead of crashing the
-            # node or letting the next save overwrite the evidence.
+            text = self.path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            # Read fine, but not UTF-8: corrupt content, quarantined
+            # like unparseable JSON below.
+            self._quarantine_corrupt(f"corrupt store file: {exc}")
+            return
+        except OSError as exc:
+            # Unreadable is not corrupt: the path may be a
+            # directory or lack permission, and quarantining would
+            # rename something that was never a store file (a
+            # `--store` typo pointing at a directory renamed the
+            # directory). Record it and start empty, as in the
+            # JavaScript store; only content that was read and
+            # does not parse is quarantined.
+            self.last_load_error = f"could not read store file: {exc}"
+            return
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            # Corrupted file (an empty file counts): quarantine it
+            # and start empty instead of crashing the node or
+            # letting the next save overwrite the evidence.
             self._quarantine_corrupt(f"corrupt store file: {exc}")
             return
         if not isinstance(data, dict):

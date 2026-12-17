@@ -616,3 +616,20 @@ def test_store_entry_without_ttl_proof_dropped_on_load(tmp_path):
     path.write_text(json.dumps(data), encoding="utf-8")
     store = PacketStore(path=path)
     assert [p.packet_id for p in store.all_pending()] == [current.packet_id]
+
+
+def test_store_directory_path_is_not_renamed_as_corrupt(tmp_path):
+    """Unreadable is not corrupt: a --store typo pointing at a
+    directory must not rename the directory aside as quarantine.
+    The error is recorded and the store starts empty (the
+    JavaScript store's semantics, now in all four)."""
+    path = tmp_path / "queue"
+    path.mkdir()
+    (path / "keep.txt").write_text("mine", encoding="utf-8")
+    store = PacketStore(path)
+    assert len(store) == 0
+    assert store.last_load_error
+    assert "could not read store file" in store.last_load_error
+    assert store.quarantined_path is None
+    assert (path / "keep.txt").read_text(encoding="utf-8") == "mine"
+    assert not (tmp_path / "queue.corrupt").exists()

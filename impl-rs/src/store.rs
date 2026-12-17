@@ -284,8 +284,15 @@ impl PacketStore {
             Ok(text) => text,
             // No file yet is a clean start, not corruption.
             Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            // Unreadable is not corrupt: the path may be a
+            // directory or lack permission, and quarantining would
+            // rename something that was never a store file.
+            // Record it and start empty, as in the JavaScript
+            // store; only content that was read and does not
+            // parse is quarantined.
             Err(error) => {
-                self.quarantine(&path, format!("cannot read store file: {error}"));
+                self.last_load_error =
+                    Some(format!("could not read store file: {error}"));
                 return;
             }
         };
@@ -773,6 +780,31 @@ mod tests {
         assert_eq!(store.len().unwrap(), 0);
         assert_eq!(store.all_pending().unwrap(), Vec::<Packet>::new());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn directory_path_is_not_renamed_as_corrupt() {
+        // Unreadable is not corrupt: a store path pointing at a
+        // directory must not rename the directory aside as
+        // quarantine. The error is recorded, the store starts
+        // empty (the JavaScript store's semantics, now in all
+        // four).
+        let dir = temp_dir("dirpath");
+        let path = dir.join("queue");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep.txt"), "mine").unwrap();
+        let mut store = PacketStore::open(path.clone());
+        assert_eq!(store.len().unwrap(), 0);
+        assert!(store
+            .last_load_error()
+            .is_some_and(|e| e.contains("could not read store file")));
+        assert_eq!(store.quarantined_path(), None);
+        assert_eq!(
+            std::fs::read_to_string(path.join("keep.txt")).unwrap(),
+            "mine"
+        );
+        assert!(!dir.join("queue.corrupt").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

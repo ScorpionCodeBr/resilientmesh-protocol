@@ -545,3 +545,25 @@ def test_cli_startup_arguments_fail_fast(tmp_path, capsys):
         captured = capsys.readouterr()
         assert needle in captured.err, extra
         assert "online" not in captured.out, extra
+
+
+def test_cli_corrupt_store_warns_at_startup(tmp_path, monkeypatch, capsys):
+    """A corrupt --store starts with an empty queue; the CLI must
+    say so (and where the evidence was preserved) instead of
+    letting queued messages vanish behind an "online" banner."""
+    identity_path = tmp_path / "ana.pem"
+    Identity.generate("Ana").save(identity_path)
+    store_path = tmp_path / "queue.json"
+    store_path.write_bytes(b"{not json")
+    lines = iter(["/quit"])
+    monkeypatch.setattr("builtins.input", lambda: next(lines))
+    args = argparse.Namespace(
+        identity=str(identity_path), port=_free_port(), peer=[],
+        official_key=[], store=str(store_path), name="",
+    )
+    assert cmd_node(args) == 0
+    captured = capsys.readouterr()
+    assert "warning:" in captured.err
+    assert "empty queue" in captured.err
+    assert "queue.json.corrupt" in captured.err
+    assert (tmp_path / "queue.json.corrupt").read_bytes() == b"{not json"

@@ -223,6 +223,29 @@ class PacketStoreTest {
     }
 
     @Test
+    fun `directory path is not renamed as corrupt`() {
+        // Unreadable is not corrupt: a store path pointing at a
+        // directory must not rename the directory aside as
+        // quarantine. The error is recorded, the store starts
+        // empty (the JavaScript store's semantics, now in all
+        // four).
+        val dir = Files.createTempDirectory("rmp-store-dirpath")
+        val path = dir.resolve("queue")
+        Files.createDirectory(path)
+        Files.write(path.resolve("keep.txt"), "mine".toByteArray())
+        val store = storeAt(path)
+        assertEquals(0, store.size())
+        assertNotNull(store.lastLoadError)
+        assertTrue(store.lastLoadError!!.contains("could not read store file"))
+        assertNull(store.quarantinedPath)
+        assertEquals(
+            "mine",
+            String(Files.readAllBytes(path.resolve("keep.txt")), Charsets.UTF_8),
+        )
+        assertFalse(Files.exists(dir.resolve("queue.corrupt")))
+    }
+
+    @Test
     fun `malformed entries are dropped while the valid one is kept`() {
         val dir = Files.createTempDirectory("rmp-store-malformed")
         val path = dir.resolve("store.json")

@@ -386,6 +386,16 @@ def cmd_node(args) -> int:
         store=PacketStore(args.store) if getattr(args, "store", None) else None,
     )
     node_holder["node"] = node
+    if node.store.last_load_error:
+        # A corrupt/unreadable --store starts with an empty queue;
+        # say so at startup instead of letting queued messages
+        # vanish silently behind an "online" banner.
+        quarantined = node.store.quarantined_path
+        print(f"warning: {_clean(node.store.last_load_error)} — "
+              "starting with an empty queue"
+              + (f"; the corrupt file was preserved at "
+                 f"{_clean(quarantined)}" if quarantined else ""),
+              file=sys.stderr)
     # Validate every startup argument before opening the listener:
     # a node that looks online with a silently useless official key
     # or an unreachable peer is worse than a clear refusal.

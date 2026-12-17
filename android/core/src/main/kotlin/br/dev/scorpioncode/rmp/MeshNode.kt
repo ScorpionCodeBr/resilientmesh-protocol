@@ -4190,11 +4190,23 @@ class PacketStore(
         // Missing file: first run, a clean empty start — no error,
         // no quarantine.
         if (!Files.exists(file)) return
-        val data = try {
+        val text = try {
             // readAllBytes + String, not Files.readString: the same
             // one-code-path rule as Identity.load (readString is a
             // Java 11 API Android only provides from API 33).
-            JsonParser.parse(String(Files.readAllBytes(file), Charsets.UTF_8))
+            String(Files.readAllBytes(file), Charsets.UTF_8)
+        } catch (e: Exception) {
+            // Unreadable is not corrupt: the path may be a
+            // directory or lack permission, and quarantining would
+            // rename something that was never a store file.
+            // Record it and start empty, as in the JavaScript
+            // store; only content that was read and does not
+            // parse is quarantined.
+            lastLoadError = "could not read store file: ${e.message ?: e}"
+            return
+        }
+        val data = try {
+            JsonParser.parse(text)
         } catch (e: Exception) {
             // The file exists but does not parse (an empty file
             // counts): corrupt. Quarantine it and start empty
