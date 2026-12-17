@@ -659,6 +659,19 @@ def test_cli_startup_arguments_fail_fast(tmp_path, capsys):
         assert needle in captured.err, extra
         assert "online" not in captured.out, extra
 
+    # --peer pointing at this node's own port (copying your own
+    # port into --peer) used to start "online" peering with
+    # itself: /peers stayed empty and an SOS queued forever.
+    own_port = _free_port()
+    for host in ("127.0.0.1", "localhost", "0.0.0.0"):
+        rc = main(base + ["--port", str(own_port),
+                          "--peer", f"{host}:{own_port}"])
+        assert rc == 1, host
+        captured = capsys.readouterr()
+        assert "own address" in captured.err, host
+        assert "OTHER node's port" in captured.err, host
+        assert "online" not in captured.out, host
+
 
 def test_cli_corrupt_store_warns_at_startup(tmp_path, monkeypatch, capsys):
     """A corrupt --store starts with an empty queue; the CLI must

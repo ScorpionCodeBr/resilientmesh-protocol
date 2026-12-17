@@ -52,6 +52,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
 import re
 import shlex
@@ -497,6 +498,29 @@ def _parse_peer(peer: str) -> tuple[str, int]:
     return host, port
 
 
+def _is_self_peer(host: str, port: int, own_port: int) -> bool:
+    """True when --peer points at this node's own listener.
+
+    Copying your own port into --peer (the classic two-terminal
+    paste mistake) used to start "online" with a peer that is
+    yourself: beacons loop back and are ignored, /peers stays
+    empty, and an SOS queues for a retry that can never deliver,
+    with no hint why. Only loopback/unspecified hosts are judged
+    — no DNS lookup (this node must work offline), so a LAN
+    hostname resolving to this machine is not caught here.
+    """
+    if port != own_port:
+        return False
+    name = host.strip().lower().rstrip(".")
+    if name == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_unspecified
+
+
 def cmd_keygen(args) -> int:
     if os.path.isdir(args.out):
         # --force cannot replace a directory with an identity file;
@@ -604,6 +628,14 @@ def cmd_node(args) -> int:
     # a node that looks online with a silently useless official key
     # or an unreachable peer is worse than a clear refusal.
     peers = [_parse_peer(peer) for peer in args.peer or []]
+    for host, port in peers:
+        if _is_self_peer(host, port, args.port):
+            raise ValueError(
+                f"--peer {host}:{port} is this node's own address "
+                f"(--port {args.port}) — a node cannot be its own "
+                "peer; point --peer at the OTHER node's port "
+                "(e.g. the second terminal's --port)"
+            )
     for key_hex in args.official_key or []:
         # Official-channel trust is configured out of band (SPEC
         # section 9): without a key here, no official announcement
