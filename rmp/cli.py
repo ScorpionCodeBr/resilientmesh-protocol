@@ -226,6 +226,27 @@ def _split_named_dest(node: Node, rest: str, tail_ok):
     return None, rest, False
 
 
+def _is_own_id(node: Node, dest: str) -> bool:
+    """True when ``dest`` is this node itself (current or rotated-away).
+
+    Pasting your own node_id from /whoami into /msg, /pay or
+    /location used to queue a packet addressed to yourself that
+    could never deliver (you are never your own neighbor) while
+    reporting "queued for retry"; /block on your own id claimed
+    success and marked this node revoked locally. The CLI refuses
+    all of them: aiming a command at yourself is a paste mistake,
+    never an intent — the one deliberate self-action, revoking
+    your own key, has its own explicit command (/revoke-self).
+    """
+    return dest == node.node_id or dest in node.old_node_ids
+
+
+def _refuse_own_id(action: str) -> None:
+    print(f"(that is this node's own id — {action} refused, "
+          "nothing was sent or changed; pick the other node's "
+          "name or id from /peers)")
+
+
 def _text_for_display(node: Node | None, packet: Packet) -> str:
     """Readable TEXT body for this terminal, never a raw envelope.
 
@@ -735,6 +756,10 @@ def cmd_node(args) -> int:
                     if dest is None:
                         print("rmp> ", end="", flush=True)
                         continue
+                    if _is_own_id(node, dest):
+                        _refuse_own_id("payment intent")
+                        print("rmp> ", end="", flush=True)
+                        continue
                     # Currency codes are case-insensitive to type
                     # ("brl" is BRL); the wire form stays uppercase.
                     cents, currency = int(parts[1]), parts[2].upper()
@@ -760,6 +785,14 @@ def cmd_node(args) -> int:
                     print("usage: /revoke-other <pubkey_hex> [reason] "
                           "(64 hex chars: the raw Ed25519 public key, "
                           "not the node_id)")
+                elif pubkey == node.signing_pubkey:
+                    # Pasting your own signing_pubkey from /whoami
+                    # here permanently revoked your own identity.
+                    # The deliberate path is /revoke-self.
+                    print("(that is this node's own signing key — "
+                          "revocation refused, nothing was changed; "
+                          "to revoke your own key on purpose use "
+                          "/revoke-self [reason])")
                 else:
                     reason = parts[1] if len(parts) > 1 else "revoked by official"
                     try:
@@ -811,6 +844,10 @@ def cmd_node(args) -> int:
                 if dest is None:
                     print("rmp> ", end="", flush=True)
                     continue
+                if _is_own_id(node, dest):
+                    _refuse_own_id("block")
+                    print("rmp> ", end="", flush=True)
+                    continue
                 blocked = node.revoke_local(dest, reason)
                 print(f"(blocked {_clean(dest[:8])}... on this node only)"
                       if blocked else
@@ -834,6 +871,10 @@ def cmd_node(args) -> int:
                     dest = parts[0] if named else _resolve_dest(
                         node, parts[0])
                     if dest is None:
+                        print("rmp> ", end="", flush=True)
+                        continue
+                    if _is_own_id(node, dest):
+                        _refuse_own_id("location")
                         print("rmp> ", end="", flush=True)
                         continue
                     note = parts[3] if len(parts) > 3 else ""
@@ -862,6 +903,10 @@ def cmd_node(args) -> int:
                     dest = parts[0] if named else _resolve_dest(
                         node, parts[0])
                     if dest is None:
+                        print("rmp> ", end="", flush=True)
+                        continue
+                    if _is_own_id(node, dest):
+                        _refuse_own_id("message")
                         print("rmp> ", end="", flush=True)
                         continue
                     text = parts[1]

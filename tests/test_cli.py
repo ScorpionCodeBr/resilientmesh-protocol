@@ -837,3 +837,43 @@ def test_cli_msg_to_multiword_neighbor_name_end_to_end(
     assert bia_maria.inbox
     assert bia_maria.decrypt_text(bia_maria.inbox[-1]) == "hello shelter"
     assert not bia.inbox
+
+
+def test_cli_commands_aimed_at_self_are_refused(
+    tmp_path, monkeypatch, capsys
+):
+    # Pasting your own node_id from /whoami into /msg, /pay or
+    # /location queued a packet addressed to yourself that could
+    # never deliver, /block on your own id claimed success and
+    # marked this node revoked locally, and /revoke-other with
+    # your own signing_pubkey permanently revoked your identity.
+    # All five are paste mistakes and must be refused; afterwards
+    # the node must still send (a broadcast goes to the queue).
+    identity_path = tmp_path / "ana.pem"
+    identity = Identity.generate("Ana")
+    identity.save(identity_path)
+    own_id = identity.node_id
+    own_key = identity.public_key_bytes.hex()
+    out = _run_cli(
+        monkeypatch,
+        capsys,
+        identity_path,
+        [
+            f"/msg {own_id} hello me",
+            f"/pay {own_id} 100 BRL lunch",
+            f"/location {own_id} -15.79 -47.88 shelter",
+            f"/block {own_id} spam",
+            f"/revoke-other {own_key} compromised",
+            "/broadcast still alive",
+            "/pending",
+        ],
+    )
+    assert out.count("this node's own id") == 4
+    assert "this node's own signing key" in out
+    assert "queued for retry" not in out.split("broadcast queued")[0]
+    assert "on this node only" not in out
+    assert "permanent; counts only" not in out
+    # The broadcast after the refusals was accepted (queued: no
+    # peers), and it is the only thing in the queue.
+    assert "broadcast queued for retry" in out
+    assert out.count("[BROADCAST] own") == 1
