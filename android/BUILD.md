@@ -4,7 +4,7 @@
 > `:app:assembleDebug` succeeded and produced a signed debug APK
 > (see below). It has still never run on a phone.** What was
 > compiled and tested is the `:core` module (pure Kotlin/JVM,
-> 390 tests — counted from the `@Test` annotations and the Gradle
+> 391 tests — counted from the `@Test` annotations and the Gradle
 > test reports on 2026-12-17) plus the full `:app` module
 > (BLE + Wi-Fi Direct + UI). The `:app` module is written against
 > the Android SDK 34 APIs and still carries
@@ -72,7 +72,7 @@ In Android Studio the same tests run as the `:core` unit tests.
 From `android/` with Gradle 8.5 installed yourself, the same
 suite runs as `gradle :core:test` (there is no `gradlew` script in
 the repo yet — see "What you need" above). Current count:
-**390 tests**, counted from the `@Test` annotations under
+**391 tests**, counted from the `@Test` annotations under
 `core/src/test/` and matching the Gradle test reports
 (2026-12-17), 0 failures, 0 skipped. Older per-round counts are
 in the git history; they are not repeated here, where they only
@@ -112,7 +112,7 @@ android/
   settings.gradle.kts / build.gradle.kts / gradle.properties
   gradle/wrapper/gradle-wrapper.properties   (Gradle 8.5)
   core/            pure Kotlin/JVM port of rmp/ (packet, CBOR, crypto,
-                   fragment, ACK, presence, limits, MeshNode) + 390 tests
+                   fragment, ACK, presence, limits, MeshNode) + 391 tests
   core/README.md   wire-format contract (read before touching :core)
   app/             Android app: BLE + Wi-Fi Direct transports,
                    foreground MeshService, one-screen UI

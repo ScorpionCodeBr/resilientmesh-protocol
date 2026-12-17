@@ -3134,6 +3134,24 @@ class Node:
         the trust boundary), and genuine copies — same signer, same
         bitmap — still deduplicate as before.
 
+        A copy whose TTL is spent (<= 1) is neither forwarded nor
+        remembered, like a spent rotation or revocation. The TTL
+        is unsigned, so anyone who heard the genuine ACK can
+        re-emit the exact signed fields at TTL 1 (a long honest
+        path delivers such a copy too); remembering it made the
+        later healthy-TTL exact copy read as a duplicate of a
+        frame this node never emitted, so the sender never learned
+        of the delivery — and for the empty-bitmap reset, never
+        cleared its stale confirmations or retransmitted
+        everything, which puts delivery itself at stake. The price
+        is one signature verification per repeated spent copy
+        (`verify_signer` runs before the seen and TTL checks, so
+        no unverified frame ever writes state, and a spent repeat
+        costs no more than a duplicate or forgery already did),
+        with no emission and no budget charge. The final recipient
+        is unaffected: a tracked packet's ACK is recorded, and a
+        self-originated packet's ends here, whatever the TTL.
+
         Routed ACKs (v0.7): when this node relayed fragments of the
         packet, its breadcrumb says which neighbor sent them, and the
         ACK is unicast to that neighbor — back along the fragments'
@@ -3177,8 +3195,11 @@ class Node:
         if key in self._seen_acks:
             return  # already forwarded this exact ACK
         if ack.ttl <= 1:
-            self._remember_ack(key)
-            return  # last hop: no further forwarding
+            # Spent TTL: not forwarded, NOT remembered as seen
+            # (see the docstring) — the TTL is unsigned, so this
+            # copy must not stand in for a forwarding that never
+            # happened and suppress the healthy exact copy.
+            return
         # Forwarding is charged to the control-frame budget: a
         # validly signed ACK is cheap for its signer to mint in
         # bulk, and each distinct one used to draw a forward

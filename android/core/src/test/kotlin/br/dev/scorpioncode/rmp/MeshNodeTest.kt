@@ -3267,6 +3267,90 @@ class MeshNodeTest {
     }
 
     @Test
+    fun `spent-TTL ACK copy does not block the healthy forward`() {
+        // The ACK TTL is unsigned (forwarders decrease it), so
+        // anyone who heard the genuine ACK can re-emit its exact
+        // signed fields at TTL 1, and a long honest path delivers
+        // such a copy too. Remembering that spent copy used to
+        // poison the relay's seen set with an ACK it never
+        // emitted: the healthy-TTL exact copy read as a duplicate
+        // and was never forwarded, so the sender never learned of
+        // the delivery (and, for an empty-bitmap reset riding the
+        // same handler, never retransmitted everything). Mirror
+        // of the spent-TTL rotation/revocation rule (SPEC section
+        // 2). Oracles are the relay's real ACK emissions and the
+        // sender's delivery result. Simulation only.
+        val medium = FakeMedium()
+        val alice = loraNode("alice", medium, "bob")
+        val bob = loraNode("bob", medium, "alice", "carol")
+        // Every ACK Carol signs is lost on the air and kept here,
+        // so the test can replay the genuine complete ACK at the
+        // relay exactly as an eavesdropper heard it.
+        val heard = java.util.concurrent.CopyOnWriteArrayList<ByteArray>()
+        val carol = MeshNode(
+            identity = Identity.generate("carol"),
+            transports = listOf(
+                InterceptingTransport(FakeTransport("lora", 200, medium, "carol")) { data ->
+                    if (!isAck(data)) {
+                        false
+                    } else {
+                        heard.add(data)
+                        true // the ACK is lost on the air
+                    }
+                },
+            ),
+        )
+        medium.link("bob", "carol")
+        val text = "abcdefghij".repeat(50) // 500 chars, 6 fragments
+        var result: DeliveryResult? = null
+        val sender = Thread {
+            result = alice.sendTextReliable(
+                carol.nodeId, text, maxAttempts = 2, ackWaitS = 2.0,
+            ).second
+        }
+        sender.start()
+        // The destination delivered the packet and signed a
+        // complete ACK; only its trip back is in question.
+        var genuine: Ack? = null
+        val deadline = System.currentTimeMillis() + 10_000
+        while (genuine == null && System.currentTimeMillis() < deadline) {
+            genuine = heard.map { decodeAck(it) }.firstOrNull { it.isComplete() }
+            if (genuine == null) Thread.sleep(10)
+        }
+        assertNotNull(genuine)
+        assertEquals(listOf(text), carol.inbox.map { it.payload["text"] })
+        assertTrue(genuine!!.verify(carol.nodeId))
+        assertTrue(genuine.ttl > 1)
+        val bobTransport = bob.transports[0] as FakeTransport
+        assertEquals(0, bobTransport.ackBroadcastCalls)
+        assertEquals(0, bobTransport.ackUnicastCalls)
+        // The exact signed fields at TTL 1 first: the relay emits
+        // nothing, and must remember nothing either.
+        assertEquals("ack", bob.receive(encodeAck(genuine.copy(ttl = 1))))
+        assertEquals(0, bobTransport.ackBroadcastCalls)
+        assertEquals(0, bobTransport.ackUnicastCalls)
+        // The healthy copy is forwarded exactly once, and a repeat
+        // of it deduplicates as before.
+        assertEquals("ack", bob.receive(encodeAck(genuine)))
+        assertEquals(1, bobTransport.ackBroadcastCalls)
+        assertEquals(0, bobTransport.ackUnicastCalls)
+        assertEquals("ack", bob.receive(encodeAck(genuine)))
+        assertEquals(1, bobTransport.ackBroadcastCalls)
+        assertEquals(0, bobTransport.ackUnicastCalls)
+        // The sender learned of the delivery from that one forward:
+        // confirmed on the first attempt, nothing retransmitted.
+        sender.join(10_000)
+        assertFalse(sender.isAlive)
+        val outcome = result!!
+        assertTrue(outcome.delivered)
+        assertEquals(1, outcome.attempts)
+        assertEquals(6, outcome.fragmentsSent)
+        alice.stop()
+        bob.stop()
+        carol.stop()
+    }
+
+    @Test
     fun `origin stops ack of best-effort packet`() {
         val medium = FakeMedium()
         val clock = FakeClockMs()

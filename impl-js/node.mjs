@@ -2809,7 +2809,9 @@ export class MeshNode {
   // (one count, unicast-with-flood-fallback included); a
   // budget-suppressed forward emits nothing and is not
   // remembered in the seen set, so a later duplicate copy can
-  // still be forwarded once the budget allows. Returns "ack"
+  // still be forwarded once the budget allows; a spent-TTL copy
+  // is likewise unremembered, so it cannot block the healthy
+  // copy of the same signed fields. Returns "ack"
   // when recorded or relayed, "dropped" for a
   // duplicate/forged/spent/budget-suppressed ACK, "invalid"
   // when malformed.
@@ -2843,7 +2845,18 @@ export class MeshNode {
     const key = `${ack.packet_id}:${ack.bitmap.toString("hex")}:${ack.signer_pubkey.toString("hex")}`;
     if (this._seenAcks.has(key)) return "dropped";
     if (ack.ttl <= 1) {
-      this._rememberSeen(this._seenAcks, key, this.maxSeenAcks);
+      // Spent TTL: no emission and NOT remembered, like rotations
+      // and revocations. The TTL is unsigned, so anyone who heard
+      // the genuine ACK can re-emit its exact signed fields at
+      // TTL 1 (a long honest path delivers such a copy too);
+      // remembering it made the healthy copy read as a duplicate
+      // of a frame never emitted here, so the sender never learned
+      // of the delivery -- and for an empty-bitmap reset, never
+      // retransmitted everything (SPEC section 6.6). The honest
+      // cost is only re-verifying each replayed spent copy (the
+      // signature check above already runs before the seen set):
+      // it writes no state, spends no control-frame budget and
+      // emits nothing, so it cannot amplify.
       return "dropped"; // last hop: no emission, nothing spent
     }
     if (!this._spendControlFrameBudget()) return "dropped"; // unremembered

@@ -77,6 +77,7 @@ import {
   decodeFragment,
   decodeRevocation,
   decodeRotation,
+  encodeAck,
   encodeCbor,
   encodeFragment,
   encodeRevocation,
@@ -1761,6 +1762,52 @@ check("spent-TTL revocation copy does not block the healthy flood", () => {
   nowMs += 10_001;
   assert.equal(b.receive(revocation(victim2)), "revocation");
   assert.equal(bOut.length, 3);
+});
+
+await checkAsync("spent-TTL ACK copy does not block the healthy forward", async () => {
+  // The ACK mirror of the two checks above: the TTL is unsigned
+  // (the signature covers packet id, total and bitmap), so anyone
+  // who heard the genuine ACK can re-emit its exact signed fields
+  // at TTL 1, and a long honest path delivers such a copy too.
+  // Remembering it poisoned the seen set with a frame this relay
+  // never emitted: the healthy copy read as a duplicate, the
+  // sender never learned of the delivery -- and for an
+  // empty-bitmap reset, never retransmitted everything (SPEC
+  // section 6.6). Oracles are the relay's actual emissions and
+  // the sender's own reliable-send result.
+  const { node: a, frames: aOut } = capturingNode({ name: "A" });
+  const { node: b, frames: bOut } = capturingNode({ name: "B" });
+  const { node: relay, frames: relayOut } = capturingNode({ name: "R" });
+  const promise = a.sendTextReliable(b.nodeId, LONG_TEXT, {
+    ackWaitMs: 50,
+    maxAttempts: 2,
+  });
+  // The fragments reach B off-relay; B's last answer is the
+  // genuine complete ACK, captured instead of delivered.
+  for (const frame of aOut) b.receive(frame);
+  assert.equal(b.inbox[0].text, LONG_TEXT);
+  const genuine = bOut.at(-1);
+  const ack = decodeAck(genuine);
+  assert.equal(ack.received.length, ack.total); // complete ACK
+  assert.ok(ack.ttl > 1);
+  // Exact signed fields at TTL 1 first: no emission at all.
+  assert.equal(relay.receive(encodeAck({ ...ack, ttl: 1 })), "dropped");
+  assert.equal(relayOut.length, 0);
+  // The healthy copy is still forwarded, exactly once, one hop
+  // spent -- and it is that emission that confirms the sender.
+  assert.equal(relay.receive(genuine), "ack");
+  assert.equal(relayOut.length, 1);
+  assert.equal(decodeAck(relayOut[0]).ttl, ack.ttl - 1);
+  assert.equal(a.receive(relayOut[0]), "ack");
+  // Actually forwarded stays seen: neither a healthy repeat nor
+  // another spent copy draws a second emission.
+  assert.equal(relay.receive(genuine), "dropped");
+  assert.equal(relay.receive(encodeAck({ ...ack, ttl: 1 })), "dropped");
+  assert.equal(relayOut.length, 1);
+  const { result } = await promise;
+  assert.equal(result.delivered, true);
+  assert.equal(result.attempts, 1);
+  assert.deepEqual(result.missing, []);
 });
 
 // -- routed ACKs (SPEC section 6.6): breadcrumbs carry ACKs back

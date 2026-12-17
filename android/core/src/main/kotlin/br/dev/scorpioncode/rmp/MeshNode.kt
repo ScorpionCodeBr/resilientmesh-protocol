@@ -3202,8 +3202,20 @@ class MeshNode(
         val key = Triple(ack.packetId, ack.bitmap().toHex(), ack.signerPubkey.toHex())
         if (key in seenAcks) return // already forwarded this exact ACK
         if (ack.ttl <= 1) {
-            rememberAck(key)
-            return // last hop: no further forwarding, nothing emitted
+            // Spent TTL: not forwarded, NOT remembered, like
+            // rotations and revocations above. The TTL is unsigned,
+            // so anyone who heard the genuine ACK can re-emit its
+            // exact signed fields at TTL 1 (a long honest path
+            // delivers such a copy too); remembering it made the
+            // healthy-TTL exact copy read as a duplicate of an ACK
+            // never emitted here, so the sender never learned of
+            // the delivery -- and for an empty-bitmap reset, never
+            // retransmitted everything (SPEC section 2). The honest
+            // cost: a spent copy is signature-verified again on
+            // every arrival, since no seen entry short-circuits it,
+            // and a relay that only ever sees spent copies still
+            // forwards none of them -- that is what the TTL means.
+            return
         }
         if (!tryConsumeControlFrameBudget()) {
             // Suppressed by the control-frame budget: not

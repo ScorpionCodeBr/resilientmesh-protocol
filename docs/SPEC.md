@@ -110,10 +110,12 @@ control-frame cap that a chain proof would break. Deflating is the
 other direction: a rotation or revocation copy at a spent TTL
 (1 or less) applies locally but is never remembered as seen, so it
 cannot stand in for a forwarding that never happened and suppress
-the healthy flood (section 4.6). An ACK copy at a spent TTL is
-still remembered, so a deflated ACK can cost one relay its
-forwarding of that exact ACK — a recorded residue; the delivery the ACK
-reports already happened, and no key state is at stake.
+the healthy flood (section 4.6). The ACK follows the same rule
+(section 6.6): a spent-TTL ACK copy is never remembered either,
+so a deflated copy cannot cost a relay its forwarding of the
+healthy ACK — which matters most for the empty-bitmap reset,
+where the retransmission itself, not just the confirmation, is
+at stake.
 
 ### 2.2 CBOR encoding (v0.2) — the compact form
 
@@ -1661,6 +1663,30 @@ fits a LoRa frame:
   "complete" ACK could suppress retransmission — the one gap this
   change closes.)
 
+* **A spent-TTL ACK copy never writes the seen set.** The TTL is
+  unsigned, so anyone who hears a genuine ACK can re-emit the
+  exact signed fields at TTL 1 — and a long honest path delivers
+  such a copy too. At a relay that copy forwards nothing and is
+  **not** remembered: remembering it made the later healthy-TTL
+  exact copy read as a duplicate of a frame the node never
+  emitted, so the sender never learned of a delivery that had
+  happened — or, sharper, a deflated empty-bitmap reset ate the
+  healthy reset behind it and the sender kept trusting stale
+  confirmations instead of retransmitting everything. The rule
+  is pinned in all four implementations (one behavioral-matrix
+  case; complete ACK everywhere, the reset mirror in Python and
+  Rust, the same handler and key in Kotlin and JavaScript): the
+  healthy exact copy still forwards exactly once, and an ACK
+  actually forwarded stays seen. The originator still records an
+  ACK addressed to it at any TTL — the spent rule is about relay
+  deduplication, not delivery. The price is bounded: every ACK
+  copy is signature-verified before the seen check already, so a
+  repeated spent copy costs the verification it always cost,
+  with no state, no emission and no control-frame budget charge.
+  What this does not change: if no healthy-TTL copy ever reaches
+  the relay, nothing forwards from it, and inflating the unsigned
+  TTL still buys at most one extended flood per node (section 2).
+
 ### How it flows
 
 1. **The destination ACKs what it holds; completion means
@@ -2576,9 +2602,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 390 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 75 vector/negative checks, 106 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 177 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 391 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 75 vector/negative checks, 107 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 178 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

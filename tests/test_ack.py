@@ -1304,3 +1304,111 @@ def test_rate_limited_completion_is_not_acked_as_delivered():
     assert pkt2.packet_id in a.store
     assert len(b.inbox) == 1  # never delivered, and never claimed to be
     assert all(key[0] != pkt2.packet_id for key in b._completed_fragments)
+
+
+def test_spent_ttl_ack_copy_does_not_block_the_healthy_forward():
+    """A genuine ACK whose TTL is spent (<= 1) is not forwarded and
+    NOT remembered as seen. The TTL is unsigned -- forwarders
+    decrease it in transit -- so anyone who hears a genuine ACK can
+    re-emit the exact signed fields at TTL 1, and a long honest
+    path delivers such a copy too. Remembering it used to poison
+    the relay's seen set with a frame it never emitted: the later
+    healthy-TTL exact copy read as a duplicate and was never
+    forwarded, so the sender never learned of a delivery that had
+    happened -- and, sharper, a spent copy of the empty-bitmap
+    reset (a poisoned reassembly discarded at the destination)
+    suppressed the healthy reset, so the sender kept its stale
+    confirmations and never retransmitted everything. That second
+    case is where delivery itself is at stake, and both are pinned
+    here. An ACK actually forwarded is still seen, so the flood
+    stays exactly once; the relay's budget covers exactly the two
+    healthy forwards, so any budget charge for a spent copy would
+    suppress one of them. Oracles are the relay's actual emissions
+    and the sender's observable tracker state (the missing list is
+    what its next retransmission round resends). Simulation only.
+    """
+    from dataclasses import replace
+
+    from rmp.identity import Identity
+
+    class CountingMedium(SimulatedMedium):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.emissions = []
+
+        def transmit(self, sender_id, profile, data, packet_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit(sender_id, profile, data, packet_id)
+
+        def transmit_to(self, sender_id, profile, data, packet_id, target_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit_to(
+                sender_id, profile, data, packet_id, target_id
+            )
+
+    medium = CountingMedium(seed=11)
+    a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+    # The relay originated and tracks neither packet, so the ACKs
+    # below take the relay path, never the final-recipient one.
+    relay = make_node(
+        "R", medium=medium, profiles=[LORA_LOSSLESS],
+        control_frame_budget=2,
+    )
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(relay.node_id, 60, 0)
+    # The destination signed the ACKs elsewhere; the copies are
+    # injected at the relay, as an eavesdropper's re-emission and a
+    # later honest arrival would reach it.
+    dest = Identity.generate("C")
+
+    def acks_by_relay():
+        return sum(
+            1
+            for sender, raw in medium.emissions
+            if sender == relay.node_id and is_ack(raw)
+        )
+
+    # Complete ACK: the deflated exact copy arrives first.
+    packet_id = "aa" * 16
+    a._ack_tracker.expect(packet_id, 6, dest.node_id)
+    genuine = Ack(packet_id, 6, frozenset(range(6))).sign(
+        dest.sign, dest.public_key_bytes
+    )
+    for spent_ttl in (1, 0):
+        spent = replace(genuine, ttl=spent_ttl)
+        assert spent.verify_signer()  # the exact signed fields
+        assert relay.receive(encode_ack(spent)) == "ack"
+        assert acks_by_relay() == 0
+        assert not a._ack_tracker.is_complete(packet_id)
+    # The healthy-TTL exact copy still forwards, exactly once, and
+    # the sender confirms delivery.
+    assert relay.receive(encode_ack(genuine)) == "ack"
+    assert acks_by_relay() == 1
+    assert a._ack_tracker.is_complete(packet_id)
+    assert a._ack_tracker.missing(packet_id) == []
+    assert relay.receive(encode_ack(genuine)) == "ack"
+    assert acks_by_relay() == 1  # forwarded is seen: no second flood
+
+    # Reset ACK (empty bitmap): the sender holds stale confirmations
+    # for fragments the destination has since discarded.
+    reset_id = "bb" * 16
+    a._ack_tracker.expect(reset_id, 6, dest.node_id)
+    partial = Ack(reset_id, 6, frozenset({0, 1, 2, 3, 4})).sign(
+        dest.sign, dest.public_key_bytes
+    )
+    assert a.receive(encode_ack(partial)) == "ack"
+    assert a._ack_tracker.missing(reset_id) == [5]
+    reset = Ack(reset_id, 6, frozenset()).sign(
+        dest.sign, dest.public_key_bytes
+    )
+    assert relay.receive(encode_ack(replace(reset, ttl=1))) == "ack"
+    assert acks_by_relay() == 1
+    assert a._ack_tracker.missing(reset_id) == [5]
+    # The healthy reset still forwards: every confirmation clears,
+    # so the sender's next round retransmits everything.
+    assert relay.receive(encode_ack(reset)) == "ack"
+    assert acks_by_relay() == 2
+    assert not a._ack_tracker.is_complete(reset_id)
+    assert a._ack_tracker.missing(reset_id) == [0, 1, 2, 3, 4, 5]
+    assert relay.receive(encode_ack(reset)) == "ack"
+    assert acks_by_relay() == 2

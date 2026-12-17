@@ -5083,8 +5083,21 @@ impl MeshNode {
             return; // already forwarded this exact ACK
         }
         if ack.ttl <= 1 {
-            self.remember_seen_ack(key);
-            return; // last hop: no further forwarding
+            // Spent TTL: not forwarded, and NOT remembered as seen,
+            // like rotations and revocations above. The TTL is
+            // unsigned, so anyone who heard the genuine ACK can
+            // re-emit its exact signed fields at TTL 1 (a long
+            // honest path delivers such a copy too); remembering
+            // it made the healthy copy read as a duplicate of a
+            // frame never emitted here, so the sender never learned
+            // of the delivery -- and for a reset ACK (empty bitmap)
+            // never retransmitted everything (SPEC section 6.6).
+            // The honest cost is small: repeated spent copies are
+            // never deduplicated, but every ACK copy is already
+            // signature-verified above before the seen check, so a
+            // replay costs the verification it always cost and
+            // writes no state, spends no budget, emits nothing.
+            return;
         }
         let Ok(forwarded) = encode_ack(&ack.forwarded()) else {
             self.remember_seen_ack(key);
@@ -10483,6 +10496,133 @@ mod tests {
         assert!(drain(&relay_frames).is_empty());
         relay.receive(&signed_ack(&destination, &packet_id, 6, vec![0, 1, 2], 1));
         assert!(drain(&relay_frames).is_empty());
+    }
+
+    #[test]
+    fn spent_ttl_ack_copy_does_not_block_the_healthy_forward() {
+        // The ACK TTL is unsigned, so anyone who hears the genuine
+        // ACK can re-emit its exact signed fields at TTL 1, and a
+        // long path delivers such a copy honestly too. Remembering
+        // it used to poison the seen set with a frame this relay
+        // never emitted: the healthy copy read as a duplicate, so
+        // the sender never learned of the delivery -- and for a
+        // reset ACK (empty bitmap) never retransmitted everything.
+        // Oracles are the relay's captured emissions, on both the
+        // flood and the directed channel, and the sender's
+        // observable reliable state. Actually forwarded stays seen.
+        // Simulation only: frames are captured, no radio.
+        fn signed_fields(ack: &Ack) -> (String, i128, Vec<u8>, Vec<u8>, Vec<u8>) {
+            (
+                ack.packet_id.clone(),
+                ack.total,
+                ack.bitmap.clone(),
+                ack.signer_pubkey.clone(),
+                ack.signature.clone(),
+            )
+        }
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let (mut c, _, _) = capturing_node("C", 3);
+        let (c_directed, _) = directed_capture(&mut c);
+        let waiting = ReliableOptions {
+            max_attempts: 3,
+            ack_wait_ms: 60_000,
+        };
+        // A real reliable send, really delivered at C; only C's
+        // complete ACK is carried onward, the partials are lost.
+        // B never saw the fragments, so it has no breadcrumb and
+        // a forwarded ACK floods.
+        let (packet, _) = a
+            .send_text_reliable(&c.node_id.clone(), &long_text(), Encryption::Plain, waiting)
+            .unwrap();
+        let fragments = drain(&a_frames);
+        let total = fragments.len();
+        assert!(total > 1);
+        for frame in &fragments {
+            c.receive_from(frame, Some(&a.node_id.clone()));
+        }
+        assert_eq!(c.inbox().len(), 1);
+        let healthy = drain_directed(&c_directed).pop().unwrap().1;
+        let genuine = decode_ack(&healthy).unwrap();
+        assert!(genuine.is_complete());
+        assert_eq!(genuine.ttl, MAX_ACK_TTL);
+        // The exact signed fields at TTL 1: still genuine, since
+        // the signature does not cover the TTL.
+        let mut spent = genuine.clone();
+        spent.ttl = 1;
+        let spent_frame = crate::encode_ack(&spent).unwrap();
+        let spent = decode_ack(&spent_frame).unwrap();
+        assert_eq!(signed_fields(&spent), signed_fields(&genuine));
+        assert!(spent.verify_signer());
+        // Spent copy first: no emission at all, and the sender
+        // still confirms nothing.
+        assert_eq!(b.receive(&spent_frame), ReceiveStatus::Ack);
+        assert!(drain(&b_frames).is_empty());
+        assert!(drain_directed(&b_directed).is_empty());
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.missing, (0..total).collect::<Vec<_>>());
+        // The healthy copy behind it forwards exactly once, one
+        // hop spent, signed fields untouched, and the sender
+        // confirms delivery from that emission alone.
+        assert_eq!(b.receive(&healthy), ReceiveStatus::Ack);
+        let forwarded = drain(&b_frames);
+        assert_eq!(forwarded.len(), 1);
+        assert!(drain_directed(&b_directed).is_empty());
+        let relayed = decode_ack(&forwarded[0]).unwrap();
+        assert_eq!(relayed.ttl, MAX_ACK_TTL - 1);
+        assert_eq!(signed_fields(&relayed), signed_fields(&genuine));
+        a.receive_from(&forwarded[0], Some(&b.node_id.clone()));
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 1);
+        // Actually forwarded is still seen: no second emission.
+        b.receive(&healthy);
+        assert!(drain(&b_frames).is_empty());
+        assert!(drain_directed(&b_directed).is_empty());
+
+        // The reset mirror: an empty bitmap is a different seen
+        // key, and the same poisoning would leave the sender
+        // believing a partial bitmap the destination discarded.
+        let (packet, _) = a
+            .send_text_reliable(
+                &c.node_id.clone(),
+                &format!("{} Again.", long_text()),
+                Encryption::Plain,
+                waiting,
+            )
+            .unwrap();
+        let total = drain(&a_frames).len();
+        assert!(total > 1);
+        a.receive(&signed_ack(
+            &c,
+            &packet.packet_id,
+            total as i128,
+            vec![0],
+            MAX_ACK_TTL,
+        ));
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert_eq!(result.missing, (1..total).collect::<Vec<_>>());
+        let reset = signed_ack(&c, &packet.packet_id, total as i128, vec![], MAX_ACK_TTL);
+        let mut spent = decode_ack(&reset).unwrap();
+        assert!(spent.received.is_empty());
+        spent.ttl = 1;
+        b.receive(&crate::encode_ack(&spent).unwrap());
+        assert!(drain(&b_frames).is_empty());
+        assert!(drain_directed(&b_directed).is_empty());
+        b.receive(&reset);
+        let forwarded = drain(&b_frames);
+        assert_eq!(forwarded.len(), 1);
+        a.receive_from(&forwarded[0], Some(&b.node_id.clone()));
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        // The reset landed: every confirmation is cleared, so the
+        // next round retransmits every fragment.
+        assert_eq!(result.missing, (0..total).collect::<Vec<_>>());
+        b.receive(&reset);
+        assert!(drain(&b_frames).is_empty());
+        assert!(drain_directed(&b_directed).is_empty());
     }
 
     #[test]

@@ -218,20 +218,20 @@ def kotlin_check() -> Check:
     script = os.environ.get("RMP_BUILD_SCRIPT") or str(
         Path.home() / "workspace/.toolchain/build-rmp.sh")
     if not Path(script).exists():
-        return Check("Kotlin :core suite (383 tests, VectorsTest)",
+        return Check("Kotlin :core suite (VectorsTest included)",
                      "SKIP",
                      "no local Android build script; set "
                      "RMP_BUILD_SCRIPT to a `gradle :core:test` runner")
-    return run_suite("Kotlin :core suite (383 tests, VectorsTest)",
+    return run_suite("Kotlin :core suite (VectorsTest included)",
                      [script, ":core:test"], timeout=1800)
 
 
 def rust_check() -> Check:
     cargo = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
     if not Path(cargo).exists():
-        return Check("Rust suite (170 tests, vectors + node + transports)",
+        return Check("Rust suite (vectors + node + transports)",
                      "SKIP", "cargo not found")
-    return run_suite("Rust suite (170 tests, vectors + node + transports)",
+    return run_suite("Rust suite (vectors + node + transports)",
                      [cargo, "test", "--quiet"], timeout=1800,
                      cwd=ROOT / "impl-rs")
 
