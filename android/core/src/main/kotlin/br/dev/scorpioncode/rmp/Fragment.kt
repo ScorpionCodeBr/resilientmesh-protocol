@@ -282,10 +282,26 @@ private class Partial(
  *
  * Limits (all enforced — this is the DoS protection):
  * - `maxConcurrent`: simultaneous incomplete reassemblies. When
- *   full, fragments of a *new* packet are ignored.
+ *   full, a fragment of a *new* packet evicts one existing
+ *   partial instead of being refused: the victim is the partial
+ *   holding the fewest chunks, ties broken toward the oldest
+ *   first fragment, then toward the earliest inserted. Fragments
+ *   are unauthenticated, so refusing instead would let that many
+ *   junk first fragments block every legitimate fragmented
+ *   packet until the timeout, repeatably. Eviction is not a
+ *   complete defense: a sustained flood still churns slots, and
+ *   a newly started partial (one chunk) is itself an eviction
+ *   candidate until it gains more chunks. A partial holding
+ *   more chunks is protected while any partial holds fewer —
+ *   it can only become the victim once every other partial has
+ *   caught up with it. An evicted partial is not lost for good
+ *   when the sender retransmits reliably or flood copies arrive:
+ *   the next copy of one of its fragments re-creates the partial.
  * - `maxTotalBytes`: total bytes held across all incomplete
  *   reassemblies. Fragments that would push the held bytes over the
- *   budget are ignored.
+ *   budget are ignored. For a new packet the budget is checked
+ *   against the bytes that would remain after evicting the
+ *   victim, and a refusal evicts nothing and creates no partial.
  * - `timeoutMs`: an incomplete reassembly older than this is
  *   discarded (`expire` purges it; `add` purges lazily first).
  *
@@ -340,7 +356,38 @@ class FragmentReassembler(
         )
         var partial = partials[key]
         if (partial == null) {
-            if (partials.size >= maxConcurrent) return null
+            if (maxConcurrent < 1) return null
+            // Slot exhaustion (see the class KDoc): a full table
+            // evicts the least-progress partial — fewest chunks
+            // held, then oldest first fragment, then earliest
+            // inserted (LinkedHashMap order, kept by replacing the
+            // victim only on a strictly smaller comparison) —
+            // instead of refusing the new packet.
+            var victimKey: PartialKey? = null
+            var victim: Partial? = null
+            if (partials.size >= maxConcurrent) {
+                for ((candidateKey, candidate) in partials) {
+                    val current = victim
+                    if (current == null ||
+                        candidate.chunks.size < current.chunks.size ||
+                        (candidate.chunks.size == current.chunks.size &&
+                            candidate.receivedAt < current.receivedAt)
+                    ) {
+                        victimKey = candidateKey
+                        victim = candidate
+                    }
+                }
+                if (victim == null) return null
+            }
+            // Byte budget, checked before anything changes: a
+            // refusal here evicts nothing and creates no partial
+            // (an empty 0-chunk partial would otherwise occupy a
+            // slot until the timeout).
+            val freedBytes = victim?.bytesHeld() ?: 0
+            if (bytesHeldLocked() - freedBytes + fragment.data.size > maxTotalBytes) {
+                return null
+            }
+            if (victimKey != null) partials.remove(victimKey)
             partial = Partial(fragment.total, fragment.ttl, clock())
             partials[key] = partial
         }

@@ -1007,14 +1007,25 @@ export function fragmentBytes(data, packetId, options = {}) {
 // (rmp/fragment.py): chunks of one (packet_id, total, destination,
 // ttl) version, duplicates ignored, out-of-order fine, but at most
 // `maxConcurrent` incomplete reassemblies and `maxTotalBytes` held
-// across them — a fragment of a new packet version is ignored when
-// the table is full (existing reassemblies are never dropped to
-// make room for a stranger), a fragment that would push held bytes
-// over the budget is ignored, and an incomplete reassembly older
-// than `timeoutMs` (from its first fragment) is discarded, lazily
-// on the next add() or by expire(). Without these, one neighbor
-// flooding first-fragments of ever-new packet ids grew this table
-// without bound for the whole run. The clock is injectable (`now`,
+// across them. Fragments are unauthenticated, so refusing new
+// packet versions at a full table would let a flood of junk
+// first-fragments block every legitimate fragmented packet until
+// the timeout, repeatably; instead, a fragment that needs a new
+// partial at a full table evicts the partial with the fewest
+// chunks held (ties: oldest first fragment, then earliest
+// inserted) and takes its slot. A partial holding more chunks is
+// protected until every other partial catches up, but a sustained
+// flood still churns the slots — eviction raises the cost of
+// blocking reassembly, it does not make blocking impossible, and
+// an evicted packet relies on reliable retransmission or another
+// flood copy to re-create its partial. A fragment that would push
+// held bytes over the budget (counting the victim's bytes as freed
+// when one would be evicted) is ignored, evicting and creating
+// nothing. An incomplete reassembly older than `timeoutMs` (from
+// its first fragment) is discarded, lazily on the next add() or by
+// expire(). Without these limits, one neighbor flooding
+// first-fragments of ever-new packet ids grew this table without
+// bound for the whole run. The clock is injectable (`now`,
 // milliseconds) so tests can move time without sleeping. The
 // snapshot/chunks views exist so the node can ACK what it holds and
 // remember a completed packet's chunk hashes (SPEC section 6.6).
@@ -1082,7 +1093,39 @@ export class FragmentReassembler {
     );
     let partial = this.partials.get(key);
     if (!partial) {
-      if (this.partials.size >= this.maxConcurrent) return null;
+      // A new partial at a full table evicts the least-progress
+      // partial (fewest chunks; ties: oldest receivedAt, then
+      // earliest inserted — Map iteration order, so only a strictly
+      // better victim replaces the current candidate) instead of
+      // being refused. The byte budget is checked first, with the
+      // victim's bytes counted as freed: a refused fragment evicts
+      // nothing and creates no (empty) partial.
+      let victimKey = null;
+      let victim = null;
+      if (this.partials.size >= this.maxConcurrent) {
+        for (const [candidateKey, candidate] of this.partials) {
+          if (
+            victim === null ||
+            candidate.chunks.size < victim.chunks.size ||
+            (candidate.chunks.size === victim.chunks.size &&
+              candidate.receivedAt < victim.receivedAt)
+          ) {
+            victimKey = candidateKey;
+            victim = candidate;
+          }
+        }
+        if (victim === null) return null; // no victim available
+      }
+      const victimBytes = victim === null ? 0 : victim.bytes;
+      if (
+        this._bytesHeld - victimBytes + fragment.chunk.length >
+        this.maxTotalBytes
+      )
+        return null; // would exceed the memory budget: ignore
+      if (victim !== null) {
+        this.partials.delete(victimKey);
+        this._bytesHeld -= victim.bytes;
+      }
       partial = {
         total: fragment.total,
         chunks: new Map(),

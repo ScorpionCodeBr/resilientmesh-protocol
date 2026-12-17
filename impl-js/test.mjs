@@ -411,7 +411,7 @@ expectMalformed("impossible calendar date is malformed", () => {
   isoToMicros("2026-02-30T00:00:00+00:00");
 });
 
-check("reassembly caps: full table ignores strangers, expiry frees it", () => {
+check("reassembly caps: full table evicts least-progress, expiry frees it", () => {
   let nowMs = 1_000_000;
   const reassembler = new FragmentReassembler({
     maxConcurrent: 2,
@@ -432,17 +432,29 @@ check("reassembly caps: full table ignores strangers, expiry frees it", () => {
   assert.equal(reassembler.add(frag(1, 0, "aaaa")), null); // duplicate
   assert.equal(reassembler.bytesHeld(), 4); // not double-counted
   assert.equal(reassembler.add(frag(2, 0, "bbbb")), null);
-  // Table full: a stranger's first fragment is ignored, and the
-  // partials already held are never dropped to make room.
+  // Table full: a stranger's first fragment evicts the
+  // least-progress partial instead of being refused. Both held
+  // partials have one chunk and the same receivedAt (the clock is
+  // frozen), so the earliest inserted (packet 1) is the victim.
   assert.equal(reassembler.add(frag(3, 0, "cccc")), null);
   assert.equal(reassembler.pendingCount(), 2);
+  assert.equal(reassembler.bytesHeld(), 8);
   assert.equal(
-    reassembler.snapshot("3".padStart(32, "0"), { total: 2, ttl: 5 }),
+    reassembler.snapshot("1".padStart(32, "0"), { total: 2, ttl: 5 }),
     null,
   );
-  // Byte budget: 8 held of 10, a 4-byte chunk does not fit.
-  assert.equal(reassembler.add(frag(1, 1, "dddd")), null);
+  assert.deepEqual(
+    reassembler.snapshot("3".padStart(32, "0"), { total: 2, ttl: 5 }),
+    { total: 2, received: [0] },
+  );
+  // Byte budget: 8 held of 10, a 4-byte chunk for an existing
+  // partial does not fit and leaves the partial intact.
+  assert.equal(reassembler.add(frag(3, 1, "dddd")), null);
   assert.equal(reassembler.bytesHeld(), 8);
+  assert.deepEqual(
+    reassembler.snapshot("3".padStart(32, "0"), { total: 2, ttl: 5 }),
+    { total: 2, received: [0] },
+  );
   // After the timeout the stale partials expire on the next add,
   // freeing both the slots and the byte budget.
   nowMs += 60_001;
@@ -452,6 +464,173 @@ check("reassembly caps: full table ignores strangers, expiry frees it", () => {
   assert.equal(reassembler.add(frag(3, 1, "eeee")).toString(), "cccceeee");
   assert.equal(reassembler.pendingCount(), 0);
   assert.equal(reassembler.bytesHeld(), 0);
+});
+
+check("reassembly slot eviction under first-fragment flood", () => {
+  const packetId = (id) => id.toString(16).padStart(32, "0");
+  const frag = (id, index, total, chunk) =>
+    encodeFragment({
+      packet_id: packetId(id),
+      index,
+      total,
+      chunk: Buffer.from(chunk),
+      destination: null,
+      ttl: 5,
+    });
+  const held = (reassembler, id, total) =>
+    reassembler.snapshot(packetId(id), { total, ttl: 5 });
+
+  // (a) A table full of 1-chunk junk partials does not block a
+  // legitimate multi-fragment packet: its first fragment evicts
+  // the oldest junk partial and the packet completes.
+  {
+    let nowMs = 1_000;
+    const reassembler = new FragmentReassembler({
+      maxConcurrent: 3,
+      maxTotalBytes: 1_000,
+      timeoutMs: 60_000,
+      now: () => nowMs,
+    });
+    for (const junk of [1, 2, 3]) {
+      assert.equal(reassembler.add(frag(junk, 0, 2, `j${junk}`)), null);
+      nowMs += 1_000;
+    }
+    assert.equal(reassembler.pendingCount(), 3);
+    assert.equal(reassembler.bytesHeld(), 6);
+    assert.equal(reassembler.add(frag(9, 0, 3, "aa")), null);
+    assert.equal(held(reassembler, 1, 2), null); // oldest junk evicted
+    assert.deepEqual(held(reassembler, 2, 2), { total: 2, received: [0] });
+    assert.deepEqual(held(reassembler, 3, 2), { total: 2, received: [0] });
+    assert.deepEqual(held(reassembler, 9, 3), { total: 3, received: [0] });
+    assert.equal(reassembler.pendingCount(), 3);
+    assert.equal(reassembler.bytesHeld(), 6);
+    assert.equal(reassembler.add(frag(9, 1, 3, "bb")), null);
+    assert.equal(reassembler.add(frag(9, 2, 3, "cc")).toString(), "aabbcc");
+    assert.equal(reassembler.pendingCount(), 2);
+    assert.equal(reassembler.bytesHeld(), 4);
+  }
+
+  // (b) Least progress is the victim: a partial holding two
+  // chunks survives while a 1-chunk partial exists, and later
+  // completes.
+  {
+    let nowMs = 1_000;
+    const reassembler = new FragmentReassembler({
+      maxConcurrent: 2,
+      maxTotalBytes: 1_000,
+      timeoutMs: 60_000,
+      now: () => nowMs,
+    });
+    assert.equal(reassembler.add(frag(10, 0, 3, "a0")), null);
+    nowMs += 1_000;
+    assert.equal(reassembler.add(frag(11, 0, 2, "jj")), null);
+    nowMs += 1_000;
+    assert.equal(reassembler.add(frag(10, 1, 3, "a1")), null);
+    assert.equal(reassembler.pendingCount(), 2);
+    assert.equal(reassembler.bytesHeld(), 6);
+    // The newcomer's first fragment evicts the 1-chunk junk
+    // (packet 11), not the two-chunk packet 10, even though
+    // packet 10's first fragment is older.
+    assert.equal(reassembler.add(frag(12, 0, 2, "nn")), null);
+    assert.deepEqual(held(reassembler, 10, 3), {
+      total: 3,
+      received: [0, 1],
+    });
+    assert.equal(held(reassembler, 11, 2), null);
+    assert.deepEqual(held(reassembler, 12, 2), { total: 2, received: [0] });
+    assert.equal(reassembler.pendingCount(), 2);
+    assert.equal(reassembler.bytesHeld(), 6);
+    assert.equal(reassembler.add(frag(10, 2, 3, "a2")).toString(), "a0a1a2");
+    assert.equal(reassembler.pendingCount(), 1);
+    assert.equal(reassembler.bytesHeld(), 2);
+    assert.equal(reassembler.add(frag(12, 1, 2, "mm")).toString(), "nnmm");
+    assert.equal(reassembler.pendingCount(), 0);
+    assert.equal(reassembler.bytesHeld(), 0);
+  }
+
+  // (c) Equal chunks: the oldest partial is the victim; with
+  // equal age too, the earliest inserted is.
+  {
+    let nowMs = 1_000;
+    const reassembler = new FragmentReassembler({
+      maxConcurrent: 2,
+      maxTotalBytes: 1_000,
+      timeoutMs: 60_000,
+      now: () => nowMs,
+    });
+    assert.equal(reassembler.add(frag(20, 0, 2, "o0")), null);
+    nowMs = 2_000;
+    assert.equal(reassembler.add(frag(21, 0, 2, "o1")), null);
+    nowMs = 3_000;
+    assert.equal(reassembler.add(frag(22, 0, 2, "o2")), null);
+    assert.equal(held(reassembler, 20, 2), null); // oldest evicted
+    assert.deepEqual(held(reassembler, 21, 2), { total: 2, received: [0] });
+    assert.deepEqual(held(reassembler, 22, 2), { total: 2, received: [0] });
+    assert.equal(reassembler.pendingCount(), 2);
+    assert.equal(reassembler.bytesHeld(), 4);
+
+    const sameAge = new FragmentReassembler({
+      maxConcurrent: 2,
+      maxTotalBytes: 1_000,
+      timeoutMs: 60_000,
+      now: () => 5_000, // frozen clock: identical receivedAt
+    });
+    assert.equal(sameAge.add(frag(30, 0, 2, "s0")), null);
+    assert.equal(sameAge.add(frag(31, 0, 2, "s1")), null);
+    assert.equal(sameAge.add(frag(32, 0, 2, "s2")), null);
+    assert.equal(held(sameAge, 30, 2), null); // earliest inserted evicted
+    assert.deepEqual(held(sameAge, 31, 2), { total: 2, received: [0] });
+    assert.deepEqual(held(sameAge, 32, 2), { total: 2, received: [0] });
+    assert.equal(sameAge.pendingCount(), 2);
+    assert.equal(sameAge.bytesHeld(), 4);
+  }
+
+  // (d) A byte-budget refusal of a new fragment creates no
+  // partial and evicts none — at a full table and below it.
+  {
+    const reassembler = new FragmentReassembler({
+      maxConcurrent: 2,
+      maxTotalBytes: 10,
+      timeoutMs: 60_000,
+      now: () => 1_000,
+    });
+    assert.equal(reassembler.add(frag(40, 0, 2, "aaaa")), null);
+    assert.equal(reassembler.add(frag(41, 0, 2, "bbbb")), null);
+    assert.equal(reassembler.pendingCount(), 2);
+    assert.equal(reassembler.bytesHeld(), 8);
+    // Evicting packet 40 would free 4 bytes, but 8 - 4 + 7 = 11
+    // still exceeds the 10-byte budget: refuse, evict nothing,
+    // create nothing.
+    assert.equal(reassembler.add(frag(42, 0, 2, "ccccccc")), null);
+    assert.equal(reassembler.pendingCount(), 2);
+    assert.equal(reassembler.bytesHeld(), 8);
+    assert.deepEqual(held(reassembler, 40, 2), { total: 2, received: [0] });
+    assert.deepEqual(held(reassembler, 41, 2), { total: 2, received: [0] });
+    assert.equal(held(reassembler, 42, 2), null);
+    // A 6-byte first chunk does fit once the victim's bytes are
+    // freed (8 - 4 + 6 = 10): packet 40 is evicted for it.
+    assert.equal(reassembler.add(frag(42, 0, 2, "cccccc")), null);
+    assert.equal(reassembler.pendingCount(), 2);
+    assert.equal(reassembler.bytesHeld(), 10);
+    assert.equal(held(reassembler, 40, 2), null);
+    assert.deepEqual(held(reassembler, 41, 2), { total: 2, received: [0] });
+    assert.deepEqual(held(reassembler, 42, 2), { total: 2, received: [0] });
+
+    // Below the slot cap, a refused first fragment must not
+    // leave an empty partial occupying a slot.
+    const roomy = new FragmentReassembler({
+      maxConcurrent: 3,
+      maxTotalBytes: 5,
+      timeoutMs: 60_000,
+      now: () => 1_000,
+    });
+    assert.equal(roomy.add(frag(50, 0, 2, "aaa")), null);
+    assert.equal(roomy.add(frag(51, 0, 2, "bbb")), null); // 3 + 3 > 5
+    assert.equal(roomy.pendingCount(), 1);
+    assert.equal(roomy.bytesHeld(), 3);
+    assert.deepEqual(held(roomy, 50, 2), { total: 2, received: [0] });
+    assert.equal(held(roomy, 51, 2), null);
+  }
 });
 
 console.log(`\n${checks} checks passed`);

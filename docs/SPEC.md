@@ -1274,10 +1274,24 @@ Rules:
   packet (128 × 118 bytes = 15,104 bytes of encoded packet — about
   **14,900 characters of text**, measured: a 14,928-character text
   crosses simulated LoRa; a 5,000-character text is 5,176 bytes as
-  CBOR, 44 fragments). When the reassembler is full, fragments of a
-  new packet are ignored — existing reassemblies are never dropped to
-  make room for a stranger. All three limits are node constructor
-  options with those defaults, so a small-memory deployment can
+  CBOR, 44 fragments). When the reassembler is full and a fragment
+  of a new packet version arrives, the partial holding the fewest
+  fragments is evicted to make room (ties: the oldest first
+  fragment, then the earliest inserted) instead of refusing the
+  newcomer. Fragments are unauthenticated, so refusal let 16 junk
+  first-fragments block every legitimate fragmented packet for the
+  whole 60-second timeout, repeatably at 16 frames a minute;
+  eviction means junk displaces junk, and a partial that has
+  already collected several fragments is protected until every
+  other partial catches up — evicting it costs an attacker a full
+  table of equally advanced partials. The honest limit: a
+  sustained flood still churns the table, and a legitimate partial
+  evicted early is recovered only by a later copy (flood duplicate
+  or reliable retransmission, section 6.6), never by the
+  reassembler remembering it. A fragment refused by the byte
+  budget creates no partial and evicts none, so a refusal never
+  occupies a slot or destroys held work. All three limits are node
+  constructor options with those defaults, so a small-memory deployment can
   shrink them (`reassembly_max_concurrent`/
   `reassembly_max_total_bytes`/`reassembly_timeout_s` in Python,
   `reassemblyMaxConcurrent`/`reassemblyMaxTotalBytes`/

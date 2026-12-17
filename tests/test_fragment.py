@@ -199,21 +199,168 @@ def test_limite_de_tamanho_total():
 
 
 def test_limite_de_remontagens_simultaneas():
-    """When the reassembler is full, fragments of a new packet are ignored."""
+    """When the reassembler is full, a new packet evicts the
+    least-progress partial (here a tie at one chunk each, so the
+    oldest) instead of being ignored: fragments are
+    unauthenticated, so junk first fragments must not hold every
+    slot for the whole timeout."""
     reassembler = FragmentReassembler(max_concurrent=2)
     packets = [_signed_long_packet(500) for _ in range(3)]
     frags_list = [fragment_bytes(cbor, pkt.packet_id) for _i, pkt, cbor in packets]
     assert reassembler.add(frags_list[0][0]) is None
     assert reassembler.add(frags_list[1][0]) is None
     assert reassembler.pending_count() == 2
-    assert reassembler.add(frags_list[2][0]) is None  # no room: ignored
-    assert reassembler.pending_count() == 2
-    # Finishing one frees a slot for the third.
-    for frag in frags_list[0][1:]:
-        reassembler.add(frag)
-    assert reassembler.pending_count() == 1
+    # Full: the third packet's first fragment evicts the oldest
+    # one-chunk partial (the first packet) and takes its slot.
     assert reassembler.add(frags_list[2][0]) is None
     assert reassembler.pending_count() == 2
+    assert reassembler.snapshot(packets[0][1].packet_id) is None
+    assert reassembler.snapshot(packets[1][1].packet_id) == (
+        6, frozenset({0}))
+    assert reassembler.snapshot(packets[2][1].packet_id) == (
+        6, frozenset({0}))
+    # Finishing the second packet frees a slot, and the evicted
+    # first packet can start over when a copy of its fragment
+    # arrives again.
+    for frag in frags_list[1][1:-1]:
+        assert reassembler.add(frag) is None
+    assert reassembler.add(frags_list[1][-1]) == packets[1][2]
+    assert reassembler.pending_count() == 1
+    assert reassembler.add(frags_list[0][0]) is None
+    assert reassembler.pending_count() == 2
+    assert reassembler.snapshot(packets[0][1].packet_id) == (
+        6, frozenset({0}))
+
+
+def test_reassembly_slot_eviction_under_first_fragment_flood():
+    """Slot exhaustion: junk first fragments cannot block a
+    legitimate packet for the whole timeout.
+
+    Fragments are unauthenticated, so under the old refuse-when-
+    full policy ``max_concurrent`` junk first fragments blocked
+    every legitimate fragmented packet until they expired,
+    repeatably. Now a fragment that needs a new partial evicts
+    the least-progress partial instead.
+    """
+    def frag(packet_id, index, total, data):
+        return encode_fragment(
+            Fragment(packet_id, index, total, data, ttl=5))
+
+    # (a) The table is full of one-chunk junk partials, and a
+    # legitimate three-fragment packet still completes.
+    reassembler = FragmentReassembler(max_concurrent=3)
+    junk_ids = ["a1" * 16, "a2" * 16, "a3" * 16]
+    for junk_id in junk_ids:
+        assert reassembler.add(frag(junk_id, 0, 4, b"junk")) is None
+    assert reassembler.pending_count() == 3
+    legit_id = "b1" * 16
+    assert reassembler.add(frag(legit_id, 0, 3, b"hello ")) is None
+    # The oldest junk partial was evicted to make room; the cap
+    # still holds.
+    assert reassembler.pending_count() == 3
+    assert reassembler.snapshot(junk_ids[0], ttl=5, total=4) is None
+    assert reassembler.snapshot(legit_id, ttl=5, total=3) == (
+        3, frozenset({0}))
+    assert reassembler.add(frag(legit_id, 1, 3, b"mesh ")) is None
+    assert reassembler.add(frag(legit_id, 2, 3, b"world!")) == (
+        b"hello mesh world!")
+    assert reassembler.pending_count() == 2  # the two junk partials left
+
+    # (b) A partial holding more chunks is not the victim while a
+    # one-chunk partial exists — even when it is the oldest — and
+    # it later completes.
+    reassembler = FragmentReassembler(max_concurrent=2)
+    advanced_id, junk_id, newcomer_id = "c1" * 16, "c2" * 16, "c3" * 16
+    assert reassembler.add(frag(advanced_id, 0, 3, b"adv-0")) is None
+    assert reassembler.add(frag(advanced_id, 1, 3, b"adv-1")) is None
+    assert reassembler.add(frag(junk_id, 0, 3, b"junk!")) is None
+    assert reassembler.pending_count() == 2
+    assert reassembler.add(frag(newcomer_id, 0, 2, b"new-0")) is None
+    assert reassembler.pending_count() == 2
+    assert reassembler.snapshot(junk_id, ttl=5, total=3) is None
+    assert reassembler.snapshot(advanced_id, ttl=5, total=3) == (
+        3, frozenset({0, 1}))
+    assert reassembler.snapshot(newcomer_id, ttl=5, total=2) == (
+        2, frozenset({0}))
+    assert reassembler.add(frag(advanced_id, 2, 3, b"adv-2")) == (
+        b"adv-0adv-1adv-2")
+    assert reassembler.pending_count() == 1
+
+    # (c) A tie in chunks held evicts the oldest partial; a tie in
+    # age as well evicts the earliest inserted.
+    clock = FakeClock()
+    reassembler = FragmentReassembler(max_concurrent=2, clock=clock)
+    old_id, young_id, new_id = "d1" * 16, "d2" * 16, "d3" * 16
+    assert reassembler.add(frag(old_id, 0, 2, b"old")) is None
+    clock.now += 10.0
+    assert reassembler.add(frag(young_id, 0, 2, b"young")) is None
+    assert reassembler.add(frag(new_id, 0, 2, b"new")) is None
+    assert reassembler.snapshot(old_id, ttl=5, total=2) is None
+    assert reassembler.snapshot(young_id, ttl=5, total=2) == (
+        2, frozenset({0}))
+    assert reassembler.snapshot(new_id, ttl=5, total=2) == (
+        2, frozenset({0}))
+
+    clock = FakeClock()  # never moved: both partials share an age
+    reassembler = FragmentReassembler(max_concurrent=2, clock=clock)
+    first_id, second_id, third_id = "e1" * 16, "e2" * 16, "e3" * 16
+    assert reassembler.add(frag(first_id, 0, 2, b"first")) is None
+    assert reassembler.add(frag(second_id, 0, 2, b"second")) is None
+    assert reassembler.add(frag(third_id, 0, 2, b"third")) is None
+    assert reassembler.snapshot(first_id, ttl=5, total=2) is None
+    assert reassembler.snapshot(second_id, ttl=5, total=2) == (
+        2, frozenset({0}))
+    assert reassembler.snapshot(third_id, ttl=5, total=2) == (
+        2, frozenset({0}))
+
+    # (d) A byte-budget refusal of a new fragment creates no
+    # partial and evicts none — with a full table and without.
+    reassembler = FragmentReassembler(
+        max_concurrent=2, max_total_bytes=10)
+    junk_a, junk_b, big_id = "f1" * 16, "f2" * 16, "f3" * 16
+    assert reassembler.add(frag(junk_a, 0, 2, b"12345")) is None
+    assert reassembler.add(frag(junk_b, 0, 2, b"67890")) is None
+    assert reassembler.pending_count() == 2  # 10 of 10 budget bytes held
+    # Evicting junk_a would free 5 bytes, but the 6-byte chunk
+    # still does not fit (10 - 5 + 6 = 11 > 10): refused, and
+    # nothing was evicted or created.
+    assert reassembler.add(frag(big_id, 0, 2, b"123456")) is None
+    assert reassembler.pending_count() == 2
+    assert reassembler.snapshot(big_id, ttl=5, total=2) is None
+    assert reassembler.snapshot(junk_a, ttl=5, total=2) == (
+        2, frozenset({0}))
+    assert reassembler.snapshot(junk_b, ttl=5, total=2) == (
+        2, frozenset({0}))
+    # A 5-byte first fragment does fit after eviction
+    # (10 - 5 + 5 = 10), so the refusal left no poison behind.
+    assert reassembler.add(frag(big_id, 0, 2, b"12345")) is None
+    assert reassembler.pending_count() == 2
+    assert reassembler.snapshot(junk_a, ttl=5, total=2) is None
+    assert reassembler.snapshot(big_id, ttl=5, total=2) == (
+        2, frozenset({0}))
+
+    # Not full: an over-budget first fragment must not leave an
+    # empty partial occupying a slot.
+    reassembler = FragmentReassembler(
+        max_concurrent=4, max_total_bytes=4)
+    assert reassembler.add(frag("f4" * 16, 0, 2, b"12345")) is None
+    assert reassembler.pending_count() == 0
+    assert reassembler.snapshot("f4" * 16, ttl=5, total=2) is None
+
+    # An existing partial refused by the byte budget stays intact.
+    reassembler = FragmentReassembler(max_total_bytes=9)
+    kept_id = "f5" * 16
+    assert reassembler.add(frag(kept_id, 0, 2, b"12345")) is None
+    assert reassembler.add(frag(kept_id, 1, 2, b"67890")) is None
+    assert reassembler.pending_count() == 1
+    assert reassembler.snapshot(kept_id, ttl=5, total=2) == (
+        2, frozenset({0}))
+
+    # A zero cap holds nothing: refused, and nothing is created.
+    reassembler = FragmentReassembler(max_concurrent=0)
+    assert reassembler.add(frag("f6" * 16, 0, 2, b"chunk")) is None
+    assert reassembler.pending_count() == 0
+    assert reassembler.snapshot("f6" * 16, ttl=5, total=2) is None
 
 
 # ---------------------------------------------------------------------------

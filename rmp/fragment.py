@@ -98,7 +98,20 @@ Design decisions (read before changing this file):
   receiver's memory. The reassembler therefore caps the number of
   simultaneous incomplete reassemblies, the total bytes held, the
   fragments per packet, and the lifetime of an incomplete reassembly
-  (see ``FragmentReassembler``).
+  (see ``FragmentReassembler``). Fragments are unauthenticated, so
+  refusing every new packet while the table is full would let a
+  handful of junk first fragments block every legitimate fragmented
+  packet until they expire — repeatably. Instead, when the table
+  is full, a fragment of a new packet evicts the partial that has
+  made the least progress (fewest chunks held; ties go to the
+  oldest, then the earliest inserted). This does not make flooding
+  harmless: a sustained flood still churns slots, and a partial
+  that loses the eviction race must be re-created by a later copy
+  (reliable retransmission or another flood copy of its fragments).
+  What eviction buys is that junk first fragments no longer hold
+  slots hostage for the whole timeout, and a partial holding more
+  chunks is protected until every other partial catches up with
+  it — progress, not arrival order alone, earns a slot.
 """
 
 from __future__ import annotations
@@ -414,13 +427,29 @@ class FragmentReassembler:
 
     Limits (all enforced — this is the DoS protection):
     * `max_concurrent`: simultaneous incomplete reassemblies. When
-      full, fragments of a *new* packet are ignored (existing
-      reassemblies are never dropped to make room for a stranger).
+      the table is full, a fragment that needs a *new* partial
+      evicts one victim partial instead of being refused: the
+      victim is the partial with the fewest chunks held, ties
+      broken toward the oldest `received_at`, then the earliest
+      inserted. Fragments are unauthenticated, so refusing new
+      packets while full would let `max_concurrent` junk first
+      fragments block every legitimate fragmented packet for the
+      whole timeout, repeatably. Eviction is not immunity: a
+      sustained flood still churns slots, and an evicted partial
+      only comes back when a later copy of one of its fragments
+      arrives (reliable retransmission or another flood copy
+      re-creates it). A partial holding more chunks than the
+      others is protected until they all catch up with it.
+      `max_concurrent == 0` holds nothing: every new partial is
+      refused.
     * `max_total_bytes`: total bytes held across all incomplete
       reassemblies. Fragments that would push the held bytes over the
       budget are ignored, so a packet larger than the budget can never
       complete — the partial is kept (bounded by the budget) until it
-      expires.
+      expires. For a fragment that needs a new partial, the budget
+      is checked against the bytes that would remain after the
+      eviction above, and a refusal evicts nothing and creates no
+      partial.
     * `timeout_seconds`: an incomplete reassembly older than this is
       discarded (``expire`` purges it; ``add`` purges lazily first).
     * ``MAX_FRAGMENTS_PER_PACKET`` and ``MAX_REASSEMBLED_BYTES``:
@@ -489,18 +518,53 @@ class FragmentReassembler:
             )
             partial = self._partials.get(key)
             if partial is None:
-                # A new packet version: check the room first (DoS protection).
-                if len(self._partials) >= self.max_concurrent:
+                # A new packet version needs a new partial (DoS
+                # protection). A zero cap holds nothing at all.
+                if self.max_concurrent < 1:
                     return None
+                victim_key = None
+                victim = None
+                if len(self._partials) >= self.max_concurrent:
+                    # The table is full: pick the victim to evict
+                    # instead of refusing the newcomer — fragments
+                    # are unauthenticated, so junk first fragments
+                    # must not hold every slot for the whole
+                    # timeout. Least progress goes first (fewest
+                    # chunks), ties toward the oldest, then the
+                    # earliest inserted (dict order).
+                    if not self._partials:
+                        return None
+                    for candidate_key, candidate in (
+                        self._partials.items()
+                    ):
+                        # Strict "<" keeps the earliest inserted
+                        # partial on a full tie.
+                        if victim is None or (
+                            len(candidate.chunks),
+                            candidate.received_at,
+                        ) < (len(victim.chunks), victim.received_at):
+                            victim_key, victim = candidate_key, candidate
+                # Byte budget first: a refusal here evicts nothing
+                # and creates no partial (an empty partial would
+                # still occupy a slot).
+                victim_bytes = victim.bytes_held() if victim else 0
+                if (
+                    self._bytes_held_locked() - victim_bytes
+                    + len(fragment.data)
+                    > self.max_total_bytes
+                ):
+                    return None
+                if victim_key is not None:
+                    del self._partials[victim_key]
                 partial = _Partial(
                     total=fragment.total,
                     ttl=fragment.ttl,
                     received_at=self._clock(),
                 )
                 self._partials[key] = partial
-            if fragment.index in partial.chunks:
+            elif fragment.index in partial.chunks:
                 return None  # duplicate fragment: harmless, ignore
-            if (
+            elif (
                 self._bytes_held_locked() + len(fragment.data)
                 > self.max_total_bytes
             ):

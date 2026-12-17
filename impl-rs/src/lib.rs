@@ -1970,9 +1970,23 @@ struct PartialReassembly {
 /// and the destination travels in the fragment header; legacy
 /// fragments without key 8 key under TTL `None`). At most
 /// `MAX_CONCURRENT_REASSEMBLIES` incomplete reassemblies and
-/// `MAX_REASSEMBLED_BYTES` held bytes: when full, fragments of a
-/// new packet are ignored and existing reassemblies are never
-/// dropped to make room for a stranger. An incomplete reassembly
+/// `MAX_REASSEMBLED_BYTES` held bytes. Fragments are
+/// unauthenticated, so refusing every new packet while the table
+/// is full would let a handful of junk first-fragments block all
+/// legitimate fragmented traffic until the timeout: instead, a
+/// fragment that needs a new partial while the table is full
+/// evicts the partial holding the fewest chunks (ties: the
+/// oldest, then the earliest inserted) and takes its slot. A
+/// partial with more chunks is therefore protected until every
+/// other partial catches up with it, and an evicted packet's
+/// reliable retransmission or flood copies simply re-create its
+/// partial. This does not make flooding free of effect — a
+/// sustained flood still churns the slots, so a packet whose
+/// fragments arrive slowly can lose its partial repeatedly —
+/// but no fixed set of junk partials can lock the table. The
+/// byte budget is checked before any eviction: a fragment that
+/// would exceed it even after evicting is refused without
+/// evicting or creating anything. An incomplete reassembly
 /// older than `REASSEMBLY_TIMEOUT_MS` is discarded. Times are
 /// milliseconds; the `*_at` forms take the caller's clock (the
 /// node passes its own, so tests control expiry), the plain forms
@@ -2058,13 +2072,60 @@ impl FragmentReassembler {
             total,
             fragment.destination.clone(),
         );
+        let bytes_held: usize = self
+            .partials
+            .iter()
+            .flat_map(|(_, partial)| partial.chunks.values())
+            .map(Vec::len)
+            .sum();
         let pos = match self.partials.iter().position(|(k, _)| k == &key) {
-            Some(pos) => pos,
-            None => {
-                // A new packet version: check the room first
-                // (DoS protection).
-                if self.partials.len() >= self.max_concurrent {
+            Some(pos) => {
+                if self.partials[pos].1.chunks.contains_key(&index) {
+                    return Ok(None); // duplicate fragment: harmless, ignore
+                }
+                if bytes_held + fragment.chunk.len() > self.max_total_bytes {
+                    // Would exceed the memory budget: ignore,
+                    // leaving the partial intact.
                     return Ok(None);
+                }
+                pos
+            }
+            None => {
+                // A new packet version (DoS protection): with no
+                // slots at all there is nothing to evict into.
+                if self.max_concurrent == 0 {
+                    return Ok(None);
+                }
+                // When the table is full, the victim is the
+                // partial with the fewest chunks held; ties go
+                // to the oldest, then the earliest inserted.
+                let victim = if self.partials.len() >= self.max_concurrent {
+                    match self
+                        .partials
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(pos, (_, partial))| {
+                            (partial.chunks.len(), partial.received_at_ms, *pos)
+                        })
+                        .map(|(pos, _)| pos)
+                    {
+                        Some(victim) => Some(victim),
+                        None => return Ok(None),
+                    }
+                } else {
+                    None
+                };
+                let victim_bytes: usize = victim
+                    .map(|victim| self.partials[victim].1.chunks.values().map(Vec::len).sum())
+                    .unwrap_or(0);
+                if bytes_held - victim_bytes + fragment.chunk.len() > self.max_total_bytes {
+                    // Would exceed the memory budget even after
+                    // evicting: refuse without evicting anything
+                    // and without creating a partial.
+                    return Ok(None);
+                }
+                if let Some(victim) = victim {
+                    self.partials.remove(victim);
                 }
                 self.partials.push((
                     key,
@@ -2076,18 +2137,6 @@ impl FragmentReassembler {
                 self.partials.len() - 1
             }
         };
-        if self.partials[pos].1.chunks.contains_key(&index) {
-            return Ok(None); // duplicate fragment: harmless, ignore
-        }
-        let bytes_held: usize = self
-            .partials
-            .iter()
-            .flat_map(|(_, partial)| partial.chunks.values())
-            .map(Vec::len)
-            .sum();
-        if bytes_held + fragment.chunk.len() > self.max_total_bytes {
-            return Ok(None); // would exceed the memory budget: ignore
-        }
         self.partials[pos].1.chunks.insert(index, fragment.chunk);
         if self.partials[pos].1.chunks.len() != total {
             return Ok(None);
@@ -3191,7 +3240,10 @@ mod tests {
             None
         );
         // Concurrency cap: a third simultaneous reassembly is
-        // ignored while the first two are held.
+        // not refused while the first two are held; it evicts
+        // the least-progress partial (both hold one chunk and
+        // arrived together, so the earliest inserted goes) and
+        // takes its slot.
         let other = |id: &str| {
             encode_fragment(&Fragment {
                 packet_id: id.to_string(),
@@ -3214,5 +3266,237 @@ mod tests {
             .add_at(&other("22".repeat(16).as_str()), 0)
             .unwrap();
         assert_eq!(reassembler.pending_count(), 2);
+        assert_eq!(
+            reassembler.snapshot_version(&"00".repeat(16), None, 2, None),
+            None
+        );
+        assert_eq!(
+            reassembler.snapshot_version(&"11".repeat(16), None, 2, None),
+            Some((2, BTreeSet::from([0])))
+        );
+        assert_eq!(
+            reassembler.snapshot_version(&"22".repeat(16), None, 2, None),
+            Some((2, BTreeSet::from([0])))
+        );
+    }
+
+    #[test]
+    fn reassembly_slot_eviction_under_first_fragment_flood() {
+        // Fragments are unauthenticated: junk first-fragments
+        // must not lock the reassembly table against legitimate
+        // fragmented packets for the whole timeout.
+        let frame = |id: &str, index: i128, total: i128, chunk: &[u8]| {
+            encode_fragment(&Fragment {
+                packet_id: id.to_string(),
+                index,
+                total,
+                chunk: chunk.to_vec(),
+                destination: None,
+                ttl: None,
+            })
+            .unwrap()
+        };
+        let junk_a = "aa".repeat(16);
+        let junk_b = "bb".repeat(16);
+        let junk_c = "cc".repeat(16);
+        let legit = "dd".repeat(16);
+
+        // (a) A table full of 1-chunk junk partials: a
+        // legitimate multi-fragment packet still completes,
+        // evicting the oldest junk partial for its first chunk.
+        let mut reassembler = FragmentReassembler::with_limits(3, 1_000_000, 60_000);
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&junk_a, 0, 4, b"junk"), 1_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&junk_b, 0, 4, b"junk"), 2_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&junk_c, 0, 4, b"junk"), 3_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(reassembler.pending_count(), 3);
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&legit, 0, 3, b"aa"), 4_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(reassembler.snapshot_version(&junk_a, None, 4, None), None);
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&legit, 1, 3, b"bb"), 4_100)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&legit, 2, 3, b"cc"), 4_200)
+                .unwrap(),
+            Some(b"aabbcc".to_vec())
+        );
+        assert_eq!(reassembler.pending_count(), 2);
+        assert_eq!(
+            reassembler.snapshot_version(&junk_b, None, 4, None),
+            Some((4, BTreeSet::from([0])))
+        );
+        assert_eq!(
+            reassembler.snapshot_version(&junk_c, None, 4, None),
+            Some((4, BTreeSet::from([0])))
+        );
+
+        // (b) Least progress is evicted: a partial holding two
+        // chunks is not the victim while a 1-chunk partial
+        // exists, and the advanced partial later completes.
+        let advanced = "ee".repeat(16);
+        let newcomer = "ff".repeat(16);
+        let mut reassembler = FragmentReassembler::with_limits(2, 1_000_000, 60_000);
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&advanced, 0, 3, b"A1"), 1_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&advanced, 1, 3, b"A2"), 1_100)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&junk_a, 0, 4, b"junk"), 1_200)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&newcomer, 0, 2, b"N1"), 1_300)
+                .unwrap(),
+            None
+        );
+        assert_eq!(reassembler.pending_count(), 2);
+        assert_eq!(reassembler.snapshot_version(&junk_a, None, 4, None), None);
+        assert_eq!(
+            reassembler.snapshot_version(&advanced, None, 3, None),
+            Some((3, BTreeSet::from([0, 1])))
+        );
+        assert_eq!(
+            reassembler.snapshot_version(&newcomer, None, 2, None),
+            Some((2, BTreeSet::from([0])))
+        );
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&advanced, 2, 3, b"A3"), 1_400)
+                .unwrap(),
+            Some(b"A1A2A3".to_vec())
+        );
+        assert_eq!(reassembler.pending_count(), 1);
+
+        // (c) A tie on chunks held evicts the oldest partial.
+        let mut reassembler = FragmentReassembler::with_limits(2, 1_000_000, 60_000);
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&junk_a, 0, 4, b"junk"), 10_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&junk_b, 0, 4, b"junk"), 20_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&legit, 0, 3, b"aa"), 30_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(reassembler.pending_count(), 2);
+        assert_eq!(reassembler.snapshot_version(&junk_a, None, 4, None), None);
+        assert_eq!(
+            reassembler.snapshot_version(&junk_b, None, 4, None),
+            Some((4, BTreeSet::from([0])))
+        );
+        assert_eq!(
+            reassembler.snapshot_version(&legit, None, 3, None),
+            Some((3, BTreeSet::from([0])))
+        );
+
+        // (d) A byte-budget refusal of a new fragment creates
+        // no partial and evicts none — neither when the table
+        // is full (10 bytes held, the 6-byte victim would not
+        // free enough for an 11-byte chunk) nor when a slot is
+        // free (6 bytes held of a 10-byte budget, a 5-byte
+        // chunk does not fit).
+        let mut reassembler = FragmentReassembler::with_limits(2, 10, 60_000);
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&junk_a, 0, 2, b"123456"), 1_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&junk_b, 0, 2, b"1234"), 2_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&legit, 0, 2, b"12345678901"), 3_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(reassembler.pending_count(), 2);
+        assert_eq!(
+            reassembler.snapshot_version(&junk_a, None, 2, None),
+            Some((2, BTreeSet::from([0])))
+        );
+        assert_eq!(
+            reassembler.snapshot_version(&junk_b, None, 2, None),
+            Some((2, BTreeSet::from([0])))
+        );
+        assert_eq!(reassembler.snapshot_version(&legit, None, 2, None), None);
+
+        let mut reassembler = FragmentReassembler::with_limits(3, 10, 60_000);
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&junk_a, 0, 2, b"123456"), 1_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&legit, 0, 2, b"12345"), 2_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(reassembler.pending_count(), 1);
+        assert_eq!(
+            reassembler.snapshot_version(&junk_a, None, 2, None),
+            Some((2, BTreeSet::from([0])))
+        );
+        assert_eq!(reassembler.snapshot_version(&legit, None, 2, None), None);
+
+        // No slots at all: refuse and create nothing.
+        let mut reassembler = FragmentReassembler::with_limits(0, 1_000_000, 60_000);
+        assert_eq!(
+            reassembler
+                .add_at(&frame(&legit, 0, 2, b"aa"), 1_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(reassembler.pending_count(), 0);
+        assert_eq!(reassembler.snapshot_version(&legit, None, 2, None), None);
     }
 }

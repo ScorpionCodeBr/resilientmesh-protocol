@@ -189,6 +189,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "control-frame budget caps ack generation and rotation forwarding"),
         "Rust": (f"{RS}/node.rs", "control_frame_budget_caps_ack_generation_and_rotation_forwarding"),
     },
+    "reassembly slot eviction under first-fragment flood": {
+        "Python": (f"{PY}/test_fragment.py", "test_reassembly_slot_eviction_under_first_fragment_flood"),
+        "Kotlin": (f"{KT}/FragmentTest.kt", "reassembly slot eviction under first-fragment flood"),
+        "JavaScript": (f"{JS}/test.mjs", "reassembly slot eviction under first-fragment flood"),
+        "Rust": (f"{RS}/lib.rs", "reassembly_slot_eviction_under_first_fragment_flood"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

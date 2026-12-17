@@ -2890,10 +2890,11 @@ check("reassembly DoS limits are constructor options, as in the other nodes", ()
       }),
     );
   };
-  // A one-slot table is enforced: A's first fragment is held,
-  // B's fragments are ignored while the slot is taken (existing
-  // reassemblies are never dropped for a stranger), completing
-  // A delivers it and frees the slot, and B then reassembles.
+  // A one-slot table is enforced by eviction, not refusal:
+  // A's first fragment is held, B's first fragment evicts A's
+  // partial (the only, hence least-progress, one) and B
+  // completes and delivers; A's second fragment then starts a
+  // fresh partial and resending A's first completes A.
   const b = new MeshNode({
     name: "B",
     reassemblyMaxConcurrent: 1,
@@ -2909,14 +2910,14 @@ check("reassembly DoS limits are constructor options, as in the other nodes", ()
   const fragA = halves(b, packetA, frames[0]);
   const fragB = halves(b, packetB, frames[1]);
   assert.equal(b.receive(fragA[0]), "fragment");
-  assert.equal(b.receive(fragB[0]), "fragment"); // ignored: table full
-  assert.equal(b.receive(fragB[1]), "fragment"); // still full
-  assert.equal(b.inbox.length, 0);
-  assert.equal(b.receive(fragA[1]), "delivered");
-  assert.equal(b.inbox[0].text, "first packet, held first");
-  assert.equal(b.receive(fragB[0]), "fragment");
+  assert.equal(b.receive(fragB[0]), "fragment"); // evicts A's partial
   assert.equal(b.receive(fragB[1]), "delivered");
-  assert.equal(b.inbox[1].text, "second packet, waits its turn");
+  assert.equal(b.inbox.length, 1);
+  assert.equal(b.inbox[0].text, "second packet, waits its turn");
+  assert.equal(b.receive(fragA[1]), "fragment"); // fresh partial
+  assert.equal(b.inbox.length, 1);
+  assert.equal(b.receive(fragA[0]), "delivered");
+  assert.equal(b.inbox[1].text, "first packet, held first");
   // A short timeout is enforced on the node's own clock: the
   // held half expires, so the second half alone delivers
   // nothing; resending the first half completes it.

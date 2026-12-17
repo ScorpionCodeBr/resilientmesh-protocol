@@ -142,7 +142,7 @@ were at the edges:
   (96/96 cells).
 
 Remaining adversarial findings, recorded not yet fixed (next
-rounds, in order): reassembler slot exhaustion;
+rounds, in order):
 control frames over 200 bytes / extra keys accepted and
 repeated CBOR decode cost on junk frames; payment-intent replay
 by rewrap (`intent_id` dedup only in the external queue); TCP
@@ -175,6 +175,21 @@ recorded frame may retry a suppressed forward (forged copies
 are neither forwarded nor remembered, conflicting rotations/
 revocations are remembered and never flooded). Pinned by the
 26th behavioral-matrix case (104/104 cells).
+
+**Reassembler slot eviction (following round):** a full
+reassembly table no longer refuses new packet versions — the
+partial holding the fewest fragments is evicted (ties: oldest
+first fragment, then earliest inserted) in all four
+implementations (SPEC section 6.5). Sixteen unauthenticated junk
+first-fragments previously blocked every legitimate fragmented
+packet for the 60 s timeout at a cost of 16 frames a minute; now
+junk displaces junk and an advanced partial is protected until
+every other partial catches up. A byte-budget refusal creates no
+partial and evicts none (it previously left an empty partial
+occupying a slot). Honest limit: a sustained flood still churns
+the table; an evicted legitimate partial recovers only from a
+later copy or reliable retransmission. Pinned by the 27th
+behavioral-matrix case (108/108 cells).
 
 Verdict: the gate again **found real flaws; the user-blocking and
 relay-crashing ones are fixed and tested**, the rest are recorded

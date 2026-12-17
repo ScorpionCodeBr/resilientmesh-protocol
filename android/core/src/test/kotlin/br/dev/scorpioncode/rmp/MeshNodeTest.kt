@@ -3637,11 +3637,14 @@ class MeshNodeTest {
                 reassemblyTimeoutMs = -1,
             )
         }
-        // A one-slot table is enforced: the first fragment of
-        // packet A is held, packet B's fragments are ignored
-        // while the slot is taken (existing reassemblies are
-        // never dropped for a stranger), completing A delivers
-        // it and frees the slot, and B then reassembles.
+        // A one-slot table is enforced by eviction: the first
+        // fragment of packet A is held, packet B's first
+        // fragment evicts A's partial (both would hold one
+        // chunk, so the least-progress / oldest partial goes —
+        // fragments are unauthenticated, and refusing B would
+        // let one junk first fragment block the slot until the
+        // timeout), B completes and delivers, and A then
+        // reassembles from a fresh copy of its fragments.
         val node = MeshNode(
             identity = Identity.generate("a"),
             reassemblyMaxConcurrent = 1,
@@ -3678,18 +3681,18 @@ class MeshNodeTest {
         val fragA = halves(packet("first packet, held first"))
         val fragB = halves(packet("second packet, waits its turn"))
         assertEquals("fragment", node.receive(fragA[0]))
-        assertEquals("fragment", node.receive(fragB[0])) // ignored: full
-        assertEquals("fragment", node.receive(fragB[1])) // still full
+        assertEquals("fragment", node.receive(fragB[0])) // evicts A's partial
         assertEquals(0, node.inbox.size)
-        assertEquals("delivered", node.receive(fragA[1]))
-        assertEquals(
-            "first packet, held first",
-            node.inbox[0].payload["text"],
-        )
-        assertEquals("fragment", node.receive(fragB[0]))
         assertEquals("delivered", node.receive(fragB[1]))
         assertEquals(
             "second packet, waits its turn",
+            node.inbox[0].payload["text"],
+        )
+        // A's evicted partial is re-created by a fresh copy.
+        assertEquals("fragment", node.receive(fragA[0]))
+        assertEquals("delivered", node.receive(fragA[1]))
+        assertEquals(
+            "first packet, held first",
             node.inbox[1].payload["text"],
         )
         defaults.stop()

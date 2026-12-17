@@ -7287,10 +7287,12 @@ mod tests {
         }
         let (mut a, a_frames, _) = capturing_node("A", 1);
         // A one-slot table is enforced: A's first fragment is
-        // held, B's fragments are ignored while the slot is
-        // taken (existing reassemblies are never dropped for a
-        // stranger), completing A delivers it and frees the
-        // slot, and B then reassembles.
+        // held, then B's first fragment evicts A's held half
+        // (the only, hence least-progress, partial) instead of
+        // being refused while the slot is taken, so B completes
+        // and delivers first. A's second half is then held
+        // alone and its retransmitted first half re-creates
+        // the evicted partial's missing chunk, delivering A.
         let options = NodeOptions {
             reassembly_max_concurrent: 1,
             reassembly_max_total_bytes: 4096,
@@ -7319,19 +7321,18 @@ mod tests {
         let frag_a = halves(&packet_a, &frames[0], &b.node_id.clone());
         let frag_b = halves(&packet_b, &frames[1], &b.node_id.clone());
         assert_eq!(b.receive(&frag_a[0]), ReceiveStatus::Fragment);
-        assert_eq!(b.receive(&frag_b[0]), ReceiveStatus::Fragment); // ignored: table full
-        assert_eq!(b.receive(&frag_b[1]), ReceiveStatus::Fragment); // still full
-        assert_eq!(b.inbox().len(), 0);
-        assert_eq!(b.receive(&frag_a[1]), ReceiveStatus::Delivered);
-        assert_eq!(
-            b.inbox()[0].text.as_deref(),
-            Some("first packet, held first")
-        );
-        assert_eq!(b.receive(&frag_b[0]), ReceiveStatus::Fragment);
+        assert_eq!(b.receive(&frag_b[0]), ReceiveStatus::Fragment); // evicts A's half
         assert_eq!(b.receive(&frag_b[1]), ReceiveStatus::Delivered);
         assert_eq!(
-            b.inbox()[1].text.as_deref(),
+            b.inbox()[0].text.as_deref(),
             Some("second packet, waits its turn")
+        );
+        assert_eq!(b.receive(&frag_a[1]), ReceiveStatus::Fragment);
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.receive(&frag_a[0]), ReceiveStatus::Delivered);
+        assert_eq!(
+            b.inbox()[1].text.as_deref(),
+            Some("first packet, held first")
         );
 
         // A short timeout is enforced on the node's own clock:

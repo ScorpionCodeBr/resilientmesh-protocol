@@ -365,9 +365,11 @@ def test_reassembly_limits_e_opcao_do_no():
         with pytest.raises(ValueError):
             Node(Identity.generate("C"), **kwargs)
     # A one-slot table is enforced: the first fragment of packet
-    # A is held, the first fragment of packet B is ignored
-    # (existing reassemblies are never dropped for a stranger),
-    # and completing A frees the slot for B.
+    # A is held, and the first fragment of packet B evicts it
+    # (least-progress eviction: both hold one chunk, so the
+    # oldest goes — junk first fragments must not hold the only
+    # slot for the whole timeout). Completing B then frees the
+    # slot, and A can start over.
     node = Node(
         Identity.generate("A"),
         reassembly_max_concurrent=1,
@@ -392,16 +394,20 @@ def test_reassembly_limits_e_opcao_do_no():
     assert node._reassembler.pending_count() == 1
     assert node.receive(fragment("bb" * 16, 0)) == "fragment"
     assert node._reassembler.pending_count() == 1
+    # B took the only slot; A was evicted.
+    assert node._reassembler.snapshot(
+        "aa" * 16, ttl=5, total=2, destination=node.node_id
+    ) is None
     assert node._reassembler.snapshot(
         "bb" * 16, ttl=5, total=2, destination=node.node_id
-    ) is None
-    # Completing A (its chunks are not a real packet, so the
+    ) == (2, frozenset({0}))
+    # Completing B (its chunks are not a real packet, so the
     # reassembly is invalid and nothing delivers) frees the only
-    # slot; B's fragment is then held.
-    assert node.receive(fragment("aa" * 16, 1)) == "invalid"
+    # slot; A's fragment is then held again.
+    assert node.receive(fragment("bb" * 16, 1)) == "invalid"
     assert node._reassembler.pending_count() == 0
     assert node.inbox == []
-    assert node.receive(fragment("bb" * 16, 0)) == "fragment"
+    assert node.receive(fragment("aa" * 16, 0)) == "fragment"
     assert node._reassembler.pending_count() == 1
 
 

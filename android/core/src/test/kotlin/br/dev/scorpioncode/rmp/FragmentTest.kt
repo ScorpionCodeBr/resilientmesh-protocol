@@ -214,16 +214,174 @@ class FragmentTest {
     }
 
     @Test
-    fun `concurrent reassembly cap drops new packets`() {
+    fun `concurrent reassembly cap evicts the least-progress partial`() {
         val reassembler = FragmentReassembler(maxConcurrent = 2)
         val ids = listOf("aa".repeat(16), "bb".repeat(16), "cc".repeat(16))
         for (id in ids) {
             val frag = encodeFragment(Fragment(id, 0, 2, "x".toByteArray(Charsets.UTF_8)))
             reassembler.add(frag)
         }
+        // The third packet is admitted by evicting the first (all
+        // hold one chunk, so the oldest / earliest inserted goes);
+        // the cap itself still holds at 2.
         assertEquals(2, reassembler.pendingCount())
-        assertNull(reassembler.snapshot(ids[2]))
-        assertNotNull(reassembler.snapshot(ids[0]))
+        assertNull(reassembler.snapshot(ids[0]))
+        assertEquals(2 to setOf(0), reassembler.snapshot(ids[1]))
+        assertEquals(2 to setOf(0), reassembler.snapshot(ids[2]))
+    }
+
+    @Test
+    fun `reassembly slot eviction under first-fragment flood`() {
+        fun frag(id: String, index: Int, total: Int, chunk: String) =
+            encodeFragment(Fragment(id, index, total, chunk.toByteArray(Charsets.UTF_8)))
+
+        // (a) A table full of 1-chunk junk partials no longer
+        // blocks a legitimate packet: its first fragment evicts
+        // one junk partial and the packet completes.
+        run {
+            val reassembler = FragmentReassembler(maxConcurrent = 3)
+            val junk = listOf("11".repeat(16), "22".repeat(16), "33".repeat(16))
+            for (id in junk) assertNull(reassembler.add(frag(id, 0, 4, "j")))
+            assertEquals(3, reassembler.pendingCount())
+            val legit = "44".repeat(16)
+            assertNull(reassembler.add(frag(legit, 0, 3, "A")))
+            assertEquals(3, reassembler.pendingCount())
+            assertNull(reassembler.snapshot(junk[0]))
+            assertEquals(3 to setOf(0), reassembler.snapshot(legit))
+            assertNull(reassembler.add(frag(legit, 1, 3, "B")))
+            assertArrayEquals(
+                "ABC".toByteArray(Charsets.UTF_8),
+                reassembler.add(frag(legit, 2, 3, "C")),
+            )
+            assertEquals(2, reassembler.pendingCount())
+            assertEquals(4 to setOf(0), reassembler.snapshot(junk[1]))
+            assertEquals(4 to setOf(0), reassembler.snapshot(junk[2]))
+        }
+
+        // (b) Least progress is evicted: a partial holding 2
+        // chunks survives while a 1-chunk partial exists, and
+        // later completes.
+        run {
+            var now = 1_000L
+            val reassembler = FragmentReassembler(maxConcurrent = 2, clock = { now })
+            val advanced = "55".repeat(16)
+            val junk = "66".repeat(16)
+            val newcomer = "77".repeat(16)
+            assertNull(reassembler.add(frag(advanced, 0, 3, "A")))
+            now = 1_010L
+            assertNull(reassembler.add(frag(advanced, 1, 3, "B")))
+            now = 1_020L
+            assertNull(reassembler.add(frag(junk, 0, 4, "j")))
+            assertEquals(2, reassembler.pendingCount())
+            now = 1_030L
+            assertNull(reassembler.add(frag(newcomer, 0, 2, "N")))
+            assertEquals(2, reassembler.pendingCount())
+            assertNull(reassembler.snapshot(junk))
+            assertEquals(3 to setOf(0, 1), reassembler.snapshot(advanced))
+            assertEquals(2 to setOf(0), reassembler.snapshot(newcomer))
+            assertArrayEquals(
+                "ABC".toByteArray(Charsets.UTF_8),
+                reassembler.add(frag(advanced, 2, 3, "C")),
+            )
+            assertArrayEquals(
+                "NM".toByteArray(Charsets.UTF_8),
+                reassembler.add(frag(newcomer, 1, 2, "M")),
+            )
+            assertEquals(0, reassembler.pendingCount())
+        }
+
+        // (c) A tie in chunks held evicts the oldest partial;
+        // with equal timestamps, the earliest inserted.
+        run {
+            var now = 1_000L
+            val reassembler = FragmentReassembler(maxConcurrent = 2, clock = { now })
+            val oldest = "88".repeat(16)
+            val newer = "99".repeat(16)
+            val newcomer = "ab".repeat(16)
+            assertNull(reassembler.add(frag(oldest, 0, 2, "o")))
+            now = 2_000L
+            assertNull(reassembler.add(frag(newer, 0, 2, "n")))
+            now = 3_000L
+            assertNull(reassembler.add(frag(newcomer, 0, 2, "q")))
+            assertEquals(2, reassembler.pendingCount())
+            assertNull(reassembler.snapshot(oldest))
+            assertEquals(2 to setOf(0), reassembler.snapshot(newer))
+            assertEquals(2 to setOf(0), reassembler.snapshot(newcomer))
+
+            val sameTime = FragmentReassembler(maxConcurrent = 2, clock = { 5_000L })
+            val first = "cd".repeat(16)
+            val second = "ef".repeat(16)
+            val third = "12".repeat(16)
+            assertNull(sameTime.add(frag(first, 0, 2, "f")))
+            assertNull(sameTime.add(frag(second, 0, 2, "s")))
+            assertNull(sameTime.add(frag(third, 0, 2, "t")))
+            assertEquals(2, sameTime.pendingCount())
+            assertNull(sameTime.snapshot(first))
+            assertEquals(2 to setOf(0), sameTime.snapshot(second))
+            assertEquals(2 to setOf(0), sameTime.snapshot(third))
+        }
+
+        // (d) A byte-budget refusal of a new fragment creates no
+        // partial and evicts none — neither with a free slot
+        // (the old empty-partial leak) nor when evicting the
+        // victim would still leave the chunk over budget.
+        run {
+            val reassembler = FragmentReassembler(maxConcurrent = 3, maxTotalBytes = 10)
+            val held = "34".repeat(16)
+            val refused = "56".repeat(16)
+            assertNull(
+                reassembler.add(
+                    encodeFragment(Fragment(held, 0, 2, ByteArray(8) { 1 })),
+                ),
+            )
+            assertEquals(1, reassembler.pendingCount())
+            assertNull(
+                reassembler.add(
+                    encodeFragment(Fragment(refused, 0, 2, ByteArray(3) { 2 })),
+                ),
+            )
+            assertEquals(1, reassembler.pendingCount())
+            assertNull(reassembler.snapshot(refused))
+            assertEquals(2 to setOf(0), reassembler.snapshot(held))
+
+            val full = FragmentReassembler(maxConcurrent = 2, maxTotalBytes = 10)
+            val first = "78".repeat(16)
+            val second = "9a".repeat(16)
+            val newcomer = "bc".repeat(16)
+            assertNull(
+                full.add(encodeFragment(Fragment(first, 0, 2, ByteArray(4) { 1 }))),
+            )
+            assertNull(
+                full.add(encodeFragment(Fragment(second, 0, 2, ByteArray(4) { 2 }))),
+            )
+            assertEquals(2, full.pendingCount())
+            // Evicting a 4-byte victim would leave 4 held, and
+            // 4 + 7 = 11 still exceeds the 10-byte budget.
+            assertNull(
+                full.add(encodeFragment(Fragment(newcomer, 0, 2, ByteArray(7) { 3 }))),
+            )
+            assertEquals(2, full.pendingCount())
+            assertNull(full.snapshot(newcomer))
+            assertEquals(2 to setOf(0), full.snapshot(first))
+            assertEquals(2 to setOf(0), full.snapshot(second))
+            // A 6-byte chunk fits exactly after eviction: 4 + 6 = 10.
+            assertNull(
+                full.add(encodeFragment(Fragment(newcomer, 0, 2, ByteArray(6) { 3 }))),
+            )
+            assertEquals(2, full.pendingCount())
+            assertNull(full.snapshot(first))
+            assertEquals(2 to setOf(0), full.snapshot(second))
+            assertEquals(2 to setOf(0), full.snapshot(newcomer))
+        }
+
+        // (e) No slots at all: refused, and nothing is created.
+        run {
+            val reassembler = FragmentReassembler(maxConcurrent = 0)
+            val id = "de".repeat(16)
+            assertNull(reassembler.add(frag(id, 0, 2, "x")))
+            assertEquals(0, reassembler.pendingCount())
+            assertNull(reassembler.snapshot(id))
+        }
     }
 
     @Test
