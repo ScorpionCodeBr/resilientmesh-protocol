@@ -1472,6 +1472,144 @@ check("control-frame budget caps ack generation and rotation forwarding", () => 
 });
 
 
+check("same-pair rotation with another encryption key is never flooded", () => {
+  // First valid wins pins the SIGNED FIELDS, not just the
+  // (old, new) pair (SPEC section 4.6): a thief holding the old
+  // key can sign a second valid rotation naming the same pair
+  // with the thief's X25519 key. A relay whose genuine forwarding
+  // was budget-suppressed must not flood that frame -- downstream
+  // would encrypt to the thief -- and must not let it block the
+  // genuine copy's retry either. A node whose FIRST copy is the
+  // thief's still applies it; that race is the honest limit.
+  let nowMs = 1_700_000_000_000;
+  const { node: b, frames: bOut } = capturingNode({
+    name: "B",
+    now: () => nowMs,
+    controlFrameBudget: 1,
+    controlFrameWindowMs: 10_000,
+  });
+  const rotationFrame = (oldId, newPubkey, encPubkey) => {
+    const fields = {
+      old_pubkey: oldId.signingPubkey,
+      new_pubkey: newPubkey,
+      new_enc_pubkey: encPubkey,
+      timestamp_us: nowMs * 1000,
+      ttl: 5,
+    };
+    const signingBytes = encodeCbor(
+      new Map([
+        [1, "RMP-ROTATE"],
+        [2, fields.old_pubkey],
+        [3, fields.new_pubkey],
+        [4, fields.new_enc_pubkey],
+        [5, fields.timestamp_us],
+      ]),
+    );
+    return encodeRotation({ ...fields, signature: oldId.sign(signingBytes) });
+  };
+  // Spend the single budget unit forwarding an unrelated rotation.
+  const other = Identity.generate("X");
+  const otherNew = Identity.generate("X");
+  assert.equal(
+    b.receive(rotationFrame(other, otherNew.signingPubkey, otherNew.encryptionPubkey)),
+    "rotation",
+  );
+  assert.equal(bOut.length, 1);
+  const old = Identity.generate("D");
+  const fresh = Identity.generate("D");
+  const thief = Identity.generate("T");
+  const genuine = rotationFrame(old, fresh.signingPubkey, fresh.encryptionPubkey);
+  assert.equal(b.receive(genuine), "rotation");
+  assert.equal(b.resolve(old.nodeId), fresh.nodeId); // applied only
+  assert.equal(bOut.length, 1); // forwarding suppressed
+  nowMs += 10_001;
+  const evil = rotationFrame(old, fresh.signingPubkey, thief.encryptionPubkey);
+  assert.ok(decodeRotation(evil).verify());
+  b.receive(evil);
+  assert.equal(bOut.length, 1); // never flooded
+  assert.ok(b.knownEncryptionKey(fresh.nodeId).equals(fresh.encryptionPubkey));
+  // A re-signed copy of the SAME keys at a later timestamp (nowMs
+  // has advanced) is a different announcement -- the owner signs
+  // once (SPEC section 4.6) -- so it is not flooded either. The
+  // pin is the exact signed fields, not the X25519 key alone.
+  const resigned = rotationFrame(old, fresh.signingPubkey, fresh.encryptionPubkey);
+  assert.ok(decodeRotation(resigned).verify());
+  b.receive(resigned);
+  assert.equal(bOut.length, 1);
+  // The genuine exact copy still retries and forwards once, with
+  // the real encryption key.
+  assert.equal(b.receive(genuine), "rotation");
+  assert.equal(bOut.length, 2);
+  assert.ok(decodeRotation(bOut[1]).new_enc_pubkey.equals(fresh.encryptionPubkey));
+});
+
+check("different genuine revocation does not block the recorded retry", () => {
+  // Mirror of the rotation pin: a different genuine revocation
+  // of the same key (the thief can sign one with another reason)
+  // used to be remembered as seen, so a budget-suppressed
+  // recorded revocation never flooded from this relay and
+  // downstream kept accepting the stolen key.
+  let nowMs = 1_700_000_000_000;
+  const { node: b, frames: bOut } = capturingNode({
+    name: "B",
+    now: () => nowMs,
+    controlFrameBudget: 1,
+    controlFrameWindowMs: 10_000,
+  });
+  const signed = (marker, fields, signer) =>
+    signer.sign(
+      encodeCbor(new Map([[1, marker], ...fields])),
+    );
+  const other = Identity.generate("X");
+  const otherNew = Identity.generate("X2");
+  const rotFields = {
+    old_pubkey: other.signingPubkey,
+    new_pubkey: otherNew.signingPubkey,
+    new_enc_pubkey: otherNew.encryptionPubkey,
+    timestamp_us: nowMs * 1000,
+    ttl: 5,
+  };
+  b.receive(
+    encodeRotation({
+      ...rotFields,
+      signature: signed(
+        "RMP-ROTATE",
+        [[2, rotFields.old_pubkey], [3, rotFields.new_pubkey],
+         [4, rotFields.new_enc_pubkey], [5, rotFields.timestamp_us]],
+        other,
+      ),
+    }),
+  );
+  assert.equal(bOut.length, 1); // budget spent
+  const victim = Identity.generate("V");
+  const revocation = (reason) => {
+    const fields = {
+      pubkey: victim.signingPubkey,
+      revoker_pubkey: victim.signingPubkey,
+      reason,
+      timestamp_us: nowMs * 1000,
+      ttl: 5,
+    };
+    return encodeRevocation({
+      ...fields,
+      signature: signed(
+        "RMP-REVOKE",
+        [[2, fields.pubkey], [3, fields.revoker_pubkey],
+         [4, reason], [5, fields.timestamp_us]],
+        victim,
+      ),
+    });
+  };
+  const genuine = revocation("compromised");
+  assert.equal(b.receive(genuine), "revocation");
+  assert.equal(bOut.length, 1); // suppressed
+  nowMs += 10_001;
+  assert.equal(b.receive(revocation("lost")), "revocation");
+  assert.equal(bOut.length, 1); // variant never flooded
+  assert.equal(b.receive(genuine), "revocation");
+  assert.equal(bOut.length, 2); // recorded copy still retries
+});
+
 // -- routed ACKs (SPEC section 6.6): breadcrumbs carry ACKs back
 // along the fragments' return path instead of flooding them,
 // mirroring tests/test_ack.py. Simulation only: frames cross

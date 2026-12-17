@@ -476,6 +476,221 @@ def test_suppressed_rotation_retry_rejects_forged_and_conflicting_copies():
     assert rotations_by_b() == 1
 
 
+def test_same_pair_rotation_with_other_encryption_key_is_never_flooded():
+    """First valid wins pins the SIGNED FIELDS, not just the
+    (old, new) pair (SPEC section 4.6). A thief holding the old
+    key can sign a second, perfectly valid rotation naming the
+    same old and new Ed25519 keys but the THIEF's X25519 key.
+    When the genuine forwarding was budget-suppressed (applied
+    locally, not in the seen set), that second frame read as a
+    verified duplicate and the relay flooded it: downstream
+    nodes that never saw the genuine frame applied the thief's
+    encryption key, and the mesh diverged on which key encrypts
+    to the rotated node. Now only an exact copy of the recorded
+    signed fields retries the forwarding; the same-pair conflict
+    is neither flooded nor remembered, so the genuine copy still
+    forwards exactly once and downstream learns the real key.
+    Honest limit, unchanged: a node whose FIRST copy is the
+    thief's still applies it -- the stolen-key race is decided
+    by arrival order, and the defense is revocation."""
+    from rmp.fragment import Fragment, encode_fragment
+    from rmp.presence import NeighborTable
+    from rmp.rotation import RotationAnnouncement, is_rotation
+    from rmp.transports import SimulatedMedium
+
+    class CountingMedium(SimulatedMedium):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.emissions = []
+
+        def transmit(self, sender_id, profile, data, packet_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit(sender_id, profile, data, packet_id)
+
+        def transmit_to(self, sender_id, profile, data, packet_id, target_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit_to(
+                sender_id, profile, data, packet_id, target_id
+            )
+
+    clock = FakeClock()
+    medium = CountingMedium(seed=7)
+    a = make_node("A", medium=medium)
+    b = make_node(
+        "B",
+        medium=medium,
+        presence=NeighborTable(clock=clock),
+        control_frame_budget=1,
+        control_frame_window_s=60.0,
+    )
+    c = make_node("C", medium=medium)
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 120, 0)
+
+    def rotations_by_b():
+        return sum(
+            1
+            for sender, raw in medium.emissions
+            if sender == b.node_id and is_rotation(raw)
+        )
+
+    fragment = encode_fragment(
+        Fragment(
+            packet_id=f"{2:032x}",
+            index=0,
+            total=2,
+            data=b"chunk",
+            destination=b.node_id,
+            ttl=5,
+        )
+    )
+    assert b.receive(fragment, from_node=a.node_id) == "fragment"
+    old = Identity.generate("D")
+    new = Identity.generate("D")
+    thief = Identity.generate("T")
+    announcement = RotationAnnouncement.create(old, new)
+    assert b.receive(announcement.to_bytes(), from_node=a.node_id) == "rotation"
+    assert rotations_by_b() == 0  # budget-suppressed, applied only
+
+    clock.advance(61)
+    # Same old/new Ed25519 pair, the thief's X25519 key, validly
+    # signed with the stolen old key.
+    unsigned = RotationAnnouncement(
+        old_pubkey=announcement.old_pubkey,
+        new_pubkey=announcement.new_pubkey,
+        new_enc_pubkey=thief.encryption_public_key_bytes,
+        timestamp_us=announcement.timestamp_us,
+        ttl=announcement.ttl,
+    )
+    evil = RotationAnnouncement(
+        old_pubkey=unsigned.old_pubkey,
+        new_pubkey=unsigned.new_pubkey,
+        new_enc_pubkey=unsigned.new_enc_pubkey,
+        timestamp_us=unsigned.timestamp_us,
+        ttl=unsigned.ttl,
+        signature=old.sign(unsigned.signing_bytes()),
+    )
+    assert evil.verify()
+    assert b.receive(evil.to_bytes(), from_node=a.node_id) == "rotation"
+    assert rotations_by_b() == 0
+    assert c.rotation_for(old.node_id) is None
+    assert b.known_encryption_key(new.node_id) == new.encryption_public_key_bytes
+
+    # A re-signed copy of the SAME keys at a different timestamp is
+    # a different announcement, not the recorded one: the owner
+    # signs once (SPEC section 4.6), so it is not flooded either.
+    # This is why the pin is the exact signed fields and not the
+    # X25519 key alone.
+    unsigned2 = RotationAnnouncement(
+        old_pubkey=announcement.old_pubkey,
+        new_pubkey=announcement.new_pubkey,
+        new_enc_pubkey=announcement.new_enc_pubkey,
+        timestamp_us=announcement.timestamp_us + 1_000_000,
+        ttl=announcement.ttl,
+    )
+    resigned = RotationAnnouncement(
+        old_pubkey=unsigned2.old_pubkey,
+        new_pubkey=unsigned2.new_pubkey,
+        new_enc_pubkey=unsigned2.new_enc_pubkey,
+        timestamp_us=unsigned2.timestamp_us,
+        ttl=unsigned2.ttl,
+        signature=old.sign(unsigned2.signing_bytes()),
+    )
+    assert resigned.verify()
+    assert b.receive(resigned.to_bytes(), from_node=a.node_id) == "rotation"
+    assert rotations_by_b() == 0
+
+    # The genuine exact copy still retries and forwards once;
+    # downstream learns the real encryption key, not the thief's.
+    assert b.receive(announcement.to_bytes(), from_node=a.node_id) == "rotation"
+    assert rotations_by_b() == 1
+    assert c.rotation_for(old.node_id) == new.node_id
+    assert c.known_encryption_key(new.node_id) == new.encryption_public_key_bytes
+
+
+def test_different_genuine_revocation_does_not_block_the_recorded_retry():
+    """Hidden mirror of the rotation pin (SPEC section 4.6): a
+    DIFFERENT genuine revocation of the same key -- the thief who
+    stole it can sign one with another reason -- used to be
+    remembered in the seen set, so when the recorded revocation's
+    forwarding had been budget-suppressed, the genuine copy then
+    read as seen and NO revocation ever flooded from this relay:
+    downstream kept accepting the stolen key. Now a mismatch is
+    neither flooded nor remembered, and the exact recorded copy
+    still retries and forwards once."""
+    from rmp.presence import NeighborTable
+    from rmp.rotation import (
+        Revocation,
+        RotationAnnouncement,
+        is_revocation,
+    )
+    from rmp.transports import SimulatedMedium
+
+    class CountingMedium(SimulatedMedium):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.emissions = []
+
+        def transmit(self, sender_id, profile, data, packet_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit(sender_id, profile, data, packet_id)
+
+        def transmit_to(self, sender_id, profile, data, packet_id, target_id):
+            self.emissions.append((sender_id, data))
+            return super().transmit_to(
+                sender_id, profile, data, packet_id, target_id
+            )
+
+    clock = FakeClock()
+    medium = CountingMedium(seed=9)
+    a = make_node("A", medium=medium)
+    b = make_node(
+        "B",
+        medium=medium,
+        presence=NeighborTable(clock=clock),
+        control_frame_budget=1,
+        control_frame_window_s=60.0,
+    )
+    c = make_node("C", medium=medium)
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 120, 0)
+
+    def revocations_by_b():
+        return sum(
+            1
+            for sender, raw in medium.emissions
+            if sender == b.node_id and is_revocation(raw)
+        )
+
+    # Spend the single budget unit forwarding an unrelated rotation.
+    spent = RotationAnnouncement.create(
+        Identity.generate("X"), Identity.generate("X2")
+    )
+    assert b.receive(spent.to_bytes(), from_node=a.node_id) == "rotation"
+    victim = Identity.generate("V")
+    genuine = Revocation.create(victim, victim.public_key_bytes, "compromised")
+    assert b.receive(genuine.to_bytes(), from_node=a.node_id) == "revocation"
+    assert b.key_registry.is_revoked(victim.node_id)
+    assert revocations_by_b() == 0  # budget-suppressed
+
+    clock.advance(61)
+    # Same stolen key, another reason: perfectly genuine, different
+    # signed fields.
+    variant = Revocation.create(victim, victim.public_key_bytes, "lost")
+    assert variant.verify()
+    assert b.receive(variant.to_bytes(), from_node=a.node_id) == "revocation"
+    assert revocations_by_b() == 0  # never flooded
+    assert not c.key_registry.is_revoked(victim.node_id)
+
+    # The recorded exact copy still retries: downstream learns the
+    # revocation.
+    assert b.receive(genuine.to_bytes(), from_node=a.node_id) == "revocation"
+    assert revocations_by_b() == 1
+    assert c.key_registry.is_revoked(victim.node_id)
+
+
 def test_control_frames_over_200_bytes_or_extra_keys_rejected():
     """SPEC 6.3: every control frame fits one 200-byte LoRa frame
     and carries exactly the encoder's keys — no extra fields, even

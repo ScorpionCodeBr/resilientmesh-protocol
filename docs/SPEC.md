@@ -789,12 +789,17 @@ a rotation or revocation still applies locally, and suppression
 leaves no state that blocks a later retry — a suppressed
 partial ACK is not recorded as sent, a suppressed forward is
 not marked seen, so a later genuine duplicate copy attempts
-the forward again once the window slides. Only a genuine
-duplicate of the recorded frame may retry that way: a forged
-copy (the registry answers "duplicate" before verifying) is
-neither forwarded nor remembered, and a conflicting second
-rotation/revocation for the same key is remembered and never
-flooded (first valid wins, section 4.6). The budget and window
+the forward again once the window slides. Only an exact copy
+of the recorded frame may retry that way: a forged copy (the
+registry answers "duplicate" before verifying) is neither
+forwarded nor remembered; a conflicting rotation naming a
+different new key is remembered under its own old/new pair and
+never flooded, which cannot block the recorded pair; and a
+same-pair rotation or a revocation whose signed fields differ
+from the recorded frame is dropped unremembered and unflooded,
+valid or not, because remembering it would mark the recorded
+frame's suppressed forwarding as done (first valid wins in the
+registry, section 4.6). The budget and window
 are node options in all four implementations
 (`control_frame_budget`/`control_frame_window_s`,
 `controlFrameBudget`/`controlFrameWindowMs`,
@@ -909,15 +914,44 @@ Rules:
 
 * **First valid announcement wins.** For one old key there is exactly
   one legitimate rotation: the owner signs it once. A second,
-  different announcement for the same old key is ignored.
+  different announcement for the same old key is ignored. The win
+  pins the **signed fields**, not just the (old, new) pair: a thief
+  holding the old key can sign a second valid rotation naming the
+  same pair with the thief's X25519 key, and a relay that applied
+  the genuine frame must never flood that one — downstream nodes
+  would encrypt to the thief and the mesh would diverge on the
+  encryption key. Only an exact copy of the recorded signed fields
+  (TTL may differ hop to hop) counts as a duplicate worth
+  forwarding, as the retry of a budget-suppressed emission; a
+  mismatch is neither flooded nor remembered, for rotations and
+  revocations alike — remembering a different genuine revocation
+  of the same key once made the recorded copy read as seen, so no
+  revocation flooded from that relay at all. A node whose *first*
+  copy is the thief's still applies it: that race is the honest
+  limit below, and the defense is revocation. The pin is the exact
+  signed fields, not the X25519 key alone, on purpose: the owner
+  signs once and no implementation has a re-signing path, so a
+  re-signed copy at a different timestamp can only come from
+  whoever holds the old private key, and an exact copy inherits
+  the verification the recorded frame already passed (the same
+  rule revocations already used). The price is stated plainly: if
+  the exact frame is lost everywhere a relay suppressed it, a
+  re-signed variant will not revive forwarding there — the
+  recorded frame itself must arrive again. The pin lives only in
+  the in-memory registry: a restarted node (the registry is not
+  persisted), or one that evicted the entry at the 1,024 cap
+  below, has forgotten the first frame and first valid wins again
+  from whatever copy arrives next.
 * **Timestamps are a skew guard, not an expiry.** A rotation or
   revocation dated more than 5 minutes in the future is rejected
   (same guard as beacons). Old announcements stay valid: they travel
   by store-and-forward and can legitimately arrive late.
 * **Bounded memory.** At most 1,024 rotations and 1,024 revocations
   are kept; when full, the oldest entry is forgotten first.
-  Forgetting a rotation only means "resolve stops here": packets
-  addressed to the old id still reach the node through its alias.
+  Forgetting a rotation means "resolve stops here" -- packets
+  addressed to the old id still reach the node through its alias --
+  and, as stated above, the exact-copy pin is gone with the entry:
+  the next valid copy for that old key wins again.
 * **Flood deduplication is written only for accepted frames.** A
   rotation/revocation is remembered as "seen" only once the
   registry applies it (or it duplicates one already recorded).
@@ -2515,9 +2549,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 374 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 75 vector/negative checks, 95 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 165 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 388 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 75 vector/negative checks, 104 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 175 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

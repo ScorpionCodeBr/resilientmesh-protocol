@@ -185,7 +185,7 @@ def test_registry_rotation_chain_and_cycle_guard():
     # announcement wins per old key), but the resolver still guards
     # against one — e.g. a registry restored from untrusted data.
     # Seed a 2-cycle directly and check resolve terminates.
-    registry._rotations[c.node_id] = a.node_id
+    registry._rotations[c.node_id] = _rotation(c, a)
     assert registry.resolve(a.node_id) in {a.node_id, b.node_id, c.node_id}
 
 

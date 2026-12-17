@@ -2774,13 +2774,29 @@ class MeshNode(
             rememberRotation(key)
             return
         }
-        if (result == "duplicate" && !announcement.verify()) {
+        if (result == "duplicate") {
             // The registry answers "duplicate" before verifying,
-            // so a forged copy naming the recorded old/new pair
-            // reaches here too. It is neither forwarded nor
-            // remembered: remembering it would block the genuine
-            // copy's forwarding retry (see the budget below).
-            return
+            // and the recorded (old, new) pair alone does not
+            // identify the genuine frame: a thief holding the old
+            // key can sign a second valid rotation naming the same
+            // pair with the THIEF's X25519 key, and flooding it
+            // would make downstream nodes encrypt to the thief.
+            // Only an exact copy of the recorded signed fields
+            // (TTL may differ) falls through, as the retry of a
+            // budget-suppressed forwarding; anything else --
+            // forged, or genuine with different signed fields --
+            // is neither forwarded nor remembered, so it cannot
+            // block the genuine copy's retry. A node whose FIRST
+            // copy is the thief's still applies it (SPEC section
+            // 4.6 honest limit; the defense is revocation).
+            val known = keyRegistry.recordedRotation(announcement.oldNodeId)
+            val same = known != null &&
+                known.oldPubkey.contentEquals(announcement.oldPubkey) &&
+                known.newPubkey.contentEquals(announcement.newPubkey) &&
+                known.newEncPubkey.contentEquals(announcement.newEncPubkey) &&
+                known.timestampUs == announcement.timestampUs &&
+                known.signature.contentEquals(announcement.signature)
+            if (!same) return
         }
         if (result == "applied") {
             // The announcement carries the new X25519 key: peers
@@ -2848,11 +2864,12 @@ class MeshNode(
             // Only a duplicate copy of the recorded revocation
             // itself (same signed fields; TTL may differ hop to
             // hop) falls through, as the retry of a
-            // budget-suppressed forwarding. A forged copy is
-            // neither forwarded nor remembered (remembering it
-            // would block the genuine retry); a different genuine
-            // revocation of the same key is remembered and never
-            // flooded — first valid wins, as before the budget.
+            // budget-suppressed forwarding. A mismatch is neither
+            // forwarded nor remembered, forged or genuine:
+            // remembering a different genuine revocation of the
+            // same key (the thief can sign one with another
+            // reason) made the recorded copy read as seen, so no
+            // revocation ever flooded from this relay.
             val known = keyRegistry.revocationFor(revocation.nodeId)
             val same = known != null &&
                 known.pubkey.contentEquals(revocation.pubkey) &&
@@ -2860,12 +2877,7 @@ class MeshNode(
                 known.reason == revocation.reason &&
                 known.timestampUs == revocation.timestampUs &&
                 known.signature.contentEquals(revocation.signature)
-            if (!same) {
-                if (revocation.verify(trustedOfficialKeyBytes())) {
-                    rememberRevocation(revocation.nodeId)
-                }
-                return
-            }
+            if (!same) return
         }
         if (result == "applied") {
             // Local application happens even when the forwarding

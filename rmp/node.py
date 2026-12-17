@@ -2828,13 +2828,41 @@ class Node:
             # and the mesh would diverge.
             self._remember_rotation(key)
             return
-        if result == "duplicate" and not announcement.verify():
-            # The registry answers "duplicate" before verifying, so
-            # a forged copy naming the recorded old/new pair
-            # reaches here too. It is neither forwarded nor
-            # remembered: remembering it would block the genuine
-            # copy's forwarding retry (see the budget below).
-            return
+        if result == "duplicate":
+            # The registry answers "duplicate" before verifying, and
+            # the recorded (old, new) pair alone does not identify
+            # the genuine frame: a thief holding the old key can
+            # sign a second valid rotation naming the same pair
+            # with the THIEF's X25519 key. Flooding that would make
+            # downstream nodes that never saw the genuine frame
+            # encrypt to the thief -- the mesh diverging on the
+            # encryption key. So only an exact copy of the recorded
+            # signed fields (TTL may differ hop to hop) falls
+            # through, as the retry of a budget-suppressed
+            # forwarding. Anything else -- forged, or genuine with
+            # different signed fields -- is neither forwarded nor
+            # remembered: remembering it under the genuine pair
+            # would block the genuine copy's retry (see the budget
+            # below). A node whose FIRST copy is the thief's still
+            # applies it; that race is the honest limit of SPEC
+            # section 4.6, and the defense is revocation.
+            known = self.key_registry.recorded_rotation(
+                announcement.old_node_id
+            )
+            if known is None or (
+                known.old_pubkey,
+                known.new_pubkey,
+                known.new_enc_pubkey,
+                known.timestamp_us,
+                known.signature,
+            ) != (
+                announcement.old_pubkey,
+                announcement.new_pubkey,
+                announcement.new_enc_pubkey,
+                announcement.timestamp_us,
+                announcement.signature,
+            ):
+                return
         if result == "applied":
             # The announcement carries the new X25519 key: peers
             # encrypt to it immediately, even if they never saw
@@ -2903,11 +2931,13 @@ class Node:
             # Only a duplicate copy of the recorded revocation
             # itself (same signed fields; TTL may differ hop to
             # hop) falls through, as the retry of a
-            # budget-suppressed forwarding. A forged copy is
-            # neither forwarded nor remembered (remembering it
-            # would block the genuine retry); a different genuine
-            # revocation of the same key is remembered and never
-            # flooded — first valid wins, as before the budget.
+            # budget-suppressed forwarding. A mismatch is neither
+            # forwarded nor remembered, forged or genuine:
+            # remembering a different genuine revocation of the
+            # same key (the thief who stole it can sign one with
+            # another reason) made the recorded copy read as seen,
+            # so NO revocation ever flooded from this relay and
+            # downstream kept accepting the stolen key.
             known = self.key_registry.revocation_for(revocation.node_id)
             if known is None or (
                 known.pubkey,
@@ -2922,8 +2952,6 @@ class Node:
                 revocation.timestamp_us,
                 revocation.signature,
             ):
-                if revocation.verify(self.trusted_official_keys):
-                    self._remember_revocation(revocation.node_id)
                 return
         if result == "applied":
             self.neighbors.discard(revocation.node_id)

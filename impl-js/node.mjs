@@ -1151,7 +1151,7 @@ export class MeshNode {
     const seen = new Set([nodeId]);
     let current = nodeId;
     for (let hop = 0; hop < MAX_RESOLVE_HOPS; hop++) {
-      const next = this._rotations.get(current);
+      const next = this._rotations.get(current)?.new_node_id;
       if (next === undefined || seen.has(next)) return current;
       seen.add(next);
       current = next;
@@ -1172,7 +1172,7 @@ export class MeshNode {
   // (mirrors the Rust node's rotation_for). One hop only —
   // resolve() follows the whole chain.
   rotationFor(oldNodeId) {
-    return this._rotations.get(oldNodeId) ?? null;
+    return this._rotations.get(oldNodeId)?.new_node_id ?? null;
   }
 
   // The signed revocation that killed nodeId, or null when it is
@@ -1434,7 +1434,10 @@ export class MeshNode {
     if (this.isRevoked(announcement.old_node_id)) return "revoked-origin";
     while (this._rotations.size >= this.maxRotations)
       this._rotations.delete(this._rotations.keys().next().value);
-    this._rotations.set(announcement.old_node_id, announcement.new_node_id);
+    // The whole signed announcement is kept, not just the new
+    // id: first valid wins must pin the signed fields -- above
+    // all the new X25519 key (see _handleRotation).
+    this._rotations.set(announcement.old_node_id, announcement);
     return "applied";
   }
 
@@ -1465,7 +1468,8 @@ export class MeshNode {
     if (result !== "applied" && result !== "duplicate") return "invalid";
     if (
       result === "duplicate" &&
-      this._rotations.get(announcement.old_node_id) !== announcement.new_node_id
+      this._rotations.get(announcement.old_node_id)?.new_node_id !==
+        announcement.new_node_id
     ) {
       // A conflicting second rotation for the same old key: the
       // registry keeps the first, and this node does not forward
@@ -1475,12 +1479,28 @@ export class MeshNode {
       this._rememberSeen(this._seenRotations, key, this.maxSeenRotations);
       return "rotation";
     }
-    if (result === "duplicate" && !announcement.verify()) {
-      // The registry answers "duplicate" before verifying, so a
-      // forged copy naming the recorded old/new pair reaches
-      // here too. Neither forwarded nor remembered: remembering
-      // it would block the genuine copy's forwarding retry.
-      return "invalid";
+    if (result === "duplicate") {
+      // The registry answers "duplicate" before verifying, and
+      // the recorded (old, new) pair alone does not identify the
+      // genuine frame: a thief holding the old key can sign a
+      // second valid rotation naming the same pair with the
+      // THIEF's X25519 key, and flooding it would make downstream
+      // nodes encrypt to the thief. Only an exact copy of the
+      // recorded signed fields (TTL may differ) falls through, as
+      // the retry of a budget-suppressed forwarding; anything
+      // else -- forged, or genuine with different signed fields --
+      // is neither forwarded nor remembered, so it cannot block
+      // the genuine copy's retry. A node whose FIRST copy is the
+      // thief's still applies it (SPEC section 4.6 honest limit).
+      const known = this._rotations.get(announcement.old_node_id);
+      const same =
+        known &&
+        known.old_pubkey.equals(announcement.old_pubkey) &&
+        known.new_pubkey.equals(announcement.new_pubkey) &&
+        known.new_enc_pubkey.equals(announcement.new_enc_pubkey) &&
+        known.timestamp_us === announcement.timestamp_us &&
+        known.signature.equals(announcement.signature);
+      if (!same) return "invalid";
     }
     if (result === "applied") {
       // Local application happens even when forwarding below is
@@ -1521,9 +1541,11 @@ export class MeshNode {
       // a duplicate copy of the recorded revocation itself
       // (same signed fields; TTL may differ hop to hop) falls
       // through, as the retry of a budget-suppressed forwarding.
-      // A forged copy is neither forwarded nor remembered; a
-      // different genuine revocation of the same key is
-      // remembered and never flooded — first valid wins.
+      // A mismatch is neither forwarded nor remembered, forged
+      // or genuine: remembering a different genuine revocation
+      // of the same key (the thief can sign one with another
+      // reason) made the recorded copy read as seen, so no
+      // revocation ever flooded from this relay.
       const known = this._revocations.get(revocation.node_id);
       const same =
         known &&
@@ -1532,15 +1554,7 @@ export class MeshNode {
         known.reason === revocation.reason &&
         known.timestamp_us === revocation.timestamp_us &&
         known.signature.equals(revocation.signature);
-      if (!same) {
-        if (revocation.verify(this.trustedOfficialKeys))
-          this._rememberSeen(
-            this._seenRevocations,
-            revocation.node_id,
-            this.maxSeenRevocations,
-          );
-        return "revocation";
-      }
+      if (!same) return "revocation";
     }
     if (result === "applied") {
       // Local application happens even when forwarding below is

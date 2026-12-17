@@ -452,8 +452,11 @@ class KeyRegistry(
     val maxRotations: Int = DEFAULT_MAX_ROTATIONS,
     val maxRevocations: Int = DEFAULT_MAX_REVOCATIONS,
 ) {
-    // old node_id -> new node_id (insertion order, for eviction)
-    private val rotations = LinkedHashMap<String, String>()
+    // old node_id -> the recorded announcement itself (insertion
+    // order, for eviction). The whole signed frame is kept, not
+    // just the new id: first valid wins must pin the signed
+    // fields -- above all the new X25519 key (see MeshNode).
+    private val rotations = LinkedHashMap<String, RotationAnnouncement>()
 
     // revoked node_id -> revocation that killed it
     private val revocations = LinkedHashMap<String, Revocation>()
@@ -480,13 +483,17 @@ class KeyRegistry(
         if (rotations.size >= maxRotations) {
             rotations.remove(rotations.keys.first())
         }
-        rotations[announcement.oldNodeId] = announcement.newNodeId
+        rotations[announcement.oldNodeId] = announcement
         return "applied"
     }
 
     /** The node_id `oldNodeId` rotated to, or null when unknown. */
     @Synchronized
-    fun rotationFor(oldNodeId: String): String? = rotations[oldNodeId]
+    fun rotationFor(oldNodeId: String): String? = rotations[oldNodeId]?.newNodeId
+
+    /** The recorded rotation announcement for `oldNodeId`, or null when unknown -- the signed fields first-valid-wins pinned. */
+    @Synchronized
+    fun recordedRotation(oldNodeId: String): RotationAnnouncement? = rotations[oldNodeId]
 
     /**
      * Follow the rotation chain from `nodeId` to the current id.
@@ -500,7 +507,7 @@ class KeyRegistry(
         seen.add(nodeId)
         var current = nodeId
         repeat(MAX_RESOLVE_HOPS) {
-            val next = rotations[current] ?: return current
+            val next = rotations[current]?.newNodeId ?: return current
             if (next in seen) return current
             seen.add(next)
             current = next
@@ -561,7 +568,7 @@ class KeyRegistry(
         val seen = HashSet<String>()
         seen.add(nodeId)
         for (ignored in 0 until MAX_RESOLVE_HOPS) {
-            val next = rotations[resolved] ?: break
+            val next = rotations[resolved]?.newNodeId ?: break
             if (next in seen) break
             seen.add(next)
             resolved = next

@@ -249,6 +249,18 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "captured pre-restart beacon cannot ping-pong presence"),
         "Rust": (f"{RS}/node.rs", "captured_pre_restart_beacon_cannot_ping_pong_presence"),
     },
+    "same-pair rotation with another encryption key never flooded": {
+        "Python": (f"{PY}/test_limits.py", "test_same_pair_rotation_with_other_encryption_key_is_never_flooded"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "same-pair rotation with another encryption key is never flooded"),
+        "JavaScript": (f"{JS}/test-node.mjs", "same-pair rotation with another encryption key is never flooded"),
+        "Rust": (f"{RS}/node.rs", "same_pair_rotation_with_other_encryption_key_is_never_flooded"),
+    },
+    "different genuine revocation does not block the recorded retry": {
+        "Python": (f"{PY}/test_limits.py", "test_different_genuine_revocation_does_not_block_the_recorded_retry"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "different genuine revocation does not block the recorded retry"),
+        "JavaScript": (f"{JS}/test-node.mjs", "different genuine revocation does not block the recorded retry"),
+        "Rust": (f"{RS}/node.rs", "different_genuine_revocation_does_not_block_the_recorded_retry"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

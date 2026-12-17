@@ -4875,6 +4875,115 @@ class MeshNodeTest {
         node.stop()
     }
     @Test
+    fun `same-pair rotation with another encryption key is never flooded`() {
+        // First valid wins pins the SIGNED FIELDS, not just the
+        // (old, new) pair (SPEC section 4.6): a thief holding the
+        // old key can sign a second valid rotation naming the same
+        // pair with the thief's X25519 key. A relay whose genuine
+        // forwarding was budget-suppressed must not flood that
+        // frame -- downstream would encrypt to the thief -- and
+        // must not let it block the genuine copy's retry. A node
+        // whose FIRST copy is the thief's still applies it; that
+        // race is the honest limit, and the defense is revocation.
+        var nowMs = 1_000_000L
+        val medium = FakeMedium()
+        val node = MeshNode(
+            identity = Identity.generate("node"),
+            transports = listOf(
+                FakeTransport("wifi-direct", 1_000_000, medium, "node"),
+            ),
+            presence = NeighborTable(clock = { nowMs }),
+            controlFrameBudget = 1,
+            controlFrameWindowMs = 60_000,
+        )
+        val transport = node.transports[0] as FakeTransport
+        node.receive(
+            RotationAnnouncement.create(
+                Identity.generate("x"), Identity.generate("x2"),
+            ).toBytes(),
+        )
+        assertEquals(1, transport.broadcastCalls)
+
+        val old = Identity.generate("old")
+        val new = Identity.generate("new")
+        val thief = Identity.generate("thief")
+        val announcement = RotationAnnouncement.create(old, new)
+        node.receive(announcement.toBytes())
+        assertEquals(new.nodeId, node.resolve(old.nodeId))
+        assertEquals(1, transport.broadcastCalls) // suppressed
+
+        nowMs += 60_001
+        val unsigned = announcement.copy(
+            newEncPubkey = thief.encryptionPublicKeyBytes,
+            signature = ByteArray(0),
+        )
+        val evil = unsigned.copy(signature = old.sign(unsigned.signingBytes()))
+        assertTrue(evil.verify())
+        node.receive(evil.toBytes())
+        assertEquals(1, transport.broadcastCalls) // never flooded
+        assertEquals(new.nodeId, node.resolve(old.nodeId))
+
+        // A re-signed copy of the SAME keys at a different timestamp
+        // is a different announcement -- the owner signs once (SPEC
+        // section 4.6) -- so it is not flooded either. The pin is
+        // the exact signed fields, not the X25519 key alone.
+        val unsigned2 = announcement.copy(
+            timestampUs = announcement.timestampUs + 1_000_000,
+            signature = ByteArray(0),
+        )
+        val resigned = unsigned2.copy(
+            signature = old.sign(unsigned2.signingBytes()),
+        )
+        assertTrue(resigned.verify())
+        node.receive(resigned.toBytes())
+        assertEquals(1, transport.broadcastCalls)
+
+        node.receive(announcement.toBytes())
+        assertEquals(2, transport.broadcastCalls)
+        node.receive(announcement.toBytes())
+        assertEquals(2, transport.broadcastCalls)
+        node.stop()
+    }
+    @Test
+    fun `different genuine revocation does not block the recorded retry`() {
+        // Mirror of the rotation pin: a different genuine
+        // revocation of the same key (the thief can sign one with
+        // another reason) used to be remembered as seen, so a
+        // budget-suppressed recorded revocation never flooded
+        // from this relay and downstream kept accepting the
+        // stolen key.
+        var nowMs = 1_000_000L
+        val medium = FakeMedium()
+        val node = MeshNode(
+            identity = Identity.generate("node"),
+            transports = listOf(
+                FakeTransport("wifi-direct", 1_000_000, medium, "node"),
+            ),
+            presence = NeighborTable(clock = { nowMs }),
+            controlFrameBudget = 1,
+            controlFrameWindowMs = 60_000,
+        )
+        val transport = node.transports[0] as FakeTransport
+        node.receive(
+            RotationAnnouncement.create(
+                Identity.generate("x"), Identity.generate("x2"),
+            ).toBytes(),
+        )
+        assertEquals(1, transport.broadcastCalls)
+        val victim = Identity.generate("victim")
+        val genuine = Revocation.create(victim, victim.publicKeyBytes, "compromised")
+        node.receive(genuine.toBytes())
+        assertEquals(1, transport.broadcastCalls) // suppressed
+        nowMs += 60_001
+        node.receive(
+            Revocation.create(victim, victim.publicKeyBytes, "lost").toBytes(),
+        )
+        assertEquals(1, transport.broadcastCalls) // variant not flooded
+        node.receive(genuine.toBytes())
+        assertEquals(2, transport.broadcastCalls) // retry floods once
+        node.stop()
+    }
+    @Test
     fun `control frames over 200 bytes or with extra keys are rejected`() {
         // SPEC 6.3: a control frame is at most 200 bytes and its
         // map keys are exactly the keys the encoder writes. The

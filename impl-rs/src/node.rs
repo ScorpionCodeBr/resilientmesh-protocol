@@ -1211,8 +1211,11 @@ impl RevocationOutcome {
 pub struct KeyRegistry {
     max_rotations: usize,
     max_revocations: usize,
-    // Old node_id -> new node_id, insertion order (eviction).
-    rotations: Vec<(String, String)>,
+    // Old node_id -> the recorded announcement itself, insertion
+    // order (eviction). The whole signed frame is kept, not just
+    // the new id: first valid wins must pin the signed fields --
+    // above all the new X25519 key (see handle_rotation).
+    rotations: Vec<(String, Rotation)>,
     // Revoked node_id -> the revocation that killed it.
     revocations: Vec<(String, Revocation)>,
     // Locally blocked node_id -> reason (unsigned, this node only).
@@ -1262,10 +1265,8 @@ impl KeyRegistry {
         while self.rotations.len() >= self.max_rotations && !self.rotations.is_empty() {
             self.rotations.remove(0);
         }
-        self.rotations.push((
-            announcement.old_node_id.clone(),
-            announcement.new_node_id.clone(),
-        ));
+        self.rotations
+            .push((announcement.old_node_id.clone(), announcement.clone()));
         RotationOutcome::Applied
     }
 
@@ -1275,7 +1276,18 @@ impl KeyRegistry {
         self.rotations
             .iter()
             .find(|(old, _)| old == old_node_id)
-            .map(|(_, new)| new.as_str())
+            .map(|(_, recorded)| recorded.new_node_id.as_str())
+    }
+
+    /// The recorded rotation announcement for `old_node_id`, or
+    /// `None` when unknown -- the signed fields first-valid-wins
+    /// pinned, so a duplicate copy can be told from a conflicting
+    /// second announcement for the same (old, new) pair.
+    pub fn recorded_rotation(&self, old_node_id: &str) -> Option<&Rotation> {
+        self.rotations
+            .iter()
+            .find(|(old, _)| old == old_node_id)
+            .map(|(_, recorded)| recorded)
     }
 
     /// Follow the rotation chain from `node_id` to the current
@@ -4657,13 +4669,34 @@ impl MeshNode {
             self.remember_seen_rotation(key);
             return ReceiveStatus::Rotation;
         }
-        if result == RotationOutcome::Duplicate && !announcement.verify() {
-            // The registry answers Duplicate before verifying, so
-            // a forged copy naming the recorded old/new pair
-            // reaches here too. It is neither forwarded nor
-            // remembered: remembering it would block the genuine
-            // copy's forwarding retry (see the budget below).
-            return ReceiveStatus::Rotation;
+        if result == RotationOutcome::Duplicate {
+            // The registry answers Duplicate before verifying, and
+            // the recorded (old, new) pair alone does not identify
+            // the genuine frame: a thief holding the old key can
+            // sign a second valid rotation naming the same pair
+            // with the THIEF's X25519 key, and flooding it would
+            // make downstream nodes encrypt to the thief. Only an
+            // exact copy of the recorded signed fields (TTL may
+            // differ) falls through, as the retry of a
+            // budget-suppressed forwarding; anything else --
+            // forged, or genuine with different signed fields --
+            // is neither forwarded nor remembered, so it cannot
+            // block the genuine copy's retry. A node whose FIRST
+            // copy is the thief's still applies it (SPEC section
+            // 4.6 honest limit; the defense is revocation).
+            let same = self
+                .key_registry
+                .recorded_rotation(&announcement.old_node_id)
+                .is_some_and(|known| {
+                    known.old_pubkey == announcement.old_pubkey
+                        && known.new_pubkey == announcement.new_pubkey
+                        && known.new_enc_pubkey == announcement.new_enc_pubkey
+                        && known.timestamp_us == announcement.timestamp_us
+                        && known.signature == announcement.signature
+                });
+            if !same {
+                return ReceiveStatus::Rotation;
+            }
         }
         if result == RotationOutcome::Applied {
             // Local application is never suppressed by the
@@ -4776,14 +4809,12 @@ impl MeshNode {
             // flooded. Only a duplicate copy of the recorded
             // revocation itself (same signed fields; the TTL
             // may differ hop to hop) falls through, as the
-            // retry of a budget-suppressed forwarding. A forged
-            // copy is not remembered either: remembering it
-            // would block the genuine copy's retry.
-            let trusted_slices: Vec<&[u8]> =
-                trusted.iter().map(|key| key.as_slice()).collect();
-            if revocation.verify(&trusted_slices) {
-                self.remember_seen_revocation(revocation.node_id.clone());
-            }
+            // retry of a budget-suppressed forwarding. A mismatch
+            // is not remembered, forged or genuine: remembering a
+            // different genuine revocation of the same key (the
+            // thief can sign one with another reason) made the
+            // recorded copy read as seen, so no revocation ever
+            // flooded from this relay.
             return ReceiveStatus::Revocation;
         }
         if result == RevocationOutcome::Applied {
@@ -8785,6 +8816,118 @@ mod tests {
         assert_eq!(b_frames.borrow().len(), 4);
     }
 
+
+    #[test]
+    fn same_pair_rotation_with_other_encryption_key_is_never_flooded() {
+        // First valid wins pins the SIGNED FIELDS, not just the
+        // (old, new) pair (SPEC section 4.6): a thief holding the
+        // old key can sign a second valid rotation naming the same
+        // pair with the thief's X25519 key. A relay whose genuine
+        // forwarding was budget-suppressed must not flood that
+        // frame -- downstream would encrypt to the thief -- and
+        // must not let it block the genuine copy's retry. A node
+        // whose FIRST copy is the thief's still applies it; that
+        // race is the honest limit, and the defense is revocation.
+        let options = NodeOptions {
+            control_frame_budget: 1,
+            control_frame_window_ms: 10_000,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, b_frames, b_clock) = capturing_node_with(options, 2);
+        let other = plain_node("X", 11);
+        let other_new = plain_node("X2", 12);
+        let spent = encode_rotation(&make_rotation(&other, &other_new)).unwrap();
+        assert_eq!(b.receive(&spent), ReceiveStatus::Rotation);
+        assert_eq!(b_frames.borrow().len(), 1); // budget spent
+
+        let old = plain_node("old", 7);
+        let new = plain_node("new", 8);
+        let thief = plain_node("thief", 13);
+        let genuine = make_rotation(&old, &new);
+        let genuine_frame = encode_rotation(&genuine).unwrap();
+        assert_eq!(b.receive(&genuine_frame), ReceiveStatus::Rotation);
+        assert_eq!(b.resolve(&old.node_id), new.node_id);
+        assert_eq!(b_frames.borrow().len(), 1); // forwarding suppressed
+
+        b_clock.set(T0 + 10_001);
+        let mut evil = genuine.clone();
+        evil.new_enc_pubkey = thief.encryption_pubkey().to_vec();
+        evil.signature = old
+            .identity
+            .sign(&evil.signing_bytes().unwrap())
+            .to_vec();
+        assert!(evil.verify());
+        let evil_frame = encode_rotation(&evil).unwrap();
+        assert_eq!(b.receive(&evil_frame), ReceiveStatus::Rotation);
+        assert_eq!(b_frames.borrow().len(), 1); // never flooded
+        assert_eq!(
+            b.known_encryption_key(&new.node_id),
+            Some(new.encryption_pubkey())
+        );
+
+        // A re-signed copy of the SAME keys at a different
+        // timestamp is a different announcement -- the owner signs
+        // once (SPEC section 4.6) -- so it is not flooded either.
+        // The pin is the exact signed fields, not the X25519 key
+        // alone.
+        let mut resigned = genuine.clone();
+        resigned.timestamp_us += 1_000_000;
+        resigned.signature = old
+            .identity
+            .sign(&resigned.signing_bytes().unwrap())
+            .to_vec();
+        assert!(resigned.verify());
+        let resigned_frame = encode_rotation(&resigned).unwrap();
+        assert_eq!(b.receive(&resigned_frame), ReceiveStatus::Rotation);
+        assert_eq!(b_frames.borrow().len(), 1);
+
+        assert_eq!(b.receive(&genuine_frame), ReceiveStatus::Rotation);
+        assert_eq!(b_frames.borrow().len(), 2);
+        assert_eq!(
+            decode_rotation(&b_frames.borrow()[1]).unwrap().new_enc_pubkey,
+            new.encryption_pubkey().to_vec()
+        );
+    }
+
+    #[test]
+    fn different_genuine_revocation_does_not_block_the_recorded_retry() {
+        // Mirror of the rotation pin: a different genuine
+        // revocation of the same key (the thief can sign one with
+        // another reason) used to be remembered as seen, so a
+        // budget-suppressed recorded revocation never flooded
+        // from this relay and downstream kept accepting the
+        // stolen key.
+        let options = NodeOptions {
+            control_frame_budget: 1,
+            control_frame_window_ms: 10_000,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, b_frames, b_clock) = capturing_node_with(options, 2);
+        let other = plain_node("X", 11);
+        let other_new = plain_node("X2", 12);
+        let spent = encode_rotation(&make_rotation(&other, &other_new)).unwrap();
+        assert_eq!(b.receive(&spent), ReceiveStatus::Rotation);
+        assert_eq!(b_frames.borrow().len(), 1);
+
+        let victim = plain_node("V", 14);
+        let genuine = make_revocation(&victim, &victim);
+        let genuine_frame = encode_revocation(&genuine).unwrap();
+        assert_eq!(b.receive(&genuine_frame), ReceiveStatus::Revocation);
+        assert_eq!(b_frames.borrow().len(), 1); // suppressed
+
+        b_clock.set(T0 + 10_001);
+        let mut variant = genuine.clone();
+        variant.reason = "lost".to_string();
+        variant.signature = victim
+            .identity
+            .sign(&variant.signing_bytes().unwrap())
+            .to_vec();
+        let variant_frame = encode_revocation(&variant).unwrap();
+        assert_eq!(b.receive(&variant_frame), ReceiveStatus::Revocation);
+        assert_eq!(b_frames.borrow().len(), 1); // never flooded
+        assert_eq!(b.receive(&genuine_frame), ReceiveStatus::Revocation);
+        assert_eq!(b_frames.borrow().len(), 2); // retry floods once
+    }
 
     #[test]
     fn control_frames_over_200_bytes_or_extra_keys_are_rejected() {

@@ -611,8 +611,14 @@ class KeyRegistry:
         self.max_rotations = max_rotations
         self.max_revocations = max_revocations
         self._lock = threading.Lock()
-        # old node_id -> new node_id (insertion order, for eviction)
-        self._rotations: dict[str, str] = {}
+        # old node_id -> the recorded announcement itself (insertion
+        # order, for eviction). The whole signed frame is kept, not
+        # just the new id: first valid wins must pin the signed
+        # fields -- above all the new X25519 key -- or a relay that
+        # applied the genuine rotation would still flood a second
+        # valid frame naming the same (old, new) pair with a
+        # thief's encryption key (see Node._handle_rotation).
+        self._rotations: dict[str, RotationAnnouncement] = {}
         # revoked node_id -> revocation that killed it
         self._revocations: dict[str, Revocation] = {}
         # locally blocked node_id -> reason (unsigned, this node only)
@@ -642,11 +648,22 @@ class KeyRegistry:
                 return "revoked-origin"
             if len(self._rotations) >= self.max_rotations:
                 self._rotations.pop(next(iter(self._rotations)))
-            self._rotations[announcement.old_node_id] = announcement.new_node_id
+            self._rotations[announcement.old_node_id] = announcement
             return "applied"
 
     def rotation_for(self, old_node_id: str) -> str | None:
         """The node_id `old_node_id` rotated to, or None when unknown."""
+        with self._lock:
+            recorded = self._rotations.get(old_node_id)
+            return recorded.new_node_id if recorded is not None else None
+
+    def recorded_rotation(
+        self, old_node_id: str
+    ) -> RotationAnnouncement | None:
+        """The recorded rotation announcement for `old_node_id`, or
+        None when unknown -- the signed fields first-valid-wins
+        pinned, so a duplicate copy can be told from a conflicting
+        second announcement for the same (old, new) pair."""
         with self._lock:
             return self._rotations.get(old_node_id)
 
@@ -661,7 +678,8 @@ class KeyRegistry:
             seen = {node_id}
             current = node_id
             for _ in range(MAX_RESOLVE_HOPS):
-                nxt = self._rotations.get(current)
+                recorded = self._rotations.get(current)
+                nxt = recorded.new_node_id if recorded is not None else None
                 if nxt is None or nxt in seen:
                     return current
                 seen.add(nxt)
@@ -732,7 +750,8 @@ class KeyRegistry:
         resolved = node_id
         seen = {node_id}
         for _ in range(MAX_RESOLVE_HOPS):
-            nxt = self._rotations.get(resolved)
+            recorded = self._rotations.get(resolved)
+            nxt = recorded.new_node_id if recorded is not None else None
             if nxt is None or nxt in seen:
                 break
             seen.add(nxt)
