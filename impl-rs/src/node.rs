@@ -140,6 +140,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2261,7 +2262,54 @@ pub type TransmitFn = Box<dyn FnMut(&[u8]) -> usize>;
 /// neighbor; a refusal (or no callback) falls back to flooding.
 pub type TransmitToFn = Box<dyn FnMut(&str, &[u8]) -> bool>;
 
-/// Called with each delivered inbox entry, as it is delivered.
+/// The application's message callback, called once with each
+/// delivered inbox entry.
+///
+/// The callback is application code, not protocol code, and it
+/// runs last: delivery records the entry in the inbox first
+/// (bytes charged, caps applied), queues a clone of it, and the
+/// rest of the receive cascade -- the relay, the complete ACK
+/// for a reassembled packet -- finishes before the callback
+/// is called at the end of the outermost `receive`/`receive_from`.
+/// Entries are reported in arrival order (FIFO), exactly once
+/// each: a duplicate or better-TTL copy of a packet already
+/// delivered reports nothing, and an entry is not retried after
+/// the callback has seen it. No callback installed at delivery
+/// time means no notification is queued, so a callback installed
+/// later hears only what arrives after it; the inbox is the
+/// record either way. If the cascade itself panics after the
+/// delivery -- the caller's transport, say -- that panic still
+/// propagates unchanged and the relay it interrupted is lost,
+/// but the entry already in the inbox is reported first, never
+/// stranded in a queue across receives.
+///
+/// A panic in the callback is isolated to that one entry
+/// (`catch_unwind`, the callback restored afterwards): it does
+/// not escape the receive, change its status, lose the inbox
+/// entry, the relay or the ACK, or uninstall the callback, and
+/// the next message is reported normally. The panic is not
+/// silent -- the default panic hook still prints it before it is
+/// caught. One honest limit: that isolation exists only in an
+/// unwinding build. This crate sets no panic profile, but a
+/// downstream binary built with `panic = "abort"` aborts the
+/// process on a callback panic and nothing here can catch it;
+/// what the ordering still buys there is that the relay and the
+/// ACK have already left the node, while the in-memory inbox
+/// dies with the process, as it does on any restart.
+///
+/// Reentrancy is where Rust honestly differs from the Python
+/// node: this callback receives only the entry, and `receive`
+/// holds `&mut self`, so in safe Rust it cannot call back into
+/// the same node at all -- no sending a reply, no reading the
+/// inbox, no feeding another frame in from inside the callback
+/// (a node behind a `RefCell` would panic on the second borrow,
+/// and that panic is isolated like any other callback panic).
+/// An application that wants to react records the entry and
+/// acts after `receive` returns, when the inbox, the relay and
+/// the ACK are all already settled. The properties above --
+/// state recorded first, relay before notification, isolation,
+/// exactly once, FIFO -- are the parity contract; calling the
+/// node from inside its own callback is not offered.
 pub type OnMessageFn = Box<dyn FnMut(&InboxEntry)>;
 
 pub struct MeshNode {
@@ -2313,6 +2361,22 @@ pub struct MeshNode {
     now_ms: Box<dyn FnMut() -> i64>,
 
     inbox: VecDeque<InboxEntry>,
+    // Clones of delivered entries waiting for the application
+    // callback, oldest first, queued only when a callback was
+    // installed at delivery time and drained at the end of the
+    // outermost receive cascade (see `OnMessageFn`). At most one
+    // entry is delivered per received frame today and the queue
+    // is drained however the cascade ends, so it holds one entry
+    // in practice and never carries one across receives.
+    queued_message_callbacks: VecDeque<InboxEntry>,
+    // How many receive cascades are open. The message callback
+    // cannot re-enter this node (see `OnMessageFn`) and no
+    // internal path calls `receive_from` recursively today, so
+    // this never exceeds 1 in practice; it keeps the rule --
+    // notify at the end of the OUTERMOST cascade, never in the
+    // middle of one -- true by construction if an internal path
+    // ever does recurse.
+    receive_depth: usize,
     // Total encoded size of the packets currently in `inbox`,
     // charged on delivery and released on eviction, bounded by
     // `max_inbox_bytes` (see `MAX_INBOX_BYTES`).
@@ -2711,6 +2775,8 @@ impl MeshNode {
                     .unwrap_or(0)
             }),
             inbox: VecDeque::new(),
+            queued_message_callbacks: VecDeque::new(),
+            receive_depth: 0,
             inbox_bytes: 0,
             inbox_dropped: 0,
             official_dropped: 0,
@@ -3525,9 +3591,20 @@ impl MeshNode {
     fn transmit_frame(&mut self, frame: &[u8]) -> usize {
         match self.transmit.take() {
             Some(mut transmit) => {
-                let reached = transmit(frame);
+                // A panic in the caller's transport propagates
+                // unchanged, but the callback is put back first:
+                // taken out for the call and never restored, one
+                // transport panic would silently uninstall the
+                // transport for the rest of the node's life, where
+                // the Python node's attribute survives the same
+                // exception. The frame that panicked is honestly
+                // lost -- nothing here retries it.
+                let outcome = catch_unwind(AssertUnwindSafe(|| transmit(frame)));
                 self.transmit = Some(transmit);
-                reached
+                match outcome {
+                    Ok(reached) => reached,
+                    Err(panic) => resume_unwind(panic),
+                }
             }
             None => 0,
         }
@@ -3539,9 +3616,15 @@ impl MeshNode {
     fn transmit_frame_to(&mut self, target: &str, frame: &[u8]) -> bool {
         match self.transmit_to.take() {
             Some(mut transmit_to) => {
-                let handed = transmit_to(target, frame);
+                // Restored before a transport panic resumes, as in
+                // `transmit_frame`.
+                let outcome =
+                    catch_unwind(AssertUnwindSafe(|| transmit_to(target, frame)));
                 self.transmit_to = Some(transmit_to);
-                handed
+                match outcome {
+                    Ok(handed) => handed,
+                    Err(panic) => resume_unwind(panic),
+                }
             }
             None => false,
         }
@@ -4838,7 +4921,42 @@ impl MeshNode {
     /// a newly heard sender triggers the store-and-forward retry
     /// for what was stored for it. Keys still come from beacons
     /// alone.
+    ///
+    /// A message this frame delivers is reported to
+    /// `on_message` only after the whole cascade below has
+    /// settled -- inbox recorded, relay done, ACK sent
+    /// -- and a panic in that callback changes none of it (see
+    /// [`OnMessageFn`]).
     pub fn receive_from(&mut self, frame: &[u8], from: Option<&str>) -> ReceiveStatus {
+        self.receive_depth += 1;
+        // A panic in the cascade itself -- the caller's transmit
+        // or clock callback, say -- is not this node's to swallow:
+        // it is caught only long enough to close the cascade it
+        // opened, then resumed unchanged, so the caller sees the
+        // panic it would have seen before the depth existed and a
+        // node it chooses to keep using is not left believing a
+        // cascade is still open (which would suppress every later
+        // notification). An entry delivered before that panic is
+        // still reported before the panic resumes: the message is
+        // in the inbox, and a queue kept across receives would
+        // grow without bound under a transport that panics on
+        // every frame.
+        let outcome =
+            catch_unwind(AssertUnwindSafe(|| self.receive_from_inner(frame, from)));
+        self.receive_depth -= 1;
+        if self.receive_depth == 0 {
+            self.drain_message_callbacks();
+        }
+        match outcome {
+            Ok(status) => status,
+            Err(panic) => resume_unwind(panic),
+        }
+    }
+
+    // One received frame, inside the cascade `receive_from`
+    // opened: everything the protocol does with it, with the
+    // application callback deliberately not among it.
+    fn receive_from_inner(&mut self, frame: &[u8], from: Option<&str>) -> ReceiveStatus {
         // Receiver packet-size cap, checked before any parsing or
         // verification: an oversized frame is rejected exactly
         // like a malformed one, whatever it carries.
@@ -6221,10 +6339,16 @@ impl MeshNode {
         }
         let entry = InboxEntry { packet, text };
         let entry_bytes = encoded_packet_len(&entry.packet);
-        if let Some(mut on_message) = self.on_message.take() {
-            on_message(&entry);
-            self.on_message = Some(on_message);
-        }
+        // The application hears about this entry last, from a
+        // clone queued below (see `OnMessageFn`): calling the
+        // callback here, before the inbox push, let one panic in
+        // application code lose the message, the relay or ACK the
+        // cascade still owed, and the callback itself, which was
+        // taken out and never restored -- with the packet already
+        // remembered, so no later copy could deliver it either.
+        // No callback installed now, no clone: a callback
+        // installed later is never handed a stale delivery.
+        let notification = self.on_message.is_some().then(|| entry.clone());
         self.inbox.push_back(entry);
         self.inbox_bytes += entry_bytes;
         // Past either inbox cap — count (`max_inbox`) or total
@@ -6245,6 +6369,47 @@ impl MeshNode {
                 }
                 None => break,
             }
+        }
+        // Queued only now, with the inbox settled: the clone is
+        // what the callback sees, so an eviction above can cost a
+        // notification nothing.
+        if let Some(notification) = notification {
+            self.queued_message_callbacks.push_back(notification);
+        }
+    }
+
+    // Report every queued delivery to the application, oldest
+    // first, at the end of the outermost receive cascade. Each
+    // entry is popped before its call, so it is reported exactly
+    // once however the call ends -- a panicking callback is not
+    // retried on the same entry, the inbox stays the record --
+    // and each call is isolated: the panic is caught, the
+    // callback is restored, and the entries behind it are still
+    // reported in order. `AssertUnwindSafe` is honest here
+    // because the callback can touch nothing of this node's: it
+    // holds only the popped entry, and the callback itself is
+    // taken out for the call, so unwinding through application
+    // code leaves no node state half-written. Under
+    // `panic = "abort"` none of this runs (see `OnMessageFn`).
+    fn drain_message_callbacks(&mut self) {
+        if self.on_message.is_none() {
+            // Entries queue only while a callback is installed and
+            // safe Rust cannot remove it mid-cascade, so this is
+            // defensive: nobody is listening, and the queue is
+            // dropped rather than handed to a callback installed
+            // later.
+            self.queued_message_callbacks.clear();
+            return;
+        }
+        while let Some(entry) = self.queued_message_callbacks.pop_front() {
+            let Some(mut on_message) = self.on_message.take() else {
+                break; // unreachable in safe Rust; the entry is spent
+            };
+            let _ = catch_unwind(AssertUnwindSafe(|| on_message(&entry)));
+            // Restored whether the call returned or panicked. The
+            // callback cannot have replaced itself meanwhile: it
+            // never held the node.
+            self.on_message = Some(on_message);
         }
     }
 
@@ -13248,6 +13413,288 @@ mod tests {
         }
         assert_eq!(emissions, 4);
         assert!(d.inbox().is_empty());
+    }
+
+    // -- the application message callback ---------------------------
+    // The callback is application code, not protocol code: it may
+    // panic, and a panic must cost the mesh nothing. Delivery is
+    // therefore recorded first, the rest of the receive cascade
+    // (relay, ACK) runs, and only then is the callback
+    // called, isolated per entry. Simulation only, as everywhere
+    // here: frames are captured and handed over by the test.
+
+    #[test]
+    fn panicking_message_callback_loses_neither_inbox_relay_nor_itself() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let mut c = plain_node("C", 3);
+        let calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let recorded = calls.clone();
+        b.on_message = Some(Box::new(move |entry| {
+            let first = {
+                let mut calls = recorded.borrow_mut();
+                calls.push(entry.text.clone().unwrap_or_default());
+                calls.len() == 1
+            };
+            if first {
+                panic!("application callback boom");
+            }
+        }));
+        a.send_sos("help needed").unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        // The panic does not escape the receive: the status is the
+        // protocol outcome, the inbox holds the message (bytes
+        // charged), the relay left, and the callback is still
+        // installed. Before the fix the callback ran before the
+        // inbox push, so this panic lost all three -- and the
+        // packet was already remembered, so no later copy could
+        // deliver it here either.
+        assert_eq!(b.receive(&frame), ReceiveStatus::Relayed);
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some("help needed"));
+        assert!(b.inbox_bytes() > 0);
+        assert_eq!(b_frames.borrow().len(), 1, "the relay never left");
+        assert!(b.on_message.is_some(), "the callback was not restored");
+        assert_eq!(*calls.borrow(), vec!["help needed".to_string()]);
+        // The relayed copy is the genuine one-hop-spent packet, and
+        // it still serves the node behind B.
+        let relayed = b_frames.borrow()[0].clone();
+        assert_eq!(
+            Packet::from_bytes(&relayed).unwrap().ttl,
+            Packet::from_bytes(&frame).unwrap().ttl - 1
+        );
+        assert_eq!(c.receive(&relayed), ReceiveStatus::Relayed);
+        assert_eq!(c.inbox()[0].text.as_deref(), Some("help needed"));
+        // Exactly once: the entry the callback panicked on is not
+        // retried, and a duplicate copy calls nothing again.
+        assert_eq!(b.receive(&frame), ReceiveStatus::Duplicate);
+        assert_eq!(calls.borrow().len(), 1);
+        assert_eq!(b.inbox().len(), 1);
+        // Restored means working: the next message is delivered,
+        // relayed and reported as if nothing had panicked.
+        a.send_sos("second call").unwrap();
+        let second = a_frames.borrow()[1].clone();
+        assert_eq!(b.receive(&second), ReceiveStatus::Relayed);
+        assert_eq!(b.inbox().len(), 2);
+        assert_eq!(b_frames.borrow().len(), 2);
+        assert_eq!(
+            *calls.borrow(),
+            vec!["help needed".to_string(), "second call".to_string()]
+        );
+    }
+
+    #[test]
+    fn message_callback_runs_after_the_relay_and_once_per_packet() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        // What had already left the node when the callback ran is
+        // the observable order: the callback gets no node handle
+        // (see OnMessageFn), so the inbox itself cannot be read
+        // from inside it -- that the entry was recorded first is
+        // what the panicking-callback test proves.
+        let at_callback: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+        let observed = at_callback.clone();
+        let frames = b_frames.clone();
+        b.on_message = Some(Box::new(move |_| {
+            observed.borrow_mut().push(frames.borrow().len());
+        }));
+        a.send_sos("shelter open").unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        // Heard first via a long detour, then with more hops left:
+        // the better copy relays again, the application hears the
+        // packet once.
+        assert_eq!(b.receive(&with_ttl(&frame, 3)), ReceiveStatus::Relayed);
+        assert_eq!(*at_callback.borrow(), vec![1], "callback ran before the relay");
+        assert_eq!(b.receive(&frame), ReceiveStatus::Relayed);
+        assert_eq!(b_frames.borrow().len(), 2);
+        assert_eq!(b.receive(&frame), ReceiveStatus::Duplicate);
+        assert_eq!(at_callback.borrow().len(), 1);
+        assert_eq!(b.inbox().len(), 1);
+    }
+
+    #[test]
+    fn panicking_message_callback_cannot_lose_the_complete_ack() {
+        // The destination side of the same defect: the complete
+        // ACK is sent after the router delivers, so a callback
+        // panicking inside delivery used to lose the inbox entry
+        // AND the ACK, leaving the sender retransmitting a message
+        // nobody had kept.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let text = long_text();
+        let (packet, _) = a
+            .send_text_reliable(&b.node_id.clone(), &text, Encryption::Plain, reliable_now())
+            .unwrap();
+        let fragments = drain(&a_frames);
+        let total = fragments.len();
+        assert!(total > 1);
+        let acks_at_callback = Rc::new(Cell::new(usize::MAX));
+        let observed = acks_at_callback.clone();
+        let directed = b_directed.clone();
+        b.on_message = Some(Box::new(move |_| {
+            observed.set(directed.borrow().len());
+            panic!("application callback boom");
+        }));
+        let mut status = ReceiveStatus::Fragment;
+        for fragment in &fragments {
+            status = b.receive_from(fragment, Some(&a.node_id.clone()));
+        }
+        assert_eq!(status, ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some(text.as_str()));
+        // Every ACK, the complete one included, had already left
+        // when the callback panicked.
+        assert_eq!(acks_at_callback.get(), total);
+        let ack_frames: Vec<Vec<u8>> = drain_directed(&b_directed)
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect();
+        assert_eq!(ack_frames.len(), total);
+        let complete = decode_ack(ack_frames.last().unwrap()).unwrap();
+        assert!(complete.is_complete());
+        assert!(complete.verify(&b.node_id));
+        for ack in &ack_frames {
+            a.receive_from(ack, Some(&b.node_id.clone()));
+        }
+        assert!(a.poll_reliable(&packet.packet_id).unwrap().delivered);
+        assert!(b.on_message.is_some(), "the callback was not restored");
+    }
+
+    #[test]
+    fn message_callbacks_are_fifo_and_fire_past_the_inbox_cap() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let mut options = NodeOptions::named("B");
+        options.max_inbox = 2;
+        let (mut b, _, _) = capturing_node_with(options, 2);
+        let calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let recorded = calls.clone();
+        b.on_message = Some(Box::new(move |entry| {
+            recorded
+                .borrow_mut()
+                .push(entry.text.clone().unwrap_or_default());
+        }));
+        for text in ["one", "two", "three"] {
+            a.send_text(&b.node_id.clone(), text, Encryption::Plain)
+                .unwrap();
+            let frame = a_frames.borrow().last().unwrap().clone();
+            assert_eq!(b.receive(&frame), ReceiveStatus::Delivered);
+        }
+        // Arrival order, every delivery: the cap evicts the oldest
+        // inbox entry, never a notification.
+        assert_eq!(
+            *calls.borrow(),
+            vec!["one".to_string(), "two".to_string(), "three".to_string()]
+        );
+        assert_eq!(b.inbox().len(), 2);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some("two"));
+        assert_eq!(b.inbox_dropped(), 1);
+    }
+
+    #[test]
+    fn a_callback_registered_later_gets_no_stale_delivery() {
+        // No callback at delivery time means no notification is
+        // queued: the inbox is the record, and a callback installed
+        // afterwards hears only what arrives after it.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _, _) = capturing_node("B", 2);
+        a.send_text(&b.node_id.clone(), "before", Encryption::Plain)
+            .unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        assert_eq!(b.receive(&frame), ReceiveStatus::Delivered);
+        let calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let recorded = calls.clone();
+        b.on_message = Some(Box::new(move |entry| {
+            recorded
+                .borrow_mut()
+                .push(entry.text.clone().unwrap_or_default());
+        }));
+        a.send_text(&b.node_id.clone(), "after", Encryption::Plain)
+            .unwrap();
+        let frame = a_frames.borrow()[1].clone();
+        assert_eq!(b.receive(&frame), ReceiveStatus::Delivered);
+        assert_eq!(*calls.borrow(), vec!["after".to_string()]);
+        assert_eq!(b.inbox().len(), 2);
+    }
+
+    #[test]
+    fn panicking_transmit_propagates_but_strands_no_notification() {
+        // The transport callback is the caller's too, but its
+        // panic is not the node's to swallow: it propagates
+        // unchanged. What it must not do is uninstall itself
+        // (it was taken out for the call), leave the receive
+        // cascade believing it is still open, or strand the
+        // notification for a message already in the inbox --
+        // a queue kept across receives would also grow without
+        // bound under a transport that panics on every frame.
+        // The relay that panicked is honestly lost; only the
+        // local record and the node's own wiring survive.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let attempts = Rc::new(Cell::new(0usize));
+        let counted = attempts.clone();
+        let captured = b_frames.clone();
+        b.transmit = Some(Box::new(move |frame| {
+            counted.set(counted.get() + 1);
+            if counted.get() == 1 {
+                panic!("transport boom");
+            }
+            captured.borrow_mut().push(frame.to_vec());
+            1
+        }));
+        let calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let recorded = calls.clone();
+        b.on_message = Some(Box::new(move |entry| {
+            let first = {
+                let mut calls = recorded.borrow_mut();
+                calls.push(entry.text.clone().unwrap_or_default());
+                calls.len() == 1
+            };
+            if first {
+                // Both callbacks panic on the same frame: the
+                // application panic is isolated and must not mask
+                // the transport panic already on its way out.
+                panic!("application callback boom");
+            }
+        }));
+        a.send_sos("first").unwrap();
+        let frame = a_frames.borrow()[0].clone();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.receive(&frame)));
+        let panic = outcome.expect_err("the transport panic was swallowed");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"transport boom"));
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(*calls.borrow(), vec!["first".to_string()]);
+        assert!(b.transmit.is_some(), "the transmit callback was lost");
+        assert!(b_frames.borrow().is_empty(), "the panicking relay left");
+        // The node the caller kept still works whole: the next
+        // message relays and is reported, in order.
+        a.send_sos("second").unwrap();
+        let frame = a_frames.borrow()[1].clone();
+        assert_eq!(b.receive(&frame), ReceiveStatus::Relayed);
+        assert_eq!(b_frames.borrow().len(), 1);
+        assert_eq!(
+            *calls.borrow(),
+            vec!["first".to_string(), "second".to_string()]
+        );
+
+        // The directed transport, taken out for its call the same
+        // way, is restored the same way.
+        let attempts = Rc::new(Cell::new(0usize));
+        let counted = attempts.clone();
+        b.transmit_to = Some(Box::new(move |_, _| {
+            counted.set(counted.get() + 1);
+            if counted.get() == 1 {
+                panic!("directed transport boom");
+            }
+            true
+        }));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            b.transmit_frame_to("someone", b"frame")
+        }));
+        assert!(outcome.is_err());
+        assert!(b.transmit_to.is_some(), "the directed callback was lost");
+        assert!(b.transmit_frame_to("someone", b"frame"));
     }
 
 }

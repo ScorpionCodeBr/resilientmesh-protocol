@@ -36,6 +36,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from rmp.node_lock import NodeLock
+
 # ---------------------------------------------------------------------------
 # Transport profiles (characteristics of each "radio")
 # ---------------------------------------------------------------------------
@@ -132,8 +134,12 @@ class SimulatedMedium:
         # lock exists to form the cycle. The medium's own _lock above
         # stays separate and is never held across a delivery, so it
         # cannot join a cycle either. Simulation only: the TCP path
-        # emits to a socket and needs none of this.
-        self.node_lock = threading.RLock()
+        # emits to a socket and needs none of this. Application
+        # callbacks are the one thing that never runs under it: a
+        # delivery defers its callback on this lock, and the
+        # outermost release drains it (see rmp/node_lock.py), so a
+        # stuck callback cannot freeze the airspace.
+        self.node_lock = NodeLock()
         # Per-pair loss rates, as {frozenset({a, b}): rate}: a link
         # that is bad in one direction is bad in both (interference
         # and obstruction do not care which way the frame travels).

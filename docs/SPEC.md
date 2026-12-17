@@ -2055,7 +2055,7 @@ section should be repeated as fact on the basis of a field result.
   here, on the JVM, with cross-language test vectors
   (`android/scripts/gen_vectors.py` generates them from the real
   Python implementation; `VectorsTest` decodes and re-encodes every
-  one): **328 Kotlin `:core` tests**, plus the Python suite
+  one): **410 Kotlin `:core` tests**, plus the Python suite
   (section 11). The debug APK builds here (`android/BUILD.md`); it
   has never been installed or run on a phone.
 * **Transports.** `BleTransport` (advertising + GATT server/client,
@@ -2117,9 +2117,42 @@ section should be repeated as fact on the basis of a field result.
   only records its outcome, and the store keeps the better-TTL copy
   whichever thread lands first. Deterministic barrier/latch tests
   force the interleaving (`RelayLockTest`); they deadlocked on the
-  old code and pass now. The application `onMessage` callback still
-  runs under the lock, so it must not block waiting for another
-  node's thread. In Python the same pattern was real only in
+  old code and pass now. The application callback follows the same
+  rule in all four ports (closed 2026-12-17; it used to run under
+  the Kotlin and Python locks, and mid-routing in JavaScript and
+  Rust, so a throwing or blocking `onMessage` could abort the relay
+  or the ACK of the very packet it announced, or deadlock against
+  another node's thread): delivery records its state first — inbox,
+  deduplication, counters — routing finishes, relays and ACKs
+  included, and only then does the queued callback run, under no
+  node lock, exactly once per delivery, first in first out, with a
+  throw or panic in one callback isolated from the routing and from
+  the callbacks behind it. Kotlin drains its queue on one serialized
+  drainer thread after the delivering cascade ends (a delivery is
+  never announced early or overtaken, and the callback may re-enter
+  the node; the Android service assumes no particular thread — its
+  listener list is synchronized, the UI polls, and the notification
+  update is best-effort); Python queues per node on its counted lock
+  and drains at the outermost exit, the handler captured at
+  delivery; JavaScript queues by cascade depth and drains
+  synchronously at the outermost exit, handler likewise captured;
+  Kotlin's handler is fixed at construction, so capture and lookup
+  cannot differ. Rust records the inbox first and catches the
+  callback's panic (`catch_unwind`), but its signature gives the
+  callback no way back into the node (no re-entrancy, by
+  construction) and `panic = "abort"` builds cannot isolate a panic
+  at all; a panicking transport there also restores the transport
+  callback instead of stranding it, matching Python. Honest limits,
+  shared deliberately: the notification queue has no cap in any port
+  (dropping a recorded delivery's only announcement was judged worse
+  than the memory a parked callback can accumulate, and the inbox
+  caps still bound retained messages), one slow callback delays the
+  notifications behind it and the thread draining them — never the
+  routing, which already finished — and a callback that blocks
+  forever parks its drainer, not the mesh. Deterministic tests pin
+  the interleavings (`CallbackLockTest`, `tests/test_callback_lock.py`,
+  and the matching JavaScript and Rust checks; one behavioral-matrix
+  case). In Python the same pattern was real only in
   simulation: the simulated medium delivers synchronously while
   the sender holds its lock, so two beaconing nodes on one medium
   could deadlock (the TCP path emits to a socket and cannot); one
@@ -2799,9 +2832,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 401 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 115 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 185 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 410 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 119 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 191 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

@@ -5841,4 +5841,189 @@ await checkAsync(
   },
 );
 
+// -- application callback isolation ----------------------------------
+//
+// onMessage is application code, not part of the protocol: it may
+// throw, run slowly, or call back into the node. Delivery therefore
+// records the inbox state and only QUEUES the callback; the queue
+// drains synchronously when the outermost receive() on that node
+// leaves, after the relay (and any ACK) is already on the wire.
+// These checks observe the order on the wire, not the internals.
+
+check("a throwing onMessage cannot kill the relay, which is emitted first", () => {
+  const { node: a, frames } = capturingNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  const c = new MeshNode({ name: "C" });
+  const events = [];
+  const relayed = [];
+  b.transmit = (frame) => {
+    events.push("relay");
+    relayed.push(Buffer.from(frame));
+    c.receive(frame, b.nodeId);
+    // Clearing the handler mid-cascade must not lose the delivery
+    // already queued: it was captured when the message arrived.
+    b.onMessage = null;
+    return 1;
+  };
+  b.onMessage = function (entry) {
+    assert.equal(this, b); // still called as the node's own callback
+    // By the time application code runs, the downstream node
+    // already holds the message: a slow callback cannot delay
+    // the cascade either, only the outermost receive()'s return.
+    events.push(`callback:${entry.text}:downstream=${c.inbox.length}`);
+    throw new Error("application bug");
+  };
+  a.sendSos("help");
+  // The exception neither escapes receive() nor changes its
+  // result, and the callback has already run when it returns:
+  // the drain is synchronous, not a microtask.
+  assert.equal(b.receive(frames[0], a.nodeId), "relayed");
+  assert.deepEqual(events, ["relay", "callback:help:downstream=1"]);
+  assert.equal(relayed.length, 1);
+  assert.equal(
+    Packet.fromBytes(relayed[0]).ttl,
+    Packet.fromBytes(frames[0]).ttl - 1,
+  );
+  assert.deepEqual(
+    b.inbox.map((entry) => entry.text),
+    ["help"],
+  );
+  assert.deepEqual(
+    c.inbox.map((entry) => entry.text),
+    ["help"],
+  );
+  // Exactly once: a duplicate copy neither relays nor calls back.
+  assert.equal(b.receive(frames[0], a.nodeId), "duplicate");
+  assert.deepEqual(events, ["relay", "callback:help:downstream=1"]);
+});
+
+check("callbacks queued in one cascade drain FIFO at the outermost exit, each isolated", () => {
+  const { node: a, frames } = capturingNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  const events = [];
+  let injected = false;
+  b.transmit = (frame) => {
+    events.push(`relay:${Packet.fromBytes(frame).payload.text}`);
+    if (!injected) {
+      injected = true;
+      // A second packet arrives at this same node while the first
+      // is still being relayed (a synchronous transport does
+      // exactly this when a neighbor answers at once). Its
+      // delivery joins the same queue; the nested receive() must
+      // not drain it on the way out.
+      events.push(`nested:${b.receive(frames[1], a.nodeId)}`);
+    }
+    return 1;
+  };
+  b.onMessage = (entry) => {
+    events.push(`callback:${entry.text}`);
+    if (entry.text === "first") throw new Error("application bug");
+  };
+  a.sendSos("first");
+  a.sendSos("second");
+  assert.equal(b.receive(frames[0], a.nodeId), "relayed");
+  // Both relays precede both callbacks, the callbacks keep
+  // delivery order, and the first one's exception does not eat
+  // the second.
+  assert.deepEqual(events, [
+    "relay:first",
+    "relay:second",
+    "nested:relayed",
+    "callback:first",
+    "callback:second",
+  ]);
+  assert.equal(b.receive(frames[0], a.nodeId), "duplicate");
+  assert.equal(b.receive(frames[1], a.nodeId), "duplicate");
+  assert.equal(events.length, 5); // still exactly once each
+});
+
+check("a callback may send and receive; the drain never recurses or loses a message", () => {
+  // A chain: every callback feeds the next packet into the same
+  // node. Each delivery joins the queue being drained, so every
+  // callback finishes before the next one starts — a recursive
+  // drain would interleave the markers below inside out and grow
+  // the stack by one drain per message.
+  const { node: a, frames } = capturingNode({ name: "A" });
+  const b = new MeshNode({ name: "B", rateLimitPackets: 1_000 });
+  const total = 64;
+  for (let i = 0; i < total; i++) a.sendText(b.nodeId, `msg ${i}`);
+  const events = [];
+  let nextToFeed = 1;
+  b.onMessage = (entry) => {
+    const i = Number(entry.text.slice("msg ".length));
+    events.push(`start:${i}`);
+    if (nextToFeed < frames.length) b.receive(frames[nextToFeed++], a.nodeId);
+    events.push(`end:${i}`);
+    // Even a callback that throws after queueing the next delivery
+    // loses neither that delivery nor the rest of the chain.
+    if (i === 10) throw new Error("application bug");
+  };
+  assert.equal(b.receive(frames[0], a.nodeId), "delivered");
+  assert.deepEqual(
+    events,
+    Array.from({ length: total }, (_, i) => [`start:${i}`, `end:${i}`]).flat(),
+  );
+  assert.equal(b.inbox.length, total);
+
+  // The same freedom over a live link: the callback answers the
+  // SOS with a send of its own and a peer's follow-up arrives
+  // while it is still running. The reply crosses the mesh, the
+  // follow-up is called back after the running callback returns,
+  // and nothing is delivered twice.
+  const x = new MeshNode({ name: "X" });
+  const y = new MeshNode({ name: "Y" });
+  const z = new MeshNode({ name: "Z" });
+  linkNodes(x, y);
+  linkNodes(y, z);
+  const seen = [];
+  y.onMessage = (entry) => {
+    seen.push(`callback:${entry.text}`);
+    if (entry.text === "help") {
+      y.sendText(z.nodeId, "on my way");
+      x.sendText(y.nodeId, "follow-up");
+      seen.push("callback:help done");
+    }
+  };
+  x.sendSos("help");
+  assert.deepEqual(seen, [
+    "callback:help",
+    "callback:help done",
+    "callback:follow-up",
+  ]);
+  assert.deepEqual(
+    z.inbox.map((entry) => entry.text),
+    ["help", "on my way"],
+  );
+  assert.deepEqual(
+    y.inbox.map((entry) => entry.text),
+    ["help", "follow-up"],
+  );
+});
+
+check("a throwing onMessage cannot kill the complete fragment ACK", () => {
+  const { node: a, frames } = capturingNode({ name: "A", maxFrameBytes: 200 });
+  const { node: b, frames: bOut } = capturingNode({ name: "B" });
+  let ackAtCallback = null;
+  let callbacks = 0;
+  b.onMessage = () => {
+    callbacks += 1;
+    ackAtCallback = decodeAck(bOut.at(-1));
+    throw new Error("application bug");
+  };
+  a.sendText(b.nodeId, LONG_TEXT);
+  assert.ok(frames.length > 2);
+  for (const frame of frames.slice(0, -1)) b.receive(frame, a.nodeId);
+  assert.equal(callbacks, 0); // nothing delivered yet
+  assert.equal(b.receive(frames.at(-1), a.nodeId), "delivered");
+  assert.equal(callbacks, 1);
+  // The complete ACK was already emitted when application code
+  // ran, so its exception cannot make the sender resend a
+  // message this node holds.
+  assert.equal(ackAtCallback.received.length, ackAtCallback.total);
+  assert.deepEqual(
+    b.inbox.map((entry) => entry.text),
+    [LONG_TEXT],
+  );
+});
+
 console.log(`\n${checks} checks passed`);

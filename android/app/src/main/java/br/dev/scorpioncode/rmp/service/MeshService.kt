@@ -591,8 +591,9 @@ class MeshService : Service() {
     private fun updateNotification(text: String) {
         // Best-effort, never a crash: this runs inside radio
         // callbacks (onError/onStatus on binder and receiver
-        // threads) and the delivery path (onDelivered, called from
-        // MeshNode.deliver on a radio thread). A notification
+        // threads) and the delivery path (onDelivered, called by
+        // the node's callback drainer after routing finished, on
+        // no particular thread and under no node lock). A notification
         // failure escaping from here would abort whatever the
         // callback was about to do next — e.g. the BLE receiver
         // reports "Bluetooth was turned off" via onError BEFORE

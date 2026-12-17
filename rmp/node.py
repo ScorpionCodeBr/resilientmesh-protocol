@@ -61,6 +61,7 @@ from rmp.limits import (
     DEFAULT_WINDOW_S,
     RateLimiter,
 )
+from rmp.node_lock import NodeLock
 from rmp.packet import (
     BROADCAST_DESTINATION,
     DEFAULT_TTL,
@@ -1276,10 +1277,10 @@ class Node:
         self._relay_repair: dict[
             tuple[str, str, str, int, int], _RelayRepairEntry
         ] = {}
-        # RLock (not a plain Lock): transmission is synchronous and a packet
-        # can come back to this same node during its own send (A→B→A); with
-        # a plain Lock that would deadlock forever; with an RLock, the same
-        # thread can re-enter. A node on a simulated medium shares the
+        # Re-entrant (not a plain Lock): transmission is synchronous and a
+        # packet can come back to this same node during its own send
+        # (A→B→A); with a plain Lock that would deadlock forever; here the
+        # same thread can re-enter. A node on a simulated medium shares the
         # medium's one lock instead of keeping its own (see
         # SimulatedMedium.node_lock): the medium delivers into the
         # neighbor's receive on the sender's thread, so per-node locks
@@ -1289,8 +1290,12 @@ class Node:
         # its emission is a socket write and the receiver runs on its
         # own thread, so no cycle can form. Honest cost of sharing: a
         # medium serializes, and a slow TCP peer in hybrid mode stalls
-        # the whole simulated airspace for its bounded timeout.
-        self._lock = medium.node_lock if medium is not None else threading.RLock()
+        # the whole simulated airspace for its bounded timeout. The
+        # application callback never runs under either lock: delivery
+        # defers it here and the outermost release drains it (see
+        # rmp/node_lock.py), so a stuck callback stalls only the
+        # thread draining it, never the relay.
+        self._lock = medium.node_lock if medium is not None else NodeLock()
         self._tcp: LoopbackTCPTransport | None = None
         self._tcp_peers: dict[str, str] = {}  # "host:port" -> known node_id
         # node_ids heard from directly over TCP, least recently
@@ -3940,17 +3945,20 @@ class Node:
             evicted = self.inbox.pop(0)
             self.inbox_bytes -= len(evicted.to_bytes())
             self.inbox_dropped += 1
-        if self.on_message:
-            # The application callback is isolated: the packet is
-            # already in the inbox, and a callback that raises
-            # must not abort the relay the router does next, nor
-            # turn this delivery into a failure the sender (or a
-            # later copy, reading as a duplicate of a packet that
-            # was in fact delivered) has to answer for.
-            try:
-                self.on_message(packet)
-            except Exception:
-                pass
+        on_message = self.on_message
+        if on_message is not None:
+            # Deferred, never called here: this runs under the node
+            # lock, in the middle of the cascade — the relay the
+            # router does next, and any ACK this delivery draws, have
+            # not gone out yet. All of the state is recorded above,
+            # so the callback is queued on the lock and drained after
+            # its outermost release, outside every lock, exactly
+            # once and in delivery order, its exception isolated
+            # there (see rmp/node_lock.py). The callback captured is
+            # the one set at delivery time: replacing `on_message`
+            # afterwards neither loses this delivery nor replays it
+            # to the new callback.
+            self._lock.defer(self, lambda: on_message(packet))
 
     # -- transmission (the router calls this) ---------------------------------
 

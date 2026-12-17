@@ -46,7 +46,12 @@ import kotlin.concurrent.withLock
 // `receive` can never wait on a lock this thread holds — two nodes
 // relaying to each other on two threads cannot deadlock. The
 // reliable sender never holds the lock while waiting for ACKs
-// either, so ACKs can arrive mid-send.
+// either, so ACKs can arrive mid-send. The application callback
+// follows the same rule: delivery records its state under the lock
+// and only queues `onMessage`, and the queue drains after the
+// receive cascade ends, under no lock at all (see
+// `drainCallbacks`) — so a callback that throws cannot abort a
+// relay, and one that blocks cannot stall a radio thread.
 // ---------------------------------------------------------------------------
 
 /**
@@ -1161,6 +1166,61 @@ class MeshNode(
     // monitor cannot be released that way.
     private val lock = ReentrantLock()
 
+    // Deliveries recorded but not yet announced to `onMessage`, in
+    // the order they were recorded. A delivery appends here inside
+    // the same critical section that writes the inbox, so queue
+    // order is inbox order even with several radio threads
+    // delivering at once; the callbacks themselves run later, under
+    // no lock (see `drainCallbacks`). Guarded by its own small
+    // monitor, never the node lock: the drainer must be able to take
+    // the next packet without waiting for a receive, and a receive
+    // must never wait for a callback. The monitor is only ever held
+    // to move a packet or the drainer flag — never across a callback
+    // and never while taking the node lock — so the one nesting that
+    // exists (node lock, then this monitor, at delivery) cannot
+    // invert. Unbounded on purpose: a cap would have to drop a
+    // notification the inbox caps promise is always fired (see
+    // MAX_INBOX_MESSAGES), so an application that parks its callback
+    // forever while frames keep arriving grows this queue — the
+    // honest limit of notifying exactly once without backpressure
+    // on routing. Deliveries are still rate-limited per origin
+    // before they reach it.
+    private val callbackQueue = ArrayDeque<QueuedDelivery>()
+    private val callbackQueueLock = Any()
+
+    /** One recorded delivery awaiting its callback. [ready] turns
+     * true when the cascade that recorded it ends; the drainer only
+     * ever takes a ready head, so a delivery is never announced
+     * mid-cascade by another thread that happened to finish first,
+     * and never overtaken by a later one. Guarded by
+     * `callbackQueueLock`. */
+    private class QueuedDelivery(val packet: RmpPacket, var ready: Boolean)
+
+    /** One thread's outermost receive cascade on this node: how deep
+     * it is, and the deliveries it has recorded, so its end can make
+     * exactly those ready. Only that thread ever touches it. */
+    private class DeliveryCascade {
+        var depth = 0
+        val queued = mutableListOf<QueuedDelivery>()
+    }
+
+    // The one thread draining `callbackQueue` right now, or null.
+    // Guarded by `callbackQueueLock`; see `drainCallbacks` for why
+    // there is exactly one drainer rather than one callback per
+    // receiving thread.
+    private var callbackDrainer: Thread? = null
+
+    // This thread's receive cascade on THIS node, if it is in one
+    // (`receive`, or a direct `router.handle`, including the frames
+    // a synchronous transport relays straight back in on the same
+    // thread). Per thread and per node, because a cascade is a call
+    // stack, not node state: another radio thread's cascade ending
+    // must not fire this thread's half-routed deliveries, and this
+    // thread being deep in a neighbor's cascade says nothing about
+    // this node. A cascade's deliveries become ready only when its
+    // outermost call ends (see `inDeliveryCascade`).
+    private val deliveryCascade = ThreadLocal<DeliveryCascade>()
+
     // X25519 public keys learned from beacons and rotation
     // announcements, by node_id: the automatic E2EE key exchange
     // (v0.5). A beacon neighbor's key is removed when the neighbor
@@ -1488,6 +1548,7 @@ class MeshNode(
         rateLimiter = this.rateLimiter,
         maxSeenPackets = maxSeenPackets,
         lock = lock,
+        inCascade = { block -> inDeliveryCascade(block) },
     )
 
     // Distance-vector routes (v0.7, see Routing.kt): destination ->
@@ -2373,7 +2434,18 @@ class MeshNode(
      * never as a second flood or a second charge; what runs after
      * an emission only records its outcome (store-and-forward on
      * the reached set, a retry's removal), and the store keeps the
-     * better-TTL copy whichever thread lands first.
+     * better-TTL copy whichever thread lands first. `onMessage`
+     * never runs inside any of this either: a delivery queues it,
+     * and the queue drains once the outermost receive on this
+     * thread is over (see `drainCallbacks`), so by the time the
+     * application hears about a packet its relay has already left,
+     * and a callback that throws or blocks can neither abort that
+     * relay nor hold the node lock against another radio thread.
+     * A callback queued behind an earlier delivery — one still
+     * being routed on another thread, or one whose callback is
+     * still running — fires when the queue reaches it, which can be
+     * after this call returns; a callback with none ahead of it has
+     * fired by the time this call returns.
      */
     fun receive(raw: ByteArray, fromNode: String? = null): String =
         receiveInternal(raw, fromNode, transportIndex = null, peerHandle = null)
@@ -2394,6 +2466,16 @@ class MeshNode(
         receiveInternal(raw, fromNode = null, transportIndex = transportIndex, peerHandle = peerHandle)
 
     private fun receiveInternal(
+        raw: ByteArray,
+        fromNode: String?,
+        transportIndex: Int?,
+        peerHandle: String?,
+    ): String = inDeliveryCascade {
+        receiveFrame(raw, fromNode, transportIndex, peerHandle)
+    }
+
+    /** One frame, decided and routed; [receiveInternal] owns the cascade around it. */
+    private fun receiveFrame(
         raw: ByteArray,
         fromNode: String?,
         transportIndex: Int?,
@@ -3175,6 +3257,134 @@ class MeshNode(
             return emit()
         } finally {
             repeat(holds) { lock.lock() }
+        }
+    }
+
+    /**
+     * Run one receive cascade — a `receive`, or a direct
+     * `router.handle`, plus everything a synchronous transport
+     * relays back into this node on the same thread — and announce
+     * the deliveries it recorded only when the outermost cascade
+     * ends. Nesting is real, not theoretical: relaying drops the
+     * node lock for the transport call, so a neighbor can relay a
+     * new packet straight back in here while the outer frame is
+     * still mid-relay, its store-and-forward outcome not yet
+     * recorded. Firing a callback at that nested return would run
+     * application code inside a half-finished cascade; counting the
+     * depth per thread defers every delivery of the cascade to its
+     * end, in the order they were recorded. Readiness is per
+     * delivery, not just per thread: the queue is the node's, so
+     * without it another radio thread finishing first would drain
+     * this cascade's deliveries while their relay was still on the
+     * air. A delivery becomes ready here, at its own cascade's end,
+     * and the drainer never takes an unready head or steps around
+     * one — which is also what keeps the order the inbox order when
+     * cascades overlap, at the price of a notification waiting on
+     * an earlier cascade stuck in a transport. Routing never waits:
+     * only the announcement does. All of it runs in the `finally`,
+     * so a delivery recorded before a later step threw is still
+     * announced exactly once, and because each callback is isolated
+     * the drain cannot replace the exception on its way out.
+     */
+    private fun <T> inDeliveryCascade(block: () -> T): T {
+        val cascade = deliveryCascade.get()
+            ?: DeliveryCascade().also { deliveryCascade.set(it) }
+        cascade.depth += 1
+        try {
+            return block()
+        } finally {
+            cascade.depth -= 1
+            if (cascade.depth == 0) {
+                deliveryCascade.remove()
+                synchronized(callbackQueueLock) {
+                    for (delivery in cascade.queued) delivery.ready = true
+                }
+                drainCallbacks()
+            }
+        }
+    }
+
+    /**
+     * Announce every queued delivery to `onMessage`, under no lock.
+     *
+     * One serialized drainer per node, decided over letting each
+     * receiving thread fire its own callbacks concurrently.
+     * Concurrent callbacks would make the order the application sees
+     * a scheduling accident — two radio threads could announce in
+     * the opposite order to the inbox, and a re-entrant callback
+     * would recurse into the application for the delivery it just
+     * caused — and every application would need its own lock around
+     * whatever the callback touches, on a phone where the callback
+     * writes a screen and a disk. One drainer keeps the promise
+     * simple enough to state: callbacks fire one at a time, exactly
+     * once per delivery, in the order the deliveries were recorded,
+     * and the callback may call straight back into the node (a
+     * delivery it causes queues behind it instead of recursing).
+     * The cost is head-of-line: a slow callback delays the
+     * notifications behind it. It delays nothing else — the drainer
+     * holds no node lock and no queue monitor while a callback runs,
+     * so receives and relays on other threads proceed at full speed
+     * and only append to the queue; a thread that finds a drainer
+     * already at work returns at once instead of waiting for it.
+     *
+     * The drainer is whichever thread ends a cascade first, so no
+     * thread is created and no callback outlives the node on a
+     * background thread of ours: with nothing ahead of it, a
+     * delivery is announced before the receive that recorded it
+     * returns. Each callback is isolated: the packet is already in
+     * the inbox and its relay already left, so a callback that
+     * throws must cost only its own notification — never the relay
+     * (the Python reference isolates it the same way), never the
+     * queued callbacks behind it, and never the receive that
+     * happened to drain. An `Error` is not swallowed; it escapes
+     * with the rest of the queue intact and the drainer flag
+     * cleared, so the next cascade announces what is left.
+     *
+     * Taking the head and clearing the drainer flag are one critical
+     * section, and a cascade marks its deliveries ready before it
+     * calls this, so no ready delivery can be stranded: either a
+     * drainer already at work sees it ready on its next pass, or it
+     * had already cleared the flag in that same critical section
+     * and the cascade that queued the delivery becomes the drainer.
+     */
+    private fun drainCallbacks() {
+        val callback = onMessage ?: return
+        // Defensive: a cascade normally ends with the lock already
+        // released (emissions drop it, `receive` and `handle` release
+        // it before returning). If a future caller ever enters a
+        // cascade already holding it, the queue waits for the next
+        // cascade that ends free rather than running application
+        // code under the node lock — the one thing this exists to
+        // prevent.
+        if (lock.isHeldByCurrentThread) return
+        val me = Thread.currentThread()
+        synchronized(callbackQueueLock) {
+            if (callbackDrainer != null) return
+            callbackDrainer = me
+        }
+        try {
+            while (true) {
+                val packet = synchronized(callbackQueueLock) {
+                    // Only a ready head: an unready one is a delivery
+                    // whose cascade is still routing, and stepping
+                    // around it would announce out of inbox order.
+                    val next = callbackQueue.firstOrNull()
+                        ?.takeIf { it.ready }
+                        ?.also { callbackQueue.removeFirst() }
+                    if (next == null) callbackDrainer = null
+                    next?.packet
+                } ?: return
+                try {
+                    callback(packet)
+                } catch (e: Exception) {
+                    // Isolated per callback (see above): the delivery
+                    // stands, the queue behind it still fires.
+                }
+            }
+        } finally {
+            synchronized(callbackQueueLock) {
+                if (callbackDrainer == me) callbackDrainer = null
+            }
         }
     }
 
@@ -4169,8 +4379,28 @@ class MeshNode(
                 inboxBytes -= inboxByteSizes.removeAt(0)
                 inboxDropped += 1
             }
+            // Queue the notification; never run it here. The caller
+            // still holds the node lock and has not relayed yet (the
+            // router delivers at step 3 and relays at step 4), so an
+            // inline callback that threw aborted the relay of a
+            // packet already in this inbox, and one that blocked
+            // held the lock against every other radio thread.
+            // Appending inside this same critical section is what
+            // makes queue order inbox order and keeps a refused
+            // delivery (the payment-duplicate return above, the
+            // gates before it) from ever being announced;
+            // `drainCallbacks` fires it after the cascade, under no
+            // lock.
+            if (onMessage != null) {
+                // Ready at once only with no cascade around it, which
+                // no current path does — delivery is reached through
+                // `receive` or `router.handle`, and both run one.
+                val cascade = deliveryCascade.get()
+                val delivery = QueuedDelivery(packet, ready = cascade == null)
+                synchronized(callbackQueueLock) { callbackQueue.addLast(delivery) }
+                cascade?.queued?.add(delivery)
+            }
         }
-        onMessage?.invoke(packet)
     }
 
     /**
@@ -4551,6 +4781,13 @@ class Router(
     // relaying to each other exactly like the node lock did. A
     // standalone router keeps its own.
     internal val lock: ReentrantLock = ReentrantLock(),
+    // The owning node's receive cascade (see `inDeliveryCascade` in
+    // MeshNode): `handle` is public, so a packet handed straight to
+    // the router is a delivery path of its own, and its queued
+    // callback must drain when that call ends instead of waiting for
+    // some later frame to arrive. A standalone router has no
+    // application callback to drain and runs the block as it stands.
+    internal val inCascade: ((() -> String) -> String) = { block -> block() },
 ) {
     init {
         require(maxSeenPackets >= 1) {
@@ -4615,7 +4852,8 @@ class Router(
      * not for this node has no transmission left to relay it with, so
      * it is dropped remembered but neither transmitted nor stored).
      */
-    fun handle(packet: RmpPacket): String = lock.withLock { handleLocked(packet) }
+    fun handle(packet: RmpPacket): String =
+        inCascade { lock.withLock { handleLocked(packet) } }
 
     private fun handleLocked(packet: RmpPacket): String {
         // 0. TTL proof: an inflated TTL (or an out-of-range TTL, or

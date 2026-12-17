@@ -303,6 +303,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "relay repairs a fragment lost downstream"),
         "Rust": (f"{RS}/node.rs", "relay_repairs_a_fragment_lost_downstream"),
     },
+    "throwing application callback cannot kill the relay or the inbox": {
+        "Python": (f"{PY}/test_callback_lock.py", "test_callback_exception_kills_neither_relay_nor_later_callbacks"),
+        "Kotlin": (f"{KT}/CallbackLockTest.kt", "a throwing callback does not abort the relay"),
+        "JavaScript": (f"{JS}/test-node.mjs", "a throwing onMessage cannot kill the relay, which is emitted first"),
+        "Rust": (f"{RS}/node.rs", "panicking_message_callback_loses_neither_inbox_relay_nor_itself"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

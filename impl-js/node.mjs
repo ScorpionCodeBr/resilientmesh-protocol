@@ -1075,6 +1075,18 @@ export class MeshNode {
     });
     this._linkedPeers = new Set();
     this._retrying = false;
+    // Application callbacks waiting for the outermost receive()
+    // on this node to leave (see receive and
+    // _drainMessageCallbacks): [{callback, entry}], delivery
+    // order. _receiveDepth counts this node's receive() frames on
+    // the stack — a synchronous transport re-enters it whenever a
+    // neighbor answers during a relay — and
+    // _drainingMessageCallbacks marks a drain already running, so
+    // a callback that receives again joins that drain's queue
+    // instead of recursing into a second one.
+    this._messageCallbackQueue = [];
+    this._receiveDepth = 0;
+    this._drainingMessageCallbacks = false;
     // Key registry (SPEC section 4.6): rotations old id -> new id,
     // signed revocations, unsigned local blocks, learned contact
     // keys, retired own addresses kept as delivery aliases, and the
@@ -2790,7 +2802,31 @@ export class MeshNode {
   // longer than MAX_PACKET_BYTES is "invalid" before any parsing or
   // verification. Malformed or forged frames are dropped silently
   // — no reply, so as not to inform an attacker.
+  //
+  // Application code never runs inside the protocol cascade:
+  // delivery records the inbox and queues onMessage (see
+  // _deliver), and the queue drains here, synchronously, when the
+  // OUTERMOST receive() on this node leaves — after the relay and
+  // any ACK are already on the wire, before this call returns, so
+  // a caller still observes the callback as having run. A nested
+  // receive() (a synchronous transport delivering a neighbor's
+  // answer during this node's own relay) queues behind what is
+  // already waiting and drains nothing on its way out. The drain
+  // sits in the finally, so a delivery is never stranded in the
+  // queue by a failure later in the cascade, and it cannot throw
+  // (see _drainMessageCallbacks), so it never masks that failure
+  // or changes the result below.
   receive(frame, fromNode = null) {
+    this._receiveDepth += 1;
+    try {
+      return this._receiveFrame(frame, fromNode);
+    } finally {
+      this._receiveDepth -= 1;
+      if (this._receiveDepth === 0) this._drainMessageCallbacks();
+    }
+  }
+
+  _receiveFrame(frame, fromNode = null) {
     if (
       !(frame instanceof Uint8Array) ||
       frame.length === 0 ||
@@ -3793,7 +3829,65 @@ export class MeshNode {
       this.inboxBytes -= this._inboxEntryBytes.shift();
       this.inboxDropped += 1;
     }
-    if (this.onMessage) this.onMessage(entry);
+    // Queue the application callback; never call it here. This
+    // runs before the router's relay decision (and, for a
+    // reassembled packet, before the complete ACK), so calling
+    // application code now would let its exception kill the
+    // relay and its slowness delay every node downstream. The
+    // state above is already recorded, so the message is this
+    // node's whatever the callback later does. The handler is
+    // captured as it stands at delivery: replacing or clearing
+    // onMessage during the cascade that follows neither loses
+    // this delivery's callback nor hands it to a handler that
+    // was not installed when the message arrived. Delivery is
+    // only reached through receive(), whose outermost exit
+    // drains the queue (see _drainMessageCallbacks).
+    if (this.onMessage)
+      this._messageCallbackQueue.push({ callback: this.onMessage, entry });
+  }
+
+  // Run every queued onMessage callback, in delivery order, each
+  // exactly once. An entry leaves the queue BEFORE its callback
+  // runs and each callback is isolated in its own try/catch: an
+  // application exception is swallowed — the entry is already in
+  // the inbox, so nothing is lost — and it can neither replay
+  // that callback, eat the ones behind it, nor escape into
+  // receive()'s caller. Reentrancy is allowed: a callback may
+  // send, or feed another frame to receive(), and any delivery
+  // that causes joins this same queue, behind what was already
+  // waiting. The draining flag makes the receive() exit inside
+  // such a callback return at once instead of recursing, so this
+  // one loop picks the new entry up after the running callback
+  // returns and the stack stays flat however long the chain runs.
+  // Synchronous by design, as the callback always was: no
+  // microtask, so a caller of receive() still observes the
+  // callback as having run when receive() returns. The honest
+  // limit of that choice on a single thread: a slow callback no
+  // longer delays this node's relay or the nodes downstream of
+  // it, but it still delays the outermost receive()'s return and
+  // everything else sharing the stack — in a one-process
+  // synchronous transport, that includes the peers an upstream
+  // broadcast loop has not reached yet. An async handler is not
+  // awaited either, as it never was: only its synchronous
+  // exception is isolated, a later rejection stays the
+  // application's.
+  _drainMessageCallbacks() {
+    if (this._drainingMessageCallbacks) return;
+    this._drainingMessageCallbacks = true;
+    try {
+      while (this._messageCallbackQueue.length > 0) {
+        const { callback, entry } = this._messageCallbackQueue.shift();
+        try {
+          // Called as the node's own callback, as this.onMessage
+          // was, so a handler that reads `this` still sees the node.
+          callback.call(this, entry);
+        } catch {
+          // Application bug, not a protocol failure: see above.
+        }
+      }
+    } finally {
+      this._drainingMessageCallbacks = false;
+    }
   }
 
   // -- deduplication and rate limiting -------------------------------
