@@ -160,15 +160,24 @@ class PacketStore:
         # not corruption of the file: no quarantine.
         now = time.time()
         self._entries = {}
+        clamped: set[str] = set()
         for entry in data.values():
             if not isinstance(entry, dict):
                 continue
             stored_at = entry.get("stored_at")
-            if (
-                isinstance(stored_at, bool)
-                or not isinstance(stored_at, (int, float))
-                or not math.isfinite(stored_at)
+            if isinstance(stored_at, bool) or not isinstance(
+                stored_at, (int, float)
             ):
+                continue
+            try:
+                stored_at = float(stored_at)
+            except OverflowError:
+                # A JSON integer with hundreds of digits is valid
+                # JSON but no epoch time; converting it used to
+                # crash load (and the node with it) instead of
+                # dropping the one malformed entry.
+                continue
+            if not math.isfinite(stored_at):
                 continue
             attempts = entry.get("attempts")
             if type(attempts) is not int or attempts < 0:
@@ -181,10 +190,15 @@ class PacketStore:
             # clamp it to now so the storage TTL still runs.
             # Already-expired entries are dropped at load (expiry
             # is not an eviction and does not count as one).
-            stored_at = min(float(stored_at), now)
+            was_future = stored_at > now
+            stored_at = min(stored_at, now)
             if now - stored_at > self.max_age_seconds:
                 continue
             key = f"{packet.origin}:{packet.packet_id}"
+            if was_future:
+                clamped.add(key)
+            else:
+                clamped.discard(key)
             self._entries[key] = {
                 "destination": packet.destination,
                 "packet": packet.to_dict(),
@@ -205,6 +219,23 @@ class PacketStore:
             for key in by_age[:excess]:
                 del self._entries[key]
             self.evicted += excess
+        if clamped & self._entries.keys():
+            # The clamp must reach the file now, not on some later
+            # mutation: a node that loads, mutates nothing and
+            # stops left the future `stored_at` on disk, so every
+            # restart re-clamped it to that restart's now and the
+            # entry never expired (a ten-years-future entry was
+            # still pending after restarts 25 hours, 30 days and
+            # 5 years later). Expired/malformed/cap drops need no
+            # write-back — the next load drops them again — and a
+            # clean load rewrites nothing. A failed write-back is
+            # recorded in `last_save_error` by `_save`, never
+            # raised out of construction: the in-memory queue is
+            # already correct, only a restart could re-clamp.
+            try:
+                self._save()
+            except OSError:
+                pass
 
     def _quarantine_corrupt(self, reason: str) -> None:
         """Move a corrupt store file aside and start empty.

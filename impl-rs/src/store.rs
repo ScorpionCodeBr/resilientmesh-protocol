@@ -19,10 +19,12 @@
 //! lazy (pruned on add/pending_for/all_pending/destinations/len,
 //! not on contains). Load enforces the same bounds up front, so a
 //! hand-edited or hostile file cannot resurrect expired packets,
-//! evade expiry with a future `stored_at` (clamped to load time),
-//! or exceed the cap (oldest evicted, counted in `evicted`;
-//! expired and malformed entries dropped on load are not
-//! evictions). Saved files are owner-only (0600) on Unix. A copy of a stored packet with more
+//! evade expiry with a future `stored_at` (clamped to load time
+//! and, when a clamped entry survives, written back during load
+//! so a restart cannot re-clamp it forever), or exceed the cap
+//! (oldest evicted, counted in `evicted`; expired and malformed
+//! entries dropped on load are not evictions). Saved files are
+//! owner-only (0600) on Unix. A copy of a stored packet with more
 //! TTL left replaces the stored one, keeping the original
 //! `stored_at` and attempt count; a copy with as much or less
 //! changes nothing. A corrupt or unreadable file is quarantined
@@ -383,15 +385,34 @@ impl PacketStore {
         // eviction in `evicted`.
         let now = self.now_seconds();
         let max_age = self.max_age_seconds;
-        for (_, entry) in &mut self.entries {
+        let mut clamped_keys: Vec<String> = Vec::new();
+        for (key, entry) in &mut self.entries {
             if entry.stored_at > now {
                 entry.stored_at = now;
+                clamped_keys.push(key.clone());
             }
         }
         self.entries
             .retain(|(_, entry)| now - entry.stored_at <= max_age);
         while self.entries.len() > self.max_packets {
             self.evict_oldest();
+        }
+        // A clamp that survives expiry and the cap must reach the
+        // file now, before construction returns: left in memory
+        // only, a run with no mutating call before shutdown would
+        // leave the future stored_at on disk, and every restart
+        // would re-clamp it to that restart's now, so the entry
+        // would never expire. The write-back saves the whole
+        // normalized queue. A clean load with nothing clamped
+        // does not rewrite the file. A save failure here is
+        // recorded in `last_save_error` by `save` for the node to
+        // surface, and must not fail construction — the in-memory
+        // queue is still correct for this run.
+        if clamped_keys
+            .iter()
+            .any(|key| self.entries.iter().any(|(k, _)| k == key))
+        {
+            let _ = self.save();
         }
     }
 
@@ -1154,6 +1175,103 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn future_stored_at_clamp_persisted_at_load_expiry_survives_restart() {
+        let dir = temp_dir("future-clamp-persisted");
+        let path = dir.join("store.json");
+        // The clamp must reach the file during load, not wait for
+        // some later mutating call: with no such call before
+        // shutdown, an in-memory-only clamp leaves the future
+        // stored_at on disk, so every restart re-clamps it to that
+        // restart's now and the entry never expires (SPEC 4.3:
+        // clamped to now so it cannot evade expiry). Load reads
+        // the real clock (set_clock comes after) at millisecond
+        // resolution, so the window's lower bound is truncated to
+        // milliseconds too.
+        let now_before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as f64
+            / 1000.0;
+        let file_with = |label: &str, stored_at: f64| {
+            Value::Map(vec![(
+                Value::Text(format!("origin-a:{}", id_for(label))),
+                Value::Map(vec![
+                    (
+                        Value::Text("destination".to_string()),
+                        Value::Text("dest".to_string()),
+                    ),
+                    (
+                        Value::Text("packet".to_string()),
+                        packet("origin-a", label, 5).to_dict(),
+                    ),
+                    (Value::Text("stored_at".to_string()), Value::Float(stored_at)),
+                    (Value::Text("attempts".to_string()), Value::Int(0)),
+                ]),
+            )])
+        };
+        // One valid entry stored ten years in the future.
+        std::fs::write(
+            &path,
+            canonical_json(&file_with("id-future", now_before + 315_360_000.0), true).unwrap(),
+        )
+        .unwrap();
+
+        let store = PacketStore::with_limits(Some(path.clone()), 86_400.0, 500).unwrap();
+        let now_after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        // No mutating call at all (contains does not even prune):
+        // the entry is present and the clamp is already on disk,
+        // inside the load window.
+        assert!(store.contains(&id_for("id-future"), Some("origin-a")));
+        assert_eq!(store.last_save_error(), None);
+        let on_disk: Value = parse_json_strict(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = on_disk.get_text_key(&format!("origin-a:{}", id_for("id-future"))).unwrap();
+        let Some(Value::Float(clamped)) = entry.get_text_key("stored_at") else {
+            panic!("persisted stored_at is not a float");
+        };
+        let clamped = *clamped;
+        assert!(
+            clamped >= now_before && clamped <= now_after,
+            "future stored_at {clamped} not persisted clamped to load time \
+             [{now_before}, {now_after}]"
+        );
+        drop(store);
+
+        // A restart ages the persisted value instead of
+        // re-clamping a future one: thirty days after the load
+        // that clamped it, a 24 h queue has expired the entry.
+        let mut reloaded = PacketStore::with_limits(Some(path), 86_400.0, 500).unwrap();
+        assert!(reloaded.contains(&id_for("id-future"), Some("origin-a")));
+        let later_ms = ((clamped + 30.0 * 86_400.0) * 1000.0) as i64;
+        reloaded.set_clock(move || later_ms);
+        assert_eq!(reloaded.len().unwrap(), 0);
+        assert!(!reloaded.contains(&id_for("id-future"), Some("origin-a")));
+
+        // A clean load with nothing to clamp must not rewrite the
+        // file. The trailing newline is the tell: a save writes
+        // the canonical JSON with no trailing newline, so
+        // byte-identical here means no write happened.
+        let clean_path = dir.join("clean.json");
+        let clean_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as f64
+            / 1000.0;
+        let clean_bytes = format!(
+            "{}\n",
+            canonical_json(&file_with("id-clean", clean_now - 100.0), true).unwrap()
+        );
+        std::fs::write(&clean_path, &clean_bytes).unwrap();
+        let clean = PacketStore::with_limits(Some(clean_path.clone()), 86_400.0, 500).unwrap();
+        assert!(clean.contains(&id_for("id-clean"), Some("origin-a")));
+        assert_eq!(clean.last_save_error(), None);
+        assert_eq!(std::fs::read(&clean_path).unwrap(), clean_bytes.as_bytes());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

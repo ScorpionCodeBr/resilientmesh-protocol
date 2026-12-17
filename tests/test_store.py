@@ -756,3 +756,124 @@ def test_retry_spends_a_hop_only_for_relay_copies():
     assert dead_relay.packet_id not in by_id
     assert dead_relay.packet_id not in delivered
     assert len(store) == 0  # delivered copies and the dead copy all leave
+
+
+def _fixed_store_clock(monkeypatch, start):
+    """Point rmp.store's clock at a hand-advanced fixed time."""
+    import types
+
+    import rmp.store as store_module
+
+    clock = {"t": start}
+    monkeypatch.setattr(
+        store_module, "time", types.SimpleNamespace(time=lambda: clock["t"])
+    )
+    return clock
+
+
+def test_future_stored_at_clamp_persisted_at_load_expiry_survives_restart(
+    tmp_path, monkeypatch
+):
+    """Behavioral-matrix case: the load-time clamp of a future
+    stored_at reaches the file during load itself. Clamping only
+    in memory let a node that mutated nothing before stopping
+    leave the future value on disk, so every restart re-clamped
+    it and the entry never expired — a ten-years-future entry was
+    still pending after restarts 25 hours, 30 days and 5 years
+    later, against SPEC 4.3 ("clamped to now so it cannot evade
+    expiry"). Fixed oracle times throughout."""
+    t0 = 1_760_000_000.0
+    clock = _fixed_store_clock(monkeypatch, t0)
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    pkt = _packet(a, b.node_id)
+    path = tmp_path / "store.json"
+
+    def write(stored_at):
+        path.write_text(
+            json.dumps(
+                {
+                    "x": {
+                        "destination": b.node_id,
+                        "packet": pkt.to_dict(),
+                        "stored_at": stored_at,
+                        "attempts": 0,
+                    }
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    # Ten years in the future, 24 h storage TTL. Load makes no
+    # mutating call, yet the file itself must already say t0.
+    write(t0 + 315_360_000)
+    store = PacketStore(path, max_age_seconds=86_400)
+    assert [p.packet_id for p in store.all_pending()] == [pkt.packet_id]
+    on_disk = json.loads(path.read_text(encoding="utf-8"))
+    assert list(on_disk.values())[0]["stored_at"] == t0
+
+    # Restart 30 days later: the persisted clamp has aged past
+    # the 24 h TTL, so the entry is expired, not re-clamped.
+    clock["t"] = t0 + 30 * 86_400
+    restarted = PacketStore(path, max_age_seconds=86_400)
+    assert restarted.all_pending() == []
+
+    # A clean load rewrites nothing: no clamp, byte-identical file.
+    clock["t"] = t0
+    write(t0 - 60)
+    before = path.read_bytes()
+    clean = PacketStore(path, max_age_seconds=86_400)
+    assert [p.packet_id for p in clean.all_pending()] == [pkt.packet_id]
+    assert path.read_bytes() == before
+
+    # A failed write-back is recorded, never raised out of
+    # construction; the in-memory queue is correct. (The save's
+    # temp-file creation is made to fail directly: a read-only
+    # directory does not stop a privileged test runner.)
+    write(t0 + 315_360_000)
+
+    def refuse(*args, **kwargs):
+        raise OSError("read-only file system (simulated)")
+
+    monkeypatch.setattr("tempfile.mkstemp", refuse)
+    unwritable = PacketStore(path, max_age_seconds=86_400)
+    assert "read-only" in unwritable.last_save_error
+    assert [p.packet_id for p in unwritable.all_pending()] == [pkt.packet_id]
+
+
+def test_giant_integer_stored_at_dropped_not_a_crash(tmp_path, monkeypatch):
+    """A stored_at spelled as a JSON integer with hundreds of
+    digits is valid JSON but no epoch time: float() raises
+    OverflowError, which used to crash load (and the node) instead
+    of dropping the one malformed entry, as SPEC 4.3 promises for
+    malformed entries inside a valid object."""
+    t0 = 1_760_000_000.0
+    _fixed_store_clock(monkeypatch, t0)
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    good = _packet(a, b.node_id)
+
+    def entry(pkt, stored_at):
+        return {
+            "destination": b.node_id,
+            "packet": pkt.to_dict(),
+            "stored_at": stored_at,
+            "attempts": 0,
+        }
+
+    path = tmp_path / "store.json"
+    path.write_text(
+        json.dumps(
+            {
+                "good": entry(good, t0),
+                "giant": entry(_packet(a, b.node_id), 10**400),
+                "giant-negative": entry(_packet(a, b.node_id), -(10**400)),
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = PacketStore(path)
+    assert [p.packet_id for p in store.all_pending()] == [good.packet_id]
+    assert store.quarantined_path is None
+    assert store.last_load_error is None

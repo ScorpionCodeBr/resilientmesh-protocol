@@ -455,7 +455,23 @@ neighbor sent something (discovery) or via an explicit attempt
   the packet, not trusted from the entry. Expiry and the
   capacity cap apply on load too (newest kept, cap evictions
   counted), and a future `stored_at` is clamped to now so it
-  cannot evade expiry. The Python
+  cannot evade expiry — and that clamp is written back during
+  load itself, not left for a later mutation: a node that loads,
+  mutates nothing and stops otherwise left the future value on
+  disk, so every restart re-clamped it and the entry never
+  expired (a ten-years-future entry was still pending after
+  restarts 25 hours, 30 days and 5 years later; fixed Dec/2026
+  in all four implementations, behavioral-matrix case "future
+  stored_at clamp persisted at load, expiry survives restart").
+  A clean load rewrites nothing, and a failed write-back is
+  recorded as the store's save error, never a crash — only a
+  restart could then re-clamp. A `stored_at` no epoch time can
+  hold (a JSON integer with hundreds of digits) is a malformed
+  entry, dropped like the others — with one recorded divergence:
+  the Rust strict JSON parser rejects any integer past i128, so
+  such a file is quarantined whole there (evidence preserved,
+  queue empty) instead of losing only that entry; no
+  implementation crashes on it. The Python
   reference (`rmp/store.py`), the JavaScript node
   (`impl-js/store.mjs`) and the Rust node (`impl-rs/src/store.rs`)
   read and write this same format — a file from one loads,

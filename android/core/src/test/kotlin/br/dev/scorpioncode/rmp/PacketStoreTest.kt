@@ -424,6 +424,80 @@ class PacketStoreTest {
     }
 
     @Test
+    fun `future stored_at clamp persisted at load, expiry survives restart`() {
+        val dir = Files.createTempDirectory("rmp-store-future-clamp")
+        val path = dir.resolve("store.json")
+        // Fixed oracle time: the fixed clock above
+        // (1_760_000_000_123 ms), milliseconds included, so the
+        // persisted clamp must be exactly this, not the whole
+        // second and not whatever a later save would write.
+        val nowSeconds = 1_760_000_000.123
+        val future = packet("future")
+        Files.writeString(
+            path,
+            CanonicalJson.dumps(
+                linkedMapOf<String, JsonValue>(
+                    "${future.origin}:${future.packetId}" to
+                        linkedMapOf<String, JsonValue>(
+                            "destination" to bob.nodeId,
+                            "packet" to future.toDict(),
+                            // Ten years ahead of the fixed clock.
+                            "stored_at" to nowSeconds + 315_360_000,
+                            "attempts" to 0L,
+                        ),
+                ),
+            ),
+        )
+
+        val store = storeAt(path, maxAgeSeconds = 86400)
+        // No mutating call at all: load itself must have written
+        // the clamp back before construction returned. Clamping
+        // only in memory left the future value on disk whenever
+        // nothing mutated the queue before shutdown, so every
+        // restart re-clamped and the entry never expired.
+        assertEquals(
+            nowSeconds,
+            fileEntries(path).values.single()["stored_at"],
+        )
+        assertTrue(store.contains(future.packetId, future.origin))
+        assertNull(store.lastSaveError)
+
+        // Restart 30 days later, well past the 24 h max age: the
+        // entry aged from the persisted clamp, so load drops it
+        // (contains never prunes, so this is load's own verdict).
+        nowMs += 30L * 24 * 3600 * 1000
+        val restarted = storeAt(path, maxAgeSeconds = 86400)
+        assertFalse(restarted.contains(future.packetId, future.origin))
+        assertEquals(0, restarted.size())
+
+        // A clean load clamps nothing, so it must not rewrite the
+        // file. The trailing newline is the tell: a save writes
+        // the canonical JSON with no newline, so byte-identical
+        // bytes prove no rewrite happened, not merely that a
+        // rewrite spelled the same queue the same way.
+        val cleanPath = dir.resolve("clean.json")
+        val clean = packet("clean")
+        Files.writeString(
+            cleanPath,
+            CanonicalJson.dumps(
+                linkedMapOf<String, JsonValue>(
+                    "${clean.origin}:${clean.packetId}" to
+                        linkedMapOf<String, JsonValue>(
+                            "destination" to bob.nodeId,
+                            "packet" to clean.toDict(),
+                            "stored_at" to nowMs / 1000.0,
+                            "attempts" to 0L,
+                        ),
+                ),
+            ) + "\n",
+        )
+        val before = Files.readAllBytes(cleanPath)
+        val cleanStore = storeAt(cleanPath, maxAgeSeconds = 86400)
+        assertTrue(cleanStore.contains(clean.packetId, clean.origin))
+        assertTrue(before.contentEquals(Files.readAllBytes(cleanPath)))
+    }
+
+    @Test
     fun `cap eviction of the oldest is persisted`() {
         val dir = Files.createTempDirectory("rmp-store-cap")
         val path = dir.resolve("store.json")

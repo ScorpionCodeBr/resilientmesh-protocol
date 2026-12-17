@@ -17,11 +17,15 @@
 // (pruned on add/pendingFor/allPending/destinations/size, not on
 // contains) and also applied on load, where already-expired
 // entries are dropped (not counted as evictions), a future
-// stored_at is clamped to now so it cannot evade expiry, and the
-// cap is enforced keeping the newest entries (cap evictions on
-// load do count in `evicted`). A copy of a stored packet with
-// more TTL left replaces the stored one, keeping the original
-// stored_at and attempt count; a copy with as much or less
+// stored_at is clamped to now, and the cap is enforced keeping
+// the newest entries (cap evictions on load do count in
+// `evicted`); when a clamped entry survives, the normalized
+// queue is written back during load, so the clamp cannot be
+// undone by a restart and evade expiry (a write-back failure
+// lands in `lastSaveError`, never crashing the load, and a
+// clean load never rewrites the file). A copy of a stored
+// packet with more TTL left replaces the stored one, keeping
+// the original stored_at and attempt count; a copy with as much or less
 // changes nothing. A corrupt file (unparseable, empty, or not
 // a JSON object) is quarantined aside — renamed to
 // "<path>.corrupt" (or
@@ -117,8 +121,10 @@ export class PacketStore {
     // The last save failure, if the file could not be written
     // (the in-memory queue still holds the packets; only a
     // restart would lose them). A failure is still thrown from
-    // the mutating call, as before — but it is also recorded
-    // here for the node to surface (`storeError`), as in the
+    // the mutating call, as before (the load-time clamp
+    // write-back is the exception: never thrown out of the
+    // constructor) — but it is also recorded here for the node
+    // to surface (`storeError`), as in the
     // Rust store's `last_save_error` / the Kotlin store's
     // `lastSaveError`. Cleared by the next successful save.
     this.lastSaveError = null;
@@ -220,12 +226,16 @@ export class PacketStore {
     // stored_at (ties keep the later-inserted entry), counting
     // cap evictions in `evicted` as add-time evictions are counted.
     const nowSeconds = this._now() / 1000;
+    const clampedKeys = new Set();
     let survivors = [...collected.entries()]
       .sort((a, b) => a[1].seq - b[1].seq)
-      .filter(([, { entry }]) => {
+      .filter(([key, { entry }]) => {
         if (nowSeconds - entry.stored_at > this.maxAgeSeconds)
           return false;
-        if (entry.stored_at > nowSeconds) entry.stored_at = nowSeconds;
+        if (entry.stored_at > nowSeconds) {
+          entry.stored_at = nowSeconds;
+          clampedKeys.add(key);
+        }
         return true;
       });
     if (survivors.length > this.maxPackets) {
@@ -245,6 +255,23 @@ export class PacketStore {
     }
     for (const [key, { entry }] of survivors)
       this._entries.set(key, entry);
+    // A clamp kept only in memory would not hold: with no
+    // mutating call before shutdown the file would still hold
+    // the future stored_at, so every restart would re-clamp it
+    // to that restart's now and the entry would never expire.
+    // Write the normalized queue back now, before the
+    // constructor returns — but only when a clamped entry
+    // actually survived the cap, so a clean load never rewrites
+    // the file. A write-back failure must not crash the load:
+    // _save has already recorded it in `lastSaveError` before
+    // throwing, and the in-memory queue still holds the packets.
+    if (survivors.some(([key]) => clampedKeys.has(key))) {
+      try {
+        this._save();
+      } catch {
+        // Recorded in lastSaveError by _save; load goes on.
+      }
+    }
   }
 
   // A corrupt store file is renamed aside to the first free

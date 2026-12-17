@@ -4205,7 +4205,10 @@ class Router(
 // destinations/size, not on contains) and also applied on load,
 // where already-expired entries are dropped (not counted as
 // evictions), a future stored_at is clamped to now so it cannot
-// evade expiry, and the cap is enforced keeping the newest
+// evade expiry (a surviving clamp is written back during load,
+// so a shutdown with no mutating call cannot leave the future
+// value on disk for the next restart to re-clamp), and the cap
+// is enforced keeping the newest
 // entries (cap evictions on load count in `evicted`). Saved
 // files are owner-only where POSIX modes exist. A copy of a stored
 // packet with more TTL left replaces the stored one, keeping the
@@ -4411,6 +4414,7 @@ class PacketStore(
         // load never resurrects more than the queue can hold.
         val now = clockMs()
         val expiryCutoffMs = now - maxAgeSeconds * 1000L
+        val clampedKeys = mutableSetOf<Pair<String, String>>()
         val iterator = entries.entries.iterator()
         while (iterator.hasNext()) {
             val mutableEntry = iterator.next()
@@ -4426,8 +4430,10 @@ class PacketStore(
                 // A future stored_at would evade expiry until that
                 // future time plus the full max age; clamp it to
                 // now, so the entry ages from load like any other.
-                entry.storedAtMs > now ->
+                entry.storedAtMs > now -> {
                     mutableEntry.setValue(entry.copy(storedAtMs = now))
+                    clampedKeys.add(mutableEntry.key)
+                }
             }
         }
         val cap = maxPackets.coerceAtLeast(0)
@@ -4447,6 +4453,21 @@ class PacketStore(
                 .toSet()
             evicted += entries.size - cap
             entries.keys.retainAll(survivors)
+        }
+        if (clampedKeys.any { it in entries }) {
+            // A surviving clamp must reach the file during load,
+            // before construction returns: clamping only in
+            // memory left the future stored_at on disk whenever
+            // no mutating call happened before shutdown, so every
+            // restart re-clamped it to that restart's now and the
+            // entry never expired. Writing the normalized queue
+            // back here makes the entry age from this load across
+            // restarts. A clamped entry the cap just evicted
+            // needs no write, and a clean load that clamped
+            // nothing must not rewrite the file at all. save()
+            // never throws; a failure lands in lastSaveError and
+            // the in-memory queue still holds the clamp.
+            save()
         }
     }
 

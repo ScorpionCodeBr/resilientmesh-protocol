@@ -2927,9 +2927,10 @@ check("malformed store entries dropped, load capped and clamped", () => {
     assert.equal(store.contains(stringAt.packet_id, a.nodeId), false);
     assert.equal(store.contains(negative.packet_id, a.nodeId), false);
     assert.equal(store.evicted, 2);
-    // The next save persists exactly the survivors, with the
-    // future stored_at clamped to now (not evading expiry), and
-    // tightens the pre-existing wider-mode file to owner-only.
+    // The clamp write-back at load, and this next save, persist
+    // exactly the survivors, with the future stored_at clamped
+    // to now (not evading expiry), and tighten the pre-existing
+    // wider-mode file to owner-only.
     store.markAttempt(future.packet_id, a.nodeId);
     const onDisk = JSON.parse(readFileSync(storePath, "utf8"));
     assert.deepEqual(
@@ -2943,6 +2944,88 @@ check("malformed store entries dropped, load capped and clamped", () => {
     assert.equal(futureEntry.attempts, 1);
     if (process.platform !== "win32")
       assert.equal(statSync(storePath).mode & 0o777, 0o600);
+  });
+});
+
+check("future stored_at clamp persisted at load, expiry survives restart", () => {
+  withTempDir((dir) => {
+    // Fixed oracle times: the clamp must land on exactly T0, and
+    // T0 + 30 days is far past the one-day expiry, so neither
+    // expectation is read back from the code under test.
+    const t0Ms = 1_700_000_000_000;
+    const t0Seconds = 1_700_000_000;
+    const storePath = join(dir, "store.json");
+    const { node: a, frames } = capturingNode({ name: "A" });
+    const b = new MeshNode({ name: "B" });
+    a.sendText(b.nodeId, "stored ten years in the future");
+    const packet = Packet.fromBytes(frames[0]);
+    const key = `${a.nodeId}:${packet.packet_id}`;
+    writeFileSync(
+      storePath,
+      JSON.stringify({
+        [key]: {
+          destination: b.nodeId,
+          packet: packet.toDict(),
+          stored_at: t0Seconds + 315_360_000, // ten years ahead
+          attempts: 0,
+        },
+      }),
+      "utf8",
+    );
+    // Load at T0 and make no mutating call: a clamp kept only in
+    // memory would leave the future value on disk, so every
+    // restart would re-clamp it and the entry would never expire.
+    // The file itself must already hold T0 when the constructor
+    // returns, before any accessor runs.
+    const store = new PacketStore({
+      path: storePath,
+      maxAgeSeconds: 86400,
+      now: () => t0Ms,
+    });
+    const onDisk = JSON.parse(readFileSync(storePath, "utf8"));
+    assert.equal(onDisk[key].stored_at, t0Seconds);
+    assert.deepEqual(
+      store.allPending().map((pending) => pending.packet_id),
+      [packet.packet_id],
+    );
+    // Restart 30 days later on the same file: the entry is long
+    // past its one-day expiry, so load drops it instead of
+    // clamping it back to life.
+    const restarted = new PacketStore({
+      path: storePath,
+      maxAgeSeconds: 86400,
+      now: () => t0Ms + 30 * 86400 * 1000,
+    });
+    assert.equal(restarted.contains(packet.packet_id, a.nodeId), false);
+    assert.deepEqual(restarted.allPending(), []);
+    // A clean load with nothing to clamp must not rewrite the
+    // file. Pretty-printed on purpose, so any rewrite in the
+    // store's own canonical spelling would change the bytes.
+    const cleanPath = join(dir, "clean.json");
+    writeFileSync(
+      cleanPath,
+      `${JSON.stringify(
+        {
+          [key]: {
+            destination: b.nodeId,
+            packet: packet.toDict(),
+            stored_at: t0Seconds - 60,
+            attempts: 0,
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    const before = readFileSync(cleanPath);
+    const clean = new PacketStore({
+      path: cleanPath,
+      maxAgeSeconds: 86400,
+      now: () => t0Ms,
+    });
+    assert.ok(readFileSync(cleanPath).equals(before));
+    assert.equal(clean.contains(packet.packet_id, a.nodeId), true);
   });
 });
 

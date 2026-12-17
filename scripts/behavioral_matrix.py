@@ -237,6 +237,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "lost reset ACK: union of partials retransmits all"),
         "Rust": (f"{RS}/node.rs", "lost_reset_ack_union_of_partials_retransmits_all"),
     },
+    "future stored_at clamp persisted at load, expiry survives restart": {
+        "Python": (f"{PY}/test_store.py", "test_future_stored_at_clamp_persisted_at_load_expiry_survives_restart"),
+        "Kotlin": (f"{KT}/PacketStoreTest.kt", "future stored_at clamp persisted at load, expiry survives restart"),
+        "JavaScript": (f"{JS}/test-node.mjs", "future stored_at clamp persisted at load, expiry survives restart"),
+        "Rust": (f"{RS}/store.rs", "future_stored_at_clamp_persisted_at_load_expiry_survives_restart"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]
