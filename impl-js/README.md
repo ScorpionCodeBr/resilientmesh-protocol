@@ -134,14 +134,15 @@ in simulation, mirroring the reference node's core behavior
   copy still arrives — the Python router's semantics.
 - A global control-frame emission budget caps the
   attacker-triggerable control frames — generated ACKs (partial,
-  complete, reset), forwarded ACKs, and forwarded
-  rotation/revocation announcements — at 256 per 60 s sliding
+  complete, reset), forwarded ACKs, forwarded
+  rotation/revocation announcements, and relay repair fragments
+  — at 256 per 60 s sliding
   window by default (one max-size fragmented packet legitimately
   draws up to 128 partial ACKs, so 256 is two max packets per
   minute, ~4.3/s); the `controlFrameBudget`/
   `controlFrameWindowMs` constructor options tune it. Own
   originated rotation/revocation, beacons, route updates and
-  packets/fragments are not covered, and one logical frame
+  other packets/fragments are not covered, and one logical frame
   counts once even when a unicast falls back to flooding. A
   budget-suppressed emission leaves no state blocking a retry:
   the partial-ACK tracking is not updated, a forwarded ACK is
@@ -208,7 +209,30 @@ in simulation, mirroring the reference node's core behavior
   flooding, and the origin stops ACKs for packets it sent. All of
   it is exercised in simulation — a flooded A–B–C long message
   draws one directed ACK transmission per hop and no flood —
-  never on a radio.
+  never on a radio. A fragment lost downstream of a relay is
+  repaired by that relay, with no wire-format change: it keeps a
+  bounded cache of the verified unicast packets it relayed (32
+  entries, 512,000 encoded bytes, 120 s, oldest evicted first,
+  no constructor options), records what the destination's signed
+  ACKs say is missing — a complete ACK clears the evidence, an
+  empty-bitmap reset marks every index missing — and when a
+  genuine copy of a missing fragment arrives again, the sender's
+  resend that alone could never reassemble there, re-emits that
+  fragment's downstream twin built from the cached verified
+  packet (routed to the next hop when a route is known, flood
+  fallback otherwise), at most four repairs per fragment, each
+  charged to the control-frame budget. No signed evidence, no
+  repair, so duplicate flood copies are never amplified, and a
+  forged chunk draws nothing and evicts nothing. Honest limits:
+  recovery needs a signed partial or reset ACK to have reached
+  the relay and the resend to arrive while the entry lives; if
+  every downstream fragment was lost no ACK exists and nothing
+  fires, destination partials expire after 60 s, a replayed
+  genuine fragment plus a stale partial ACK can draw capped,
+  budget-charged re-emissions of genuine fragments, and
+  broadcasts get no cache. Exercised in simulation on a
+  sender–relay–destination line with one fragment dropped only
+  on the relay's downstream transmission.
 - Distance-vector routing (SPEC section 4.7, `routing.mjs`),
   mirroring `rmp/routing.py` and the Python node's wiring: a route
   table (one route per destination: next hop, sequence number,

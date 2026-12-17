@@ -28,7 +28,7 @@
 > Since v0.6 there is also an **Android app** (Kotlin) with real BLE
 > and Wi-Fi Direct transports and a one-screen UI — the APK now
 > **builds here**, but it has **never been installed or run on a
-> phone**: the Kotlin core is verified (394 tests, byte-identical
+> phone**: the Kotlin core is verified (398 tests, byte-identical
 > wire format with Python). See
 > [`android/BUILD.md`](android/BUILD.md) and
 > [`docs/FIELD_TEST.md`](docs/FIELD_TEST.md). The radio transports in
@@ -210,7 +210,7 @@ android/        Android app (1.0.0) — Kotlin, real radios; the APK
                 builds here (see android/BUILD.md), but it was never
                 installed or run on a phone
   core/          pure-Kotlin port of rmp/ (byte-identical wire format,
-                 394 tests) — MeshNode, Packet, Cbor, Crypto, Fragment,
+                 398 tests) — MeshNode, Packet, Cbor, Crypto, Fragment,
                  Ack, Presence, Rotation, Routing, Transport (interface)
   app/           BLE + Wi-Fi Direct transports, foreground MeshService,
                  one-screen UI (neighbors, inbox, send, SOS)
@@ -285,7 +285,9 @@ The protocol operates in a hybrid and adaptive way, optimizing the use of the av
 > retransmitted: the receiver ACKs the fragments it holds and the
 > sender resends only the missing ones (up to 3 attempts), so the
 > same 500-character text over lossy LoRa arrives 10/10 times
-> instead of 6/10. Real BLE and Wi-Fi Direct exist in the Android
+> instead of 6/10 on a direct link (multi-hop is lower; a bounded
+> relay repair cache recovers fragments lost downstream of a relay
+> when the destination's signed ACK reached it — SPEC section 6.6). Real BLE and Wi-Fi Direct exist in the Android
 > app (v0.6, compiles, never run on a phone) — see
 > [`ROADMAP.md`](ROADMAP.md).
 
@@ -294,7 +296,7 @@ The protocol operates in a hybrid and adaptive way, optimizing the use of the av
 ## ⚠️ Honest Limitations
 
 1. **No verified real radio** — BLE/Wi-Fi Direct code compiles in the Android app but has never run on a phone; LoRa is simulated (plus real TCP on localhost). External peer review and a community pilot are post-v1.0 limits (SPEC section 14.4).
-2. **The JSON packet (~515 bytes) does not fit in a 200-byte LoRa frame** — but since v0.2 the same packet as CBOR (~175 bytes) does, so short messages travel over LoRa, and long texts travel as fragments (a 500-character text crosses in 6 fragments; the largest text that crosses is ~14,900 characters). Since v0.4, lost fragments are retransmitted (ACK + resend of missing fragments only, up to 3 attempts), so a long message over lossy LoRa usually arrives — 10/10 in the measured test at 10% loss — but not always.
+2. **The JSON packet (~515 bytes) does not fit in a 200-byte LoRa frame** — but since v0.2 the same packet as CBOR (~175 bytes) does, so short messages travel over LoRa, and long texts travel as fragments (a 500-character text crosses in 6 fragments; the largest text that crosses is ~14,900 characters). Since v0.4, lost fragments are retransmitted (ACK + resend of missing fragments only, up to 3 attempts), so a long message over lossy LoRa usually arrives — 10/10 in the measured direct-link test at 10% loss, less over multiple hops (SPEC section 6.6) — but not always.
 3. **No anonymity against a global observer** — origin, destination, and time travel in the clear.
 4. **No protection against a malicious node that drops packets.** Flooding (DoS) is partly defended since v0.7: each node rate-limits valid packets per origin (30/minute by default, 5-minute block on crossing) — but a flood of *invalid* packets still costs one signature verification each, and a Sybil flood is still not stopped. ACKs are signed with Ed25519 since v0.7 (the signer's key rides in the frame and still fits a LoRa frame), so a forged ACK is rejected by the sender and can only delay delivery, never fake it. Since v0.7, routing adds one more hole: a malicious *neighbor* can advertise a false route and attract traffic to blackhole it (route updates are authenticated to the neighbor, not to the route's origin, like in Babel) — packets stay end-to-end signed, so it can delay or drop a message but never forge or read one.
 5. **No delivery guarantee for small packets and broadcasts** — there is no ACK for them; the sender does not know if they arrived. Only fragmented unicast packets sent with `send_text_reliable` are retransmitted, and they give up after 3 attempts.

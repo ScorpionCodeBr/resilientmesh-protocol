@@ -278,6 +278,65 @@ DEFAULT_CONTROL_FRAME_WINDOW_S = 60.0
 #: over TCP again.
 MAX_TCP_KNOWN_IDS = 1_024
 
+#: Relay fragment repair (SPEC section 6.6). A relay's partial is
+#: deleted the moment reassembly completes, and the reliable sender
+#: resends only the fragments the destination's signed partial ACK
+#: says are missing -- so a fragment lost DOWNSTREAM of a relay used
+#: to be unrecoverable: the resend could never reassemble the packet
+#: at the relay again, and a full resend died in the router's
+#: deduplication. The relay now keeps the verified packet it relayed
+#: in a small repair cache. The signed partial/reset ACK passing
+#: back through is the evidence of what the destination lacks (a
+#: partial ACK alone cannot be the trigger: ACKs arrive during the
+#: downstream burst, when "missing" still means "not yet arrived",
+#: and no new ACK comes after it); the sender's resend of a missing
+#: fragment is the timing (a late duplicate alone cannot be the
+#: trigger either: duplicate same-version copies are normal in a
+#: flood, and re-emitting on each would multiply traffic with no
+#: evidence anything was lost). Repair bytes are rebuilt from the
+#: cached verified packet, never from the air, and only for a
+#: fragment whose chunk hash matches the cache -- a forged chunk
+#: draws nothing. Bounds: at most 32 packets (one is at most
+#: 128 x 118 = 15,104 encoded bytes, so the byte cap below is the
+#: same bound said in bytes), 120 s from completion, at most 4
+#: repairs per fragment (the default sender resends twice; this
+#: covers a 4-5 attempt sender), every repair charged to the
+#: control-frame budget. No time cooldown: retry spacing is a
+#: deployment parameter (0.2 s by default in simulation, seconds
+#: on real LoRa hops), so a fixed cooldown would either block
+#: honest retries or mean nothing; the cap, the budget and the
+#: signed-evidence gate are the bound. Honest limits: if every
+#: downstream fragment was lost no ACK exists and nothing fires;
+#: an expired or evicted entry (FIFO -- a flood of valid signed
+#: packets from many origins can push entries out) leaves the
+#: resend to die in deduplication, as before; and the destination's
+#: own partial expires after 60 s, which bounds the useful window
+#: further. Broadcasts are never cached: no one ACKs them.
+MAX_RELAY_REPAIR_PACKETS = 32
+MAX_RELAY_REPAIR_BYTES = 512_000
+RELAY_REPAIR_TTL_S = 120.0
+MAX_RELAY_REPAIRS_PER_FRAGMENT = 4
+
+
+@dataclass
+class _RelayRepairEntry:
+    """One verified fragmented unicast packet this node relayed,
+    kept briefly so a fragment lost downstream can be repaired
+    (see MAX_RELAY_REPAIR_PACKETS). `packet` is the received
+    version; the downstream twin of a fragment is rebuilt from
+    ``packet.forwarded()`` exactly as the router transmitted it.
+    `missing` is the last signed statement heard from the
+    destination (empty until a partial/reset ACK passes through);
+    `repairs` counts re-emissions per fragment index."""
+
+    packet: Packet
+    total: int
+    chunk_hashes: tuple[bytes, ...]
+    encoded_bytes: int
+    created_at: float
+    missing: set[int]
+    repairs: dict[int, int]
+
 
 def _encode_for_profile(
     packet: Packet, profile, json_raw: bytes | None
@@ -1207,6 +1266,16 @@ class Node:
         # on completion: an incomplete packet's reassembly expires,
         # but this entry used to stay for the whole run.
         self._last_ack_sent: dict[tuple[str, int], frozenset[int]] = {}
+        # Relay repair cache (see MAX_RELAY_REPAIR_PACKETS), keyed
+        # by (packet_id, origin, destination, ttl version, total):
+        # an id is only unique per origin, and each TTL version a
+        # relay completes is its own entry. Fragments and ACKs do
+        # not carry the origin, so their lookups scan this bounded
+        # table (at most 32 entries) and the chunk hash / signer
+        # decides. Oldest first: eviction is FIFO.
+        self._relay_repair: dict[
+            tuple[str, str, str, int, int], _RelayRepairEntry
+        ] = {}
         # RLock (not a plain Lock): transmission is synchronous and a packet
         # can come back to this same node during its own send (A→B→A); with
         # a plain Lock that would deadlock forever; with an RLock, the same
@@ -3255,6 +3324,11 @@ class Node:
             return
         if not ack.verify_signer():
             return  # forged signature: neither remembered nor forwarded
+        # Signed evidence for the relay repair cache, recorded
+        # before the dedup/spent-TTL/budget returns below: a spent
+        # or duplicate copy is still the destination's signed
+        # statement of what it lacks (see MAX_RELAY_REPAIR_PACKETS).
+        self._note_repair_evidence(ack, signer_id)
         key = (ack.packet_id, ack.total, ack.bitmap(), ack.signer_pubkey)
         if ack.ttl <= self._seen_acks.get(key, -1):
             return  # forwarded already with as many hops left
@@ -3331,6 +3405,200 @@ class Node:
                 (fragment.packet_id, fragment.total), None
             )
 
+    def _purge_relay_repair(self) -> None:
+        """Drop repair entries older than RELAY_REPAIR_TTL_S, on the
+        presence table's monotonic clock (the control-frame
+        budget's clock, injectable in tests)."""
+        now = self.presence.now()
+        for key in [
+            key for key, entry in self._relay_repair.items()
+            if now - entry.created_at > RELAY_REPAIR_TTL_S
+        ]:
+            del self._relay_repair[key]
+
+    def _remember_relay_repair(
+        self, packet: Packet, fragment, completed: bytes,
+        chunks: tuple[bytes, ...],
+    ) -> tuple[str, str, str, int, int] | None:
+        """Cache a verified fragmented unicast packet this node is
+        about to relay (see MAX_RELAY_REPAIR_PACKETS). Returns the
+        key when a NEW entry was created, so the caller can drop it
+        if the router does not relay the packet after all; None
+        when nothing was created (broadcast, own or aliased
+        traffic, TTL under 2, unverified, or an entry for this
+        version already exists -- its evidence and counters are
+        kept exactly as they are)."""
+        if (
+            fragment.destination != packet.destination
+            or packet.destination == BROADCAST_DESTINATION
+            or packet.destination == self.node_id
+            or packet.destination in self._old_node_ids
+            or packet.origin == self.node_id
+            or packet.origin in self._old_node_ids
+            or not 2 <= packet.ttl <= DEFAULT_TTL
+            or self.key_registry.is_revoked(packet.origin)
+            or crypto.node_id_from_public_key(packet.origin_pubkey)
+            != packet.origin
+            or not packet.verify(crypto.verify_signature)
+        ):
+            return None
+        self._purge_relay_repair()
+        key = (
+            packet.packet_id, packet.origin, packet.destination,
+            packet.ttl, fragment.total,
+        )
+        if key in self._relay_repair:
+            return None
+        self._relay_repair[key] = _RelayRepairEntry(
+            packet=packet,
+            total=fragment.total,
+            chunk_hashes=tuple(
+                hashlib.sha256(chunk).digest() for chunk in chunks
+            ),
+            encoded_bytes=len(completed),
+            created_at=self.presence.now(),
+            missing=set(),
+            repairs={},
+        )
+        # The caps are enforced only once the router keeps the
+        # entry (`_trim_relay_repair`): evicting here would let a
+        # copy that dies as a duplicate -- the normal echo of every
+        # flood -- or a rate-limited packet push an honest entry
+        # out without ever being relayed. During one synchronous
+        # burst the table can exceed the caps by the entries in
+        # flight, which is the cheaper bound to break.
+        return key
+
+    def _trim_relay_repair(self) -> None:
+        """Evict oldest repair entries until the count and byte
+        caps hold (see `_remember_relay_repair` for why this runs
+        after routing, not at creation)."""
+        while len(self._relay_repair) > MAX_RELAY_REPAIR_PACKETS or (
+            sum(e.encoded_bytes for e in self._relay_repair.values())
+            > MAX_RELAY_REPAIR_BYTES
+            and len(self._relay_repair) > 1
+        ):
+            self._relay_repair.pop(next(iter(self._relay_repair)))
+
+    def _note_repair_evidence(self, ack: Ack, signer_id: str) -> None:
+        """Record a signature-verified ACK as repair evidence: for
+        every cached packet it answers (same id, the signer is the
+        destination, same fragment count), the missing set becomes
+        the ACK's complement -- all of it for an empty-bitmap reset
+        (the destination discarded its reassembly, so every resend
+        can repair its downstream twin), none of it for a complete
+        ACK. The last signed statement heard wins; a replayed stale
+        ACK can only draw capped, budget-charged re-emissions of
+        genuine fragments."""
+        self._purge_relay_repair()
+        for key, entry in self._relay_repair.items():
+            packet_id, _origin, destination, _ttl, total = key
+            if (
+                packet_id != ack.packet_id
+                or destination != signer_id
+                or total != ack.total
+            ):
+                continue
+            entry.missing = (
+                set() if ack.is_complete() else set(ack.missing())
+            )
+
+    def _repair_late_fragment(self, fragment) -> bool:
+        """A late copy of a fragment of a packet this node already
+        relayed: True when it is a known duplicate (consumed here,
+        never a new partial), False when the reassembler should
+        have it. The downstream twin is re-emitted only when the
+        destination's signed ACK says this index is missing and
+        the per-fragment cap and the control-frame budget allow it,
+        rebuilt from the cached verified packet -- never from the
+        bytes that just arrived, so a forged chunk (which does not
+        hash to the cache, and is not a hit at all) can neither
+        draw a repair nor evict the entry."""
+        if (
+            fragment.destination is None
+            or fragment.destination == self.node_id
+        ):
+            return False
+        self._purge_relay_repair()
+        entry = None
+        for key, candidate in self._relay_repair.items():
+            packet_id, _origin, destination, ttl, total = key
+            if (
+                packet_id == fragment.packet_id
+                and destination == fragment.destination
+                and ttl == fragment.ttl
+                and total == fragment.total
+                and fragment.index < len(candidate.chunk_hashes)
+                and hashlib.sha256(fragment.data).digest()
+                == candidate.chunk_hashes[fragment.index]
+            ):
+                entry = candidate
+                break
+        if entry is None:
+            return False
+        if (
+            fragment.index not in entry.missing
+            or entry.repairs.get(fragment.index, 0)
+            >= MAX_RELAY_REPAIRS_PER_FRAGMENT
+            or self.medium is None
+        ):
+            return True  # known duplicate; nothing to repair
+        # The downstream version, exactly as the router transmitted
+        # it: one hop spent, proof advanced, fragmented per LoRa
+        # profile. A downstream fragment count that differs from
+        # the upstream one would make the index mapping a guess, so
+        # that profile emits nothing (CBOR TTL and proof sizes are
+        # constant, so honest counts match).
+        try:
+            forwarded = entry.packet.forwarded()
+        except Exception:
+            return True
+        emissions = []
+        for profile in self.profiles:
+            if profile.name != LORA.name:
+                continue
+            profile_raw = _encode_for_profile(forwarded, profile, None)
+            if profile_raw is None or not needs_fragmentation(
+                profile_raw, profile.max_payload_bytes
+            ):
+                continue
+            try:
+                fragments = fragment_bytes(
+                    profile_raw,
+                    forwarded.packet_id,
+                    profile.max_payload_bytes,
+                    destination=forwarded.destination,
+                    ttl=forwarded.ttl,
+                )
+            except Exception:
+                continue
+            if len(fragments) == entry.total:
+                emissions.append((profile, fragments[fragment.index]))
+        if not emissions:
+            return True
+        # Attacker-triggerable, so budget-charged like a control
+        # frame; a denial counts no repair, so a later resend can
+        # try again once the window slides. The count is recorded
+        # before transmitting: delivery is synchronous, and a frame
+        # re-entering this node on the same thread must already see
+        # it counted or the cap would not hold.
+        if not self._reserve_control_frame():
+            return True
+        entry.repairs[fragment.index] = (
+            entry.repairs.get(fragment.index, 0) + 1
+        )
+        route = self._route_for(forwarded)
+        for profile, raw in emissions:
+            if route is not None and self.medium.transmit_to(
+                self.node_id, profile, raw,
+                forwarded.packet_id, route.next_hop,
+            ):
+                continue  # reached the next hop
+            self.medium.transmit(
+                self.node_id, profile, raw, forwarded.packet_id
+            )
+        return True
+
     def _handle_fragment(self, raw: bytes, from_node: str | None) -> str:
         """A fragment arrived. Returns "fragment" while the packet is
         incomplete, or the router's decision once it completes."""
@@ -3393,6 +3661,15 @@ class Node:
                 del self._completed_fragments[
                     (fragment.packet_id, fragment.total)
                 ]
+        # A known duplicate of a packet this node already relayed
+        # is consumed by the repair cache (and repaired downstream
+        # when the destination's signed ACK says that fragment is
+        # missing) instead of starting a partial that could only
+        # ever die in the router's deduplication. A chunk that does
+        # not hash to the cached packet is not a hit and falls
+        # through to ordinary reassembly below.
+        if self._repair_late_fragment(fragment):
+            return "fragment"
         completed_with_chunks = self._reassembler.add_with_chunks(raw)
         completed = (
             completed_with_chunks[0]
@@ -3574,7 +3851,27 @@ class Node:
         # delivered). It is dropped by the router below without
         # being remembered or ACKed, so a later live version is
         # still accepted.
-        return self._handle_packet(packet, from_node)
+        # Relay repair cache: the entry is created BEFORE routing,
+        # because transmission is synchronous on the simulated
+        # medium (and fast on a real one) -- the destination's
+        # partial ACKs arrive back while this node is still
+        # transmitting the downstream burst, and they are the
+        # evidence the cache exists to hold. A packet the router
+        # does not actually relay or store (invalid, rate-limited,
+        # revoked, duplicate, TTL spent) keeps no entry: the one
+        # just created is dropped, a pre-existing one is never
+        # touched, so repair counters cannot be reset by resending
+        # the whole packet.
+        repair_key = self._remember_relay_repair(
+            packet, fragment, completed, completed_with_chunks[1]
+        )
+        result = self._handle_packet(packet, from_node)
+        if repair_key is not None:
+            if result in ("relayed", "stored"):
+                self._trim_relay_repair()
+            else:
+                self._relay_repair.pop(repair_key, None)
+        return result
 
     def _deliver(self, packet: Packet) -> None:
         """Local delivery: store in the inbox and notify the application.

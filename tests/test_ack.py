@@ -1412,3 +1412,204 @@ def test_spent_ttl_ack_copy_does_not_block_the_healthy_forward():
     assert a._ack_tracker.missing(reset_id) == [0, 1, 2, 3, 4, 5]
     assert relay.receive(encode_ack(reset)) == "ack"
     assert acks_by_relay() == 2
+
+
+# ---------------------------------------------------------------------------
+# Relay fragment repair (SPEC 6.6): a fragment lost DOWNSTREAM of a relay.
+#
+# The relay's partial is deleted at completion and the sender resends only
+# the fragments the signed partial ACK says are missing, so before the
+# repair cache the relay could never reassemble again and the message was
+# unrecoverable however many rounds the sender spent. The cache keeps the
+# verified packet, bounded; the signed ACK is the evidence of what the
+# destination lacks; the sender's resend is the timing.
+# ---------------------------------------------------------------------------
+
+
+class _RelayLossMedium(SimulatedMedium):
+    """Drops chosen (sender, fragment index) transmissions a set number
+    of times, and logs every fragment transmission (sender, index, ttl,
+    raw bytes) so tests can count emissions and replay genuine frames."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.drops = {}  # (sender_id, index) -> drops remaining
+        self.fragment_log = []
+
+    def _should_drop(self, sender_id, data):
+        from rmp.fragment import decode_fragment
+
+        if not is_fragment(data):
+            return False
+        fragment = decode_fragment(data)
+        self.fragment_log.append(
+            (sender_id, fragment.index, fragment.ttl, data)
+        )
+        key = (sender_id, fragment.index)
+        if self.drops.get(key, 0) > 0:
+            self.drops[key] -= 1
+            return True
+        return False
+
+    def _lost(self, profile):
+        return TransportProfile(
+            name=profile.name, range_meters=profile.range_meters,
+            latency_min_s=0.0, latency_max_s=0.0,
+            loss_rate=1.0, max_payload_bytes=profile.max_payload_bytes,
+        )
+
+    def transmit(self, sender_id, profile, data, packet_id):
+        if self._should_drop(sender_id, data):
+            return super().transmit(
+                sender_id, self._lost(profile), data, packet_id
+            )
+        return super().transmit(sender_id, profile, data, packet_id)
+
+    def transmit_to(self, sender_id, profile, data, packet_id, target_id):
+        if self._should_drop(sender_id, data):
+            return super().transmit_to(
+                sender_id, self._lost(profile), data, packet_id, target_id
+            )
+        return super().transmit_to(
+            sender_id, profile, data, packet_id, target_id
+        )
+
+    def fragment_tx(self, sender_id, index):
+        return sum(
+            1 for s, i, _ttl, _raw in self.fragment_log
+            if s == sender_id and i == index
+        )
+
+    def raw_fragment(self, sender_id, index):
+        return next(
+            raw for s, i, _ttl, raw in self.fragment_log
+            if s == sender_id and i == index
+        )
+
+
+def _relay_line(relays=1, relay_kwargs=None):
+    """Sender - relay(s) - destination on simulated LoRa, 80 m apart
+    (range 100 m): only neighbors hear each other. Simulation only."""
+    medium = _RelayLossMedium(seed=3)
+    a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+    nodes = [a]
+    for i in range(relays):
+        nodes.append(make_node(
+            f"R{i}", medium=medium, profiles=[LORA_LOSSLESS],
+            **(relay_kwargs or {}),
+        ))
+    d = make_node("D", medium=medium, profiles=[LORA_LOSSLESS])
+    nodes.append(d)
+    for i, node in enumerate(nodes):
+        medium.set_position(node.node_id, 80 * i, 0)
+    return medium, nodes
+
+
+def test_relay_repairs_fragment_lost_downstream():
+    """One fragment lost only on the relay-to-destination link: the
+    signed partial ACK tells the relay what the destination lacks, the
+    sender's resend of just that fragment draws the cached downstream
+    twin, and the message delivers on round two. Before the repair
+    cache this was unrecoverable (3 attempts, destination empty)."""
+    medium, (a, r, d) = _relay_line()
+    medium.drops[(r.node_id, 2)] = 1
+    _pkt, result = a.send_text_reliable(d.node_id, TEXT_500, ack_wait_s=0.01)
+    assert result.delivered
+    assert result.attempts == 2
+    assert len(d.inbox) == 1
+    # Exactly one repair: the relay sent fragment 2 twice in all
+    # (the lost original and the repair), every other fragment once.
+    assert medium.fragment_tx(r.node_id, 2) == 2
+    for index in (0, 1, 3, 4, 5):
+        assert medium.fragment_tx(r.node_id, index) == 1
+
+
+def test_relay_repair_chains_across_two_relays():
+    """Loss on the last link of A-R1-R2-D: both relays heard the signed
+    partial ACK on its way back, so the sender's one resend is repaired
+    hop by hop and the message delivers."""
+    medium, (a, r1, r2, d) = _relay_line(relays=2)
+    medium.drops[(r2.node_id, 2)] = 1
+    _pkt, result = a.send_text_reliable(d.node_id, TEXT_500, ack_wait_s=0.01)
+    assert result.delivered
+    assert result.attempts == 2
+    assert len(d.inbox) == 1
+    assert medium.fragment_tx(r2.node_id, 2) == 2
+
+
+def test_relay_repair_needs_signed_evidence():
+    """Lossless delivery, then a replayed genuine upstream fragment:
+    the complete ACK cleared the evidence, so the duplicate draws no
+    downstream re-emission. Duplicate copies are normal in a flood;
+    re-emitting on each would multiply traffic for nothing."""
+    medium, (a, r, d) = _relay_line()
+    _pkt, result = a.send_text_reliable(d.node_id, TEXT_500, ack_wait_s=0.01)
+    assert result.delivered
+    before = list(medium.fragment_log)
+    r.receive(medium.raw_fragment(a.node_id, 2), from_node=a.node_id)
+    assert medium.fragment_log == before
+
+
+def test_relay_repair_forged_chunk_draws_nothing():
+    """After a downstream loss, a same-header fragment with different
+    chunk bytes (valid CRC) draws no repair and does not evict the
+    cache: the genuine resend right after it still repairs and
+    delivers. Repair bytes come from the verified cache, never the air."""
+    from dataclasses import replace as dc_replace
+
+    from rmp.fragment import decode_fragment, encode_fragment
+
+    medium, (a, r, d) = _relay_line()
+    medium.drops[(r.node_id, 2)] = 1
+    _pkt, result = a.send_text_reliable(
+        d.node_id, TEXT_500, max_attempts=1, ack_wait_s=0.01
+    )
+    assert not result.delivered and len(d.inbox) == 0
+    genuine = decode_fragment(medium.raw_fragment(a.node_id, 2))
+    forged = encode_fragment(
+        dc_replace(genuine, data=b"x" * len(genuine.data))
+    )
+    before = list(medium.fragment_log)
+    r.receive(forged, from_node=a.node_id)
+    assert medium.fragment_log == before  # nothing emitted
+    assert len(d.inbox) == 0
+    r.receive(medium.raw_fragment(a.node_id, 2), from_node=a.node_id)
+    assert len(d.inbox) == 1  # the genuine resend repaired it
+
+
+def test_relay_repair_cap_per_fragment():
+    """The downstream twin keeps being lost and the sender keeps
+    resending: the relay repairs at most 4 times per fragment, so a
+    replayed fragment cannot turn the relay into an amplifier."""
+    medium, (a, r, d) = _relay_line()
+    medium.drops[(r.node_id, 2)] = 99
+    _pkt, result = a.send_text_reliable(
+        d.node_id, TEXT_500, max_attempts=8, ack_wait_s=0.001
+    )
+    assert not result.delivered and len(d.inbox) == 0
+    # The lost original plus exactly 4 repairs, however often the
+    # sender resent (7 resend rounds).
+    assert medium.fragment_tx(r.node_id, 2) == 5
+
+
+def test_relay_repair_cache_expires():
+    """Past the cache lifetime (120 s) a late resend draws nothing:
+    the entry is gone and the fragment is ordinary traffic again.
+    An honest bound, pinned."""
+    from rmp.presence import NeighborTable
+    from tests.test_limits import FakeClock
+
+    clock = FakeClock()
+    medium, (a, r, d) = _relay_line(
+        relay_kwargs={"presence": NeighborTable(clock=clock)}
+    )
+    medium.drops[(r.node_id, 2)] = 1
+    _pkt, result = a.send_text_reliable(
+        d.node_id, TEXT_500, max_attempts=1, ack_wait_s=0.01
+    )
+    assert not result.delivered
+    clock.advance(121.0)
+    before = list(medium.fragment_log)
+    r.receive(medium.raw_fragment(a.node_id, 2), from_node=a.node_id)
+    assert medium.fragment_log == before
+    assert len(d.inbox) == 0

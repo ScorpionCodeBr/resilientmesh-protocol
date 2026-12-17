@@ -297,6 +297,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "route metric never reaches infinity: too-far rejected unremembered, ETX crossing drops and recovers"),
         "Rust": (f"{RS}/node.rs", "route_metric_never_reaches_infinity_too_far_rejected_etx_crossing_recovers"),
     },
+    "relay repairs a fragment lost downstream from signed ACK evidence": {
+        "Python": (f"{PY}/test_ack.py", "test_relay_repairs_fragment_lost_downstream"),
+        "Kotlin": (f"{KT}/RelayRepairTest.kt", "relay repairs a fragment lost downstream"),
+        "JavaScript": (f"{JS}/test-node.mjs", "relay repairs a fragment lost downstream"),
+        "Rust": (f"{RS}/node.rs", "relay_repairs_a_fragment_lost_downstream"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

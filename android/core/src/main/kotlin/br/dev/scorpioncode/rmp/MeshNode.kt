@@ -65,6 +65,49 @@ internal fun sameFilePath(a: Path, b: Path): Boolean {
 /** How many completed fragmented packets a node remembers (to answer a late duplicate fragment with a full ACK). Each entry holds one SHA-256 per fragment chunk, so the table costs at most 256 x 128 x 32 bytes of hashes in the worst case. */
 const val MAX_COMPLETED_FRAGMENTS = 256
 
+/** How many relayed fragmented packets a node keeps in the relay
+ * repair cache (see `rememberRelayRepair`): verified unicast
+ * packets this node reassembled and relayed, kept briefly so a
+ * fragment lost downstream can be re-emitted when the
+ * destination's signed ACK says it is missing and the sender's
+ * resend arrives. Past the cap the oldest entry is evicted first;
+ * a valid signed packet flood from many origins can therefore
+ * evict entries, which is an honest limit of the repair, never a
+ * correctness problem — an evicted packet's resend behaves
+ * exactly as it did before the cache existed. The same value in
+ * every implementation, and deliberately not a node option. */
+const val MAX_RELAY_REPAIR_PACKETS = 32
+
+/** How many reassembled encoded packet bytes the relay repair
+ * cache holds in total (see [MAX_RELAY_REPAIR_PACKETS]). One
+ * fragmented packet is at most 128 x 118 = 15,104 bytes, so 32
+ * maximum packets are 483,328 bytes: the byte cap is the fixed
+ * memory bound behind the count cap, not a second tuning knob. */
+const val MAX_RELAY_REPAIR_BYTES = 512_000
+
+/** How long a relay repair cache entry lives from completion, in
+ * milliseconds, on the presence monotonic clock (the clock the
+ * control-frame budget already uses). Destination partials
+ * themselves expire after 60 s, so 120 s covers the sender's
+ * resend rounds with room to spare without holding relayed
+ * packets for the whole run. Expiry is a lazy purge on fragment
+ * and ACK handling. */
+const val RELAY_REPAIR_TTL_MS = 120_000L
+
+/** How many times one relay re-emits one fragment of one cached
+ * packet. The default sender makes 3 attempts (2 resends), so 4
+ * covers a 4-5 attempt sender; a sender configured for more
+ * resend rounds than that gets at most 4 relay repairs per
+ * fragment per relay. There is no time cooldown — retry spacing
+ * is a deployment parameter (0.2 s by default in simulation,
+ * seconds on a real LoRa link), so a fixed cooldown would either
+ * block honest retries or be meaningless. This hard cap, the
+ * signed-evidence gate and the control-frame budget (every repair
+ * emission is charged to it) are the bound: a replayed genuine
+ * fragment plus a replayed stale partial ACK can draw at most
+ * one genuine fragment out per fragment in, at most 4 times. */
+const val MAX_RELAY_REPAIRS_PER_FRAGMENT = 4
+
 /** How many distinct rotation announcements a node remembers (with the best TTL forwarded, for flood deduplication). */
 const val MAX_SEEN_ROTATIONS = 256
 
@@ -73,8 +116,8 @@ const val MAX_SEEN_REVOCATIONS = 256
 
 /** Default global control-frame emission budget: how many
  * attacker-triggerable control frames (generated ACKs, forwarded
- * ACKs, forwarded rotation announcements and forwarded
- * revocations) a node emits per [DEFAULT_CONTROL_FRAME_WINDOW_MS]
+ * ACKs, forwarded rotation announcements, forwarded
+ * revocations and relay fragment repairs) a node emits per [DEFAULT_CONTROL_FRAME_WINDOW_MS]
  * window before suppressing further ones (see
  * `tryConsumeControlFrameBudget`). One maximum-size fragmented
  * packet (128 fragments) legitimately draws up to 128 partial
@@ -1257,6 +1300,48 @@ class MeshNode(
     // addressed elsewhere is a different packet passing through:
     // it is reassembled and relayed, never answered from this table.
     private val completedFragments = LinkedHashMap<Pair<String, Int>, List<ByteArray>>()
+
+    // Relay fragment repair cache (see MAX_RELAY_REPAIR_PACKETS and
+    // `rememberRelayRepair`). The origin is part of the key because
+    // a packet_id is only unique per origin; a fragment or an ACK
+    // does not carry the origin, so lookups scan the bounded table
+    // (at most 32 entries) and the chunk hash or the ACK signer
+    // decides which entry, if any, they name. Insertion-ordered:
+    // eviction is oldest first, and an existing entry is never
+    // refreshed or reset.
+    private data class RelayRepairKey(
+        val packetId: String,
+        val origin: String,
+        val destination: String,
+        val ttlVersion: Int,
+        val total: Int,
+    )
+
+    private class RelayRepairEntry(
+        /** The verified packet as received, at [ttlVersion]: the
+         * only bytes a repair is ever built from, never air bytes. */
+        val packet: RmpPacket,
+        /** SHA-256 of each upstream chunk, in index order. */
+        val chunkHashes: List<ByteArray>,
+        val total: Int,
+        val destination: String,
+        val ttlVersion: Int,
+        /** Reassembled encoded packet bytes, for the byte cap. */
+        val encodedBytes: Int,
+        /** Completion time on the presence monotonic clock. */
+        val createdAtMs: Long,
+    ) {
+        /** Fragment indices the last signed ACK heard for this
+         * packet said the destination lacks (see
+         * `recordRelayRepairEvidence`); empty until such an ACK
+         * arrives, so a duplicate fragment alone repairs nothing. */
+        var missing: Set<Int> = emptySet()
+
+        /** Repair emissions so far, per fragment index. */
+        val repairCounts = IntArray(total)
+    }
+
+    private val relayRepairCache = LinkedHashMap<RelayRepairKey, RelayRepairEntry>()
 
     // Last bitmap ACKed per (packet_id, total), so a duplicate
     // fragment does not trigger a repeat ACK with the same
@@ -3292,6 +3377,15 @@ class MeshNode(
             return
         }
         if (!ack.verifySigner()) return // forged signature: neither remembered nor forwarded
+        // Signed evidence for the relay repair cache, recorded
+        // only now that the signer signature verifies — and before
+        // the deduplication, spent-TTL and budget returns below,
+        // because a spent or duplicate copy is still the
+        // destination's signed statement of what it holds. An ACK
+        // that ended at this node above (own tracked or originated
+        // packet) never reaches this: the cache never holds own
+        // packets.
+        recordRelayRepairEvidence(ack, signerId)
         val key = seenAckKey(ack)
         // The signature was verified above, before this check, so
         // a strictly higher-TTL copy that falls through here is
@@ -3382,12 +3476,254 @@ class MeshNode(
         sendAck(Ack(fragment.packetId, fragment.total, emptySet()), nextHop = fromNode)
     }
 
+    // -- relay fragment repair ------------------------------------------------
+    //
+    // A fragment lost downstream of a relay used to be
+    // unrecoverable: the relay's reassembly was deleted at
+    // completion, the sender resent only the fragment the signed
+    // partial ACK said was missing, and that one fragment never
+    // reassembled at the relay again, so the destination waited
+    // for a fragment nobody would ever send it. The hybrid here
+    // changes no wire format: the signed ACK is the evidence of
+    // what the destination lacks (a duplicate same-version
+    // fragment in a flood is normal and proves nothing was lost),
+    // and the sender's resend is the timing (partial ACKs arrive
+    // during the downstream burst saying "not yet arrived", and
+    // after the burst no new ACK comes unless something reaches
+    // the destination, so there is no timer to repair on).
+    // Broadcasts get no cache and no new behavior; destination
+    // behavior is unchanged. Honest limits: recovery needs a
+    // signed partial or reset ACK to have reached this relay and a
+    // later copy of the missing fragment to arrive while the entry
+    // lives (120 s, 32 entries, oldest first). If every downstream
+    // fragment was lost, no ACK exists and this never fires; if the
+    // entry expired or was evicted, the resend reassembles into
+    // the router's duplicate and dies there, as before.
+
+    /** Drop repair entries older than [RELAY_REPAIR_TTL_MS].
+     * Lazy, on fragment and ACK handling; caller holds the node
+     * lock (receive does). */
+    private fun purgeExpiredRelayRepairs() {
+        val now = presence.now()
+        val expired = relayRepairCache.entries
+            .filter { now - it.value.createdAtMs > RELAY_REPAIR_TTL_MS }
+            .map { it.key }
+        for (key in expired) relayRepairCache.remove(key)
+    }
+
+    /**
+     * Cache one just-completed fragmented packet for relay repair,
+     * when it is a verified unicast packet passing through this
+     * node: addressed elsewhere (not this node, not a retired
+     * alias of it, not broadcast), originated elsewhere, with a
+     * transmission left to relay it with (TTL at least 2 — a TTL-1
+     * relay copy is dropped by the router anyway), origin not
+     * revoked, origin matching its key, signature verified, and
+     * the same schema and future-timestamp gates the breadcrumb
+     * applies, so a signed packet the router is about to refuse
+     * as invalid cannot evict a genuine entry on its way in. The
+     * fragment header's TTL already equals the packet's TTL
+     * (enforced in `handleFragment` before this point).
+     *
+     * Called BEFORE the packet is handed to the router, because
+     * transmission is synchronous in simulation and the
+     * destination's partial ACKs arrive back during this node's
+     * own downstream burst — an entry created after routing would
+     * miss the very evidence it exists for. The caller deletes the
+     * entry this returns when the router's result is not relayed
+     * or stored. An entry already cached under the same key is
+     * kept untouched (null is returned): its evidence and repair
+     * counters must not reset.
+     */
+    private fun rememberRelayRepair(
+        packet: RmpPacket,
+        total: Int,
+        chunks: List<ByteArray>,
+        encodedBytes: Int,
+    ): Pair<RelayRepairKey, RelayRepairEntry>? {
+        if (packet.destination == nodeId ||
+            packet.destination == BROADCAST_DESTINATION ||
+            packet.destination in oldNodeIdsBacking ||
+            packet.origin == nodeId ||
+            packet.origin in oldNodeIdsBacking ||
+            packet.ttl < 2 ||
+            chunks.size != total ||
+            !packetSchemaValid(packet) ||
+            packetTimestampTooFarFuture(packet) ||
+            keyRegistry.isRevoked(packet.origin) ||
+            Crypto.nodeIdFromPublicKey(packet.originPubkey) != packet.origin ||
+            !packet.verify()
+        ) {
+            return null
+        }
+        val key = RelayRepairKey(
+            packet.packetId, packet.origin, packet.destination, packet.ttl, total,
+        )
+        if (key in relayRepairCache) return null
+        val entry = RelayRepairEntry(
+            packet = packet,
+            chunkHashes = chunks.map {
+                java.security.MessageDigest.getInstance("SHA-256").digest(it)
+            },
+            total = total,
+            destination = packet.destination,
+            ttlVersion = packet.ttl,
+            encodedBytes = encodedBytes,
+            createdAtMs = presence.now(),
+        )
+        relayRepairCache[key] = entry
+        // The caps are enforced only once the router keeps the
+        // entry (`trimRelayRepairCache`): evicting here would let
+        // a copy that dies as a duplicate -- the normal echo of
+        // every flood -- or a rate-limited packet push an honest
+        // entry out without ever being relayed.
+        return key to entry
+    }
+
+    /** Evict oldest repair entries until the count and byte caps
+     * hold; runs after routing, not at creation (see above). */
+    private fun trimRelayRepairCache() {
+        while (relayRepairCache.size > MAX_RELAY_REPAIR_PACKETS ||
+            (relayRepairCache.size > 1 &&
+                relayRepairCache.values.sumOf { it.encodedBytes } > MAX_RELAY_REPAIR_BYTES)
+        ) {
+            relayRepairCache.remove(relayRepairCache.keys.first())
+        }
+    }
+
+    /**
+     * Record one verified signed ACK as repair evidence: for every
+     * cached entry the ACK names — same packet_id, the signer is
+     * the entry's destination, same fragment count — the missing
+     * set becomes what that ACK says. A complete ACK clears it; an
+     * empty-bitmap reset makes every index missing (the destination
+     * discarded its reassembly, the sender will resend everything,
+     * and each late fragment can repair its downstream twin); a
+     * partial ACK overwrites it with the bitmap's complement — the
+     * last signed statement heard. A replayed stale ACK can
+     * therefore only cause bounded, capped, budget-charged
+     * re-emissions of genuine fragments. Caller holds the node
+     * lock and has verified the signer signature.
+     */
+    private fun recordRelayRepairEvidence(ack: Ack, signerId: String) {
+        purgeExpiredRelayRepairs()
+        for (entry in relayRepairCache.values) {
+            if (entry.packet.packetId != ack.packetId ||
+                entry.destination != signerId ||
+                entry.total != ack.total
+            ) {
+                continue
+            }
+            entry.missing = when {
+                ack.isComplete() -> emptySet()
+                ack.received.isEmpty() -> (0 until entry.total).toSet()
+                else -> ack.missing().toSet()
+            }
+        }
+    }
+
+    /**
+     * Answer one late fragment from the relay repair cache.
+     * Returns true when the fragment is a known duplicate of a
+     * packet this node already relayed — unicast, addressed
+     * elsewhere, matching an entry on (packet_id, destination,
+     * TTL version, total) with the chunk hash the verified packet
+     * had at that index — and is consumed here, whatever happens
+     * next: it must never start a new partial. A chunk-hash
+     * mismatch is not a hit: false is returned, the fragment falls
+     * through to normal reassembly, and the entry is NOT deleted,
+     * so a forged fragment cannot evict the cache.
+     *
+     * The downstream twin is re-emitted only when the signed
+     * evidence says this index is missing and its repair count is
+     * under the cap, built from the cached verified packet, never
+     * from air bytes: the forwarded version (TTL-1, proof advanced
+     * — the exact `forwarded()` the router used), encoded and
+     * fragmented exactly as the normal fragmented transmit path
+     * does for each fragmenting transport (LoRa-like,
+     * `maxPayloadBytes <= MAX_FRAGMENT_BYTES`, where the packet
+     * still does not fit one frame). A transport whose downstream
+     * fragment count differs from the cached total emits nothing —
+     * the index mapping would be a guess; in practice the CBOR TTL
+     * and proof sizes are constant, so the counts match. One
+     * logical repair is one control-frame budget charge, across
+     * transports; a denied charge emits nothing and increments
+     * nothing, so a later resend can try again. The count is
+     * incremented before transmitting (synchronous re-entrancy:
+     * the destination's ACK can arrive back mid-emission), then
+     * the fragment goes out the way the normal path would send it:
+     * routed unicast to the next hop when a route is known, flood
+     * fallback when the directed send reaches nobody, flood when
+     * no route is known.
+     */
+    private fun handleRelayRepairFragment(fragment: Fragment): Boolean {
+        val destination = fragment.destination ?: return false
+        if (destination == nodeId ||
+            destination == BROADCAST_DESTINATION ||
+            destination in oldNodeIdsBacking
+        ) {
+            return false
+        }
+        val ttl = fragment.ttl ?: return false
+        val hash = java.security.MessageDigest
+            .getInstance("SHA-256").digest(fragment.data)
+        val entry = relayRepairCache.values.firstOrNull {
+            it.packet.packetId == fragment.packetId &&
+                it.destination == destination &&
+                it.ttlVersion == ttl &&
+                it.total == fragment.total &&
+                fragment.index < it.chunkHashes.size &&
+                hash.contentEquals(it.chunkHashes[fragment.index])
+        } ?: return false
+        // A known duplicate of a relayed packet: consumed here.
+        if (fragment.index !in entry.missing ||
+            entry.repairCounts[fragment.index] >= MAX_RELAY_REPAIRS_PER_FRAGMENT
+        ) {
+            return true
+        }
+        val forwarded = entry.packet.forwarded()
+        val emissions = ArrayList<Triple<Int, RmpTransport, ByteArray>>()
+        for ((transportIndex, transport) in transports.withIndex()) {
+            if (transport.maxPayloadBytes > MAX_FRAGMENT_BYTES) continue
+            val raw = try {
+                encodeForTransport(forwarded, transport)
+            } catch (e: Exception) {
+                continue // no CBOR form on this transport: no repair there
+            }
+            if (raw.size <= transport.maxPayloadBytes) continue
+            val fragments = try {
+                fragmentBytes(
+                    raw, forwarded.packetId, transport.maxPayloadBytes,
+                    destination = forwarded.destination, ttl = forwarded.ttl,
+                )
+            } catch (e: IllegalArgumentException) {
+                continue // this transport cannot carry it fragmented
+            }
+            if (fragments.size != entry.total) continue
+            emissions.add(Triple(transportIndex, transport, fragments[fragment.index]))
+        }
+        if (emissions.isEmpty()) return true
+        if (!tryConsumeControlFrameBudget()) return true
+        entry.repairCounts[fragment.index] += 1
+        val route = routeFor(forwarded)
+        for ((transportIndex, transport, raw) in emissions) {
+            if (route != null && canDirect(transport) &&
+                directedSend(transportIndex, transport, raw, route.nextHop)
+            ) {
+                continue
+            }
+            broadcastSafely(transport, raw)
+        }
+        return true
+    }
+
     private fun handleFragment(raw: ByteArray, fromNode: String? = null): String {
         val fragment = try {
             decodeFragment(raw)
         } catch (e: IllegalArgumentException) {
             return "fragment" // corrupt fragment: silently ignored
         }
+        purgeExpiredRelayRepairs()
         // No breadcrumb is recorded here: a fragment is
         // unauthenticated (CRC32 only) and its packet_id and
         // destination travel in cleartext, so recording the return
@@ -3442,6 +3778,12 @@ class MeshNode(
                 }
             }
         }
+        // A late duplicate of a packet this node already relayed
+        // is answered from the relay repair cache before the
+        // reassembler (see `handleRelayRepairFragment`): consumed
+        // there, and re-emitted downstream only on signed evidence
+        // that the destination lacks it.
+        if (handleRelayRepairFragment(fragment)) return "fragment"
         val completedWithChunks = reassembler.addWithChunks(raw)
         val completed = completedWithChunks?.first
         if (completed == null) {
@@ -3594,7 +3936,28 @@ class MeshNode(
         // had). It is dropped by the router below without being
         // remembered or ACKed, so a later live version is still
         // accepted.
-        return handlePacket(packet, fromNode)
+        // Relay repair: a verified unicast packet passing through
+        // is cached BEFORE the router transmits it, because
+        // transmission is synchronous in simulation and the
+        // destination's partial ACKs arrive back during this
+        // node's own downstream burst (see `rememberRelayRepair`;
+        // it refuses everything else, the TTL-0 copy above
+        // included). When the router did not relay or store the
+        // packet — invalid, rate-limited, revoked, duplicate,
+        // dropped — the entry just created is deleted again, and
+        // only that entry, never a pre-existing one.
+        val created = rememberRelayRepair(
+            packet, fragment.total, completedWithChunks.second, completed.size,
+        )
+        val result = handlePacket(packet, fromNode)
+        if (created != null) {
+            if (result == "relayed" || result == "stored") {
+                trimRelayRepairCache()
+            } else if (relayRepairCache[created.first] === created.second) {
+                relayRepairCache.remove(created.first)
+            }
+        }
+        return result
     }
 
     /**

@@ -62,8 +62,21 @@
 // wins, keyed by packet_id + destination); a missing breadcrumb,
 // an unknown delivering neighbor, a broadcast-only transport or
 // a directed send that reaches nobody falls back to flooding,
-// with per-signer deduplication unchanged. Reassembly carries
-// the reference's DoS limits
+// with per-signer deduplication unchanged. A fragment lost
+// downstream of a relay is repaired by that relay: it keeps a
+// bounded cache of the verified unicast packets it relayed
+// (32 entries, 512,000 encoded bytes, 120 s), records what the
+// destination's signed ACKs say is missing, and when a genuine
+// copy of a missing fragment arrives again — the sender's
+// resend, which alone could never reassemble there — re-emits
+// that fragment's downstream twin from the cached verified
+// packet, at most four repairs per fragment, each charged to
+// the control-frame budget. No signed evidence, no repair, so
+// duplicate flood copies are never amplified; a forged chunk
+// draws nothing. Recovery still needs a signed partial or
+// reset ACK to have reached the relay and the resend to arrive
+// while the entry lives, and broadcasts get no cache.
+// Reassembly carries the reference's DoS limits
 // (16 concurrent partials, 1 MB held, 60 s expiry on the node's
 // clock). Transports live in transport.mjs (emulated medium and
 // real loopback TCP, SPEC section 6).
@@ -251,10 +264,12 @@ export const RATE_LIMIT_BLOCK_MS = 300_000;
 export const MAX_TRACKED_ORIGINS = 1_024;
 // Global control-frame emission budget: attacker-triggerable
 // control emissions only — generated ACKs (partial, complete and
-// reset), forwarded ACKs, and forwarded rotation/revocation
-// announcements. Own originated rotation/revocation, beacons,
-// route updates and packets/fragments are not covered. One
-// max-size fragmented packet (128 fragments) legitimately draws
+// reset), forwarded ACKs, forwarded rotation/revocation
+// announcements, and relay repair fragments (one charge per
+// logical repair, however it is transmitted). Own originated
+// rotation/revocation, beacons, route updates and other
+// packets/fragments are not covered. One max-size fragmented
+// packet (128 fragments) legitimately draws
 // up to 128 partial ACKs, so the default 256 is two max packets
 // per minute; attacker-triggered control emissions are capped
 // at ~4.3/s. The controlFrameBudget/controlFrameWindowMs
@@ -280,6 +295,29 @@ const MAX_SENT_PACKETS = 1_000;
 // only unique per origin, so the same id addressed elsewhere is
 // a different packet with a different return path.
 export const MAX_ACK_BREADCRUMBS = 256;
+// Relay fragment repair bounds (SPEC sections 6.5-6.6; the same
+// values in every implementation, and deliberately no
+// constructor options): a relay remembers at most this many
+// verified unicast packets it relayed, holding at most this many
+// reassembled encoded packet bytes across them (one packet is at
+// most 128 fragments of 118 bytes = 15,104 bytes, so 32 largest
+// packets are 483,328 bytes and the byte cap is the backstop if
+// those bounds ever move), each entry living 120 s from
+// completion on the node's clock — the clock the control-frame
+// budget and presence already use — and re-emits one fragment at
+// most four times per entry (the default sender makes 3 attempts
+// / 2 resends, so this also covers a 4-5 attempt sender). Every
+// repair is charged to the control-frame budget above, because
+// an attacker can trigger one by replaying a genuine fragment.
+// There is no time cooldown: retry spacing is a deployment
+// parameter (0.2 s by default in simulation, seconds on a real
+// LoRa link), so a fixed cooldown would either block honest
+// retries or mean nothing; the per-fragment cap, the budget and
+// the signed-ACK evidence gate are the bound.
+export const MAX_RELAY_REPAIR_PACKETS = 32;
+export const MAX_RELAY_REPAIR_BYTES = 512_000;
+export const RELAY_REPAIR_TTL_MS = 120_000;
+export const MAX_RELAY_REPAIRS_PER_FRAGMENT = 4;
 export const DEFAULT_MAX_ATTEMPTS = 3;
 const MAX_SEEN_REVOCATIONS = 256;
 const MAX_RESOLVE_HOPS = 16;
@@ -1069,6 +1107,19 @@ export class MeshNode {
     this._lastAckSent = new Map(); // "packet_id:total" -> received key
     this._sentPacketIds = new Map(); // packet_id -> Set of destinations
     this._ackBreadcrumbs = new Map(); // "packet_id:destination" -> neighbor nodeId
+    // Relay repair cache (see MAX_RELAY_REPAIR_PACKETS): verified
+    // unicast packets this node relayed, oldest first, keyed by
+    // "packet_id:origin:destination:ttl:total" — the origin is in
+    // the key because an id is only unique per origin, so lookups
+    // from a fragment or an ACK, which do not carry the origin,
+    // scan the bounded table (at most 32 kept entries). An entry
+    // holds the verified received packet, the SHA-256 of each
+    // upstream chunk in index order, the total, the destination,
+    // the TTL version, the encoded byte count, when it was
+    // created on the node's clock, the missing-fragment evidence
+    // the destination's signed ACKs last stated, and the repair
+    // count per fragment index.
+    this._relayRepairCache = new Map();
     this.trustedOfficialKeys = new Set(
       [...trustedOfficialKeys].map((key) =>
         asKeyBytes(key, "trustedOfficialKeys").toString("hex"),
@@ -2806,6 +2857,243 @@ export class MeshNode {
     }
   }
 
+  // -- relay fragment repair (SPEC sections 6.5-6.6) ----------------
+  //
+  // A fragment lost downstream of a relay used to be
+  // unrecoverable: the relay's partial was deleted when its
+  // reassembly completed, the destination's signed partial ACK
+  // made the sender resend only the missing fragment, and that
+  // lone fragment never reassembled at the relay again, so the
+  // packet died one hop short however often the sender retried.
+  // The repair is a hybrid, with no wire-format change. Repairing
+  // on the ACK alone cannot work: partial ACKs arrive during the
+  // downstream burst, when they say "not yet arrived", not
+  // "lost", and after the burst no new ACK comes unless something
+  // reaches the destination — there is no timer to repair on.
+  // Repairing on every late fragment cannot either: in a flood,
+  // duplicate same-version fragments from other relays are
+  // normal, and re-emitting on each would multiply flood traffic
+  // with no evidence anything was lost. So the signed ACK is the
+  // evidence of what the destination lacks, and the sender's
+  // resend is the timing.
+  //
+  // Honest limits: recovery needs a signed partial or reset ACK
+  // to have reached this relay and a later copy of the missing
+  // fragment to arrive while the entry lives (120 s, 32 entries,
+  // oldest evicted first). If every downstream fragment was
+  // lost, no ACK exists and this never fires; if the entry
+  // expired or was evicted, the resend reassembles into the
+  // router's duplicate and dies there, as before; destination
+  // partials themselves expire after 60 s, which bounds the
+  // useful window further. A sender configured for more resend
+  // rounds than the cap gets at most four relay repairs per
+  // fragment per relay. A replayed genuine fragment plus a
+  // replayed stale partial ACK can draw capped, budget-charged
+  // re-emissions of genuine fragments (one fragment in, at most
+  // one fragment out, at most four per fragment); forged chunks
+  // draw nothing. A flood of valid signed packets from many
+  // origins can evict entries oldest-first. Broadcasts get no
+  // cache and no new behavior, and the destination is unchanged.
+
+  // Drop repair entries older than RELAY_REPAIR_TTL_MS. Lazy,
+  // on fragment and ACK handling — the only events that can use
+  // an entry — so no timer runs for the cache.
+  _purgeRelayRepairCache() {
+    const nowMs = this._now();
+    for (const [key, entry] of this._relayRepairCache)
+      if (nowMs - entry.createdAtMs > RELAY_REPAIR_TTL_MS)
+        this._relayRepairCache.delete(key);
+  }
+
+  // Remember one fragmented unicast packet this node is about to
+  // relay, or return null when it gets no entry: addressed to
+  // this node or a retired alias of it, a broadcast, originated
+  // here or by an alias, fewer than two hops left (a TTL-1 relay
+  // copy is dropped by the router anyway), a revoked origin, or
+  // a packet that does not verify (packet.verify() also checks
+  // the origin against its key and the ttl_proof). The caller
+  // has already enforced that the fragment-header TTL is the
+  // packet's TTL. An entry already held for the same key is kept
+  // untouched and null is returned, so a duplicate completion
+  // can neither reset the repair counters nor be deleted by the
+  // caller when the router answers "duplicate".
+  //
+  // The entry is created BEFORE the packet goes to the router,
+  // because transmission is synchronous in simulation and the
+  // destination's partial ACKs arrive back during this node's
+  // own downstream burst: an entry created afterward would have
+  // missed the only evidence there is. The caller deletes the
+  // entry returned here when the router does not relay or store
+  // the packet, and enforces the caps only once the entry is
+  // kept, so a duplicate, rate-limited or otherwise dropped
+  // completion cannot evict an honest entry on its way through.
+  _createRelayRepairEntry(packet, completed, total) {
+    if (
+      packet.destination === this.nodeId ||
+      this._aliases.has(packet.destination) ||
+      packet.destination === BROADCAST_DESTINATION ||
+      packet.origin === this.nodeId ||
+      this._aliases.has(packet.origin) ||
+      packet.ttl < 2 ||
+      this.isRevoked(packet.origin) ||
+      !packet.verify()
+    )
+      return null;
+    const key =
+      `${packet.packet_id}:${packet.origin}:${packet.destination}` +
+      `:${packet.ttl}:${total}`;
+    if (this._relayRepairCache.has(key)) return null;
+    const entry = {
+      packet,
+      packetId: packet.packet_id,
+      origin: packet.origin,
+      destination: packet.destination,
+      ttl: packet.ttl,
+      total,
+      chunkHashes: completed.chunks.map((chunk) =>
+        createHash("sha256").update(chunk).digest(),
+      ),
+      encodedBytes: completed.packet.length,
+      createdAtMs: this._now(),
+      missing: new Set(),
+      repairs: new Array(total).fill(0),
+    };
+    this._relayRepairCache.set(key, entry);
+    return { key, entry };
+  }
+
+  // Evict repair entries oldest first until the count and byte
+  // caps both hold (see MAX_RELAY_REPAIR_PACKETS).
+  _enforceRelayRepairCaps() {
+    let bytes = 0;
+    for (const entry of this._relayRepairCache.values())
+      bytes += entry.encodedBytes;
+    while (
+      this._relayRepairCache.size > MAX_RELAY_REPAIR_PACKETS ||
+      bytes > MAX_RELAY_REPAIR_BYTES
+    ) {
+      const [key, oldest] = this._relayRepairCache.entries().next().value;
+      this._relayRepairCache.delete(key);
+      bytes -= oldest.encodedBytes;
+    }
+  }
+
+  // Record one verified signed ACK as missing-fragment evidence
+  // on every repair entry it names: the packet_id, the signer as
+  // the destination, and the signed total. A complete ACK clears
+  // the missing set; an empty-bitmap reset means the destination
+  // discarded its reassembly, so every index is missing and each
+  // fragment of the sender's full retransmission can repair its
+  // downstream twin; a partial ACK's missing set is the bitmap's
+  // complement. Each ACK overwrites the last: it is the last
+  // signed statement heard, and a replayed stale ACK can only
+  // cause bounded, capped, budget-charged re-emissions of
+  // genuine fragments. The caller runs this only after the
+  // signer signature verifies, and before the deduplication,
+  // spent-TTL and budget returns — a spent or duplicate copy is
+  // still signed evidence.
+  _noteRelayRepairEvidence(ack, signerId) {
+    for (const entry of this._relayRepairCache.values()) {
+      if (
+        entry.packetId !== ack.packet_id ||
+        entry.destination !== signerId ||
+        entry.total !== ack.total
+      )
+        continue;
+      if (ack.received.length === ack.total) {
+        entry.missing.clear();
+      } else if (ack.received.length === 0) {
+        entry.missing = new Set([...Array(entry.total).keys()]);
+      } else {
+        const received = new Set(ack.received);
+        entry.missing = new Set(
+          [...Array(entry.total).keys()].filter(
+            (index) => !received.has(index),
+          ),
+        );
+      }
+    }
+  }
+
+  // A unicast fragment addressed elsewhere, checked against the
+  // repair cache before the reassembler. True when it is a known
+  // duplicate of a packet this node already relayed — an entry
+  // matches on (packet_id, destination, TTL, total) and the
+  // chunk's SHA-256 is the cached chunk hash at that index — and
+  // is consumed here: it never starts a new partial, whatever
+  // happens next. The repair itself fires only when signed
+  // evidence says the index is missing downstream and its repair
+  // count is under the cap, so duplicate flood copies and
+  // replays after a complete ACK draw nothing. A chunk-hash
+  // mismatch is not a hit: false is returned, the fragment falls
+  // through to normal reassembly, and the entry is NOT deleted —
+  // a forged fragment must not be able to evict the cache. The
+  // table is scanned because a fragment does not carry the
+  // origin; if more than one entry holds this genuine chunk, the
+  // first one with evidence and repairs left answers, still at
+  // most one fragment out for the one that arrived.
+  _repairLateFragment(fragment) {
+    if (fragment.destination === null) return false; // broadcast header
+    const hash = createHash("sha256").update(fragment.chunk).digest();
+    const matches = [];
+    for (const entry of this._relayRepairCache.values())
+      if (
+        entry.packetId === fragment.packet_id &&
+        entry.destination === fragment.destination &&
+        entry.ttl === fragment.ttl &&
+        entry.total === fragment.total &&
+        entry.chunkHashes[fragment.index]?.equals(hash)
+      )
+        matches.push(entry);
+    if (matches.length === 0) return false;
+    const entry = matches.find(
+      (candidate) =>
+        candidate.missing.has(fragment.index) &&
+        candidate.repairs[fragment.index] < MAX_RELAY_REPAIRS_PER_FRAGMENT,
+    );
+    if (entry) this._emitRelayRepair(entry, fragment.index);
+    return true;
+  }
+
+  // Re-emit one missing fragment's downstream twin, built from
+  // the CACHED verified packet, never from air bytes: the
+  // forwarded version (one hop spent, proof advanced — the exact
+  // forwarded() the router used), encoded and fragmented exactly
+  // as the normal fragmented transmit path does for this node's
+  // one transport profile. Nothing is emitted when the transport
+  // does not fragment (no maxFrameBytes), when the packet has no
+  // fragmentable encoding, or when the downstream fragment count
+  // differs from the cached total — the index mapping would be a
+  // guess (in practice the CBOR TTL and proof sizes are constant,
+  // so the counts match). The repair is charged to the
+  // control-frame budget, one charge for the one logical repair;
+  // a denied charge emits nothing and does not increment the
+  // count, so a later resend can try again. The count increments
+  // BEFORE transmitting, because transmission is synchronous in
+  // simulation and a re-entrant copy must see it spent. The one
+  // fragment then goes out the way the normal path would send it
+  // (_transmitFragments): routed unicast to the next hop when a
+  // route is known, flood fallback when the directed send reaches
+  // nobody, flood when there is no route.
+  _emitRelayRepair(entry, index) {
+    if (this.maxFrameBytes === null) return;
+    const forwarded = entry.packet.forwarded();
+    let fragments;
+    try {
+      fragments = fragmentBytes(forwarded.toCbor(), forwarded.packet_id, {
+        maxBytes: this.maxFrameBytes,
+        destination: forwarded.destination,
+        ttl: forwarded.ttl,
+      });
+    } catch {
+      return; // no CBOR spelling, or more fragments than the limit
+    }
+    if (fragments.length !== entry.total) return;
+    if (!this._spendControlFrameBudget()) return;
+    entry.repairs[index] += 1;
+    this._transmitFragments(forwarded, fragments, [index]);
+  }
+
   // Sign and send an ACK for a fragmented packet addressed to
   // this node. Remembered first, under the same signed-total
   // key the relay path looks up, so the copy that comes back
@@ -2900,7 +3188,14 @@ export class MeshNode {
   // is likewise unremembered, and a strictly higher-TTL copy
   // past a deflated forward is forwarded again (see
   // _rememberSeen), so neither can block the healthy copy of
-  // the same signed fields. Returns "ack"
+  // the same signed fields. A verified ACK for a packet this
+  // node relayed is also recorded as missing-fragment evidence
+  // on its repair-cache entry (see _noteRelayRepairEvidence),
+  // after the signature verifies and before those returns, so a
+  // spent, duplicate or budget-suppressed copy still teaches the
+  // relay what the destination lacks; an ACK that ends here
+  // touches no entry, and the cache never holds own packets.
+  // Returns "ack"
   // when recorded or relayed, "dropped" for a
   // duplicate/forged/spent/budget-suppressed ACK, "invalid"
   // when malformed.
@@ -2911,6 +3206,7 @@ export class MeshNode {
     } catch {
       return "invalid";
     }
+    this._purgeRelayRepairCache();
     const tracker = this._ackTracker.get(ack.packet_id);
     if (tracker && ack.total === tracker.total && ack.verify(tracker.destination)) {
       if (ack.received.length === 0) {
@@ -2931,6 +3227,10 @@ export class MeshNode {
     const signerId = nodeIdFromPublicKey(ack.signer_pubkey);
     if (this._sentPacketIds.get(ack.packet_id)?.has(signerId)) return "ack";
     if (!ack.verifySigner()) return "dropped"; // forged: unremembered
+    // Signed evidence for the repair cache, never before the
+    // signature verifies and before the deduplication, spent-TTL
+    // and budget returns below.
+    this._noteRelayRepairEvidence(ack, signerId);
     const key = `${ack.packet_id}:${ack.total}:${ack.bitmap.toString("hex")}:${ack.signer_pubkey.toString("hex")}`;
     if (this._seenDuplicate(this._seenAcks, key, ack.ttl)) return "dropped";
     if (ack.ttl <= 1) {
@@ -2970,6 +3270,7 @@ export class MeshNode {
     } catch {
       return "invalid"; // corrupt fragment: silently ignored
     }
+    this._purgeRelayRepairCache();
     // No breadcrumb is recorded here: a fragment is
     // unauthenticated (CRC32 only) and its packet_id and
     // destination travel in cleartext, so recording the return
@@ -3006,6 +3307,14 @@ export class MeshNode {
         this._completedFragments.delete(key);
       }
     }
+    // Relay repair, before the reassembler: a genuine copy of a
+    // fragment of a packet this node already relayed is consumed
+    // here — repairing its downstream twin when the destination's
+    // signed ACKs said that index is missing, drawing nothing
+    // otherwise — instead of starting a partial that, for a lone
+    // resend, could never complete (see _repairLateFragment). A
+    // chunk that does not match the cache falls through unchanged.
+    if (!mine && this._repairLateFragment(fragment)) return "fragment";
     let completed;
     try {
       completed = this._reassembler.addWithChunks(frame);
@@ -3154,7 +3463,29 @@ export class MeshNode {
       }
       return result;
     }
-    return this._handlePacket(packet, fromNode);
+    // The repair-cache entry is created BEFORE the router runs:
+    // relaying is synchronous in simulation, so the destination's
+    // partial ACKs arrive back during this node's own downstream
+    // burst and must find the entry already there (see
+    // _createRelayRepairEntry). Only a packet the router actually
+    // relayed or stored keeps its entry, with the caps enforced
+    // then; an invalid, rate-limited, revoked, duplicate or
+    // dropped completion deletes the entry just created here —
+    // never a pre-existing one, which _createRelayRepairEntry
+    // leaves untouched and does not return.
+    const repair = this._createRelayRepairEntry(
+      packet,
+      completed,
+      fragment.total,
+    );
+    const result = this._handlePacket(packet, fromNode);
+    if (repair !== null) {
+      if (result === "relayed" || result === "stored")
+        this._enforceRelayRepairCaps();
+      else if (this._relayRepairCache.get(repair.key) === repair.entry)
+        this._relayRepairCache.delete(repair.key);
+    }
+    return result;
   }
 
   _receivePacketBytes(frame, fromNode = null) {

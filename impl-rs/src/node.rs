@@ -80,9 +80,22 @@
 //! returns a pending `DeliveryResult`, and the caller drives the
 //! remaining rounds (and the give-up) with `poll_reliable` after
 //! feeding received ACK frames to `receive`/`receive_from`.
+//! A fragment lost downstream of a relay is repaired by that
+//! relay: a bounded cache (`MAX_RELAY_REPAIR_PACKETS` entries,
+//! `MAX_RELAY_REPAIR_BYTES` reassembled bytes, `RELAY_REPAIR_TTL_MS`
+//! lifetime) keeps each verified fragmented unicast packet it
+//! relayed, the destination's signed ACKs say which fragments it
+//! lacks, and a later copy of a lacking fragment -- the sender's
+//! resend of only the missing ones, which could never reassemble
+//! at the relay again -- draws the downstream twin rebuilt from
+//! the cached verified packet, at most
+//! `MAX_RELAY_REPAIRS_PER_FRAGMENT` times per fragment. No signed
+//! evidence, no re-emission: duplicate copies a flood normally
+//! produces draw nothing, and a forged chunk draws nothing either.
 //!
 //! Attacker-triggerable control emissions — generated ACKs,
-//! forwarded ACKs, and forwarded rotation/revocation frames —
+//! forwarded ACKs, forwarded rotation/revocation frames, and
+//! relay repair emissions —
 //! share one sliding-window budget
 //! (`NodeOptions::control_frame_budget` per
 //! `control_frame_window_ms`), so a fragment-ACK or
@@ -92,7 +105,8 @@
 //! still go out once the window allows; local application of a
 //! rotation/revocation is never suppressed. Own originated
 //! rotation/revocation frames, beacons, route updates and
-//! packets/fragments are not charged to the budget.
+//! packets/fragments are not charged to the budget; a relay
+//! repair emission is, since a replayed fragment can trigger it.
 //!
 //! Persistence mirrors the Python reference's file formats
 //! ([`crate::identity`], [`crate::store`]): pass
@@ -142,9 +156,9 @@ use crate::{
     decode_fragment, decode_revocation, decode_rotation, decode_route_update, encode_ack,
     encode_base64, encode_beacon, encode_revocation, encode_rotation, encode_route_update,
     fragment_bytes, iso_to_micros, micros_to_iso, needs_fragmentation, node_id_from_public_key,
-    to_hex, ttl_chain_packet_id, verify_signature, Ack, Beacon, FragmentReassembler, Packet,
-    Revocation, Rotation, RouteEntry, RouteUpdate, Value, MAX_ACK_TTL, MAX_CONCURRENT_REASSEMBLIES,
-    MAX_FRAGMENT_BYTES, MAX_REASSEMBLED_BYTES, REASSEMBLY_TIMEOUT_MS,
+    to_hex, ttl_chain_packet_id, verify_signature, Ack, Beacon, Fragment, FragmentReassembler,
+    Packet, Revocation, Rotation, RouteEntry, RouteUpdate, Value, MAX_ACK_TTL,
+    MAX_CONCURRENT_REASSEMBLIES, MAX_FRAGMENT_BYTES, MAX_REASSEMBLED_BYTES, REASSEMBLY_TIMEOUT_MS,
 };
 pub use crate::{
     MAX_BEACON_BYTES, MAX_REVOCATION_BYTES, MAX_ROTATION_BYTES, MAX_ROUTE_UPDATE_BYTES,
@@ -247,8 +261,9 @@ pub const RATE_LIMIT_BLOCK_MS: i64 = 300_000;
 pub const MAX_TRACKED_ORIGINS: usize = 1_024;
 // Global control-frame emission budget defaults: attacker-
 // triggerable control emissions (generated partial/complete/
-// reset ACKs, forwarded ACKs, forwarded rotation announcements
-// and forwarded revocations) are capped per sliding window, so
+// reset ACKs, forwarded ACKs, forwarded rotation announcements,
+// forwarded revocations and relay repair emissions) are capped
+// per sliding window, so
 // fragment-ACK generation and rotation/revocation flooding
 // cannot amplify without bound. One maximum-size fragmented
 // packet (128 fragments) legitimately draws up to 128 partial
@@ -305,6 +320,25 @@ pub const MAX_ACK_BREADCRUMBS: usize = 256;
 pub const MAX_SENT_PACKETS: usize = 1_000;
 pub const MAX_COMPLETED_FRAGMENTS: usize = 256;
 pub const MAX_LAST_ACK_SENT: usize = 256;
+// Relay fragment repair: a relay that reassembled and relayed a
+// fragmented unicast packet keeps it briefly, so a fragment lost
+// on its own downstream transmission can be re-emitted when the
+// destination's signed ACKs say it is lacking and the sender's
+// resend of that fragment comes back through. Every bound below
+// is identical in all four implementations and none is a node
+// option. One packet is at most 128 chunks of 118 bytes (15,104
+// bytes), so 32 maximum packets are 483,328 bytes and the byte
+// cap is the belt to the count cap's suspenders. The per-fragment
+// cap covers a sender configured for more than the default three
+// attempts; there is no time cooldown, because retry spacing is a
+// deployment parameter (0.2 s by default in simulation, seconds
+// over real LoRa hops), so a fixed cooldown would either block
+// honest retries or mean nothing -- the hard cap, the
+// control-frame budget and the signed-evidence gate are the bound.
+pub const MAX_RELAY_REPAIR_PACKETS: usize = 32;
+pub const MAX_RELAY_REPAIR_BYTES: usize = 512_000;
+pub const RELAY_REPAIR_TTL_MS: i64 = 120_000;
+pub const MAX_RELAY_REPAIRS_PER_FRAGMENT: usize = 4;
 // Key rotation and revocation (SPEC section 4.6, rmp/rotation.py
 // and rmp/node.py): every cap below is the Python reference's.
 /// Longest revocation reason, in characters: a short label
@@ -889,6 +923,30 @@ impl ReliableState {
     }
 }
 
+// One relay repair cache entry: a verified fragmented unicast
+// packet this node relayed (or stored), kept so a fragment lost
+// downstream can be re-emitted from the cached verified packet --
+// never from air bytes. The key is (packet_id, origin,
+// destination, TTL version, total), all read off `packet` plus
+// `total`: an id is only unique per origin, so the origin belongs
+// in the key, and lookups scan the bounded table because a
+// fragment or an ACK does not carry the origin. `missing` is the
+// last signed statement heard from the destination (empty until
+// one arrives, cleared by a complete ACK); `repair_counts` is
+// per fragment index and never resets while the entry lives.
+struct RelayRepairEntry {
+    packet: Packet,
+    chunk_hashes: Vec<[u8; 32]>,
+    total: usize,
+    encoded_bytes: usize,
+    created_at_ms: i64,
+    missing: BTreeSet<usize>,
+    repair_counts: Vec<usize>,
+}
+
+// (packet_id, origin, destination, TTL version, total).
+type RelayRepairKey = (String, String, String, i32, usize);
+
 #[derive(Debug)]
 pub struct NodeOptions {
     pub name: String,
@@ -1003,7 +1061,8 @@ pub struct NodeOptions {
     /// Global control-frame emission budget: attacker-
     /// triggerable control emissions (generated partial/
     /// complete/reset ACKs, forwarded ACKs, forwarded rotation
-    /// announcements and forwarded revocations) this node emits
+    /// announcements, forwarded revocations and relay repair
+    /// emissions) this node emits
     /// per `control_frame_window_ms` sliding window at most.
     /// One maximum-size fragmented packet (128 fragments)
     /// legitimately draws up to 128 partial ACKs, so the
@@ -1011,7 +1070,9 @@ pub struct NodeOptions {
     /// per minute while capping attacker-triggered control
     /// emissions at about 4.3 per second. Own originated
     /// rotation/revocation frames, beacons, route updates and
-    /// packets/fragments are not charged. Must be >= 1.
+    /// packets/fragments are not charged; a relay repair
+    /// emission is (a replayed fragment can trigger it).
+    /// Must be >= 1.
     pub control_frame_budget: usize,
     /// Control-frame budget window in milliseconds.
     /// Must be > 0.
@@ -2353,6 +2414,15 @@ pub struct MeshNode {
     // duplicate fragment does not trigger a repeat ACK. Bounded
     // by max_last_ack_sent and dropped on completion.
     last_ack_sent: Vec<((String, usize), BTreeSet<usize>)>,
+    // Verified fragmented unicast packets this node relayed,
+    // oldest first, bounded by MAX_RELAY_REPAIR_PACKETS /
+    // MAX_RELAY_REPAIR_BYTES and expiring after
+    // RELAY_REPAIR_TTL_MS: what lets a relay re-emit a fragment
+    // lost on its own downstream transmission when the
+    // destination's signed ACKs say it is lacking and the
+    // sender's resend arrives. Never holds this node's own
+    // packets or broadcasts.
+    relay_repair_cache: Vec<RelayRepairEntry>,
     // Distance-vector routes (SPEC section 4.7): destination ->
     // next hop, sequence number, metric. A unicast packet with a
     // known route is sent to its next hop instead of flooded;
@@ -2397,7 +2467,8 @@ pub struct MeshNode {
     // Timestamps (node clock, ms) of the attacker-triggerable
     // control frames actually emitted inside the current
     // sliding window, oldest first: generated ACKs, forwarded
-    // ACKs and forwarded rotation/revocation frames. One
+    // ACKs, forwarded rotation/revocation frames and relay
+    // repair emissions. One
     // logical frame counts once however it is transported
     // (unicast with a flood fallback is still one). Bounded by
     // control_frame_budget, since an emission past the budget
@@ -2668,6 +2739,7 @@ impl MeshNode {
             sent_packet_ids: Vec::new(),
             completed_fragments: Vec::new(),
             last_ack_sent: Vec::new(),
+            relay_repair_cache: Vec::new(),
             contact_keys: Vec::new(),
             trusted_official_keys: {
                 let mut trusted: Vec<[u8; 32]> = Vec::new();
@@ -2940,8 +3012,9 @@ impl MeshNode {
     }
 
     // Charge one attacker-triggerable control-frame emission
-    // (a generated ACK, a forwarded ACK, or a forwarded
-    // rotation/revocation frame) to the global budget: true
+    // (a generated ACK, a forwarded ACK, a forwarded
+    // rotation/revocation frame, or a relay repair emission) to
+    // the global budget: true
     // when the sliding window still has room, and the emission
     // is recorded; false when the budget is exhausted, and
     // nothing is recorded, so the caller suppresses the frame
@@ -2952,7 +3025,9 @@ impl MeshNode {
     // logical frame is charged once however it is transported
     // (unicast with a flood fallback is still one). Own
     // originated rotation/revocation frames, beacons, route
-    // updates and packets/fragments never come through here.
+    // updates and ordinary packets/fragments never come through
+    // here; a relay repair emission does, since a replayed
+    // fragment can trigger it.
     fn consume_control_frame_budget(&mut self) -> bool {
         let now_ms = self.now_ms();
         let cutoff_ms = now_ms.saturating_sub(self.control_frame_window_ms);
@@ -5264,6 +5339,270 @@ impl MeshNode {
         true
     }
 
+    // -- relay fragment repair -----------------------------------------
+    // A fragment lost downstream of a relay used to be
+    // unrecoverable: the relay's partial was deleted when the
+    // packet completed, the sender -- told exactly what was
+    // missing by the destination's signed partial ACK -- resent
+    // only the missing fragments, and that resend could never
+    // reassemble at the relay again. The repair is a bounded cache
+    // plus signed evidence plus the resend as the timing. Neither
+    // half alone works: partial ACKs arrive during the downstream
+    // burst (they say "not yet arrived", not "lost") and after the
+    // burst no new ACK comes unless something reaches the
+    // destination, so there is no timer to repair on; and in a
+    // flood, duplicate same-version fragments from other relays
+    // are normal, so re-emitting on each one would multiply flood
+    // traffic with no evidence anything was lost. The signed ACK
+    // is the evidence of what the destination lacks, the sender's
+    // resend is the timing. Zero wire-format change; broadcasts
+    // get no cache and destination behavior is unchanged.
+    //
+    // Honest limits: recovery needs a signed partial or reset ACK
+    // to have reached this relay and a later copy of the missing
+    // fragment to arrive while the entry lives (120 s, 32 entries,
+    // oldest evicted first). If every downstream fragment was
+    // lost, no ACK exists and this never fires; if the entry
+    // expired or was evicted, the resend reassembles into the
+    // router's duplicate and dies there, as before. The
+    // destination's own partial expires after 60 s, which bounds
+    // the useful window further. A sender configured for more
+    // resend rounds than the cap gets at most four relay repairs
+    // per fragment per relay. A replayed genuine fragment plus a
+    // replayed stale partial ACK can draw capped, budget-charged
+    // re-emissions of genuine fragments (one fragment in, at most
+    // one fragment out, four per fragment); forged chunks draw
+    // nothing. A flood of valid signed packets can evict entries
+    // oldest first.
+
+    // Lazy expiry, on fragment and ACK handling: an entry older
+    // than RELAY_REPAIR_TTL_MS on the node's clock (the same clock
+    // the control-frame budget and presence read) is gone.
+    fn purge_expired_relay_repairs(&mut self) {
+        if self.relay_repair_cache.is_empty() {
+            return;
+        }
+        let now_ms = self.now_ms();
+        self.relay_repair_cache
+            .retain(|entry| now_ms.saturating_sub(entry.created_at_ms) <= RELAY_REPAIR_TTL_MS);
+    }
+
+    fn relay_repair_key(packet: &Packet, total: usize) -> RelayRepairKey {
+        (
+            packet.packet_id.clone(),
+            packet.origin.clone(),
+            packet.destination.clone(),
+            packet.ttl,
+            total,
+        )
+    }
+
+    // Keep a verified fragmented unicast packet this node is about
+    // to relay, so a fragment lost on the downstream transmission
+    // can be repaired later. Returns the key only when this call
+    // created the entry, so the caller can delete exactly that
+    // entry -- never a pre-existing one -- when the router does
+    // not relay or store the packet. An entry already held for the
+    // same key is kept untouched: its evidence and repair counters
+    // must not reset. `verified` already means the origin matches
+    // its key and the signature and TTL proof verify, and the
+    // fragment header's TTL version was already required to equal
+    // the packet's own TTL.
+    fn cache_relay_repair(
+        &mut self,
+        packet: &Packet,
+        total: usize,
+        chunks: &[Vec<u8>],
+        encoded_bytes: usize,
+        verified: bool,
+    ) -> Option<RelayRepairKey> {
+        if !verified
+            || packet.ttl < 2 // a TTL-1 relay copy is dropped by the router
+            || packet.destination == self.node_id
+            || packet.destination == BROADCAST_DESTINATION
+            || self.old_node_ids.contains(&packet.destination)
+            || packet.origin == self.node_id
+            || self.old_node_ids.contains(&packet.origin)
+            || self.key_registry.is_revoked(&packet.origin)
+        {
+            return None;
+        }
+        let key = Self::relay_repair_key(packet, total);
+        if self
+            .relay_repair_cache
+            .iter()
+            .any(|entry| Self::relay_repair_key(&entry.packet, entry.total) == key)
+        {
+            return None;
+        }
+        let created_at_ms = self.now_ms();
+        self.relay_repair_cache.push(RelayRepairEntry {
+            packet: packet.clone(),
+            chunk_hashes: chunks
+                .iter()
+                .map(|chunk| Sha256::digest(chunk).into())
+                .collect(),
+            total,
+            encoded_bytes,
+            created_at_ms,
+            missing: BTreeSet::new(),
+            repair_counts: vec![0; total],
+        });
+        // The caps are enforced only once the router keeps the
+        // entry (`trim_relay_repair_cache`): evicting here would
+        // let a copy that dies as a duplicate -- the normal echo
+        // of every flood -- or a rate-limited packet push an
+        // honest entry out without ever being relayed.
+        Some(key)
+    }
+
+    // Evict oldest repair entries until the count and byte caps
+    // hold; runs after routing, not at creation (see above).
+    fn trim_relay_repair_cache(&mut self) {
+        while self.relay_repair_cache.len() > MAX_RELAY_REPAIR_PACKETS
+            || (self.relay_repair_cache.len() > 1
+                && self
+                    .relay_repair_cache
+                    .iter()
+                    .map(|entry| entry.encoded_bytes)
+                    .sum::<usize>()
+                    > MAX_RELAY_REPAIR_BYTES)
+        {
+            self.relay_repair_cache.remove(0);
+        }
+    }
+
+    // Signed-ACK evidence, recorded only after the signer's
+    // signature verified and before any deduplication, spent-TTL
+    // or budget return: a spent or duplicate copy is still signed
+    // evidence of what the destination lacks. The signer names the
+    // destination, so only entries addressed to it are touched. A
+    // complete ACK clears the missing set; an empty-bitmap reset
+    // means the destination discarded its reassembly, so every
+    // index is missing and each resent fragment can repair its
+    // downstream twin; a partial overwrites with the bitmap's
+    // complement -- the last signed statement heard. A replayed
+    // stale ACK can therefore only cause bounded, capped,
+    // budget-charged re-emissions of genuine fragments.
+    fn record_relay_repair_evidence(&mut self, ack: &Ack, signer_id: &str) {
+        for entry in &mut self.relay_repair_cache {
+            if entry.packet.packet_id != ack.packet_id
+                || entry.packet.destination != signer_id
+                || entry.total as i128 != ack.total
+            {
+                continue;
+            }
+            if ack.is_complete() {
+                entry.missing.clear();
+            } else if ack.received.is_empty() {
+                entry.missing = (0..entry.total).collect();
+            } else {
+                entry.missing = (0..entry.total)
+                    .filter(|index| !ack.received.contains(&(*index as i128)))
+                    .collect();
+            }
+        }
+    }
+
+    // A late fragment of a packet this node already relayed. True
+    // when the fragment is a known duplicate and was consumed --
+    // it never starts a new partial, whatever happens next; false
+    // when it is not, and normal reassembly decides. A chunk-hash
+    // mismatch is not a hit and deletes nothing: a forged fragment
+    // must not be able to evict the cache.
+    //
+    // The repair itself fires only when the destination's signed
+    // ACKs say this index is lacking and the per-fragment cap has
+    // room. The downstream fragment is built from the cached
+    // verified packet, never from air bytes: the forwarded version
+    // (one hop spent, proof advanced -- the exact `forwarded()` the
+    // router used), encoded and fragmented exactly as the normal
+    // fragmented transmit path does. This node has one transmit
+    // path, not a transport list, so "no fragmenting transport" is
+    // a frame cap the forwarded packet fits whole (or a packet
+    // that cannot be fragmented): nothing is emitted then, and
+    // nothing is emitted either when the downstream fragment count
+    // differs from the upstream total, since the index mapping
+    // would be a guess (in practice the CBOR TTL and proof sizes
+    // are constant, so the counts match). One logical repair is
+    // one control-frame budget charge however it is transported;
+    // a denied charge emits nothing and does not increment the
+    // count, so a later resend can try again.
+    fn repair_late_fragment(&mut self, fragment: &Fragment, total: usize) -> bool {
+        let Some(destination) = fragment.destination.as_deref() else {
+            return false; // no unicast destination: broadcasts get no cache
+        };
+        if destination == self.node_id
+            || destination == BROADCAST_DESTINATION
+            || self.old_node_ids.iter().any(|id| id == destination)
+        {
+            return false;
+        }
+        let index = fragment.index as usize;
+        let chunk_hash: [u8; 32] = Sha256::digest(&fragment.chunk).into();
+        // The origin is in the key but not in the fragment, so the
+        // bounded table is scanned; the chunk hash is part of the
+        // match, so another origin's entry reusing the id can
+        // neither claim this fragment nor block the genuine entry.
+        let Some(pos) = self.relay_repair_cache.iter().position(|entry| {
+            entry.packet.packet_id == fragment.packet_id
+                && entry.packet.destination == destination
+                && fragment.ttl == Some(entry.packet.ttl)
+                && entry.total == total
+                && entry.chunk_hashes.get(index) == Some(&chunk_hash)
+        }) else {
+            return false;
+        };
+        let entry = &self.relay_repair_cache[pos];
+        if !entry.missing.contains(&index)
+            || entry.repair_counts.get(index).copied().unwrap_or(0)
+                >= MAX_RELAY_REPAIRS_PER_FRAGMENT
+        {
+            return true; // known duplicate, no evidence or no cap room
+        }
+        // Everything needed is extracted owned before the budget
+        // and the transmission, so no cache borrow is held across
+        // either.
+        let forwarded = entry.packet.forwarded();
+        let Some(frame) = encode_packet(&forwarded) else {
+            return true;
+        };
+        if !needs_fragmentation(&frame, self.max_frame_bytes) || !Self::fragmentable(&forwarded)
+        {
+            return true;
+        }
+        let Ok(fragments) = fragment_bytes(
+            &frame,
+            &forwarded.packet_id,
+            self.max_frame_bytes,
+            Some(&forwarded.destination),
+            Some(forwarded.ttl),
+        ) else {
+            return true;
+        };
+        if fragments.len() != total {
+            return true;
+        }
+        if !self.consume_control_frame_budget() {
+            return true; // not counted: a later resend can try again
+        }
+        // Counted before transmitting, so the cap holds however the
+        // transmission is wired up.
+        if let Some(count) = self
+            .relay_repair_cache
+            .get_mut(pos)
+            .and_then(|entry| entry.repair_counts.get_mut(index))
+        {
+            *count += 1;
+        }
+        // The normal fragmented transmit path for one index: routed
+        // unicast to the next hop when a route is known, flood
+        // fallback when the directed send reaches nobody, flood
+        // when no route is known.
+        self.transmit_fragments(&forwarded, &fragments, &[index]);
+        true
+    }
+
     // An ACK frame arrived: record it if it answers a packet this
     // node sent reliably, then forward it onward — unless this
     // node is its final recipient (it originated the packet), a
@@ -5284,6 +5623,7 @@ impl MeshNode {
         let Ok(ack) = decode_ack(frame) else {
             return; // malformed ACK: ignored silently
         };
+        self.purge_expired_relay_repairs();
         if let Some(state) = self
             .ack_tracker
             .iter_mut()
@@ -5314,6 +5654,13 @@ impl MeshNode {
         if !ack.verify_signer() {
             return; // forged signature: neither remembered nor forwarded
         }
+        // Signed evidence for relay repair, before the
+        // deduplication, spent-TTL and budget returns below: a
+        // spent or duplicate copy still says, signed, what the
+        // destination lacks. ACKs that end at this node returned
+        // above and touch nothing -- the cache never holds this
+        // node's own packets.
+        self.record_relay_repair_evidence(&ack, &signer_id);
         let key = (
             ack.packet_id.clone(),
             ack.total,
@@ -5384,6 +5731,7 @@ impl MeshNode {
         let Ok(fragment) = decode_fragment(frame) else {
             return ReceiveStatus::Fragment; // corrupt fragment: silently ignored
         };
+        self.purge_expired_relay_repairs();
         let total = fragment.total as usize;
         // No breadcrumb is recorded here: a fragment is
         // unauthenticated and its packet_id and destination travel
@@ -5414,6 +5762,15 @@ impl MeshNode {
                 }
                 self.completed_fragments.remove(pos);
             }
+        }
+        // A known duplicate of a packet this node already relayed
+        // is consumed here, before the reassembler -- repaired
+        // downstream when the destination's signed ACKs say that
+        // fragment is lacking, silently dropped when they do not.
+        // A chunk that does not hash to the cached chunk is not a
+        // hit and falls through to normal reassembly below.
+        if self.repair_late_fragment(&fragment, total) {
+            return ReceiveStatus::Fragment;
         }
         let now_ms = self.now_ms();
         let completed = match self.reassembler.add_with_chunks_at(frame, now_ms) {
@@ -5561,7 +5918,30 @@ impl MeshNode {
             }
             return result;
         }
-        self.handle_packet(packet, from)
+        // Relay repair cache, created BEFORE the router transmits:
+        // the entry must already exist when the downstream burst
+        // goes out, because in a synchronous medium the
+        // destination's partial ACKs arrive back during that very
+        // burst. This node's transmit callback cannot re-enter it,
+        // so here the ACKs are fed in afterwards either way; the
+        // order is kept identical to the other implementations so
+        // the semantics cannot drift. When the router does not
+        // relay or store the packet (invalid, rate-limited,
+        // revoked, duplicate, dropped), the entry this call just
+        // created is deleted again -- never a pre-existing one,
+        // whose counters must not reset.
+        let repair_key =
+            self.cache_relay_repair(&packet, total, &chunks, completed.len(), verified);
+        let result = self.handle_packet(packet, from);
+        if let Some(key) = repair_key {
+            if matches!(result, ReceiveStatus::Relayed | ReceiveStatus::Stored) {
+                self.trim_relay_repair_cache();
+            } else {
+                self.relay_repair_cache
+                    .retain(|entry| Self::relay_repair_key(&entry.packet, entry.total) != key);
+            }
+        }
+        result
     }
 
     fn receive_packet_bytes(&mut self, frame: &[u8], from: Option<&str>) -> ReceiveStatus {
@@ -12613,4 +12993,261 @@ mod tests {
         assert_eq!(second.encryption_pubkey(), first.encryption_pubkey());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    // -- relay fragment repair ---------------------------------------
+    // Simulation only, like the rest of this module: frames are
+    // captured and handed to the next node by the test, a loss is a
+    // captured frame the test never delivers, and no radio is
+    // involved. The Rust transmit callback cannot re-enter its own
+    // node, so the line below is driven round by round instead of
+    // synchronously; the order of frames on the air is the same one
+    // a synchronous medium would produce.
+
+    // A sender-relay-destination line. The relay's frame cap is the
+    // 200-byte LoRa cap, so it re-fragments what it reassembled
+    // (SPEC 6.5); without a directed callback every emission lands
+    // in the node's captured flood frames, which is what the tests
+    // count.
+    fn repair_line() -> (MeshNode, Frames, MeshNode, Frames, MeshNode, Frames) {
+        let (a, a_frames, _) = capturing_node("A", 1);
+        let relay_options = NodeOptions {
+            max_frame_bytes: MAX_FRAGMENT_BYTES,
+            ..NodeOptions::named("R")
+        };
+        let (r, r_frames, _) = capturing_node_with(relay_options, 2);
+        let (d, d_frames, _) = capturing_node("D", 3);
+        (a, a_frames, r, r_frames, d, d_frames)
+    }
+
+    // One reliable send from the sender, every upstream fragment
+    // delivered to the relay: returns the packet, the upstream
+    // fragment frames and the relay's downstream fragment frames.
+    fn send_through_relay(
+        a: &mut MeshNode,
+        a_frames: &Frames,
+        r: &mut MeshNode,
+        r_frames: &Frames,
+        destination: &str,
+        text: &str,
+    ) -> (Packet, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let (packet, _) = a
+            .send_text_reliable(destination, text, Encryption::Plain, reliable_now())
+            .unwrap();
+        let upstream = drain(a_frames);
+        assert!(upstream.len() > 2, "the text must take several fragments");
+        let a_id = a.node_id.clone();
+        let mut status = ReceiveStatus::Fragment;
+        for frame in &upstream {
+            status = r.receive_from(frame, Some(&a_id));
+        }
+        assert_eq!(status, ReceiveStatus::Relayed);
+        let downstream = drain(r_frames);
+        assert_eq!(downstream.len(), upstream.len());
+        for (index, frame) in downstream.iter().enumerate() {
+            assert!(frame.len() <= MAX_FRAGMENT_BYTES);
+            let fragment = decode_fragment(frame).unwrap();
+            assert_eq!(fragment.packet_id, packet.packet_id);
+            assert_eq!(fragment.index, index as i128);
+            assert_eq!(fragment.ttl, Some(DEFAULT_TTL - 1));
+            assert_eq!(fragment.destination.as_deref(), Some(destination));
+        }
+        (packet, upstream, downstream)
+    }
+
+    // Carry every ACK the destination emitted to the relay, then
+    // every ACK the relay forwarded on to the sender, in air order.
+    fn carry_acks_back(
+        d_frames: &Frames,
+        d_id: &str,
+        r: &mut MeshNode,
+        r_frames: &Frames,
+        a: &mut MeshNode,
+    ) {
+        for ack in drain(d_frames) {
+            r.receive_from(&ack, Some(d_id));
+        }
+        let r_id = r.node_id.clone();
+        for ack in drain(r_frames) {
+            a.receive_from(&ack, Some(&r_id));
+        }
+    }
+
+    #[test]
+    fn relay_repairs_a_fragment_lost_downstream() {
+        // The defect: fragment 2 is lost only on the relay's
+        // downstream transmission. The destination's signed partial
+        // ACKs tell the sender exactly that, the sender resends only
+        // fragment 2, and the relay -- whose partial was deleted
+        // when the packet completed -- used to start a fresh partial
+        // that could never complete, so the message never arrived.
+        // The relay must instead re-emit the downstream twin of the
+        // fragment the signed ACKs say the destination lacks.
+        let (mut a, a_frames, mut r, r_frames, mut d, d_frames) = repair_line();
+        let text = long_text();
+        let d_id = d.node_id.clone();
+        let r_id = r.node_id.clone();
+        let (packet, _upstream, downstream) =
+            send_through_relay(&mut a, &a_frames, &mut r, &r_frames, &d_id, &text);
+        // Downstream: everything arrives except fragment 2.
+        for (index, frame) in downstream.iter().enumerate() {
+            if index != 2 {
+                assert_eq!(
+                    d.receive_from(frame, Some(&r_id)),
+                    ReceiveStatus::Fragment
+                );
+            }
+        }
+        assert!(d.inbox().is_empty());
+        carry_acks_back(&d_frames, &d_id, &mut r, &r_frames, &mut a);
+        // The sender resends only the missing fragment.
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.attempts, 2);
+        assert_eq!(result.missing, vec![2]);
+        let resent = drain(&a_frames);
+        assert_eq!(resent.len(), 1);
+        assert_eq!(decode_fragment(&resent[0]).unwrap().index, 2);
+        // That one late fragment draws exactly one downstream
+        // fragment from the relay: index 2 of the forwarded version.
+        let a_id = a.node_id.clone();
+        r.receive_from(&resent[0], Some(&a_id));
+        let repaired = drain(&r_frames);
+        assert_eq!(repaired.len(), 1, "the relay emitted no repair");
+        let fragment = decode_fragment(&repaired[0]).unwrap();
+        assert_eq!(fragment.packet_id, packet.packet_id);
+        assert_eq!(fragment.index, 2);
+        assert_eq!(fragment.total, downstream.len() as i128);
+        assert_eq!(fragment.ttl, Some(DEFAULT_TTL - 1));
+        assert_eq!(fragment.destination.as_deref(), Some(d_id.as_str()));
+        // The repaired fragment completes the packet at the
+        // destination, and its complete ACK confirms the send.
+        assert_eq!(
+            d.receive_from(&repaired[0], Some(&r_id)),
+            ReceiveStatus::Delivered
+        );
+        assert_eq!(d.inbox().len(), 1);
+        assert_eq!(d.inbox()[0].text.as_deref(), Some(text.as_str()));
+        carry_acks_back(&d_frames, &d_id, &mut r, &r_frames, &mut a);
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 2);
+        assert!(result.missing.is_empty());
+    }
+
+    #[test]
+    fn relay_repair_needs_signed_evidence_no_amplification() {
+        // Lossless multi-hop delivery: the destination's complete
+        // ACK clears whatever the partial ACKs before it said was
+        // missing, so replaying every upstream fragment at the
+        // relay afterwards -- the duplicate copies a flood normally
+        // produces -- draws no downstream re-emission at all.
+        let (mut a, a_frames, mut r, r_frames, mut d, d_frames) = repair_line();
+        let text = long_text();
+        let d_id = d.node_id.clone();
+        let r_id = r.node_id.clone();
+        let a_id = a.node_id.clone();
+        let (packet, upstream, downstream) =
+            send_through_relay(&mut a, &a_frames, &mut r, &r_frames, &d_id, &text);
+        for frame in &downstream {
+            d.receive_from(frame, Some(&r_id));
+        }
+        assert_eq!(d.inbox().len(), 1);
+        assert_eq!(d.inbox()[0].text.as_deref(), Some(text.as_str()));
+        carry_acks_back(&d_frames, &d_id, &mut r, &r_frames, &mut a);
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 1);
+        for frame in &upstream {
+            r.receive_from(frame, Some(&a_id));
+            assert!(
+                drain(&r_frames).is_empty(),
+                "a duplicate upstream fragment drew a re-emission"
+            );
+        }
+        assert_eq!(d.inbox().len(), 1);
+    }
+
+    #[test]
+    fn relay_repair_forged_chunk_draws_nothing_and_keeps_the_entry() {
+        // After a real downstream loss, a same-header fragment with
+        // different chunk bytes (and a valid CRC, as anyone can
+        // mint) is not the fragment the relay relayed: it draws no
+        // repair, delivers nothing, and must not evict the relay's
+        // memory of the packet -- the genuine resend behind it still
+        // repairs and delivers.
+        let (mut a, a_frames, mut r, r_frames, mut d, d_frames) = repair_line();
+        let text = long_text();
+        let d_id = d.node_id.clone();
+        let r_id = r.node_id.clone();
+        let a_id = a.node_id.clone();
+        let (_packet, upstream, downstream) =
+            send_through_relay(&mut a, &a_frames, &mut r, &r_frames, &d_id, &text);
+        for (index, frame) in downstream.iter().enumerate() {
+            if index != 2 {
+                d.receive_from(frame, Some(&r_id));
+            }
+        }
+        carry_acks_back(&d_frames, &d_id, &mut r, &r_frames, &mut a);
+        let mut forged = decode_fragment(&upstream[2]).unwrap();
+        forged.chunk[0] ^= 0xff;
+        let forged_frame = encode_fragment(&forged).unwrap();
+        assert_ne!(forged_frame, upstream[2]);
+        r.receive_from(&forged_frame, Some(&a_id));
+        assert!(drain(&r_frames).is_empty(), "a forged chunk drew a repair");
+        assert!(d.inbox().is_empty());
+        // The genuine fragment still repairs: the forgery evicted
+        // nothing.
+        r.receive_from(&upstream[2], Some(&a_id));
+        let repaired = drain(&r_frames);
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(
+            d.receive_from(&repaired[0], Some(&r_id)),
+            ReceiveStatus::Delivered
+        );
+        assert_eq!(d.inbox().len(), 1);
+        assert_eq!(d.inbox()[0].text.as_deref(), Some(text.as_str()));
+    }
+
+    #[test]
+    fn relay_repair_stops_at_four_emissions_per_fragment() {
+        // The downstream twin keeps being lost, so the genuine
+        // upstream fragment keeps coming back: the relay re-emits it
+        // at most four times, however often the fragment is replayed
+        // -- one fragment in, at most one fragment out, and only
+        // four times per fragment.
+        let (mut a, a_frames, mut r, r_frames, mut d, d_frames) = repair_line();
+        let d_id = d.node_id.clone();
+        let r_id = r.node_id.clone();
+        let a_id = a.node_id.clone();
+        let (_packet, upstream, downstream) = send_through_relay(
+            &mut a,
+            &a_frames,
+            &mut r,
+            &r_frames,
+            &d_id,
+            &long_text(),
+        );
+        for (index, frame) in downstream.iter().enumerate() {
+            if index != 2 {
+                d.receive_from(frame, Some(&r_id));
+            }
+        }
+        carry_acks_back(&d_frames, &d_id, &mut r, &r_frames, &mut a);
+        let mut emissions = 0;
+        for round in 0..7 {
+            r.receive_from(&upstream[2], Some(&a_id));
+            let repaired = drain(&r_frames);
+            if round < 4 {
+                assert_eq!(repaired.len(), 1, "round {round} drew no repair");
+                assert_eq!(decode_fragment(&repaired[0]).unwrap().index, 2);
+            } else {
+                assert!(repaired.is_empty(), "round {round} past the cap emitted");
+            }
+            emissions += repaired.len();
+            // Every repaired fragment is lost downstream too: the
+            // test never delivers it.
+        }
+        assert_eq!(emissions, 4);
+        assert!(d.inbox().is_empty());
+    }
+
 }

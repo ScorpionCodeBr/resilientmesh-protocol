@@ -5570,4 +5570,275 @@ check("control frames over 200 bytes or with extra keys are rejected", () => {
   assert.equal(decodedRevocation.verify(), true);
 });
 
+// -- relay fragment repair (SPEC sections 6.5-6.6) ------------------
+//
+// A fragment lost downstream of a relay used to be unrecoverable:
+// the relay's partial was deleted when its reassembly completed,
+// the sender's signed partial ACK made it resend only the missing
+// fragment, and that lone fragment never reassembled at the relay
+// again. The relay now keeps a bounded repair cache of the
+// verified packets it relayed, records what the destination's
+// signed ACKs say is missing, and re-emits the downstream twin
+// when a genuine copy of a missing fragment arrives again. All
+// of this is simulation over the in-memory peer wiring above, on
+// the 200-byte LoRa-sized frame cap; no radio is involved.
+
+// An A - R - D line with no beacons and no routes, so fragments
+// flood and ACKs come back along the breadcrumb. Every fragment
+// A sends upstream and every fragment R hands to its transport
+// is recorded, so repairs (and their absence) are counted on the
+// wire. shouldDropDownstream(fragment) decides, per relay
+// fragment, whether the simulated medium loses it: the frame is
+// recorded as transmitted and then reaches nobody, as a frame
+// lost on the air does.
+function relayRepairLine(
+  shouldDropDownstream = () => false,
+  relayOptions = {},
+) {
+  const a = new MeshNode({ name: "A", maxFrameBytes: 200 });
+  const r = new MeshNode({ name: "R", maxFrameBytes: 200, ...relayOptions });
+  const d = new MeshNode({ name: "D", maxFrameBytes: 200 });
+  wirePeers(
+    new Map([
+      [a, [r]],
+      [r, [a, d]],
+      [d, [r]],
+    ]),
+  );
+  const asFragment = (frame) => {
+    try {
+      return decodeFragment(frame);
+    } catch {
+      return null;
+    }
+  };
+  const upstream = []; // fragment frames A transmitted, in order
+  const relayed = []; // fragments R transmitted, decoded, in order
+  const aTransmit = a.transmit;
+  a.transmit = (frame, meta) => {
+    if (asFragment(frame)) upstream.push(Buffer.from(frame));
+    return aTransmit(frame, meta);
+  };
+  for (const method of ["transmit", "transmitTo"]) {
+    const original = r[method];
+    r[method] = (frame, ...rest) => {
+      const fragment = asFragment(frame);
+      if (fragment) {
+        relayed.push(fragment);
+        if (shouldDropDownstream(fragment)) return 1; // lost on the air
+      }
+      return original(frame, ...rest);
+    };
+  }
+  return { a, r, d, upstream, relayed };
+}
+
+await checkAsync("relay repairs a fragment lost downstream", async () => {
+  // Fragment 2 is lost only on R's downstream transmission, once.
+  // D's signed partial ACKs tell R (and A) that 2 is missing; A
+  // resends only fragment 2, and R — which already relayed the
+  // verified packet — must re-emit fragment 2's downstream twin
+  // instead of waiting for a reassembly that can never complete.
+  let dropped = false;
+  const { a, d, relayed } = relayRepairLine((fragment) => {
+    if (fragment.index === 2 && !dropped) {
+      dropped = true;
+      return true;
+    }
+    return false;
+  });
+  const { result } = await a.sendTextReliable(d.nodeId, LONG_TEXT, {
+    ackWaitMs: 0,
+  });
+  assert.equal(dropped, true, "the downstream loss really happened");
+  assert.equal(result.delivered, true);
+  assert.equal(result.attempts, 2);
+  assert.equal(d.inbox.length, 1);
+  assert.equal(d.inbox[0].text, LONG_TEXT);
+  // Exactly one repair, of exactly the lost fragment: every other
+  // fragment crossed the relay once, fragment 2 twice (the lost
+  // original and the repair).
+  const total = relayed[0].total;
+  assert.ok(total > 2);
+  for (let index = 0; index < total; index++)
+    assert.equal(
+      relayed.filter((fragment) => fragment.index === index).length,
+      index === 2 ? 2 : 1,
+      `relay transmissions of fragment ${index}`,
+    );
+});
+
+await checkAsync(
+  "no signed evidence, no relay repair: replayed fragments draw nothing",
+  async () => {
+    // Lossless multi-hop delivery: D's complete ACK clears the
+    // missing-fragment evidence at R, so replaying every genuine
+    // upstream fragment afterward — duplicate copies of a packet
+    // R already relayed, normal in a flood — draws no downstream
+    // re-emission at all. A repair cache must never amplify.
+    const { a, r, d, upstream, relayed } = relayRepairLine();
+    const { result } = await a.sendTextReliable(d.nodeId, LONG_TEXT, {
+      ackWaitMs: 0,
+    });
+    assert.equal(result.delivered, true);
+    assert.equal(result.attempts, 1);
+    assert.equal(d.inbox.length, 1);
+    const relayedBefore = relayed.length;
+    assert.equal(relayedBefore, relayed[0].total);
+    for (const frame of upstream) r.receive(frame, a.nodeId);
+    assert.equal(relayed.length, relayedBefore);
+    assert.equal(d.inbox.length, 1);
+  },
+);
+
+await checkAsync(
+  "forged chunk draws no relay repair and does not evict the cache",
+  async () => {
+    // Fragment 2 is lost downstream once and the sender gives up
+    // after one attempt, leaving signed evidence at R that 2 is
+    // missing. A fragment with the genuine header but different
+    // chunk bytes (valid CRC, as any attacker can mint) is not a
+    // copy of the relayed packet: it draws no repair, delivers
+    // nothing, and must not evict the cache entry either — the
+    // genuine fragment arriving afterward still repairs.
+    let dropped = false;
+    const { a, r, d, upstream, relayed } = relayRepairLine((fragment) => {
+      if (fragment.index === 2 && !dropped) {
+        dropped = true;
+        return true;
+      }
+      return false;
+    });
+    const { result } = await a.sendTextReliable(d.nodeId, LONG_TEXT, {
+      ackWaitMs: 0,
+      maxAttempts: 1,
+    });
+    assert.equal(result.delivered, false);
+    assert.deepEqual(result.missing, [2]);
+    assert.equal(d.inbox.length, 0);
+    const genuine = upstream.find(
+      (frame) => decodeFragment(frame).index === 2,
+    );
+    const header = decodeFragment(genuine);
+    const chunk = Buffer.from(header.chunk);
+    chunk[0] ^= 0xff;
+    const forged = encodeFragment({ ...header, chunk });
+    const relayedBefore = relayed.length;
+    r.receive(forged, a.nodeId);
+    assert.equal(relayed.length, relayedBefore, "no repair for a forgery");
+    assert.equal(d.inbox.length, 0);
+    // The entry survived the forgery: the genuine resend repairs.
+    r.receive(genuine, a.nodeId);
+    assert.equal(relayed.length, relayedBefore + 1);
+    assert.equal(relayed.at(-1).index, 2);
+    assert.equal(d.inbox.length, 1);
+    assert.equal(d.inbox[0].text, LONG_TEXT);
+  },
+);
+
+await checkAsync(
+  "relay repairs stop at four per fragment when the downstream twin keeps being lost",
+  async () => {
+    // Fragment 2's downstream twin is lost every time. Each
+    // genuine upstream resend may draw one budget-charged repair,
+    // but only four per fragment: further resends — an honest
+    // sender configured for more rounds, or a replay — draw
+    // nothing, so one fragment in can never become unbounded
+    // fragments out.
+    const { a, r, d, upstream, relayed } = relayRepairLine(
+      (fragment) => fragment.index === 2,
+    );
+    const { result } = await a.sendTextReliable(d.nodeId, LONG_TEXT, {
+      ackWaitMs: 0,
+      maxAttempts: 1,
+    });
+    assert.equal(result.delivered, false);
+    assert.deepEqual(result.missing, [2]);
+    const genuine = upstream.find(
+      (frame) => decodeFragment(frame).index === 2,
+    );
+    for (let resend = 0; resend < 7; resend++) r.receive(genuine, a.nodeId);
+    // The lost original plus exactly four repairs, and no other
+    // fragment was ever re-emitted.
+    assert.equal(
+      relayed.filter((fragment) => fragment.index === 2).length,
+      5,
+    );
+    assert.equal(relayed.length, relayed[0].total + 4);
+    assert.equal(d.inbox.length, 0);
+  },
+);
+
+await checkAsync(
+  "relay repair is budget-charged, a denial burns no repair, and the entry expires",
+  async () => {
+    // A repair is attacker-triggerable, so it is charged to the
+    // control-frame budget: with the relay's budget spent
+    // forwarding the destination's partial ACKs, genuine resends
+    // draw nothing — and burn none of the four repairs, so the
+    // first resend after the budget window slides still repairs
+    // and delivers. LONG_TEXT is 7 fragments on this line, so
+    // the 6 forwarded partial ACKs exactly spend a budget of 6.
+    let clock = Date.now();
+    let dropped = false;
+    const line = relayRepairLine(
+      (fragment) => {
+        if (fragment.index === 2 && !dropped) {
+          dropped = true;
+          return true;
+        }
+        return false;
+      },
+      { now: () => clock, controlFrameBudget: 6 },
+    );
+    const { result } = await line.a.sendTextReliable(
+      line.d.nodeId,
+      LONG_TEXT,
+      { ackWaitMs: 0, maxAttempts: 1 },
+    );
+    assert.deepEqual(result.missing, [2]);
+    assert.equal(line.relayed[0].total, 7);
+    const genuine = line.upstream.find(
+      (frame) => decodeFragment(frame).index === 2,
+    );
+    const relayedBefore = line.relayed.length;
+    for (let resend = 0; resend < 6; resend++)
+      line.r.receive(genuine, line.a.nodeId);
+    assert.equal(line.relayed.length, relayedBefore, "budget spent");
+    clock += 60_001; // the budget window slides; the entry lives 120 s
+    line.r.receive(genuine, line.a.nodeId);
+    assert.equal(line.relayed.length, relayedBefore + 1);
+    assert.equal(line.d.inbox.length, 1);
+    assert.equal(line.d.inbox[0].text, LONG_TEXT);
+
+    // The same loss, but the resend arrives after the entry's
+    // 120 s: the cache has forgotten the packet, so nothing is
+    // re-emitted and the honest limit holds.
+    let lateClock = Date.now();
+    let lateDropped = false;
+    const late = relayRepairLine(
+      (fragment) => {
+        if (fragment.index === 2 && !lateDropped) {
+          lateDropped = true;
+          return true;
+        }
+        return false;
+      },
+      { now: () => lateClock },
+    );
+    await late.a.sendTextReliable(late.d.nodeId, LONG_TEXT, {
+      ackWaitMs: 0,
+      maxAttempts: 1,
+    });
+    const lateGenuine = late.upstream.find(
+      (frame) => decodeFragment(frame).index === 2,
+    );
+    const lateBefore = late.relayed.length;
+    lateClock += 120_001;
+    late.r.receive(lateGenuine, late.a.nodeId);
+    assert.equal(late.relayed.length, lateBefore);
+    assert.equal(late.d.inbox.length, 0);
+  },
+);
+
 console.log(`\n${checks} checks passed`);

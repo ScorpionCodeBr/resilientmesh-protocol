@@ -1628,9 +1628,10 @@ Rules:
   and the sender resends only the missing ones. Before v0.4, a long
   message over *lossy* LoRa (the real profile loses ~10% of frames)
   often did not arrive: with 6 fragments, the chance of losing at
-  least one is ~47%. Measured over 10 seeds at 10% loss, best-effort
-  delivery of a 500-character text was 6/10; with retransmission it
-  was 10/10. Fragmentation makes long messages *possible* on LoRa;
+  least one is ~47%. Measured over 10 seeds at 10% loss on a direct
+  link, best-effort delivery of a 500-character text was 6/10; with
+  retransmission it was 10/10 (multi-hop numbers, lower, are in
+  section 6.6). Fragmentation makes long messages *possible* on LoRa;
   retransmission makes them *likely* — not guaranteed: after 3
   attempts the sender gives up (and stores the packet for later).
   Reliable sends tracked at once are capped (64 by default; past
@@ -1950,18 +1951,80 @@ fits a LoRa frame:
    and only when sent with `send_text_reliable` / `send_reliable`.
    Broadcasts have no single receiver to ACK them, and short packets
    that fit in one frame take the existing best-effort path unchanged
-   (`send_text` behaves exactly as before). Retransmission is
-   end-to-end: when the sender resends a fragment, each relay on the
-   path reassembles and re-forwards the whole packet again — the
-   relay does not resend only the missing fragment. Per-hop selective
-   retransmission is future work.
+   (`send_text` behaves exactly as before).
+6. **Relay fragment repair.** This section used to claim that when
+   the sender resends a fragment, each relay on the path reassembles
+   and re-forwards the whole packet again. That was false, and a
+   fragment lost downstream of a relay was unrecoverable: the relay's
+   partial is deleted the moment reassembly completes, the sender
+   resends only the fragments the signed partial ACK says are
+   missing, so the relay never holds a whole packet again — and a
+   full resend reassembled only to die in the router's
+   deduplication. Measured in simulation before the fix (500-character
+   text, 10% frame loss on every link, 4 attempts, 20 seeds): 14/20
+   delivered through one relay, 5/20 through two. A relay now keeps
+   the verified fragmented unicast packet it relayed in a bounded
+   repair cache — at most 32 packets and 512,000 encoded bytes, 120 s
+   from completion, oldest evicted first, keyed by (`packet_id`,
+   origin, destination, TTL version, total), created only after
+   signature verification and kept only when the router actually
+   relayed or stored the packet; broadcasts are never cached. The
+   destination's signed partial or reset ACK passing back through is
+   the evidence of what it lacks (recorded only after the signer
+   verifies; a complete ACK clears it), and the sender's resend is
+   the timing: a late fragment whose chunk hashes to the cached
+   packet and whose index the ACK named missing draws exactly its
+   downstream twin, rebuilt from the cached verified packet with one
+   hop spent — never from the bytes that arrived, so a forged chunk
+   draws nothing and cannot evict the entry. Neither half works
+   alone: partial ACKs arrive during the downstream burst, when
+   "missing" still means "not yet arrived", and no new ACK comes
+   after it; duplicate same-version fragments are normal in a flood,
+   so re-emitting on each would multiply traffic with no evidence
+   anything was lost. At most 4 repairs per fragment per relay, every
+   repair charged to the control-frame budget (section 4.5); there is
+   deliberately no fixed time cooldown, because retry spacing is a
+   deployment parameter (0.2 s by default in simulation, seconds on
+   real LoRa hops) and a fixed one would either block honest retries
+   or mean nothing. Zero wire-format change. Honest limits: recovery
+   needs a signed partial/reset ACK to have reached the relay and a
+   later copy of the missing fragment to arrive while the entry
+   lives — if every downstream fragment was lost, no ACK exists and
+   nothing fires; an expired or evicted entry (a flood of valid
+   signed packets from many origins can push entries out FIFO)
+   leaves the resend to die in deduplication, as before; the
+   destination's own partial expires after 60 s, bounding the useful
+   window further; a sender configured for more resend rounds than 4
+   gets at most 4 repairs per fragment per relay; and a replayed
+   genuine fragment with a replayed stale ACK can draw capped,
+   budget-charged re-emissions of genuine fragments (one fragment in,
+   at most one out). Per-hop selective retransmission without the
+   sender's resend as the clock remains future work.
 
-### Measured delivery (10% frame loss, 500-character text, 10 seeds)
+### Measured delivery (10% frame loss, 500-character text)
+
+Direct link, sender to destination, 10 seeds — this is what the
+10/10 always was, never a multi-hop number:
 
 | | Delivered |
 |---|---|
 | Best-effort (v0.3, no retransmission) | 6/10 |
 | Reliable (v0.4, ACK + retransmission, up to 4 attempts) | 10/10 |
+
+Multi-hop, in simulation (a line of nodes 80 m apart on simulated
+LoRa, 10% frame loss on every link including ACKs, 4 attempts,
+20 seeds, delivered counted at the destination's inbox):
+
+| Path | Before relay repair | With relay repair |
+|---|---|---|
+| One relay | 14/20 | 20/20 |
+| Two relays | 5/20 | 13/20 |
+
+Two relays stay well short of complete at this loss rate and attempt
+budget: three lossy links and the ACKs crossing them spend the
+rounds, and the limits above (no ACK, expired partials, the repair
+cap) are real. More attempts help; nothing here is a guarantee, and
+none of it is a radio measurement.
 
 Without loss, a reliable send takes 1 attempt and sends exactly the
 fragment count (6 for a 500-character text). With one fragment lost,
@@ -2635,8 +2698,8 @@ docs/SPEC.md           this document
   duplicates with a full ACK). ACKs are flooded like everything
   else, so they cross multi-hop paths. New API:
   `Node.send_text_reliable` / `Node.send_reliable`. Measured at 10%
-  frame loss, 500-character text, 10 seeds: best-effort 6/10,
-  reliable 10/10.
+  frame loss, 500-character text, 10 seeds, direct link: best-effort
+  6/10, reliable 10/10 (section 6.6 has the multi-hop numbers).
 * **Fragment format change (accepted):** fragments now carry the
   destination `node_id` (key 7, 32 raw bytes) so the destination can
   ACK a partial reassembly. The header grew, so the payload per
@@ -2701,9 +2764,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 394 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 110 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 181 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 398 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 115 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 185 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

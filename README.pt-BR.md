@@ -24,7 +24,7 @@
 > custo medido igual ao caminho mais curto). Desde a v0.6 há também um **app Android** (Kotlin)
 > com transportes reais de BLE e Wi-Fi Direct e uma tela única — o APK
 > agora **compila aqui**, mas **nunca foi instalado nem rodado num
-> celular**: o núcleo Kotlin está verificado (394 testes,
+> celular**: o núcleo Kotlin está verificado (398 testes,
 > formato de fio idêntico ao Python). Ver
 > [`android/BUILD.md`](android/BUILD.md) e
 > [`docs/FIELD_TEST.md`](docs/FIELD_TEST.md). Os transportes de rádio
@@ -162,7 +162,7 @@ android/        app Android (1.0.0) — Kotlin, rádios reais; o APK
                 compila aqui (ver android/BUILD.md), mas nunca foi
                 instalado nem rodado num celular
   core/          porte em Kotlin puro de rmp/ (formato de fio idêntico,
-                 394 testes) — MeshNode, Packet, Cbor, Crypto, Fragment,
+                 398 testes) — MeshNode, Packet, Cbor, Crypto, Fragment,
                  Ack, Presence, Rotation, Routing, Transport (interface)
   app/           transportes BLE + Wi-Fi Direct, MeshService em primeiro
                  plano, tela única (vizinhos, inbox, envio, SOS)
@@ -237,7 +237,9 @@ O protocolo opera de forma híbrida e adaptativa, otimizando o uso do hardware d
 > reenviados: o receptor confirma com ACK os fragmentos que tem e o
 > remetente reenvia só os que faltam (até 3 tentativas), então o mesmo
 > texto de 500 caracteres pelo LoRa com perda chega 10/10 vezes em vez
-> de 6/10. BLE e Wi-Fi Direct reais existem no app Android
+> de 6/10 num enlace direto (multi-hop é menor; um cache limitado de
+> reparo no relay recupera fragmentos perdidos a jusante quando o ACK
+> assinado do destino chegou a ele — SPEC, seção 6.6). BLE e Wi-Fi Direct reais existem no app Android
 > (v0.6, compila, nunca rodou num celular) — ver
 > [`ROADMAP.md`](ROADMAP.md).
 
@@ -246,7 +248,7 @@ O protocolo opera de forma híbrida e adaptativa, otimizando o uso do hardware d
 ## ⚠️ Limitações honestas
 
 1. **Sem rádio real verificado** — o código de BLE/Wi-Fi Direct compila no app Android, mas nunca rodou num celular; o LoRa é simulado (e TCP real em localhost). Revisão externa por pares e piloto comunitário são limites pós-v1.0 (SPEC, seção 14.4).
-2. **O pacote JSON (~515 bytes) não cabe num frame LoRa de 200 bytes** — mas desde a v0.2 o mesmo pacote como CBOR (~175 bytes) cabe, então mensagens curtas viajam pelo LoRa, e textos longos viajam como fragmentos (um texto de 500 caracteres atravessa em 6 fragmentos; o maior texto que atravessa tem ~14.900 caracteres). Desde a v0.4, fragmentos perdidos são reenviados (ACK + reenvio só dos que faltam, até 3 tentativas), então uma mensagem longa pelo LoRa com perda geralmente chega — 10/10 no teste medido com 10% de perda — mas nem sempre.
+2. **O pacote JSON (~515 bytes) não cabe num frame LoRa de 200 bytes** — mas desde a v0.2 o mesmo pacote como CBOR (~175 bytes) cabe, então mensagens curtas viajam pelo LoRa, e textos longos viajam como fragmentos (um texto de 500 caracteres atravessa em 6 fragmentos; o maior texto que atravessa tem ~14.900 caracteres). Desde a v0.4, fragmentos perdidos são reenviados (ACK + reenvio só dos que faltam, até 3 tentativas), então uma mensagem longa pelo LoRa com perda geralmente chega — 10/10 no teste medido de enlace direto com 10% de perda, menos em vários saltos (SPEC, seção 6.6) — mas nem sempre.
 3. **Sem anonimato contra observador global** — origem, destino e horário viajam legíveis.
 4. **Sem proteção contra nó malicioso que descarta pacotes.** A inundação (DoS) é parcialmente defendida desde a v0.7: cada nó limita pacotes válidos por origem (30/minuto por padrão, bloqueio de 5 minutos ao ultrapassar) — mas uma inundação de pacotes *inválidos* ainda custa uma verificação de assinatura cada, e uma inundação Sybil ainda não é impedida. Os ACKs são assinados com Ed25519 desde a v0.7 (a chave do remetente viaja no frame e ainda cabe num frame LoRa), então um ACK forjado é rejeitado pelo remetente e só pode atrasar a entrega, nunca falsificá-la. Desde a v0.7, o roteamento adiciona mais uma brecha: um *vizinho* malicioso pode anunciar uma rota falsa e atrair tráfego para descartá-lo (as atualizações de rota são autenticadas para o vizinho, não para a origem da rota, como no Babel) — os pacotes continuam assinados de ponta a ponta, então ele pode atrasar ou descartar uma mensagem, mas nunca forjá-la nem lê-la.
 5. **Sem garantia de entrega para pacotes curtos e broadcasts** — não há ACK para eles; o remetente não sabe se chegaram. Só pacotes longos unicast enviados com `send_text_reliable` são reenviados, e desistem após 3 tentativas.
