@@ -1279,8 +1279,18 @@ class Node:
         # RLock (not a plain Lock): transmission is synchronous and a packet
         # can come back to this same node during its own send (A→B→A); with
         # a plain Lock that would deadlock forever; with an RLock, the same
-        # thread can re-enter.
-        self._lock = threading.RLock()
+        # thread can re-enter. A node on a simulated medium shares the
+        # medium's one lock instead of keeping its own (see
+        # SimulatedMedium.node_lock): the medium delivers into the
+        # neighbor's receive on the sender's thread, so per-node locks
+        # let two threads beaconing or relaying to each other deadlock
+        # on each other's lock. The medium is constructor-only, so the
+        # choice is made once, here. A TCP-only node keeps its own lock:
+        # its emission is a socket write and the receiver runs on its
+        # own thread, so no cycle can form. Honest cost of sharing: a
+        # medium serializes, and a slow TCP peer in hybrid mode stalls
+        # the whole simulated airspace for its bounded timeout.
+        self._lock = medium.node_lock if medium is not None else threading.RLock()
         self._tcp: LoopbackTCPTransport | None = None
         self._tcp_peers: dict[str, str] = {}  # "host:port" -> known node_id
         # node_ids heard from directly over TCP, least recently

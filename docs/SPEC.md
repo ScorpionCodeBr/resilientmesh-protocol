@@ -2093,13 +2093,48 @@ section should be repeated as fact on the basis of a field result.
   re-saves the new identity over `identity.pem` before the
   announcement is broadcast (the node is told that path; a save
   failure throws unannounced, as in the JavaScript/Rust nodes), so
-  a restart cannot resurrect the retired key. Locking: `receive`
-  holds the node's lock while it processes a frame, including relaying a
-  packet — two nodes relaying to each other on two threads could
-  deadlock on each other's lock. Route-update broadcasts
-  deliberately do not broadcast under the lock (v0.7: two beacon
-  threads advertising to each other deadlocked the `:core` test run
-  before this rule); a full fix for relays is a separate task.
+  a restart cannot resurrect the retired key.
+* **Locking and emission** (all four ports, checked in code
+  2026-12-17). A synchronous transport delivers straight into a
+  neighbor's `receive` on the sender's thread, so holding a node
+  lock across an emission lets two nodes emitting to each other on
+  two threads deadlock on each other's lock — first seen with
+  Kotlin route updates (v0.7: two beacon threads advertising to
+  each other deadlocked the `:core` test run), carried as a known
+  approximation for Kotlin relays until this rule closed it. In
+  Kotlin one re-entrant lock guards node and router state, state is
+  decided and recorded under it, and the three transport
+  primitives every emission funnels into drop it for the transport
+  call itself and take it back after, so no transport call ever
+  runs under the lock — relays, ACKs, control floods, repair
+  fragments, beacons, route updates and retries alike. The order
+  that makes dropping it safe: deduplication is written, the
+  control-frame budget is charged and repair counts are incremented
+  before the emission they guard (a partial ACK reserves its bitmap
+  the same way, a store-and-forward retry claims its packet), so a
+  concurrent copy arriving mid-emission reads as a duplicate, never
+  as a second flood or a second charge; what runs after an emission
+  only records its outcome, and the store keeps the better-TTL copy
+  whichever thread lands first. Deterministic barrier/latch tests
+  force the interleaving (`RelayLockTest`); they deadlocked on the
+  old code and pass now. The application `onMessage` callback still
+  runs under the lock, so it must not block waiting for another
+  node's thread. In Python the same pattern was real only in
+  simulation: the simulated medium delivers synchronously while
+  the sender holds its lock, so two beaconing nodes on one medium
+  could deadlock (the TCP path emits to a socket and cannot); one
+  medium is one simulated airspace, so its nodes now share the
+  medium's one re-entrant lock and cascades serialize as they
+  already did on one thread — the honest cost is that a medium
+  serializes, and a slow TCP peer in hybrid mode stalls the whole
+  simulated airspace for its bounded timeout. JavaScript has no
+  lock and one event loop, and `receive` contains no `await`, so a
+  cascade cannot interleave at all. Rust has no node lock, the node
+  is thread-confined (`&mut self`, not `Send`/`Sync`) and its
+  transports return or queue deliveries instead of calling into a
+  neighbor; a hand-built `Rc<RefCell<...>>` cycle in user code
+  panics on the borrow rather than deadlocking. No wire format
+  changed for any of this; simulation only, no radio result.
 
 ---
 
@@ -2764,7 +2799,7 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 398 `:core` tests, `VectorsTest`, debug APK build |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 401 `:core` tests, `VectorsTest`, debug APK build |
 | JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 115 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
 | Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 185 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 

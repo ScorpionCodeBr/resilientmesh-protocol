@@ -121,6 +121,19 @@ class SimulatedMedium:
         self._nodes: dict[str, dict] = {}  # node_id -> {"node", "x", "y", "online"}
         self.deliveries: list[DeliveryRecord] = []
         self._lock = threading.Lock()
+        # The one lock every node on this medium shares (see
+        # Node._lock). Delivery here is synchronous — transmit calls
+        # the neighbor's receive on the sender's thread, while the
+        # sender holds its node lock — so a lock per node let two
+        # threads beaconing or relaying to each other wait forever
+        # for each other's lock. One medium is one simulated
+        # airspace: its cascades serialize on this re-entrant lock
+        # exactly as they already did on one thread, and no second
+        # lock exists to form the cycle. The medium's own _lock above
+        # stays separate and is never held across a delivery, so it
+        # cannot join a cycle either. Simulation only: the TCP path
+        # emits to a socket and needs none of this.
+        self.node_lock = threading.RLock()
         # Per-pair loss rates, as {frozenset({a, b}): rate}: a link
         # that is bad in one direction is bad in both (interference
         # and obstruction do not care which way the frame travels).

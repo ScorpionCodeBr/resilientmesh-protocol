@@ -11,6 +11,8 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.util.UUID
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 // ---------------------------------------------------------------------------
 // RMP node: a participant in the mesh network (SPEC, section 7).
@@ -34,11 +36,17 @@ import java.util.UUID
 // transport accepted the frame: a broadcast goes to every peer in
 // range, and the neighbor set is what this node knows is in range.
 //
-// Threading: one lock guards the node's mutable state. `receive` runs
-// under it (re-entrant: a relayed packet can come back to this node
-// on the same thread through a synchronous transport). The reliable
-// sender never holds the lock while waiting for ACKs, so ACKs can
-// arrive mid-send.
+// Threading: one re-entrant lock guards the node's mutable state,
+// the router's included (the router shares it). State is decided
+// and recorded under the lock, but no transport call ever runs
+// under it: the three emission primitives (`broadcastSafely`,
+// `unicastSafely`, the peer-handle send in `directedSend`) drop the
+// lock for the call and take it back after (see `emitOutsideLock`),
+// so a synchronous transport delivering straight into a neighbor's
+// `receive` can never wait on a lock this thread holds — two nodes
+// relaying to each other on two threads cannot deadlock. The
+// reliable sender never holds the lock while waiting for ACKs
+// either, so ACKs can arrive mid-send.
 // ---------------------------------------------------------------------------
 
 /**
@@ -1063,7 +1071,7 @@ class MeshNode(
      * count and listing take one snapshot and use it for both.
      */
     val inbox: List<RmpPacket>
-        get() = synchronized(lock) { inboxBacking.toList() }
+        get() = lock.withLock { inboxBacking.toList() }
 
     /** Delivered messages dropped because the inbox was full
      * (oldest first — see [MAX_INBOX_MESSAGES] and
@@ -1146,7 +1154,12 @@ class MeshNode(
         maxPackets = maxPending ?: DEFAULT_MAX_PACKETS,
     )
 
-    private val lock = Any()
+    // The one node lock, shared with the router (see the file
+    // header). Re-entrant, and a ReentrantLock rather than a monitor
+    // because `emitOutsideLock` must drop every hold this thread has
+    // on it around a transport call and restore them after — a
+    // monitor cannot be released that way.
+    private val lock = ReentrantLock()
 
     // X25519 public keys learned from beacons and rotation
     // announcements, by node_id: the automatic E2EE key exchange
@@ -1159,7 +1172,7 @@ class MeshNode(
 
     /** Learned contact keys currently remembered (diagnostics/tests). */
     internal val contactKeyCount: Int
-        get() = synchronized(lock) { contactKeys.size }
+        get() = lock.withLock { contactKeys.size }
 
     // Peer-handle bindings (see MAX_PEER_BINDINGS): one entry per
     // (transport index, handle), insertion-ordered for
@@ -1178,7 +1191,7 @@ class MeshNode(
 
     /** Peer-handle bindings currently remembered (diagnostics/tests). */
     internal val peerBindingCount: Int
-        get() = synchronized(lock) {
+        get() = lock.withLock {
             prunePeerBindingsLocked(presence.now())
             peerBindings.size
         }
@@ -1353,7 +1366,7 @@ class MeshNode(
 
     /** Partial-ACK bitmaps currently remembered (diagnostics/tests). */
     internal val lastAckSentCount: Int
-        get() = synchronized(lock) { lastAckSent.size }
+        get() = lock.withLock { lastAckSent.size }
 
     // Fragment return paths for routed ACKs (v0.7, see
     // `rememberBreadcrumb`): (packet_id, destination) -> the
@@ -1377,7 +1390,7 @@ class MeshNode(
 
     /** Originated packets currently remembered (diagnostics/tests). */
     internal val sentPacketCount: Int
-        get() = synchronized(lock) { sentPacketIds.size }
+        get() = lock.withLock { sentPacketIds.size }
 
     // Key rotations and revocations this node knows about (v0.7, see
     // Rotation.kt): which old addresses moved where, and which keys
@@ -1439,7 +1452,7 @@ class MeshNode(
      * is.
      */
     private fun tryConsumeControlFrameBudget(): Boolean =
-        synchronized(lock) {
+        lock.withLock {
             val now = presence.now()
             while (controlFrameEmissions.isNotEmpty() &&
                 now - controlFrameEmissions.first() >= controlFrameWindowMs
@@ -1474,6 +1487,7 @@ class MeshNode(
         store = this.store,
         rateLimiter = this.rateLimiter,
         maxSeenPackets = maxSeenPackets,
+        lock = lock,
     )
 
     // Distance-vector routes (v0.7, see Routing.kt): destination ->
@@ -1586,11 +1600,11 @@ class MeshNode(
 
     /** Addresses this node retired by rotation, oldest first, kept as delivery aliases (mirrors the Rust node's `old_node_ids`). A snapshot: mutating it changes nothing. */
     val oldNodeIds: List<String>
-        get() = synchronized(lock) { oldNodeIdsBacking.toList() }
+        get() = lock.withLock { oldNodeIdsBacking.toList() }
 
     /** Rotations this node already announced, oldest first (mirrors the Rust node's `rotation_history`). A snapshot. */
     val rotationHistory: List<RotationAnnouncement>
-        get() = synchronized(lock) { rotationHistoryBacking.toList() }
+        get() = lock.withLock { rotationHistoryBacking.toList() }
 
     /**
      * Retire this node's key and move to a fresh one (v0.7, SPEC
@@ -1604,7 +1618,7 @@ class MeshNode(
      * restarted node). Returns the announcement that was broadcast.
      */
     fun rotateIdentity(): RotationAnnouncement {
-        synchronized(lock) {
+        lock.withLock {
             check(!revokedSelf) { "cannot rotate a revoked identity" }
             val oldIdentity = identity
             val newIdentity = Identity.generate(oldIdentity.name)
@@ -1660,7 +1674,7 @@ class MeshNode(
      * broadcast.
      */
     fun revokeSelf(reason: String = "compromised"): Revocation {
-        synchronized(lock) {
+        lock.withLock {
             check(!revokedSelf) { "identity already revoked" }
             val revocation = Revocation.create(identity, identity.publicKeyBytes, reason)
             check(keyRegistry.applyRevocation(revocation) == "applied") {
@@ -1693,7 +1707,7 @@ class MeshNode(
         if (revokedPubkey.contentEquals(identity.publicKeyBytes)) {
             return revokeSelf(reason)
         }
-        synchronized(lock) {
+        lock.withLock {
             check(!revokedSelf) { "cannot send: this identity was revoked" }
             val revocation = Revocation.create(identity, revokedPubkey, reason)
             // Locally this node's own signature is trusted by
@@ -1728,7 +1742,7 @@ class MeshNode(
      * nobody else is told. Returns true when newly blocked.
      */
     fun revokeLocal(nodeId: String, reason: String = "blocked"): Boolean {
-        synchronized(lock) {
+        lock.withLock {
             val blocked = keyRegistry.revokeLocal(nodeId, reason)
             if (blocked) {
                 neighbors.remove(nodeId)
@@ -1822,7 +1836,7 @@ class MeshNode(
      */
     fun heardNeighbors(): List<String> {
         pruneNeighbors()
-        return synchronized(lock) { heardNeighbors.keys.sorted() }
+        return lock.withLock { heardNeighbors.keys.sorted() }
     }
 
     private fun officialKeyHex(pubkey: ByteArray): String {
@@ -1843,12 +1857,12 @@ class MeshNode(
      * Idempotent, like the Rust node.
      */
     fun trustOfficialKey(pubkey: ByteArray) {
-        synchronized(lock) { trustedOfficialKeys.add(officialKeyHex(pubkey)) }
+        lock.withLock { trustedOfficialKeys.add(officialKeyHex(pubkey)) }
     }
 
     /** Stop trusting an official key locally. Removing a key that was never trusted is harmless. */
     fun removeTrustedOfficialKey(pubkey: ByteArray) {
-        synchronized(lock) { trustedOfficialKeys.remove(officialKeyHex(pubkey)) }
+        lock.withLock { trustedOfficialKeys.remove(officialKeyHex(pubkey)) }
     }
 
     /** True when [pubkey] is a trusted official key here. */
@@ -1863,7 +1877,7 @@ class MeshNode(
      * revocation removes it.
      */
     fun allTrustedOfficialKeys(): List<ByteArray> =
-        synchronized(lock) {
+        lock.withLock {
             trustedOfficialKeys.sorted().map { it.hexToBytes() }
         }
 
@@ -1933,7 +1947,7 @@ class MeshNode(
      * forgotten packet only means a very late ACK is forwarded
      * once, which is harmless. */
     private fun noteSent(packetId: String, destination: String) {
-        synchronized(lock) {
+        lock.withLock {
             sentPacketIds.getOrPut(packetId) { HashSet() }.add(destination)
             while (sentPacketIds.size > maxSentPackets) {
                 sentPacketIds.remove(sentPacketIds.keys.first())
@@ -1965,7 +1979,7 @@ class MeshNode(
      * confidential).
      */
     private fun encryptionKeyFor(destination: String, encryptTo: ByteArray?): ByteArray? =
-        encryptTo ?: synchronized(lock) {
+        encryptTo ?: lock.withLock {
             val resolved = keyRegistry.resolve(destination)
             val key = contactKeys.remove(resolved)
             if (key != null) {
@@ -2340,19 +2354,26 @@ class MeshNode(
      * dropped. A raw frame longer than [MAX_PACKET_BYTES] is
      * "invalid" before any parsing or verification (SPEC 2.2).
      *
-     * Locking: this method holds the node's lock while it processes
-     * the frame — including relaying a packet, which broadcasts
-     * (see `transmit`). That is the pre-existing pattern: a broadcast
-     * delivers synchronously to neighbors, so two nodes relaying to
-     * each other on two threads could deadlock on each other's lock.
-     * Route updates are the exception and deliberately do NOT
-     * broadcast under the lock (see `advertiseRoutes` and
-     * `handleRouteUpdate`): the beacon thread advertises every
-     * round, so two nodes advertising to each other at once is not
-     * rare — it deadlocked the `:core` test run before this rule.
-     * A full fix (never broadcast under the lock, including relays)
-     * needs `receive` to hand the router a packet to transmit
-     * instead of transmitting mid-handle, and is a separate task.
+     * Locking: this method holds the node's lock while it decides
+     * what a frame means, but never while a frame is on the air.
+     * Every emission funnels into the three transport primitives,
+     * and each drops the lock for the transport call itself (see
+     * `emitOutsideLock`): a broadcast can deliver synchronously
+     * into a neighbor's `receive`, so holding the lock across it
+     * let two nodes relaying to each other on two threads deadlock
+     * on each other's lock — first seen with route updates (v0.7:
+     * two beacon threads advertising to each other deadlocked the
+     * `:core` test run, so advertisements were moved outside the
+     * lock then), and closed for relays and every other emission
+     * by the primitive-level rule. What makes dropping the lock
+     * safe is the order every path already keeps: deduplication is
+     * written, the control-frame budget is charged and repair
+     * counts are incremented BEFORE the emission they guard, so a
+     * concurrent copy arriving mid-emission reads as a duplicate,
+     * never as a second flood or a second charge; what runs after
+     * an emission only records its outcome (store-and-forward on
+     * the reached set, a retry's removal), and the store keeps the
+     * better-TTL copy whichever thread lands first.
      */
     fun receive(raw: ByteArray, fromNode: String? = null): String =
         receiveInternal(raw, fromNode, transportIndex = null, peerHandle = null)
@@ -2386,7 +2407,7 @@ class MeshNode(
         // work and delivers, relays and stores nothing.
         if (raw.size > MAX_PACKET_BYTES) return "invalid"
         var routeChanged: List<RouteEntry> = emptyList()
-        val result = synchronized(lock) {
+        val result = lock.withLock {
             // Resolve the radio handle inside the lock, against the
             // binding table as it stands when the frame is handled.
             val sender = fromNode ?: if (transportIndex != null && peerHandle != null) {
@@ -2437,8 +2458,8 @@ class MeshNode(
         // expiry is the presence table's job, so it is not tracked
         // here.
         if (fromNode.isNullOrEmpty() || fromNode == nodeId) return
-        if (synchronized(lock) { fromNode in oldNodeIdsBacking }) return
-        val isNew = synchronized(lock) {
+        if (lock.withLock { fromNode in oldNodeIdsBacking }) return
+        val isNew = lock.withLock {
             val fresh = fromNode !in neighbors
             neighbors.add(fromNode)
             if (fromNode !in presence) {
@@ -2530,7 +2551,7 @@ class MeshNode(
     fun sendBeacon(): Beacon {
         check(!revokedSelf) { "cannot beacon: this identity was revoked" }
         pruneNeighbors()
-        val beacon = synchronized(lock) {
+        val beacon = lock.withLock {
             beaconCounter += 1
             Beacon.create(identity, beaconCounter)
         }
@@ -2556,7 +2577,7 @@ class MeshNode(
      * from the code, not a phone measurement.
      */
     fun startBeaconing(intervalS: Double = DEFAULT_BEACON_INTERVAL_S) {
-        synchronized(lock) {
+        lock.withLock {
             if (beaconThread?.isAlive == true) return
             val stop = java.util.concurrent.atomic.AtomicBoolean(false)
             beaconStop = stop
@@ -2600,7 +2621,7 @@ class MeshNode(
 
     fun stopBeaconing() {
         val thread: Thread?
-        synchronized(lock) {
+        lock.withLock {
             // Set only this generation's flag (see beaconStop): a
             // thread that outlives the join below must still exit,
             // and a later start must not revive it.
@@ -2631,7 +2652,7 @@ class MeshNode(
         val current = now ?: presence.now()
         val removed = ArrayList(presence.prune(current))
         val retracted = ArrayList<RouteEntry>()
-        synchronized(lock) {
+        lock.withLock {
             val expiredHeard = heardNeighbors
                 .filter { current - it.value > presence.expiryMs }
                 .keys.toList()
@@ -2665,7 +2686,7 @@ class MeshNode(
      */
     fun knownEncryptionKey(nodeId: String): ByteArray? {
         pruneNeighbors()
-        return synchronized(lock) { contactKeys[nodeId]?.copyOf() }
+        return lock.withLock { contactKeys[nodeId]?.copyOf() }
     }
 
     private fun handleBeacon(
@@ -2685,7 +2706,7 @@ class MeshNode(
         // its own beacon (current id or a retired alias) must not
         // list it in its own neighbor table or destination choices.
         if (beacon.nodeId == nodeId ||
-            synchronized(lock) { beacon.nodeId in oldNodeIdsBacking }
+            lock.withLock { beacon.nodeId in oldNodeIdsBacking }
         ) return
         pruneNeighbors()
         val result = presence.update(beacon)
@@ -2708,7 +2729,7 @@ class MeshNode(
             beaconWarningNode = null
             lastBeaconWarning = ""
         }
-        val isNew = synchronized(lock) {
+        val isNew = lock.withLock {
             val fresh = beacon.nodeId !in neighbors
             neighbors.add(beacon.nodeId)
             // The presence table governs this neighbor's expiry now.
@@ -2754,7 +2775,7 @@ class MeshNode(
      */
     fun advertiseRoutes(): Int {
         check(!revokedSelf) { "cannot advertise routes: this identity was revoked" }
-        val entries = synchronized(lock) {
+        val entries = lock.withLock {
             routes.prune()
             val entries = ArrayList<RouteEntry>()
             entries.add(RouteEntry(nodeId, 0, routes.ownSeqno))
@@ -3113,11 +3134,49 @@ class MeshNode(
      * contract, not a phone measurement.
      */
     private fun broadcastSafely(transport: RmpTransport, raw: ByteArray): Boolean =
-        runCatching { transport.broadcast(raw) }.getOrDefault(false)
+        emitOutsideLock { runCatching { transport.broadcast(raw) }.getOrDefault(false) }
 
     /** Unicast on one transport, treating a throw as a refusal (see [broadcastSafely]). */
     private fun unicastSafely(transport: RmpTransport, raw: ByteArray, targetNodeId: String): Boolean =
-        runCatching { transport.unicast(raw, targetNodeId) }.getOrDefault(false)
+        emitOutsideLock { runCatching { transport.unicast(raw, targetNodeId) }.getOrDefault(false) }
+
+    /**
+     * Run one transport call with the node lock fully dropped, then
+     * take back exactly the holds this thread had. This is the only
+     * door frames leave through ([broadcastSafely], [unicastSafely]
+     * and the peer-handle send in [directedSend] are the three
+     * transport calls in the node), so the rule "no transport call
+     * under the node lock" holds by construction, not by each
+     * caller remembering it — relays, ACKs, control floods, repair
+     * fragments, beacons, route updates and retries all inherit it.
+     * A synchronous transport delivers into the neighbor's
+     * `receive` on this thread, and that neighbor may relay straight
+     * back here: with the lock dropped, the returning frame simply
+     * takes it, and two nodes emitting to each other on two threads
+     * hold nothing the other needs, so the AB-BA deadlock cannot
+     * form. The sub-component tables (store, presence, routes,
+     * registry, reassembler, tracker, rate limiter) keep their own
+     * monitors, but none of them calls out to a transport or back
+     * into the node while holding one, so no other lock is held
+     * across an emission either. Callers must keep the order the
+     * `receive` locking note states: seen/budget/counts first,
+     * emission second, outcome recording last — the state a caller
+     * reads after the lock comes back may have moved, and every
+     * current caller is written for that (a duplicate is a
+     * duplicate, the store keeps the better copy, a retry claims
+     * its packet before transmitting, a partial ACK reserves its
+     * bitmap before emitting).
+     */
+    private fun <T> emitOutsideLock(emit: () -> T): T {
+        val holds = lock.holdCount
+        if (holds == 0) return emit()
+        repeat(holds) { lock.unlock() }
+        try {
+            return emit()
+        } finally {
+            repeat(holds) { lock.lock() }
+        }
+    }
 
     // -- peer-handle bindings (Android radios) ------------------------------
     //
@@ -3180,7 +3239,7 @@ class MeshNode(
 
     /** The handle bound to [nodeId] on one transport, or null. */
     private fun peerHandleFor(transportIndex: Int, nodeId: String): String? =
-        synchronized(lock) {
+        lock.withLock {
             prunePeerBindingsLocked(presence.now())
             peerBindings.values.firstOrNull {
                 it.transportIndex == transportIndex && it.nodeId == nodeId
@@ -3189,7 +3248,7 @@ class MeshNode(
 
     /** Forget every binding for [nodeId] (revoked, rotated away, expired). Caller holds the node lock, or takes it here. */
     private fun removePeerBindingsFor(nodeId: String) {
-        synchronized(lock) {
+        lock.withLock {
             val keys = peerBindings.values
                 .filter { it.nodeId == nodeId }
                 .map { it.transportIndex to it.handle }
@@ -3218,8 +3277,10 @@ class MeshNode(
     ): Boolean {
         if (transport.reportsPeerHandles) {
             val handle = peerHandleFor(transportIndex, targetNodeId) ?: return false
-            return runCatching { transport.unicastToPeer(raw, handle) }
-                .getOrDefault(false)
+            return emitOutsideLock {
+                runCatching { transport.unicastToPeer(raw, handle) }
+                    .getOrDefault(false)
+            }
         }
         if (!transport.supportsUnicast) return false
         return unicastSafely(transport, raw, targetNodeId)
@@ -3460,7 +3521,7 @@ class MeshNode(
      * repeat of this one's. Caller holds the node lock (receive
      * does). */
     private fun rememberLastAck(packetId: String, total: Int, received: Set<Int>) {
-        synchronized(lock) {
+        lock.withLock {
             lastAckSent.remove(packetId to total)
             lastAckSent[packetId to total] = received
             while (lastAckSent.size > maxLastAckSent) {
@@ -3472,7 +3533,7 @@ class MeshNode(
     /** Empty-bitmap ACK: reassembly failed verification and was
      * discarded -- retransmit everything (see AckTracker). */
     private fun sendResetAck(fragment: Fragment, fromNode: String?) {
-        synchronized(lock) { lastAckSent.remove(fragment.packetId to fragment.total) }
+        lock.withLock { lastAckSent.remove(fragment.packetId to fragment.total) }
         sendAck(Ack(fragment.packetId, fragment.total, emptySet()), nextHop = fromNode)
     }
 
@@ -3758,7 +3819,7 @@ class MeshNode(
         // arriving after that reassembles and is confirmed by the
         // router's duplicate decision below.
         if (fragment.destination == nodeId) {
-            val chunkHashes = synchronized(lock) {
+            val chunkHashes = lock.withLock {
                 completedFragments[fragment.packetId to fragment.total]
             }
             if (chunkHashes != null) {
@@ -3773,7 +3834,7 @@ class MeshNode(
                     )
                     return "fragment"
                 }
-                synchronized(lock) {
+                lock.withLock {
                     completedFragments.remove(fragment.packetId to fragment.total)
                 }
             }
@@ -3801,15 +3862,33 @@ class MeshNode(
                 )
                 if (snapshot != null) {
                     val (total, received) = snapshot
-                    val alreadySent = synchronized(lock) { lastAckSent[fragment.packetId to total] }
-                    if (alreadySent != received) {
-                        // The bitmap is remembered only when the
-                        // ACK actually went out: a budget-
-                        // suppressed ACK must leave no last-ACK
-                        // state, or the next fragment would read
-                        // as a duplicate and never re-draw it.
-                        if (sendAck(Ack(fragment.packetId, total, received), nextHop = fromNode)) {
+                    // The bitmap is reserved BEFORE the emission, in
+                    // the same critical section that checks it: the
+                    // ACK leaves outside the lock, so a duplicate
+                    // fragment arriving on another thread mid-emission
+                    // must already read this bitmap as ACKed, never
+                    // draw a second ACK and a second budget charge
+                    // for it. A budget-suppressed ACK rolls its own
+                    // reservation back — only its own, never a newer
+                    // bitmap another thread reserved meanwhile — so
+                    // suppression still leaves no last-ACK state and
+                    // the next fragment re-draws the ACK once the
+                    // window slides.
+                    val reserved = lock.withLock {
+                        if (lastAckSent[fragment.packetId to total] == received) {
+                            false
+                        } else {
                             rememberLastAck(fragment.packetId, total, received)
+                            true
+                        }
+                    }
+                    if (reserved &&
+                        !sendAck(Ack(fragment.packetId, total, received), nextHop = fromNode)
+                    ) {
+                        lock.withLock {
+                            if (lastAckSent[fragment.packetId to total] == received) {
+                                lastAckSent.remove(fragment.packetId to total)
+                            }
                         }
                     }
                 }
@@ -3822,7 +3901,7 @@ class MeshNode(
         // one entry each; a late duplicate fragment is answered
         // from completedFragments, not from this table.
         if (fragment.destination == nodeId) {
-            synchronized(lock) { lastAckSent.remove(fragment.packetId to fragment.total) }
+            lock.withLock { lastAckSent.remove(fragment.packetId to fragment.total) }
         }
         val packet = try {
             RmpPacket.fromBytes(completed)
@@ -3870,12 +3949,12 @@ class MeshNode(
         if (fromNode != null && fromNode != nodeId &&
             packetSchemaValid(packet) &&
             !packetTimestampTooFarFuture(packet) &&
-            synchronized(lock) { fromNode !in oldNodeIdsBacking } &&
+            lock.withLock { fromNode !in oldNodeIdsBacking } &&
             packet.destination != nodeId &&
             packet.destination != BROADCAST_DESTINATION &&
-            synchronized(lock) { packet.destination !in oldNodeIdsBacking } &&
+            lock.withLock { packet.destination !in oldNodeIdsBacking } &&
             packet.origin != nodeId &&
-            synchronized(lock) { packet.origin !in oldNodeIdsBacking } &&
+            lock.withLock { packet.origin !in oldNodeIdsBacking } &&
             !keyRegistry.isRevoked(packet.origin) &&
             packet.ttl in 1..DEFAULT_TTL &&
             Crypto.nodeIdFromPublicKey(packet.originPubkey) == packet.origin &&
@@ -4062,7 +4141,7 @@ class MeshNode(
         // the same critical section, so two radio threads carrying
         // the same rewrapped intent cannot both deliver it.
         val packetBytes = encodedPacketBytes(packet)
-        synchronized(lock) {
+        lock.withLock {
             if (paymentKey != null) {
                 if (!deliveredPaymentIntents.add(paymentKey)) {
                     paymentDuplicates += 1
@@ -4290,7 +4369,7 @@ class MeshNode(
             }
             if (raw.size <= transport.maxPayloadBytes) {
                 if (broadcastSafely(transport, raw)) {
-                    synchronized(lock) {
+                    lock.withLock {
                         reached.addAll(neighbors)
                         fallbackNextHop?.let { reached.remove(it) }
                     }
@@ -4322,7 +4401,7 @@ class MeshNode(
                     if (broadcastSafely(transport, frag)) anyBroadcastOk = true
                 }
                 if (anyUnicastOk) reached.add(route!!.nextHop)
-                if (anyBroadcastOk) synchronized(lock) {
+                if (anyBroadcastOk) lock.withLock {
                     reached.addAll(neighbors)
                     // The broadcast fallback may or may not have
                     // reached the next hop: do not count it (see the
@@ -4359,7 +4438,7 @@ class MeshNode(
      * the JavaScript node's `pending`).
      */
     val pending: List<PendingEntry>
-        get() = synchronized(lock) {
+        get() = lock.withLock {
             store.allPending().map { packet ->
                 PendingEntry(
                     packet = packet,
@@ -4429,7 +4508,7 @@ class MeshNode(
         // Snapshot under the lock, retry outside it: transmitting
         // can deliver synchronously to a neighbor whose reply
         // needs this node's lock back (see `receive`).
-        val known = synchronized(lock) { neighbors.toSet() }
+        val known = lock.withLock { neighbors.toSet() }
         if (known.isEmpty()) return
         for (destination in store.destinations()) {
             val resolved = keyRegistry.resolve(destination)
@@ -4464,6 +4543,14 @@ class Router(
     val rateLimiter: RateLimiter = RateLimiter(),
     // Deduplication table cap (see MAX_SEEN_IDS).
     val maxSeenPackets: Int = MAX_SEEN_IDS,
+    // The owning node's lock, shared: router state and node state
+    // are decided in one critical section, and the node's
+    // emission primitives drop this one lock around a transport
+    // call (see `emitOutsideLock` in MeshNode) — a separate router
+    // monitor held across `transmitFn` would deadlock two nodes
+    // relaying to each other exactly like the node lock did. A
+    // standalone router keeps its own.
+    internal val lock: ReentrantLock = ReentrantLock(),
 ) {
     init {
         require(maxSeenPackets >= 1) {
@@ -4499,10 +4586,22 @@ class Router(
     // keeps reaching the node.
     private val aliases = HashSet<String>()
 
+    // Stored packets a retry is transmitting right now, by
+    // (packet_id, origin). Transmissions run outside the lock, so
+    // two threads retrying at once (two new neighbors, a beacon
+    // round beside a receive) would otherwise both snapshot the
+    // same queue entry and put the same packet on the air twice;
+    // the first thread claims it under the lock, the others skip
+    // it — the entry stays queued unless the claiming retry
+    // reaches its destination, so a skipped packet is never lost,
+    // only not duplicated. A transmission that comes back into
+    // this node on the same thread finds its own claim and skips
+    // it the same way.
+    private val retriesInFlight = HashSet<Pair<String, String>>()
+
     /** Accept packets addressed to `nodeId` as if they were for this node (a retired address after a key rotation). */
-    @Synchronized
     fun addAlias(nodeId: String) {
-        aliases.add(nodeId)
+        lock.withLock { aliases.add(nodeId) }
     }
 
     /**
@@ -4516,8 +4615,9 @@ class Router(
      * not for this node has no transmission left to relay it with, so
      * it is dropped remembered but neither transmitted nor stored).
      */
-    @Synchronized
-    fun handle(packet: RmpPacket): String {
+    fun handle(packet: RmpPacket): String = lock.withLock { handleLocked(packet) }
+
+    private fun handleLocked(packet: RmpPacket): String {
         // 0. TTL proof: an inflated TTL (or an out-of-range TTL, or
         // a wrong-length proof) is invalid before deduplication —
         // not remembered, so it cannot poison the genuine copy, and
@@ -4623,7 +4723,7 @@ class Router(
         val store = this.store ?: return emptyList()
         val delivered = ArrayList<String>()
         for (packet in store.pendingFor(destination)) {
-            val relay = packet.origin != nodeId && packet.origin !in aliases
+            val relay = lock.withLock { packet.origin != nodeId && packet.origin !in aliases }
             if (relay && packet.ttl <= 1) {
                 // A relay copy at TTL 1 or less can never deliver:
                 // forwarding it would spend its last hop on a TTL-0
@@ -4638,16 +4738,22 @@ class Router(
                 store.remove(packet.packetId, packet.origin)
                 continue
             }
-            store.markAttempt(packet.packetId, packet.origin)
-            val reached = transmitFn(if (relay) packet.forwarded() else packet)
-            // A broadcast has no single destination to reach: reaching
-            // any neighbor hands it to the mesh (which floods it on),
-            // so the stored copy has done its job.
-            if (destination in reached ||
-                (destination == BROADCAST_DESTINATION && reached.isNotEmpty())
-            ) {
-                store.remove(packet.packetId, packet.origin)
-                delivered.add(packet.packetId)
+            val claim = packet.packetId to packet.origin
+            if (!lock.withLock { retriesInFlight.add(claim) }) continue
+            try {
+                store.markAttempt(packet.packetId, packet.origin)
+                val reached = transmitFn(if (relay) packet.forwarded() else packet)
+                // A broadcast has no single destination to reach: reaching
+                // any neighbor hands it to the mesh (which floods it on),
+                // so the stored copy has done its job.
+                if (destination in reached ||
+                    (destination == BROADCAST_DESTINATION && reached.isNotEmpty())
+                ) {
+                    store.remove(packet.packetId, packet.origin)
+                    delivered.add(packet.packetId)
+                }
+            } finally {
+                lock.withLock { retriesInFlight.remove(claim) }
             }
         }
         return delivered
@@ -4659,9 +4765,8 @@ class Router(
      * packet's origin; the deduplication key is the
      * (packet_id, origin) pair, like in [handle].
      */
-    @Synchronized
     fun markSeen(packetId: String, origin: String = nodeId) =
-        remember(packetId to origin)
+        lock.withLock { remember(packetId to origin) }
 
     private fun remember(key: Pair<String, String>) {
         if (key in seenSet) return // already recorded (better-TTL re-processing)
@@ -4675,8 +4780,7 @@ class Router(
     }
 
     /** How many distinct packets this node has seen (useful for debugging). */
-    @Synchronized
-    fun seenCount(): Int = seenSet.size
+    fun seenCount(): Int = lock.withLock { seenSet.size }
 }
 
 // ---------------------------------------------------------------------------
