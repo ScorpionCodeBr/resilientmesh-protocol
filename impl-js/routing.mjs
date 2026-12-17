@@ -46,6 +46,7 @@
 // Node.js standard library only, like the wire layer and the node.
 
 import {
+  MAX_CONTROL_FRAME_BYTES,
   decodeCbor,
   decodeRouteUpdate,
   encodeRouteUpdate,
@@ -68,7 +69,7 @@ export const ROUTE_MARKER = "RMP-ROUTE";
 // Largest frame a route update may occupy (the LoRa frame size,
 // SPEC 6.3). A frame with MAX_ROUTES_PER_UPDATE entries fits; one
 // more entry does not.
-export const MAX_ROUTE_UPDATE_BYTES = 200;
+export const MAX_ROUTE_UPDATE_BYTES = MAX_CONTROL_FRAME_BYTES;
 
 // How many routes one update frame carries at most. A frame with 2
 // entries is 192 bytes; with 3 it is 231 and no longer fits LoRa.
@@ -551,9 +552,13 @@ export function verifyRouteUpdate(update, senderNodeId) {
 // True if raw looks like a route-update frame (never throws). JSON
 // packets start with "{"; CBOR packets, fragments, ACKs and beacons
 // have a different value at key 1. Anything that fails to decode as
-// a route update is simply not one.
+// a route update is simply not one. A frame over the 200-byte
+// control-frame limit (SPEC 6.3) is not one either, and is refused
+// without decoding it.
 export function isRouteUpdate(raw) {
-  if (!raw || raw.length === 0 || raw[0] === 0x7b) return false;
+  if (!raw || raw.length === 0 || raw.length > MAX_CONTROL_FRAME_BYTES)
+    return false;
+  if (raw[0] === 0x7b) return false;
   try {
     const data = decodeCbor(raw);
     return data instanceof Map && data.get(1) === ROUTE_MARKER;

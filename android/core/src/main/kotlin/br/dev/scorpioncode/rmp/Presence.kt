@@ -78,6 +78,30 @@ const val MAX_TRACKED_SENDERS = 1024
  */
 const val LINK_QUALITY_WINDOW = 16
 
+// -- whole-character truncation -------------------------------------------------
+//
+// A display name / revocation reason is capped in characters AND
+// must keep its encoded frame within the 200-byte control-frame cap
+// (SPEC 6.3). Counting UTF-16 units (String.take) does neither for
+// multibyte text: 32 emoji are 128 UTF-8 bytes and overflow the
+// frame, and take() can split a surrogate pair. Truncation therefore
+// walks code points and drops whole characters until the frame fits.
+
+/** First [maxCodePoints] whole characters of this string. */
+internal fun String.takeCodePoints(maxCodePoints: Int): String {
+    var end = 0
+    var count = 0
+    while (end < length && count < maxCodePoints) {
+        end += Character.charCount(codePointAt(end))
+        count += 1
+    }
+    return substring(0, end)
+}
+
+/** This string without its last whole character ("" stays ""). */
+internal fun String.dropLastCodePoint(): String =
+    if (isEmpty()) this else substring(0, length - Character.charCount(codePointBefore(length)))
+
 // -- beacon frame -------------------------------------------------------------
 
 /** One signed presence announcement from a node. */
@@ -165,7 +189,11 @@ data class Beacon(
          * Build and sign a beacon for `identity` with this `counter`.
          * `counter` must be larger than the counter of the previous
          * beacon from this node. The name defaults to the identity's
-         * name and is truncated to [MAX_BEACON_NAME_LEN] characters.
+         * name and is truncated to [MAX_BEACON_NAME_LEN] characters —
+         * and further, whole characters at a time, until the encoded
+         * frame fits [MAX_BEACON_BYTES]: a 32-character name of
+         * multibyte characters is far more than 32 bytes, and a sender
+         * never emits a control frame over the cap (SPEC 6.3).
          */
         fun create(
             identity: Identity,
@@ -174,13 +202,29 @@ data class Beacon(
             name: String? = null,
         ): Beacon {
             require(counter >= 1) { "beacon counter must be >= 1, got $counter" }
-            val displayName = (name ?: identity.name).take(MAX_BEACON_NAME_LEN)
+            val stamp = timestampUs ?: System.currentTimeMillis() * 1000L
+            var displayName = (name ?: identity.name).takeCodePoints(MAX_BEACON_NAME_LEN)
+            // Fit the encoded frame, not just the character count:
+            // measure with a full-size (64-byte) placeholder
+            // signature, dropping whole characters until it fits.
+            fun frameSize(candidate: String): Int = Beacon(
+                nodeId = identity.nodeId,
+                signingPubkey = identity.publicKeyBytes,
+                encryptionPubkey = identity.encryptionPublicKeyBytes,
+                counter = counter,
+                timestampUs = stamp,
+                name = candidate,
+                signature = ByteArray(64),
+            ).toBytes().size
+            while (displayName.isNotEmpty() && frameSize(displayName) > MAX_BEACON_BYTES) {
+                displayName = displayName.dropLastCodePoint()
+            }
             val unsigned = Beacon(
                 nodeId = identity.nodeId,
                 signingPubkey = identity.publicKeyBytes,
                 encryptionPubkey = identity.encryptionPublicKeyBytes,
                 counter = counter,
-                timestampUs = timestampUs ?: System.currentTimeMillis() * 1000L,
+                timestampUs = stamp,
                 name = displayName,
                 signature = ByteArray(0),
             )
@@ -195,6 +239,12 @@ data class Beacon(
          * "forged".
          */
         fun fromBytes(raw: ByteArray): Beacon {
+            // Size first (SPEC 6.3): reject before any CBOR decoding.
+            if (raw.size > MAX_BEACON_BYTES) {
+                throw IllegalArgumentException(
+                    "beacon frame too large: ${raw.size} bytes, at most $MAX_BEACON_BYTES",
+                )
+            }
             val data = try {
                 Cbor.decode(raw)
             } catch (e: Exception) {
@@ -203,6 +253,7 @@ data class Beacon(
             if (data !is CborValue.Map || data.getInt(1) != CborValue.Text(BEACON_MARKER)) {
                 throw IllegalArgumentException("not a beacon")
             }
+            data.requireExactIntKeys("beacon", 1..7)
             try {
                 val signingPubkey = (data.getInt(2) as? CborValue.Bytes)?.value
                     ?: throw IllegalArgumentException("beacon signing key must be bytes")
@@ -242,7 +293,9 @@ data class Beacon(
 
 /** True if `raw` looks like a beacon frame (never raises). */
 fun isBeacon(raw: ByteArray): Boolean {
-    if (raw.isEmpty() || raw[0] == '{'.code.toByte()) return false
+    // Over the control-frame cap: false from the size alone, no
+    // CBOR decode (SPEC 6.3; see isAck).
+    if (raw.isEmpty() || raw.size > MAX_BEACON_BYTES || raw[0] == '{'.code.toByte()) return false
     return try {
         val data = Cbor.decode(raw)
         data is CborValue.Map && data.getInt(1) == CborValue.Text(BEACON_MARKER)

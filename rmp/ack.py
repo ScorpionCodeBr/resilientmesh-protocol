@@ -121,7 +121,7 @@ from dataclasses import dataclass, field
 import cbor2
 
 from rmp import crypto
-from rmp.cborframe import loads_frame
+from rmp.cborframe import has_exact_keys, loads_frame
 
 # CBOR map keys of an ACK frame (see the module docstring).
 _ACK_MARKER = 1
@@ -361,12 +361,18 @@ def decode_ack(raw: bytes) -> Ack:
     signature is *genuine* is decided by `Ack.verify`, which needs
     the expected destination node_id.
     """
+    if len(raw) > MAX_ACK_BYTES:
+        # SPEC 6.3 cap, before any decoding: an oversized frame is
+        # malformed however genuine its signature looks.
+        raise ValueError(f"ACK frame over {MAX_ACK_BYTES} bytes: {len(raw)}")
     try:
         data = loads_frame(raw)
     except Exception as exc:
         raise ValueError(f"ACK is not valid CBOR: {exc}") from exc
     if not isinstance(data, dict) or data.get(_ACK_MARKER) != ACK_MARKER:
         raise ValueError("not an ACK")
+    if not has_exact_keys(data, range(1, 8)):
+        raise ValueError("ACK must carry exactly keys 1..7")
     # Field types are exact, never coerced (SPEC section 2.2):
     # total/ttl once went through int(), so a signed ACK carrying
     # total "2" or 2.9 (or ttl "5", 5.9, true) decoded here to the
@@ -417,7 +423,10 @@ def is_ack(raw: bytes) -> bool:
     different value at key 1. Anything that fails to decode as an ACK
     is simply not one.
     """
-    if not raw or raw[:1] == b"{":
+    if not raw or len(raw) > MAX_ACK_BYTES or raw[:1] == b"{":
+        # Oversized junk is never an ACK (SPEC 6.3); refusing it
+        # here keeps dispatch from fully decoding large frames
+        # once per control type.
         return False
     try:
         data = loads_frame(raw)

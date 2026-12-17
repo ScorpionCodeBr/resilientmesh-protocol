@@ -115,6 +115,12 @@ fun encodeFragment(fragment: Fragment): ByteArray {
  * (`ttl` is null).
  */
 fun decodeFragment(raw: ByteArray): Fragment {
+    // Size first (SPEC 6.3): reject before any CBOR decoding.
+    if (raw.size > MAX_FRAGMENT_BYTES) {
+        throw IllegalArgumentException(
+            "fragment frame too large: ${raw.size} bytes, at most $MAX_FRAGMENT_BYTES",
+        )
+    }
     val data = try {
         Cbor.decode(raw)
     } catch (e: Exception) {
@@ -123,6 +129,9 @@ fun decodeFragment(raw: ByteArray): Fragment {
     if (data !is CborValue.Map || data.getInt(1) != CborValue.Text(FRAGMENT_MARKER)) {
         throw IllegalArgumentException("not a fragment")
     }
+    // Keys 1-6 always, 7 (destination) and 8 (TTL) optional —
+    // nothing else (SPEC 6.3).
+    data.requireExactIntKeys("fragment", 1..6, optional = 7..8)
     try {
         val packetIdRaw = (data.getInt(2) as? CborValue.Bytes)?.value
             ?: throw IllegalArgumentException("fragment packet_id must be bytes")
@@ -189,7 +198,9 @@ fun decodeFragment(raw: ByteArray): Fragment {
 
 /** True if `raw` looks like a fragment (never raises). */
 fun isFragment(raw: ByteArray): Boolean {
-    if (raw.isEmpty() || raw[0] == '{'.code.toByte()) return false
+    // Over the control-frame cap: false from the size alone, no
+    // CBOR decode (SPEC 6.3; see isAck).
+    if (raw.isEmpty() || raw.size > MAX_FRAGMENT_BYTES || raw[0] == '{'.code.toByte()) return false
     return try {
         val data = Cbor.decode(raw)
         data is CborValue.Map && data.getInt(1) == CborValue.Text(FRAGMENT_MARKER)

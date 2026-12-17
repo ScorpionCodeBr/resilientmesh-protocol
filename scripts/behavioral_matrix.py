@@ -195,6 +195,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test.mjs", "reassembly slot eviction under first-fragment flood"),
         "Rust": (f"{RS}/lib.rs", "reassembly_slot_eviction_under_first_fragment_flood"),
     },
+    "control frames over 200 bytes or with extra keys rejected": {
+        "Python": (f"{PY}/test_limits.py", "test_control_frames_over_200_bytes_or_extra_keys_rejected"),
+        "Kotlin": (f"{KT}/MeshNodeTest.kt", "control frames over 200 bytes or with extra keys are rejected"),
+        "JavaScript": (f"{JS}/test-node.mjs", "control frames over 200 bytes or with extra keys are rejected"),
+        "Rust": (f"{RS}/node.rs", "control_frames_over_200_bytes_or_extra_keys_are_rejected"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

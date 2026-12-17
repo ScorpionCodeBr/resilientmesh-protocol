@@ -213,6 +213,13 @@ fun encodeAck(ack: Ack): ByteArray {
  * This checks structure only — whether the signature is *genuine* is
  * decided by [Ack.verify], which needs the expected destination node_id. */
 fun decodeAck(raw: ByteArray): Ack {
+    // Size first (SPEC 6.3): an oversized frame is rejected before
+    // any CBOR decoding, so junk costs no decode work here.
+    if (raw.size > MAX_ACK_BYTES) {
+        throw IllegalArgumentException(
+            "ACK frame too large: ${raw.size} bytes, at most $MAX_ACK_BYTES",
+        )
+    }
     val data = try {
         Cbor.decode(raw)
     } catch (e: Exception) {
@@ -221,6 +228,7 @@ fun decodeAck(raw: ByteArray): Ack {
     if (data !is CborValue.Map || data.getInt(1) != CborValue.Text(ACK_MARKER)) {
         throw IllegalArgumentException("not an ACK")
     }
+    data.requireExactIntKeys("ACK", 1..7)
     try {
         val packetIdRaw = (data.getInt(2) as? CborValue.Bytes)?.value
             ?: throw IllegalArgumentException("ACK packet_id must be bytes")
@@ -256,7 +264,11 @@ fun decodeAck(raw: ByteArray): Ack {
 
 /** True if `raw` looks like an ACK frame (never raises). */
 fun isAck(raw: ByteArray): Boolean {
-    if (raw.isEmpty() || raw[0] == '{'.code.toByte()) return false
+    // Over the control-frame cap it cannot be an ACK: answer from
+    // the size alone, without a CBOR decode (SPEC 6.3), so a large
+    // junk frame is decoded once — as a packet — not once per
+    // control-frame type in the receive dispatch.
+    if (raw.isEmpty() || raw.size > MAX_ACK_BYTES || raw[0] == '{'.code.toByte()) return false
     return try {
         val data = Cbor.decode(raw)
         data is CborValue.Map && data.getInt(1) == CborValue.Text(ACK_MARKER)

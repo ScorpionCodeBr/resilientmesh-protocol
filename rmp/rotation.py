@@ -80,7 +80,7 @@ from dataclasses import dataclass
 import cbor2
 
 from rmp import crypto
-from rmp.cborframe import loads_frame
+from rmp.cborframe import has_exact_keys, loads_frame
 
 # CBOR map keys of a rotation frame (see the module docstring).
 _ROT_MARKER = 1
@@ -293,12 +293,18 @@ class RotationAnnouncement:
         bounds. It does NOT verify the signature: call ``verify()``
         for that, so the caller can tell "malformed" from "forged".
         """
+        if len(raw) > MAX_ROTATION_BYTES:
+            raise ValueError(
+                f"rotation frame over {MAX_ROTATION_BYTES} bytes: {len(raw)}"
+            )
         try:
             data = loads_frame(raw)
         except Exception as exc:
             raise ValueError(f"rotation is not valid CBOR: {exc}") from exc
         if not isinstance(data, dict) or data.get(_ROT_MARKER) != ROTATION_MARKER:
             raise ValueError("not a rotation")
+        if not has_exact_keys(data, range(1, 8)):
+            raise ValueError("rotation must carry exactly keys 1..7")
         try:
             old_pubkey = data[_ROT_OLD_PUBKEY]
             new_pubkey = data[_ROT_NEW_PUBKEY]
@@ -343,7 +349,7 @@ def is_rotation(raw: bytes) -> bool:
     beacons have a different value at key 1. Anything that fails to
     decode as a rotation is simply not one.
     """
-    if not raw or raw[:1] == b"{":
+    if not raw or len(raw) > MAX_ROTATION_BYTES or raw[:1] == b"{":
         return False
     try:
         data = loads_frame(raw)
@@ -391,15 +397,33 @@ class Revocation:
         """
         if len(revoked_pubkey) != 32:
             raise ValueError("revoked public key must be 32 raw bytes")
+        short_reason = reason[:MAX_REASON_LEN]
+        ts_us = (
+            timestamp_us
+            if timestamp_us is not None
+            else int(time.time() * 1_000_000)
+        )
+        # As with beacon names, the character cap alone does not
+        # bound the frame: a 32-character multibyte reason encodes
+        # past the 200-byte LoRa budget (SPEC 6.3). Shorten by
+        # whole characters until the encoded frame fits; the
+        # signature placeholder has the real length, so the size
+        # is exact.
+        while short_reason and len(
+            cls(
+                pubkey=revoked_pubkey,
+                revoker_pubkey=revoker_identity.public_key_bytes,
+                reason=short_reason,
+                timestamp_us=ts_us,
+                signature=b"\x00" * 64,
+            ).to_bytes()
+        ) > MAX_REVOCATION_BYTES:
+            short_reason = short_reason[:-1]
         revocation = cls(
             pubkey=revoked_pubkey,
             revoker_pubkey=revoker_identity.public_key_bytes,
-            reason=reason[:MAX_REASON_LEN],
-            timestamp_us=(
-                timestamp_us
-                if timestamp_us is not None
-                else int(time.time() * 1_000_000)
-            ),
+            reason=short_reason,
+            timestamp_us=ts_us,
         )
         signature = revoker_identity.sign(revocation.signing_bytes())
         return cls(
@@ -499,12 +523,18 @@ class Revocation:
         ``verify()`` for that, so the caller can tell "malformed" from
         "forged".
         """
+        if len(raw) > MAX_REVOCATION_BYTES:
+            raise ValueError(
+                f"revocation frame over {MAX_REVOCATION_BYTES} bytes: {len(raw)}"
+            )
         try:
             data = loads_frame(raw)
         except Exception as exc:
             raise ValueError(f"revocation is not valid CBOR: {exc}") from exc
         if not isinstance(data, dict) or data.get(_REV_MARKER) != REVOCATION_MARKER:
             raise ValueError("not a revocation")
+        if not has_exact_keys(data, range(1, 8)):
+            raise ValueError("revocation must carry exactly keys 1..7")
         try:
             pubkey = data[_REV_PUBKEY]
             revoker_pubkey = data[_REV_REVOKER_PUBKEY]
@@ -549,7 +579,7 @@ class Revocation:
 
 def is_revocation(raw: bytes) -> bool:
     """True if `raw` looks like a revocation frame (never raises)."""
-    if not raw or raw[:1] == b"{":
+    if not raw or len(raw) > MAX_REVOCATION_BYTES or raw[:1] == b"{":
         return False
     try:
         data = loads_frame(raw)

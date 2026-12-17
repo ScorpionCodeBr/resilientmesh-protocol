@@ -1111,6 +1111,53 @@ fn require_only_keys(map: &[(Value, Value)], allowed: &[i128], what: &str) -> Re
     Ok(())
 }
 
+/// Control frames carry exactly the keys their encoder writes
+/// (SPEC 6.3): every key an exact integer, every required key
+/// present once, no key outside `required` + `optional`, and no
+/// repeats. A frame with an extra key is malformed even when
+/// its signature over the signed prefix is genuine — the extra
+/// key is unsigned content no receiver may act on.
+fn require_exact_keys(
+    map: &[(Value, Value)],
+    required: &[i128],
+    optional: &[i128],
+    what: &str,
+) -> Result<()> {
+    let mut seen: Vec<i128> = Vec::with_capacity(map.len());
+    for (key, _) in map {
+        match key {
+            Value::Int(k) if required.contains(k) || optional.contains(k) => {
+                if seen.contains(k) {
+                    return fail(format!("{what} repeats key {k}"));
+                }
+                seen.push(*k);
+            }
+            other => return fail(format!("{what} carries unknown key {other:?}")),
+        }
+    }
+    for key in required {
+        if !seen.contains(key) {
+            return fail(format!("{what} is missing key {key}"));
+        }
+    }
+    Ok(())
+}
+
+/// Reject an oversized control frame before any CBOR decoding
+/// (SPEC 6.3): control frames fit one 200-byte LoRa frame by
+/// construction, so a longer frame is malformed whatever it
+/// carries, and rejecting on length alone keeps a large junk
+/// frame from costing a full decode per control type.
+fn require_frame_len(buf: &[u8], max_bytes: usize, what: &str) -> Result<()> {
+    if buf.len() > max_bytes {
+        return fail(format!(
+            "{what} frame is {} bytes, over the {max_bytes}-byte control-frame limit",
+            buf.len()
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Timestamps: ISO 8601 UTC in JSON/signing form, integer microseconds
 // since the Unix epoch in CBOR (SPEC 2.2 key 7). Civil-date
@@ -1803,9 +1850,10 @@ pub struct Fragment {
 }
 
 pub fn decode_fragment(buf: &[u8]) -> Result<Fragment> {
+    require_frame_len(buf, MAX_FRAGMENT_BYTES, "fragment")?;
     let decoded = decode_cbor(buf)?;
     let map = require_map(&decoded, "fragment")?;
-    require_only_keys(map, &[1, 2, 3, 4, 5, 6, 7, 8], "fragment")?;
+    require_exact_keys(map, &[1, 2, 3, 4, 5, 6], &[7, 8], "fragment")?;
     if map_field(map, 1, "fragment")? != &Value::text("RMP-FRAG") {
         return fail("not a fragment frame");
     }
@@ -2228,7 +2276,8 @@ impl FragmentReassembler {
 // string; the signature covers a prefix of the keys as canonical CBOR
 // (the ttl, where present, is unsigned so relays can decrement it).
 
-fn signed_frame(buf: &[u8], marker: &str, what: &str) -> Result<Value> {
+fn signed_frame(buf: &[u8], marker: &str, what: &str, max_bytes: usize) -> Result<Value> {
+    require_frame_len(buf, max_bytes, what)?;
     let decoded = decode_cbor(buf)?;
     let map = require_map(&decoded, what)?;
     if map_field(map, 1, what)? != &Value::text(marker) {
@@ -2398,9 +2447,9 @@ impl Ack {
 }
 
 pub fn decode_ack(buf: &[u8]) -> Result<Ack> {
-    let decoded = signed_frame(buf, "RMP-ACK", "ACK")?;
+    let decoded = signed_frame(buf, "RMP-ACK", "ACK", MAX_ACK_BYTES)?;
     let map = require_map(&decoded, "ACK")?;
-    require_only_keys(map, &[1, 2, 3, 4, 5, 6, 7], "ACK")?;
+    require_exact_keys(map, &[1, 2, 3, 4, 5, 6, 7], &[], "ACK")?;
     let packet_id = to_hex(require_bytes(
         map_field(map, 2, "ACK")?,
         Some(16),
@@ -2453,6 +2502,13 @@ pub fn encode_ack(ack: &Ack) -> Result<Vec<u8>> {
     ]))
 }
 
+/// Largest frame a presence beacon may occupy (the LoRa frame
+/// size, SPEC 6.3). A beacon with a short name is ~165 bytes;
+/// `send_beacon` truncates the name (whole characters) so the
+/// encoded frame never exceeds this, however many bytes each
+/// name character takes.
+pub const MAX_BEACON_BYTES: usize = 200;
+
 /// Presence beacon (SPEC 4.4): {1:"RMP-BEACON", 2:signing_pubkey,
 /// 3:encryption_pubkey, 4:counter, 5:timestamp_us, 6:name,
 /// 7:signature over keys 1-6}.
@@ -2485,9 +2541,9 @@ impl Beacon {
 }
 
 pub fn decode_beacon(buf: &[u8]) -> Result<Beacon> {
-    let decoded = signed_frame(buf, "RMP-BEACON", "beacon")?;
+    let decoded = signed_frame(buf, "RMP-BEACON", "beacon", MAX_BEACON_BYTES)?;
     let map = require_map(&decoded, "beacon")?;
-    require_only_keys(map, &[1, 2, 3, 4, 5, 6, 7], "beacon")?;
+    require_exact_keys(map, &[1, 2, 3, 4, 5, 6, 7], &[], "beacon")?;
     let signing_pubkey = require_bytes(
         map_field(map, 2, "beacon")?,
         Some(32),
@@ -2530,6 +2586,10 @@ pub fn encode_beacon(beacon: &Beacon) -> Result<Vec<u8>> {
         (Value::Int(7), Value::Bytes(beacon.signature.clone())),
     ]))
 }
+
+/// Largest frame a rotation announcement may occupy (the LoRa
+/// frame size, SPEC 6.3). A rotation is 197 bytes.
+pub const MAX_ROTATION_BYTES: usize = 200;
 
 /// Key rotation (SPEC 4.6): {1:"RMP-ROTATE", 2:old_pubkey,
 /// 3:new_pubkey, 4:new_enc_pubkey, 5:timestamp_us, 6:ttl,
@@ -2583,9 +2643,9 @@ impl Rotation {
 }
 
 pub fn decode_rotation(buf: &[u8]) -> Result<Rotation> {
-    let decoded = signed_frame(buf, "RMP-ROTATE", "rotation")?;
+    let decoded = signed_frame(buf, "RMP-ROTATE", "rotation", MAX_ROTATION_BYTES)?;
     let map = require_map(&decoded, "rotation")?;
-    require_only_keys(map, &[1, 2, 3, 4, 5, 6, 7], "rotation")?;
+    require_exact_keys(map, &[1, 2, 3, 4, 5, 6, 7], &[], "rotation")?;
     let old_pubkey = require_bytes(
         map_field(map, 2, "rotation")?,
         Some(32),
@@ -2635,6 +2695,13 @@ pub fn encode_rotation(rotation: &Rotation) -> Result<Vec<u8>> {
         (Value::Int(7), Value::Bytes(rotation.signature.clone())),
     ]))
 }
+
+/// Largest frame a revocation may occupy (the LoRa frame size,
+/// SPEC 6.3). A revocation with a short reason is ~175 bytes;
+/// creation truncates the reason (whole characters) so the
+/// encoded frame never exceeds this, however many bytes each
+/// reason character takes.
+pub const MAX_REVOCATION_BYTES: usize = 200;
 
 /// Revocation (SPEC 4.6): {1:"RMP-REVOKE", 2:pubkey, 3:revoker_pubkey,
 /// 4:reason, 5:timestamp_us, 6:ttl, 7:signature by the revoker over
@@ -2691,9 +2758,9 @@ impl Revocation {
 }
 
 pub fn decode_revocation(buf: &[u8]) -> Result<Revocation> {
-    let decoded = signed_frame(buf, "RMP-REVOKE", "revocation")?;
+    let decoded = signed_frame(buf, "RMP-REVOKE", "revocation", MAX_REVOCATION_BYTES)?;
     let map = require_map(&decoded, "revocation")?;
-    require_only_keys(map, &[1, 2, 3, 4, 5, 6, 7], "revocation")?;
+    require_exact_keys(map, &[1, 2, 3, 4, 5, 6, 7], &[], "revocation")?;
     let pubkey = require_bytes(
         map_field(map, 2, "revocation")?,
         Some(32),
@@ -2740,6 +2807,11 @@ pub fn encode_revocation(revocation: &Revocation) -> Result<Vec<u8>> {
         (Value::Int(7), Value::Bytes(revocation.signature.clone())),
     ]))
 }
+
+/// Largest frame a route update may occupy (the LoRa frame
+/// size, SPEC 6.3): two entries are ~192 bytes, three do not
+/// fit, so an update carries at most two entries.
+pub const MAX_ROUTE_UPDATE_BYTES: usize = 200;
 
 /// Route update (SPEC 4.7): {1:"RMP-ROUTE", 2:signer_pubkey,
 /// 3:[[destination, metric, seqno], ...], 4:signature over keys 1-3}.
@@ -2788,9 +2860,9 @@ impl RouteUpdate {
 }
 
 pub fn decode_route_update(buf: &[u8]) -> Result<RouteUpdate> {
-    let decoded = signed_frame(buf, "RMP-ROUTE", "route update")?;
+    let decoded = signed_frame(buf, "RMP-ROUTE", "route update", MAX_ROUTE_UPDATE_BYTES)?;
     let map = require_map(&decoded, "route update")?;
-    require_only_keys(map, &[1, 2, 3, 4], "route update")?;
+    require_exact_keys(map, &[1, 2, 3, 4], &[], "route update")?;
     let signer_pubkey = require_bytes(
         map_field(map, 2, "route update")?,
         Some(32),

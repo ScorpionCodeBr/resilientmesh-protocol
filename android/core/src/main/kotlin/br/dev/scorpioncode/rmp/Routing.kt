@@ -571,6 +571,13 @@ fun encodeRouteUpdate(update: RouteUpdate): ByteArray {
  * — whether the signature is *genuine* is decided by
  * [RouteUpdate.verify], which needs the expected sender node_id. */
 fun decodeRouteUpdate(raw: ByteArray): RouteUpdate {
+    // Size first (SPEC 6.3): reject before any CBOR decoding.
+    if (raw.size > MAX_ROUTE_UPDATE_BYTES) {
+        throw IllegalArgumentException(
+            "route update frame too large: ${raw.size} bytes, " +
+                "at most $MAX_ROUTE_UPDATE_BYTES",
+        )
+    }
     val data = try {
         Cbor.decode(raw)
     } catch (e: Exception) {
@@ -579,6 +586,7 @@ fun decodeRouteUpdate(raw: ByteArray): RouteUpdate {
     if (data !is CborValue.Map || data.getInt(1) != CborValue.Text(ROUTE_MARKER)) {
         throw IllegalArgumentException("not a route update")
     }
+    data.requireExactIntKeys("route update", 1..4)
     try {
         val signerPubkey = (data.getInt(2) as? CborValue.Bytes)?.value
             ?: throw IllegalArgumentException("route update signer key must be bytes")
@@ -623,7 +631,9 @@ fun decodeRouteUpdate(raw: ByteArray): RouteUpdate {
 
 /** True if `raw` looks like a route-update frame (never raises). */
 fun isRouteUpdate(raw: ByteArray): Boolean {
-    if (raw.isEmpty() || raw[0] == '{'.code.toByte()) return false
+    // Over the control-frame cap: false from the size alone, no
+    // CBOR decode (SPEC 6.3; see isAck).
+    if (raw.isEmpty() || raw.size > MAX_ROUTE_UPDATE_BYTES || raw[0] == '{'.code.toByte()) return false
     return try {
         val data = Cbor.decode(raw)
         data is CborValue.Map && data.getInt(1) == CborValue.Text(ROUTE_MARKER)

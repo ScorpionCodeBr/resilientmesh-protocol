@@ -474,3 +474,152 @@ def test_suppressed_rotation_retry_rejects_forged_and_conflicting_copies():
     assert rotations_by_b() == 1
     assert b.receive(announcement.to_bytes(), from_node=a.node_id) == "rotation"
     assert rotations_by_b() == 1
+
+
+def test_control_frames_over_200_bytes_or_extra_keys_rejected():
+    """SPEC 6.3: every control frame fits one 200-byte LoRa frame
+    and carries exactly the encoder's keys — no extra fields, even
+    on a genuinely signed frame, and nothing oversized, however
+    valid the signature inside it is. Dispatch (`is_*`) refuses
+    oversized frames without decoding them, so large junk reaches
+    only the packet decoder in `Node.receive`. Oracles are the
+    literal 200-byte cap and literal key sets from the SPEC, not
+    the implementation's constants or formulas."""
+    import cbor2
+
+    from rmp.ack import Ack, decode_ack, encode_ack, is_ack
+    from rmp.fragment import Fragment, decode_fragment, encode_fragment, is_fragment
+    from rmp.presence import Beacon, is_beacon
+    from rmp.rotation import (
+        Revocation,
+        RotationAnnouncement,
+        is_revocation,
+        is_rotation,
+    )
+    from rmp.routing import (
+        RouteUpdate,
+        decode_route_update,
+        encode_route_update,
+        is_route_update,
+    )
+
+    alice = Identity.generate("alice")
+    bob = Identity.generate("bob")
+
+    def with_extra_key(raw, value):
+        frame = cbor2.loads(raw)
+        frame[99] = value
+        return cbor2.dumps(frame, canonical=True)
+
+    # Genuinely signed originals (fragment is unsigned by design).
+    beacon = Beacon.create(alice, 1, name="alice")
+    assert beacon.verify()
+    ack = Ack(packet_id="ab" * 16, total=2, received=frozenset({0, 1})).sign(
+        alice.sign, alice.public_key_bytes
+    )
+    assert ack.verify(alice.node_id)
+    rotation = RotationAnnouncement.create(alice, bob)
+    assert rotation.verify()
+    revocation = Revocation.create(alice, alice.public_key_bytes, reason="lost")
+    assert revocation.verify()
+    route = RouteUpdate(
+        signer_pubkey=alice.public_key_bytes,
+        entries=((alice.node_id, 0, 1),),
+    ).sign(alice.sign, alice.public_key_bytes)
+    assert route.verify(alice.node_id)
+    fragment = Fragment(
+        packet_id="cd" * 16,
+        index=0,
+        total=2,
+        data=b"chunk",
+        destination=bob.node_id,
+        ttl=5,
+    )
+
+    cases = [
+        (beacon.to_bytes(), Beacon.from_bytes, is_beacon),
+        (encode_ack(ack), decode_ack, is_ack),
+        (rotation.to_bytes(), RotationAnnouncement.from_bytes, is_rotation),
+        (revocation.to_bytes(), Revocation.from_bytes, is_revocation),
+        (encode_route_update(route), decode_route_update, is_route_update),
+        (encode_fragment(fragment), decode_fragment, is_fragment),
+    ]
+    for raw, decode, is_frame in cases:
+        assert len(raw) <= 200
+        decode(raw)  # the genuine frame is accepted
+        assert is_frame(raw)
+        # Extra key, still within the byte cap: rejected for the
+        # key alone (rotation is exactly 197 bytes, so this
+        # variant lands exactly on 200).
+        small_extra = with_extra_key(raw, 0)
+        assert len(small_extra) <= 200
+        with pytest.raises(ValueError):
+            decode(small_extra)
+        # Extra key with a large value: oversized, rejected, and
+        # dispatch refuses it without decoding.
+        oversized = with_extra_key(raw, "x" * 200)
+        assert len(oversized) > 200
+        with pytest.raises(ValueError):
+            decode(oversized)
+        assert not is_frame(oversized)
+
+    # A boolean key is not key 1, even though True == 1 in Python.
+    bool_key = cbor2.loads(beacon.to_bytes())
+    bool_key[True] = bool_key.pop(1)
+    with pytest.raises(ValueError):
+        Beacon.from_bytes(cbor2.dumps(bool_key, canonical=True))
+
+    # Fragment keys 7/8 are the only optional ones: a legacy
+    # fragment without them still decodes.
+    legacy = decode_fragment(
+        encode_fragment(Fragment(packet_id="cd" * 16, index=0, total=1, data=b"x"))
+    )
+    assert legacy.destination is None and legacy.ttl is None
+
+    # Node level: an extra-key or oversized beacon teaches no
+    # neighbor; the genuine beacon (same counter) still does.
+    peer = make_node("peer")
+    stranger = Identity.generate("stranger")
+    genuine = Beacon.create(stranger, 1, name="stranger").to_bytes()
+    peer.receive(with_extra_key(genuine, 0), from_node=stranger.node_id)
+    assert stranger.node_id not in peer.neighbors
+    assert stranger.node_id not in peer.presence
+    assert peer.receive(with_extra_key(genuine, "x" * 200)) == "invalid"
+    assert stranger.node_id not in peer.neighbors
+    assert stranger.node_id not in peer.presence
+    assert peer.receive(genuine, from_node=stranger.node_id) == "beacon"
+    assert stranger.node_id in peer.neighbors
+
+    # A packet over 200 bytes is still a packet, not junk: the
+    # cheap dispatch must not swallow it.
+    long_packet = _packet_from(alice, peer.node_id, text="x" * 500)
+    assert len(long_packet.to_bytes()) > 200
+    assert peer.receive(long_packet.to_bytes(), from_node=alice.node_id) == "delivered"
+
+    # Sender side: a 32-character multibyte name/reason must be
+    # shortened by whole characters so the emitted frame fits,
+    # and a peer accepts the result.
+    loud = make_node("\U0001f600" * 32)
+    sent = loud.send_beacon()
+    assert len(sent.to_bytes()) <= 200
+    assert sent.name == "\U0001f600" * len(sent.name)
+    assert 0 < len(sent.name) < 32
+    assert peer.receive(sent.to_bytes(), from_node=loud.node_id) == "beacon"
+    assert loud.node_id in peer.neighbors
+    long_reason = Revocation.create(
+        alice, alice.public_key_bytes, reason="\U0001f600" * 32
+    )
+    assert len(long_reason.to_bytes()) <= 200
+    assert Revocation.from_bytes(long_reason.to_bytes()).verify()
+
+    # Sender side, routes: a pair of entries with wide seqnos
+    # encodes past 200 bytes, so the node splits it into single-
+    # entry frames peers accept instead of emitting a rejected one.
+    sent_frames = []
+    loud._broadcast_raw = lambda raw, label: sent_frames.append(raw)
+    frames = loud._advertise_entries(
+        [(alice.node_id, 4096, 2**31 - 1), (bob.node_id, 4096, 2**31 - 1)]
+    )
+    assert frames == 2
+    assert all(len(raw) <= 200 for raw in sent_frames)
+    assert all(len(decode_route_update(raw).entries) == 1 for raw in sent_frames)

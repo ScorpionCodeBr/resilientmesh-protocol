@@ -143,8 +143,7 @@ were at the edges:
 
 Remaining adversarial findings, recorded not yet fixed (next
 rounds, in order):
-control frames over 200 bytes / extra keys accepted and
-repeated CBOR decode cost on junk frames; payment-intent replay
+payment-intent replay
 by rewrap (`intent_id` dedup only in the external queue); TCP
 loopback drip slowloris (per-`recv` timeout, 10 MB buffer vs the
 1 MB packet cap); no timestamp freshness window for packets,
@@ -190,6 +189,20 @@ occupying a slot). Honest limit: a sustained flood still churns
 the table; an evicted legitimate partial recovers only from a
 later copy or reliable retransmission. Pinned by the 27th
 behavioral-matrix case (108/108 cells).
+
+**Control-frame size and exact keys (following round):** ACK,
+beacon, route-update, rotation, revocation and fragment frames
+over 200 bytes are now rejected before CBOR decoding in all four
+implementations, and each must carry exactly the encoder's keys
+(SPEC sections 2.2/6.3) — an extra key is malformed even on a
+genuinely signed frame. Dispatch refuses oversized frames without
+decoding them, so large junk reaches only the packet decoder,
+once, instead of paying a full decode per control type. Senders
+never emit an over-cap frame: multibyte beacon names and
+revocation reasons are shortened by whole characters until the
+frame fits, and a route chunk with wide metric/seqno encodings
+splits into single-entry frames. Pinned by the 28th
+behavioral-matrix case (112/112 cells).
 
 Verdict: the gate again **found real flaws; the user-blocking and
 relay-crashing ones are fixed and tested**, the rest are recorded

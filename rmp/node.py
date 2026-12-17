@@ -100,6 +100,7 @@ from rmp.routing import (
     DEFAULT_MAX_SEEN_DESTINATIONS,
     DEFAULT_ROUTE_EXPIRY_S,
     INFINITY_METRIC,
+    MAX_ROUTE_UPDATE_BYTES,
     MAX_ROUTES_PER_UPDATE,
     RouteTable,
     RouteUpdate,
@@ -2473,15 +2474,26 @@ class Node:
         LoRa frame). Returns the number of frames sent. An empty
         list sends nothing."""
         frames = 0
-        for i in range(0, len(entries), MAX_ROUTES_PER_UPDATE):
-            chunk = entries[i:i + MAX_ROUTES_PER_UPDATE]
+        chunks = [
+            entries[i:i + MAX_ROUTES_PER_UPDATE]
+            for i in range(0, len(entries), MAX_ROUTES_PER_UPDATE)
+        ]
+        while chunks:
+            chunk = chunks.pop(0)
             update = RouteUpdate(
                 signer_pubkey=self.identity.public_key_bytes,
                 entries=tuple(chunk),
             ).sign(self.identity.sign, self.identity.public_key_bytes)
+            raw = encode_route_update(update)
+            if len(raw) > MAX_ROUTE_UPDATE_BYTES and len(chunk) > 1:
+                # Wide metric/seqno encodings can push a full chunk
+                # past the 200-byte frame cap every receiver now
+                # enforces (SPEC 6.3): send the entries one per
+                # frame instead of emitting a frame peers reject.
+                chunks = [[entry] for entry in chunk] + chunks
+                continue
             self._broadcast_raw(
-                encode_route_update(update),
-                f"route:{self.node_id}:{self._route_frame_seq}",
+                raw, f"route:{self.node_id}:{self._route_frame_seq}"
             )
             self._route_frame_seq += 1
             frames += 1

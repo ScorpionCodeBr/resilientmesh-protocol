@@ -2393,14 +2393,31 @@ class MeshNode(
         var frames = 0
         var i = 0
         while (i < entries.size) {
-            val chunk = entries.subList(i, minOf(i + MAX_ROUTES_PER_UPDATE, entries.size))
-            val update = RouteUpdate(
-                signerPubkey = identity.publicKeyBytes,
-                entries = chunk,
-            ).sign(identity.signingKeyPair.private, identity.publicKeyBytes)
-            broadcastRaw(encodeRouteUpdate(update))
+            var chunk = entries.subList(i, minOf(i + MAX_ROUTES_PER_UPDATE, entries.size))
+            var raw = encodeRouteUpdate(
+                RouteUpdate(
+                    signerPubkey = identity.publicKeyBytes,
+                    entries = chunk,
+                ).sign(identity.signingKeyPair.private, identity.publicKeyBytes),
+            )
+            // A sender never emits a control frame over the
+            // 200-byte cap (SPEC 6.3): two entries usually fit, but
+            // large seqnos learned from a peer widen each entry's
+            // CBOR integers until the pair does not. Split such a
+            // pair into single-entry frames (one entry always fits)
+            // instead of emitting a frame every peer must reject.
+            if (raw.size > MAX_ROUTE_UPDATE_BYTES && chunk.size > 1) {
+                chunk = chunk.subList(0, 1)
+                raw = encodeRouteUpdate(
+                    RouteUpdate(
+                        signerPubkey = identity.publicKeyBytes,
+                        entries = chunk,
+                    ).sign(identity.signingKeyPair.private, identity.publicKeyBytes),
+                )
+            }
+            broadcastRaw(raw)
             frames += 1
-            i += MAX_ROUTES_PER_UPDATE
+            i += chunk.size
         }
         return frames
     }

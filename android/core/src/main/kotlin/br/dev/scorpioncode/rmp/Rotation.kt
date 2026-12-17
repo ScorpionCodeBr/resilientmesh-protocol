@@ -190,6 +190,12 @@ data class RotationAnnouncement(
 
         /** Decode a rotation frame (raises [IllegalArgumentException] if malformed). This checks structure only — call [verify] for the signature. */
         fun fromBytes(raw: ByteArray): RotationAnnouncement {
+            // Size first (SPEC 6.3): reject before any CBOR decoding.
+            if (raw.size > MAX_ROTATION_BYTES) {
+                throw IllegalArgumentException(
+                    "rotation frame too large: ${raw.size} bytes, at most $MAX_ROTATION_BYTES",
+                )
+            }
             val data = try {
                 Cbor.decode(raw)
             } catch (e: Exception) {
@@ -198,6 +204,7 @@ data class RotationAnnouncement(
             if (data !is CborValue.Map || data.getInt(1) != CborValue.Text(ROTATION_MARKER)) {
                 throw IllegalArgumentException("not a rotation")
             }
+            data.requireExactIntKeys("rotation", 1..7)
             try {
                 val oldPubkey = (data.getInt(2) as? CborValue.Bytes)?.value
                     ?: throw IllegalArgumentException("rotation old key must be bytes")
@@ -232,7 +239,9 @@ data class RotationAnnouncement(
 
 /** True if `raw` looks like a rotation frame (never raises). */
 fun isRotation(raw: ByteArray): Boolean {
-    if (raw.isEmpty() || raw[0] == '{'.code.toByte()) return false
+    // Over the control-frame cap: false from the size alone, no
+    // CBOR decode (SPEC 6.3; see isAck).
+    if (raw.isEmpty() || raw.size > MAX_ROTATION_BYTES || raw[0] == '{'.code.toByte()) return false
     return try {
         val data = Cbor.decode(raw)
         data is CborValue.Map && data.getInt(1) == CborValue.Text(ROTATION_MARKER)
@@ -330,7 +339,10 @@ data class Revocation(
          * Build and sign a revocation of `revokedPubkey`.
          * `revokerIdentity` is whoever signs: the owner of the revoked
          * key (self-revocation) or an authority (official revocation).
-         * The reason is truncated to [MAX_REASON_LEN] characters.
+         * The reason is truncated to [MAX_REASON_LEN] characters —
+         * and further, whole characters at a time, until the encoded
+         * frame fits [MAX_REVOCATION_BYTES], so a multibyte reason
+         * never makes the sender emit an over-cap frame (SPEC 6.3).
          */
         fun create(
             revokerIdentity: Identity,
@@ -339,11 +351,25 @@ data class Revocation(
             timestampUs: Long? = null,
         ): Revocation {
             require(revokedPubkey.size == 32) { "revoked public key must be 32 raw bytes" }
+            val stamp = timestampUs ?: nowMicros()
+            var label = reason.takeCodePoints(MAX_REASON_LEN)
+            // Fit the encoded frame, not just the character count
+            // (placeholder 64-byte signature; see Beacon.create).
+            fun frameSize(candidate: String): Int = Revocation(
+                pubkey = revokedPubkey,
+                revokerPubkey = revokerIdentity.publicKeyBytes,
+                reason = candidate,
+                timestampUs = stamp,
+                signature = ByteArray(64),
+            ).toBytes().size
+            while (label.isNotEmpty() && frameSize(label) > MAX_REVOCATION_BYTES) {
+                label = label.dropLastCodePoint()
+            }
             val revocation = Revocation(
                 pubkey = revokedPubkey,
                 revokerPubkey = revokerIdentity.publicKeyBytes,
-                reason = reason.take(MAX_REASON_LEN),
-                timestampUs = timestampUs ?: nowMicros(),
+                reason = label,
+                timestampUs = stamp,
             )
             return revocation.copy(
                 signature = revokerIdentity.sign(revocation.signingBytes()),
@@ -352,6 +378,12 @@ data class Revocation(
 
         /** Decode a revocation frame (raises [IllegalArgumentException] if malformed). This checks structure only — call [verify] for the signature. */
         fun fromBytes(raw: ByteArray): Revocation {
+            // Size first (SPEC 6.3): reject before any CBOR decoding.
+            if (raw.size > MAX_REVOCATION_BYTES) {
+                throw IllegalArgumentException(
+                    "revocation frame too large: ${raw.size} bytes, at most $MAX_REVOCATION_BYTES",
+                )
+            }
             val data = try {
                 Cbor.decode(raw)
             } catch (e: Exception) {
@@ -360,6 +392,7 @@ data class Revocation(
             if (data !is CborValue.Map || data.getInt(1) != CborValue.Text(REVOCATION_MARKER)) {
                 throw IllegalArgumentException("not a revocation")
             }
+            data.requireExactIntKeys("revocation", 1..7)
             try {
                 val pubkey = (data.getInt(2) as? CborValue.Bytes)?.value
                     ?: throw IllegalArgumentException("revocation key must be bytes")
@@ -394,7 +427,9 @@ data class Revocation(
 
 /** True if `raw` looks like a revocation frame (never raises). */
 fun isRevocation(raw: ByteArray): Boolean {
-    if (raw.isEmpty() || raw[0] == '{'.code.toByte()) return false
+    // Over the control-frame cap: false from the size alone, no
+    // CBOR decode (SPEC 6.3; see isAck).
+    if (raw.isEmpty() || raw.size > MAX_REVOCATION_BYTES || raw[0] == '{'.code.toByte()) return false
     return try {
         val data = Cbor.decode(raw)
         data is CborValue.Map && data.getInt(1) == CborValue.Text(REVOCATION_MARKER)

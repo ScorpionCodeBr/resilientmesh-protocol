@@ -33,6 +33,25 @@ import cbor2
 MAX_FRAME_DEPTH = 64
 
 
+def has_exact_keys(data: Any, required, optional=()) -> bool:
+    """True when `data` is a map carrying exactly the encoder's keys.
+
+    `required` keys must all be present; `optional` keys may be
+    present or absent; anything else is malformed (SPEC 6.3: a
+    control frame carries no extra fields). Keys must be exact
+    ints: CBOR ``true`` decodes to Python ``True``, which equals
+    and hashes like ``1``, so a plain set comparison would let a
+    boolean key pass as key 1.
+    """
+    if not isinstance(data, dict):
+        return False
+    keys = list(data)
+    if any(type(key) is not int for key in keys):
+        return False
+    required_set = set(required)
+    return required_set <= set(keys) <= required_set | set(optional)
+
+
 def loads_frame(raw: bytes) -> Any:
     """Decode exactly one CBOR value from `raw` (raises on malformed).
 

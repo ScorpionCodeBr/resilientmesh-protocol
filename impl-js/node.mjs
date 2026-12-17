@@ -112,6 +112,7 @@ import {
 import {
   CborFloat,
   FragmentReassembler,
+  MAX_CONTROL_FRAME_BYTES,
   MAX_FRAGMENT_BYTES,
   Packet,
   REASSEMBLY_MAX_CONCURRENT,
@@ -129,6 +130,7 @@ import {
   encodeAck,
   encodeBeacon,
   encodeCbor,
+  encodeFragment,
   encodeRevocation,
   encodeRotation,
   fragmentBytes,
@@ -149,6 +151,7 @@ import {
   decodeRouteUpdate,
   encodeRouteUpdate,
   linkCostForQuality,
+  routeUpdateSigningBytes,
   signRouteUpdate,
 } from "./routing.mjs";
 
@@ -245,6 +248,25 @@ function validateUnicastDestination(destination, what = "destination") {
     throw new TypeError(
       `${what} must be exactly 64 lowercase hex characters`,
     );
+}
+
+// Fit a signed control frame's free-text field (beacon name,
+// revocation reason) inside the 200-byte control-frame limit
+// (SPEC 6.3) BEFORE signing, since the signature covers the text:
+// whole characters only (never half a multibyte character), at
+// most maxChars of them, dropping trailing characters until the
+// signing bytes plus the frame's unsigned overhead (the entries
+// the signature does not cover) fit. A character cap alone does
+// not bound the frame — 32 four-byte characters are 128 bytes.
+function fitSignedText(text, maxChars, signingBytesFor, frameOverhead) {
+  const chars = [...String(text)].slice(0, maxChars);
+  while (
+    chars.length > 0 &&
+    signingBytesFor(chars.join("")).length + frameOverhead >
+      MAX_CONTROL_FRAME_BYTES
+  )
+    chars.pop();
+  return chars.join("");
 }
 
 // The payment bounds sendPaymentIntent enforces at creation,
@@ -1168,19 +1190,24 @@ export class MeshNode {
     const fields = {
       pubkey,
       revoker_pubkey: this.signingPubkey,
-      reason: [...String(reason)].slice(0, MAX_REASON_LEN).join(""),
       timestamp_us: Math.floor(this._now()) * 1000,
       ttl: DEFAULT_TTL,
     };
-    const signingBytes = encodeCbor(
-      new Map([
-        [1, "RMP-REVOKE"],
-        [2, fields.pubkey],
-        [3, fields.revoker_pubkey],
-        [4, fields.reason],
-        [5, fields.timestamp_us],
-      ]),
-    );
+    const signingBytesFor = (text) =>
+      encodeCbor(
+        new Map([
+          [1, "RMP-REVOKE"],
+          [2, fields.pubkey],
+          [3, fields.revoker_pubkey],
+          [4, text],
+          [5, fields.timestamp_us],
+        ]),
+      );
+    // Frame overhead past the signing bytes: the ttl entry
+    // (key + one-byte value) and the signature entry
+    // (key + two-byte header + 64 bytes).
+    fields.reason = fitSignedText(reason, MAX_REASON_LEN, signingBytesFor, 69);
+    const signingBytes = signingBytesFor(fields.reason);
     return encodeRevocation({
       ...fields,
       signature: cryptoSign(null, signingBytes, this._signingPrivateKey),
@@ -1602,20 +1629,30 @@ export class MeshNode {
       encryption_pubkey: this.encryptionPubkey,
       counter: this._beaconCounter,
       timestamp_us: Math.floor(this._now()) * 1000,
-      name: [...this.name].slice(0, MAX_BEACON_NAME_LEN).join(""),
     };
     // The signature covers keys 1-6 as canonical CBOR, as in
-    // rmp/presence.py Beacon.signing_bytes.
-    const signingBytes = encodeCbor(
-      new Map([
-        [1, "RMP-BEACON"],
-        [2, fields.signing_pubkey],
-        [3, fields.encryption_pubkey],
-        [4, fields.counter],
-        [5, fields.timestamp_us],
-        [6, fields.name],
-      ]),
+    // rmp/presence.py Beacon.signing_bytes. The name is fitted to
+    // the 200-byte frame before signing (frame overhead past the
+    // signing bytes is the signature entry: key + two-byte header
+    // + 64 bytes), so a long multibyte name still beacons.
+    const signingBytesFor = (name) =>
+      encodeCbor(
+        new Map([
+          [1, "RMP-BEACON"],
+          [2, fields.signing_pubkey],
+          [3, fields.encryption_pubkey],
+          [4, fields.counter],
+          [5, fields.timestamp_us],
+          [6, name],
+        ]),
+      );
+    fields.name = fitSignedText(
+      this.name,
+      MAX_BEACON_NAME_LEN,
+      signingBytesFor,
+      67,
     );
+    const signingBytes = signingBytesFor(fields.name);
     const frame = encodeBeacon({
       ...fields,
       signature: cryptoSign(null, signingBytes, this._signingPrivateKey),
@@ -1942,13 +1979,17 @@ export class MeshNode {
 
   // Send entries ({destination, metric, seqno}) to direct
   // neighbors as signed route-update frames, at most
-  // MAX_ROUTES_PER_UPDATE entries per frame (a frame must fit a
-  // LoRa frame). Returns the number of frames sent. An empty list
-  // sends nothing.
+  // MAX_ROUTES_PER_UPDATE entries per frame and never over the
+  // 200-byte control-frame limit (SPEC 6.3): two entries with
+  // large seqnos encode past 200 bytes, so chunks are also cut
+  // by encoded size (signing bytes plus the signature entry:
+  // key + two-byte header + 64 bytes). Returns the number of
+  // frames sent. An empty list sends nothing.
   _advertiseEntries(entries) {
     let frames = 0;
-    for (let i = 0; i < entries.length; i += MAX_ROUTES_PER_UPDATE) {
-      const chunk = entries.slice(i, i + MAX_ROUTES_PER_UPDATE);
+    let chunk = [];
+    const flush = () => {
+      if (chunk.length === 0) return;
       const update = signRouteUpdate(chunk, this.signingPubkey, (bytes) =>
         cryptoSign(null, bytes, this._signingPrivateKey),
       );
@@ -1957,7 +1998,21 @@ export class MeshNode {
       });
       this._routeFrameSeq += 1;
       frames += 1;
+      chunk = [];
+    };
+    for (const entry of entries) {
+      if (
+        chunk.length === MAX_ROUTES_PER_UPDATE ||
+        (chunk.length > 0 &&
+          routeUpdateSigningBytes(this.signingPubkey, [...chunk, entry])
+            .length +
+            67 >
+            MAX_CONTROL_FRAME_BYTES)
+      )
+        flush();
+      chunk.push(entry);
     }
+    flush();
     return frames;
   }
 
@@ -2408,6 +2463,14 @@ export class MeshNode {
     const sender =
       typeof fromNode === "string" && fromNode !== "" ? fromNode : null;
     if (frame[0] === 0x7b) return this._receivePacketBytes(frame, sender); // "{": JSON
+    // Control frames fit 200 bytes (SPEC 6.3), so a longer frame
+    // can only be a packet: skip the classification decode and go
+    // straight to the packet decoder, so large junk pays one CBOR
+    // decode, not one per frame type it is checked against. An
+    // oversized control frame lands there too and is rejected —
+    // its marker string is not a packet version.
+    if (frame.length > MAX_CONTROL_FRAME_BYTES)
+      return this._receivePacketBytes(frame, sender);
     let marker;
     try {
       const decoded = decodeCbor(frame);

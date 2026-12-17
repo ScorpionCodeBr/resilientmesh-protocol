@@ -4196,4 +4196,208 @@ class MeshNodeTest {
         assertEquals(broadcastsBefore + 2, transport.broadcastCalls)
         node.stop()
     }
+    @Test
+    fun `control frames over 200 bytes or with extra keys are rejected`() {
+        // SPEC 6.3: a control frame is at most 200 bytes and its
+        // map keys are exactly the keys the encoder writes. The
+        // signature does not cover an extra key, so before this
+        // rule a genuinely signed frame plus unsigned padding was
+        // accepted — and an oversized junk frame was fully
+        // CBOR-decoded once per control-frame type in the receive
+        // dispatch before falling through to the packet decode.
+        // Oracles are the literal 200 and the genuine frames
+        // themselves (signatures verified), never a size formula
+        // copied from the implementation.
+        val alice = Identity.generate("alice")
+        val bob = MeshNode(identity = Identity.generate("bob"))
+
+        fun withExtraKey(raw: ByteArray, value: CborValue): ByteArray {
+            val map = Cbor.decode(raw) as CborValue.Map
+            return Cbor.encode(
+                CborValue.Map(map.entries + (CborValue.IntVal(99) to value)),
+                canonical = true,
+            )
+        }
+        // Small extra key: still within the cap, so only the
+        // exact-key rule can reject it.
+        fun extraKey(raw: ByteArray): ByteArray = withExtraKey(raw, CborValue.IntVal(0))
+        // Same extra key carrying padding: over the cap.
+        fun padded(raw: ByteArray): ByteArray =
+            withExtraKey(raw, CborValue.Bytes(ByteArray(160)))
+
+        val beacon = Beacon.create(alice, 1, name = "alice")
+        assertTrue(beacon.verify())
+        val ack = Ack(
+            packetId = "00".repeat(16), total = 4, received = setOf(0, 1),
+        ).sign(alice.signingKeyPair.private, alice.publicKeyBytes)
+        assertTrue(ack.verify(alice.nodeId))
+        val rotation = RotationAnnouncement.create(alice, Identity.generate("alice-new"))
+        assertTrue(rotation.verify())
+        val revocation = Revocation.create(alice, alice.publicKeyBytes, "lost")
+        assertTrue(revocation.verify())
+        val route = signedUpdate(alice, listOf(RouteEntry("11".repeat(32), 256, 1)))
+        assertTrue(route.verify(alice.nodeId))
+        // Fragment with both optional keys (7 destination, 8 TTL):
+        // the genuine article the exact-key rule must still accept.
+        val fragmentRaw = encodeFragment(
+            Fragment(
+                packetId = "22".repeat(16), index = 0, total = 2,
+                data = "chunk".toByteArray(Charsets.UTF_8),
+                destination = "33".repeat(32), ttl = 5,
+            ),
+        )
+
+        val genuine: List<Pair<String, ByteArray>> = listOf(
+            "beacon" to beacon.toBytes(),
+            "ack" to encodeAck(ack),
+            "rotation" to rotation.toBytes(),
+            "revocation" to revocation.toBytes(),
+            "route" to encodeRouteUpdate(route),
+            "fragment" to fragmentRaw,
+        )
+        val decoders: List<Pair<String, (ByteArray) -> Any>> = listOf(
+            "beacon" to { raw: ByteArray -> Beacon.fromBytes(raw) },
+            "ack" to { raw: ByteArray -> decodeAck(raw) },
+            "rotation" to { raw: ByteArray -> RotationAnnouncement.fromBytes(raw) },
+            "revocation" to { raw: ByteArray -> Revocation.fromBytes(raw) },
+            "route" to { raw: ByteArray -> decodeRouteUpdate(raw) },
+            "fragment" to { raw: ByteArray -> decodeFragment(raw) },
+        )
+        val classifiers: List<Pair<String, (ByteArray) -> Boolean>> = listOf(
+            "beacon" to { raw: ByteArray -> isBeacon(raw) },
+            "ack" to { raw: ByteArray -> isAck(raw) },
+            "rotation" to { raw: ByteArray -> isRotation(raw) },
+            "revocation" to { raw: ByteArray -> isRevocation(raw) },
+            "route" to { raw: ByteArray -> isRouteUpdate(raw) },
+            "fragment" to { raw: ByteArray -> isFragment(raw) },
+        )
+        for ((index, entry) in genuine.withIndex()) {
+            val (name, raw) = entry
+            val decode = decoders[index].second
+            val classify = classifiers[index].second
+            assertTrue(raw.size <= 200, "$name genuine frame is ${raw.size} bytes")
+            decode(raw) // genuine frame accepted
+            assertTrue(classify(raw), "$name genuine frame classified")
+            val small = extraKey(raw)
+            assertTrue(small.size <= 200, "$name extra-key frame is ${small.size} bytes")
+            assertThrows<IllegalArgumentException>("$name extra key accepted") {
+                decode(small)
+            }
+            val big = padded(raw)
+            assertTrue(big.size > 200, "$name padded frame is ${big.size} bytes")
+            assertThrows<IllegalArgumentException>("$name oversized frame accepted") {
+                decode(big)
+            }
+            // Dispatch: over the cap, no classifier claims it (and
+            // none decodes it), so receive reaches the packet
+            // decode exactly once.
+            assertFalse(classify(big), "$name oversized frame classified")
+        }
+        // A non-integer extra key is not an encoder key either.
+        val beaconMap = Cbor.decode(beacon.toBytes()) as CborValue.Map
+        val textKey = Cbor.encode(
+            CborValue.Map(
+                beaconMap.entries + (CborValue.Text("99") to CborValue.IntVal(0)),
+            ),
+            canonical = true,
+        )
+        assertThrows<IllegalArgumentException> { Beacon.fromBytes(textKey) }
+
+        // Oversized with exactly the encoder keys and a genuine
+        // signature, where the frame format allows one: size alone
+        // must reject these. A 32-character name/reason of 3-byte
+        // characters passes the character cap but not the byte cap.
+        val longNameUnsigned = Beacon(
+            nodeId = alice.nodeId,
+            signingPubkey = alice.publicKeyBytes,
+            encryptionPubkey = alice.encryptionPublicKeyBytes,
+            counter = 7,
+            timestampUs = System.currentTimeMillis() * 1000L,
+            name = "€".repeat(32),
+            signature = ByteArray(0),
+        )
+        val longName = longNameUnsigned.copy(
+            signature = alice.sign(longNameUnsigned.signingBytes()),
+        )
+        assertTrue(longName.verify())
+        assertTrue(longName.toBytes().size > 200)
+        assertThrows<IllegalArgumentException> { Beacon.fromBytes(longName.toBytes()) }
+        assertFalse(isBeacon(longName.toBytes()))
+
+        val longReasonUnsigned = Revocation(
+            pubkey = alice.publicKeyBytes,
+            revokerPubkey = alice.publicKeyBytes,
+            reason = "€".repeat(32),
+            timestampUs = System.currentTimeMillis() * 1000L,
+        )
+        val longReason = longReasonUnsigned.copy(
+            signature = alice.sign(longReasonUnsigned.signingBytes()),
+        )
+        assertTrue(longReason.verify())
+        assertTrue(longReason.toBytes().size > 200)
+        assertThrows<IllegalArgumentException> { Revocation.fromBytes(longReason.toBytes()) }
+        assertFalse(isRevocation(longReason.toBytes()))
+
+        // Two route entries with the largest seqnos a peer can
+        // advertise widen the frame past the cap with every field
+        // in range and the signature genuine.
+        val hugeRoute = signedUpdate(
+            alice,
+            listOf(
+                RouteEntry("11".repeat(32), 65535, Int.MAX_VALUE),
+                RouteEntry("22".repeat(32), 65535, Int.MAX_VALUE),
+            ),
+        )
+        assertTrue(hugeRoute.verify(alice.nodeId))
+        assertTrue(encodeRouteUpdate(hugeRoute).size > 200)
+        assertThrows<IllegalArgumentException> {
+            decodeRouteUpdate(encodeRouteUpdate(hugeRoute))
+        }
+        assertFalse(isRouteUpdate(encodeRouteUpdate(hugeRoute)))
+
+        // Node level: an extra-key or oversized beacon teaches the
+        // node no neighbor; the normal beacon does.
+        val carol = Identity.generate("carol")
+        val carolBeacon = Beacon.create(carol, 1, name = "carol").toBytes()
+        bob.receive(extraKey(carolBeacon))
+        assertEquals(emptyList<NeighborInfo>(), bob.neighborInfos())
+        assertEquals("invalid", bob.receive(padded(carolBeacon)))
+        assertEquals(emptyList<NeighborInfo>(), bob.neighborInfos())
+        assertEquals("beacon", bob.receive(carolBeacon))
+        assertEquals(listOf(carol.nodeId), bob.neighborInfos().map { it.nodeId })
+
+        // Sender side: a long multibyte name is truncated whole
+        // characters at a time until the frame fits, and a peer
+        // accepts the result (no split surrogate, no replacement
+        // character).
+        val dave = Identity.generate("dave")
+        val daveBeacon = Beacon.create(dave, 1, name = "🙂".repeat(40))
+        assertTrue(daveBeacon.toBytes().size <= 200)
+        assertTrue(daveBeacon.name.isNotEmpty())
+        assertFalse(daveBeacon.name.contains('�'))
+        assertTrue(
+            daveBeacon.name.codePoints().allMatch { it == "🙂".codePointAt(0) },
+        )
+        assertTrue(Beacon.fromBytes(daveBeacon.toBytes()).verify())
+        assertEquals("beacon", bob.receive(daveBeacon.toBytes()))
+        assertTrue(bob.neighborInfos().any { it.nodeId == dave.nodeId })
+        // Same for a multibyte revocation reason.
+        val daveRevocation = Revocation.create(
+            dave, dave.publicKeyBytes, "🙂".repeat(40),
+        )
+        assertTrue(daveRevocation.toBytes().size <= 200)
+        assertTrue(Revocation.fromBytes(daveRevocation.toBytes()).verify())
+
+        // A packet over 200 bytes is still a packet: the cap is on
+        // control frames, not on receive.
+        val longText = "x".repeat(300)
+        val packet = RmpPacket(
+            PacketType.TEXT, alice.nodeId, alice.publicKeyBytes, bob.nodeId,
+            linkedMapOf("encrypted" to false, "text" to longText),
+        ).sign { alice.sign(it) }
+        assertTrue(packet.toCbor().size > 200)
+        assertEquals("delivered", bob.receive(packet.toCbor()))
+        assertEquals(longText, bob.inbox.last().payload["text"])
+        bob.stop()
+    }
 }

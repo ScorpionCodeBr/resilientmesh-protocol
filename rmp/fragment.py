@@ -123,7 +123,7 @@ from dataclasses import dataclass, field
 
 import cbor2
 
-from rmp.cborframe import loads_frame
+from rmp.cborframe import has_exact_keys, loads_frame
 from rmp.packet import DEFAULT_TTL
 
 # CBOR map keys of a fragment (see the module docstring).
@@ -228,12 +228,20 @@ def decode_fragment(raw: bytes) -> Fragment:
     optional too: when present it must be within ``0..DEFAULT_TTL``;
     a fragment without it is a legacy fragment (``ttl`` is None).
     """
+    if len(raw) > MAX_FRAGMENT_BYTES:
+        raise ValueError(
+            f"fragment frame over {MAX_FRAGMENT_BYTES} bytes: {len(raw)}"
+        )
     try:
         data = loads_frame(raw)
     except Exception as exc:
         raise ValueError(f"fragment is not valid CBOR: {exc}") from exc
     if not isinstance(data, dict) or data.get(_FRAG_MARKER) != FRAGMENT_MARKER:
         raise ValueError("not a fragment")
+    if not has_exact_keys(data, range(1, 7), optional=(7, 8)):
+        raise ValueError(
+            "fragment must carry keys 1..6 plus optional 7 and/or 8"
+        )
     # Field types are exact, never coerced (SPEC section 2.2):
     # index/total/crc once went through int(), so "0", 0.9 and true
     # decoded here to the fragment the sender meant while the
@@ -297,7 +305,7 @@ def is_fragment(raw: bytes) -> bool:
     as their first map value — neither is a fragment. Anything that
     fails to decode as a fragment is simply not one.
     """
-    if not raw or raw[:1] == b"{":
+    if not raw or len(raw) > MAX_FRAGMENT_BYTES or raw[:1] == b"{":
         return False
     try:
         data = loads_frame(raw)

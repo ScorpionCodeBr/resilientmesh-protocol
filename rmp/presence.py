@@ -75,7 +75,7 @@ from dataclasses import dataclass, field
 import cbor2
 
 from rmp import crypto
-from rmp.cborframe import loads_frame
+from rmp.cborframe import has_exact_keys, loads_frame
 
 # CBOR map keys of a beacon frame (see the module docstring).
 _BEACON_MARKER = 1
@@ -178,16 +178,35 @@ class Beacon:
         if counter < 1:
             raise ValueError(f"beacon counter must be >= 1, got {counter}")
         display_name = (identity.name if name is None else name)[:MAX_BEACON_NAME_LEN]
+        ts_us = (
+            timestamp_us
+            if timestamp_us is not None
+            else int(time.time() * 1_000_000)
+        )
+        # The character cap alone does not bound the frame: a
+        # 32-character multibyte name encodes far past the
+        # 200-byte LoRa budget (SPEC 6.3), and a receiver must
+        # reject such a beacon. Shorten by whole characters until
+        # the encoded frame fits; the signature placeholder has
+        # the real signature's length, so the size is exact.
+        while display_name and len(
+            cls(
+                node_id=identity.node_id,
+                signing_pubkey=identity.public_key_bytes,
+                encryption_pubkey=identity.encryption_public_key_bytes,
+                counter=counter,
+                timestamp_us=ts_us,
+                name=display_name,
+                signature=b"\x00" * 64,
+            ).to_bytes()
+        ) > MAX_BEACON_BYTES:
+            display_name = display_name[:-1]
         beacon = cls(
             node_id=identity.node_id,
             signing_pubkey=identity.public_key_bytes,
             encryption_pubkey=identity.encryption_public_key_bytes,
             counter=counter,
-            timestamp_us=(
-                timestamp_us
-                if timestamp_us is not None
-                else int(time.time() * 1_000_000)
-            ),
+            timestamp_us=ts_us,
             name=display_name,
             signature=b"",
         )
@@ -257,12 +276,18 @@ class Beacon:
         ``verify()`` for that, so the caller can tell "malformed" from
         "forged".
         """
+        if len(raw) > MAX_BEACON_BYTES:
+            raise ValueError(
+                f"beacon frame over {MAX_BEACON_BYTES} bytes: {len(raw)}"
+            )
         try:
             data = loads_frame(raw)
         except Exception as exc:
             raise ValueError(f"beacon is not valid CBOR: {exc}") from exc
         if not isinstance(data, dict) or data.get(_BEACON_MARKER) != BEACON_MARKER:
             raise ValueError("not a beacon")
+        if not has_exact_keys(data, range(1, 8)):
+            raise ValueError("beacon must carry exactly keys 1..7")
         try:
             signing_pubkey = data[_BEACON_SIGNING_KEY]
             encryption_pubkey = data[_BEACON_ENCRYPTION_KEY]
@@ -307,7 +332,7 @@ def is_beacon(raw: bytes) -> bool:
     have a different value at key 1. Anything that fails to decode as
     a beacon is simply not one.
     """
-    if not raw or raw[:1] == b"{":
+    if not raw or len(raw) > MAX_BEACON_BYTES or raw[:1] == b"{":
         return False
     try:
         data = loads_frame(raw)

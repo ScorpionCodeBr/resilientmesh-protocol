@@ -115,6 +115,38 @@ internal fun Number.toLongExact(field: String): Long = when (this) {
     else -> toLong()
 }
 
+/**
+ * Exact key set of a control frame (SPEC section 6.3): the map's
+ * keys must be exactly the integer keys the encoder writes —
+ * [required], plus any of [optional] — with no extra, missing,
+ * duplicated or non-integer key. The signature does not cover an
+ * extra key, so tolerating one let a genuinely signed frame carry
+ * unsigned padding (and a second spelling of the same frame) that
+ * the other implementations reject.
+ */
+internal fun CborValue.Map.requireExactIntKeys(
+    frame: String,
+    required: IntRange,
+    optional: IntRange? = null,
+) {
+    val keys = entries.map { entry ->
+        (entry.first as? CborValue.IntVal)?.value
+            ?: throw IllegalArgumentException("$frame keys must be integers")
+    }
+    val allowed = (required.toSet() + (optional?.toSet() ?: emptySet()))
+        .map { it.toLong() }.toSet()
+    if (keys.size != keys.toSet().size ||
+        !keys.containsAll(required.map { it.toLong() }) ||
+        !allowed.containsAll(keys)
+    ) {
+        throw IllegalArgumentException(
+            "$frame keys must be exactly $required" +
+                (if (optional != null) " plus optional $optional" else "") +
+                ", got $keys",
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Encoder
 // ---------------------------------------------------------------------------

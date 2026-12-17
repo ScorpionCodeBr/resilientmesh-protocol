@@ -140,7 +140,7 @@ from dataclasses import dataclass
 import cbor2
 
 from rmp import crypto
-from rmp.cborframe import loads_frame
+from rmp.cborframe import has_exact_keys, loads_frame
 from rmp.presence import LINK_QUALITY_WINDOW
 
 # CBOR map keys of a route-update frame (see the module docstring).
@@ -752,12 +752,18 @@ def decode_route_update(raw: bytes) -> RouteUpdate:
     *genuine* is decided by `RouteUpdate.verify`, which needs the
     expected sender node_id.
     """
+    if len(raw) > MAX_ROUTE_UPDATE_BYTES:
+        raise ValueError(
+            f"route update frame over {MAX_ROUTE_UPDATE_BYTES} bytes: {len(raw)}"
+        )
     try:
         data = loads_frame(raw)
     except Exception as exc:
         raise ValueError(f"route update is not valid CBOR: {exc}") from exc
     if not isinstance(data, dict) or data.get(_ROUTE_MARKER) != ROUTE_MARKER:
         raise ValueError("not a route update")
+    if not has_exact_keys(data, range(1, 5)):
+        raise ValueError("route update must carry exactly keys 1..4")
     try:
         signer_pubkey = data[_ROUTE_SIGNER]
         entries_raw = data[_ROUTE_ENTRIES]
@@ -809,7 +815,7 @@ def is_route_update(raw: bytes) -> bool:
     beacons have a different value at key 1. Anything that fails to
     decode as a route update is simply not one.
     """
-    if not raw or raw[:1] == b"{":
+    if not raw or len(raw) > MAX_ROUTE_UPDATE_BYTES or raw[:1] == b"{":
         return False
     try:
         data = loads_frame(raw)

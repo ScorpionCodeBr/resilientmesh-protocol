@@ -546,6 +546,18 @@ function requireOnlyKeys(map, allowed, what) {
   for (const key of map.keys())
     if (!allowed.includes(key)) fail(`${what} carries unknown key ${key}`);
 }
+// Control frames carry exactly the encoder's keys (SPEC 6.3): every
+// required key present, optional keys only where the frame defines
+// them, and every key an exact integer — a float-, text- or
+// bigint-spelled key is not the integer key it resembles.
+function requireExactKeys(map, required, optional, what) {
+  const allowed = new Set([...required, ...optional]);
+  for (const key of map.keys())
+    if (typeof key !== "number" || !Number.isInteger(key) || !allowed.has(key))
+      fail(`${what} carries unknown key ${String(key)}`);
+  for (const key of required)
+    if (!map.has(key)) fail(`${what} is missing key ${key}`);
+}
 
 // Timestamps: ISO 8601 UTC in JSON/signing form, integer microseconds
 // since the Unix epoch in CBOR (SPEC 2.2 key 7).
@@ -911,16 +923,42 @@ export function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+// Control-frame bound (SPEC 6.3): every control frame — fragment,
+// ACK, beacon, route update, rotation, revocation — fits one
+// 200-byte LoRa frame. Decoders reject a longer frame before any
+// CBOR decoding, so oversized junk costs no decode work, and
+// encoders refuse to emit one.
+export const MAX_CONTROL_FRAME_BYTES = 200;
+
+function requireControlFrameBytes(buf, what) {
+  if (!(buf instanceof Uint8Array)) fail(`${what} frame is not bytes`);
+  if (buf.length > MAX_CONTROL_FRAME_BYTES)
+    fail(
+      `${what} frame is ${buf.length} bytes, over the ` +
+        `${MAX_CONTROL_FRAME_BYTES}-byte control-frame limit`,
+    );
+}
+
+function controlFrameBytes(frame, what) {
+  if (frame.length > MAX_CONTROL_FRAME_BYTES)
+    fail(
+      `${what} frame would be ${frame.length} bytes, over the ` +
+        `${MAX_CONTROL_FRAME_BYTES}-byte control-frame limit`,
+    );
+  return frame;
+}
+
 // Fragment bounds (SPEC section 6.5, rmp/fragment.py): a fragment
 // fits one 200-byte LoRa frame, carries at most 118 bytes of packet,
 // and a packet is at most 128 fragments.
-export const MAX_FRAGMENT_BYTES = 200;
+export const MAX_FRAGMENT_BYTES = MAX_CONTROL_FRAME_BYTES;
 export const FRAGMENT_PAYLOAD_BYTES = 118;
 export const MAX_FRAGMENTS_PER_PACKET = 128;
 
 export function decodeFragment(buf) {
+  requireControlFrameBytes(buf, "fragment");
   const map = requireMap(decodeCbor(buf), "fragment");
-  requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7, 8], "fragment");
+  requireExactKeys(map, [1, 2, 3, 4, 5, 6], [7, 8], "fragment");
   if (mapField(map, 1, "fragment") !== "RMP-FRAG") fail("not a fragment frame");
   const packet_id = requireBytes(
     mapField(map, 2, "fragment"),
@@ -960,7 +998,7 @@ export function encodeFragment(fragment) {
     map.set(7, Buffer.from(fragment.destination, "hex"));
   if (fragment.ttl !== null && fragment.ttl !== undefined)
     map.set(8, fragment.ttl);
-  return encodeCbor(map);
+  return controlFrameBytes(encodeCbor(map), "fragment");
 }
 
 // Split an encoded packet into fragment frames of at most maxBytes
@@ -1166,9 +1204,13 @@ export class FragmentReassembler {
 // string; the signature covers a prefix of the keys as canonical CBOR
 // (the ttl, where present, is unsigned so relays can decrement it).
 
-function signedFrame(buf, marker, what) {
+function signedFrame(buf, marker, what, requiredKeys) {
+  // The 200-byte bound is checked before decoding: an oversized
+  // control frame is rejected without paying a CBOR decode for it.
+  requireControlFrameBytes(buf, what);
   const map = requireMap(decodeCbor(buf), what);
   if (mapField(map, 1, what) !== marker) fail(`not a ${what} frame`);
+  requireExactKeys(map, requiredKeys, [], what);
   return map;
 }
 
@@ -1182,8 +1224,7 @@ function prefixSigningBytes(map, lastKey) {
 // 5:ttl, 6:signer_pubkey, 7:signature over keys 1-4}. Only the
 // packet's destination may ACK it.
 export function decodeAck(buf) {
-  const map = signedFrame(buf, "RMP-ACK", "ACK");
-  requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7], "ACK");
+  const map = signedFrame(buf, "RMP-ACK", "ACK", [1, 2, 3, 4, 5, 6, 7]);
   const packet_id = requireBytes(mapField(map, 2, "ACK"), 16, "ACK packet_id").toString("hex");
   const total = Number(requireInt(mapField(map, 3, "ACK"), "ACK total"));
   const bitmap = requireBytes(mapField(map, 4, "ACK"), null, "ACK bitmap");
@@ -1249,16 +1290,19 @@ export function encodeAck(ack) {
     fail("ACK must be signed before encoding");
   const bitmap = Buffer.alloc(Math.ceil(ack.total / 8));
   for (const i of ack.received) bitmap[i >> 3] |= 1 << (i & 7);
-  return encodeCbor(
-    new Map([
-      [1, "RMP-ACK"],
-      [2, Buffer.from(ack.packet_id, "hex")],
-      [3, ack.total],
-      [4, bitmap],
-      [5, ack.ttl],
-      [6, ack.signer_pubkey],
-      [7, ack.signature],
-    ]),
+  return controlFrameBytes(
+    encodeCbor(
+      new Map([
+        [1, "RMP-ACK"],
+        [2, Buffer.from(ack.packet_id, "hex")],
+        [3, ack.total],
+        [4, bitmap],
+        [5, ack.ttl],
+        [6, ack.signer_pubkey],
+        [7, ack.signature],
+      ]),
+    ),
+    "ACK",
   );
 }
 
@@ -1266,8 +1310,7 @@ export function encodeAck(ack) {
 // 3:encryption_pubkey, 4:counter, 5:timestamp_us, 6:name,
 // 7:signature over keys 1-6}.
 export function decodeBeacon(buf) {
-  const map = signedFrame(buf, "RMP-BEACON", "beacon");
-  requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7], "beacon");
+  const map = signedFrame(buf, "RMP-BEACON", "beacon", [1, 2, 3, 4, 5, 6, 7]);
   const signing_pubkey = requireBytes(mapField(map, 2, "beacon"), 32, "beacon signing_pubkey");
   const encryption_pubkey = requireBytes(mapField(map, 3, "beacon"), 32, "beacon encryption_pubkey");
   const counter = Number(requireInt(mapField(map, 4, "beacon"), "beacon counter"));
@@ -1290,16 +1333,19 @@ export function decodeBeacon(buf) {
 }
 
 export function encodeBeacon(beacon) {
-  return encodeCbor(
-    new Map([
-      [1, "RMP-BEACON"],
-      [2, beacon.signing_pubkey],
-      [3, beacon.encryption_pubkey],
-      [4, beacon.counter],
-      [5, beacon.timestamp_us],
-      [6, beacon.name],
-      [7, beacon.signature],
-    ]),
+  return controlFrameBytes(
+    encodeCbor(
+      new Map([
+        [1, "RMP-BEACON"],
+        [2, beacon.signing_pubkey],
+        [3, beacon.encryption_pubkey],
+        [4, beacon.counter],
+        [5, beacon.timestamp_us],
+        [6, beacon.name],
+        [7, beacon.signature],
+      ]),
+    ),
+    "beacon",
   );
 }
 
@@ -1307,8 +1353,7 @@ export function encodeBeacon(beacon) {
 // 3:new_pubkey, 4:new_enc_pubkey, 5:timestamp_us, 6:ttl,
 // 7:signature by the old key over keys 1-5}.
 export function decodeRotation(buf) {
-  const map = signedFrame(buf, "RMP-ROTATE", "rotation");
-  requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7], "rotation");
+  const map = signedFrame(buf, "RMP-ROTATE", "rotation", [1, 2, 3, 4, 5, 6, 7]);
   const old_pubkey = requireBytes(mapField(map, 2, "rotation"), 32, "rotation old_pubkey");
   const new_pubkey = requireBytes(mapField(map, 3, "rotation"), 32, "rotation new_pubkey");
   const new_enc_pubkey = requireBytes(mapField(map, 4, "rotation"), 32, "rotation new_enc_pubkey");
@@ -1332,16 +1377,19 @@ export function decodeRotation(buf) {
 }
 
 export function encodeRotation(rotation) {
-  return encodeCbor(
-    new Map([
-      [1, "RMP-ROTATE"],
-      [2, rotation.old_pubkey],
-      [3, rotation.new_pubkey],
-      [4, rotation.new_enc_pubkey],
-      [5, rotation.timestamp_us],
-      [6, rotation.ttl],
-      [7, rotation.signature],
-    ]),
+  return controlFrameBytes(
+    encodeCbor(
+      new Map([
+        [1, "RMP-ROTATE"],
+        [2, rotation.old_pubkey],
+        [3, rotation.new_pubkey],
+        [4, rotation.new_enc_pubkey],
+        [5, rotation.timestamp_us],
+        [6, rotation.ttl],
+        [7, rotation.signature],
+      ]),
+    ),
+    "rotation",
   );
 }
 
@@ -1350,8 +1398,7 @@ export function encodeRotation(rotation) {
 // keys 1-5}. Counts only when the revoker is the key itself or a
 // trusted official key.
 export function decodeRevocation(buf) {
-  const map = signedFrame(buf, "RMP-REVOKE", "revocation");
-  requireOnlyKeys(map, [1, 2, 3, 4, 5, 6, 7], "revocation");
+  const map = signedFrame(buf, "RMP-REVOKE", "revocation", [1, 2, 3, 4, 5, 6, 7]);
   const pubkey = requireBytes(mapField(map, 2, "revocation"), 32, "revocation pubkey");
   const revoker_pubkey = requireBytes(mapField(map, 3, "revocation"), 32, "revocation revoker_pubkey");
   const reason = requireText(mapField(map, 4, "revocation"), "revocation reason");
@@ -1386,16 +1433,19 @@ export function decodeRevocation(buf) {
 }
 
 export function encodeRevocation(revocation) {
-  return encodeCbor(
-    new Map([
-      [1, "RMP-REVOKE"],
-      [2, revocation.pubkey],
-      [3, revocation.revoker_pubkey],
-      [4, revocation.reason],
-      [5, revocation.timestamp_us],
-      [6, revocation.ttl],
-      [7, revocation.signature],
-    ]),
+  return controlFrameBytes(
+    encodeCbor(
+      new Map([
+        [1, "RMP-REVOKE"],
+        [2, revocation.pubkey],
+        [3, revocation.revoker_pubkey],
+        [4, revocation.reason],
+        [5, revocation.timestamp_us],
+        [6, revocation.ttl],
+        [7, revocation.signature],
+      ]),
+    ),
+    "revocation",
   );
 }
 
@@ -1437,8 +1487,7 @@ export function routeUpdateSigningBytes(signerPubkey, entries) {
 }
 
 export function decodeRouteUpdate(buf) {
-  const map = signedFrame(buf, "RMP-ROUTE", "route update");
-  requireOnlyKeys(map, [1, 2, 3, 4], "route update");
+  const map = signedFrame(buf, "RMP-ROUTE", "route update", [1, 2, 3, 4]);
   const signer_pubkey = requireBytes(mapField(map, 2, "route update"), 32, "route signer_pubkey");
   const rawEntries = mapField(map, 3, "route update");
   if (!Array.isArray(rawEntries) || rawEntries.length > MAX_ROUTES_PER_UPDATE)
@@ -1492,19 +1541,22 @@ export function encodeRouteUpdate(update) {
       `route update has ${update.entries.length} entries, at most ` +
         `${MAX_ROUTES_PER_UPDATE} fit a LoRa frame — split the table`,
     );
-  return encodeCbor(
-    new Map([
-      [1, "RMP-ROUTE"],
-      [2, update.signer_pubkey],
-      [
-        3,
-        sortedRouteEntries(update.entries).map((e) => [
-          Buffer.from(e.destination, "hex"),
-          e.metric,
-          e.seqno,
-        ]),
-      ],
-      [4, update.signature],
-    ]),
+  return controlFrameBytes(
+    encodeCbor(
+      new Map([
+        [1, "RMP-ROUTE"],
+        [2, update.signer_pubkey],
+        [
+          3,
+          sortedRouteEntries(update.entries).map((e) => [
+            Buffer.from(e.destination, "hex"),
+            e.metric,
+            e.seqno,
+          ]),
+        ],
+        [4, update.signature],
+      ]),
+    ),
+    "route update",
   );
 }

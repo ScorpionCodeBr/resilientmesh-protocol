@@ -66,6 +66,8 @@ import {
   REASSEMBLY_TIMEOUT_MS,
   canonicalJson,
   decodeAck,
+  decodeBeacon,
+  decodeCbor,
   decodeFragment,
   decodeRevocation,
   decodeRotation,
@@ -3569,6 +3571,196 @@ check("schema-valid but untranscodable packet relays as JSON, else stored", () =
   // raise; the packet stays queued.
   smallFrame.retryPending();
   assert.equal(smallFrame.pending.length, 1);
+});
+
+check("control frames over 200 bytes or with extra keys are rejected", () => {
+  // SPEC 6.3: every control frame fits one 200-byte LoRa frame and
+  // carries exactly the encoder's keys. The frames below are
+  // genuinely signed (the extra key rides outside the signed
+  // prefix, which is exactly why it must be rejected on shape),
+  // so rejection cannot be blamed on a bad signature.
+  const signer = Identity.generate("signer");
+  const other = Identity.generate("other");
+  const nowUs = Date.now() * 1000;
+  const signedFrame = (entries, unsignedEntries, signatureKey) =>
+    encodeCbor(
+      new Map([
+        ...entries,
+        ...unsignedEntries,
+        [signatureKey, signer.sign(encodeCbor(new Map(entries)))],
+      ]),
+    );
+  const beaconEntries = (name) => [
+    [1, "RMP-BEACON"],
+    [2, signer.signingPubkey],
+    [3, signer.encryptionPubkey],
+    [4, 1],
+    [5, nowUs],
+    [6, name],
+  ];
+  const beacon = signedFrame(beaconEntries("Ana"), [], 7);
+  const ack = signedFrame(
+    [
+      [1, "RMP-ACK"],
+      [2, Buffer.from("ab".repeat(16), "hex")],
+      [3, 2],
+      [4, Buffer.from([0b11])],
+    ],
+    [
+      [5, 5],
+      [6, signer.signingPubkey],
+    ],
+    7,
+  );
+  const rotation = signedFrame(
+    [
+      [1, "RMP-ROTATE"],
+      [2, signer.signingPubkey],
+      [3, other.signingPubkey],
+      [4, other.encryptionPubkey],
+      [5, nowUs],
+    ],
+    [[6, 5]],
+    7,
+  );
+  const revocationEntries = (reason) => [
+    [1, "RMP-REVOKE"],
+    [2, other.signingPubkey],
+    [3, signer.signingPubkey],
+    [4, reason],
+    [5, nowUs],
+  ];
+  const revocation = signedFrame(revocationEntries("compromised"), [[6, 5]], 7);
+  const routeEntries = (entries) => [
+    [1, "RMP-ROUTE"],
+    [2, signer.signingPubkey],
+    [3, entries],
+  ];
+  const route = signedFrame(
+    routeEntries([[Buffer.from(other.nodeId, "hex"), 256, 1]]),
+    [],
+    4,
+  );
+  const fragment = encodeFragment({
+    packet_id: "ab".repeat(16),
+    index: 0,
+    total: 1,
+    chunk: Buffer.from("hi"),
+    destination: other.nodeId,
+    ttl: 5,
+  });
+  // The genuine frames decode and verify.
+  assert.equal(decodeBeacon(beacon).verify(), true);
+  assert.equal(decodeAck(ack).verify(signer.nodeId), true);
+  assert.equal(decodeRotation(rotation).verify(), true);
+  assert.equal(
+    decodeRevocation(revocation).verify(new Set([signer.signingPubkey])),
+    true,
+  );
+  assert.equal(decodeRouteUpdate(route).verify(signer.nodeId), true);
+  assert.equal(decodeFragment(fragment).chunk.toString(), "hi");
+  // A fragment without the optional keys 7/8 still decodes.
+  assert.equal(
+    decodeFragment(
+      encodeFragment({
+        packet_id: "ab".repeat(16),
+        index: 0,
+        total: 1,
+        chunk: Buffer.from("hi"),
+      }),
+    ).destination,
+    null,
+  );
+
+  const withExtraKey = (frame, key, value) => {
+    const map = decodeCbor(frame);
+    map.set(key, value);
+    return encodeCbor(map);
+  };
+  const cases = [
+    ["beacon", beacon, decodeBeacon, 8],
+    ["ack", ack, decodeAck, 8],
+    ["rotation", rotation, decodeRotation, 8],
+    ["revocation", revocation, decodeRevocation, 8],
+    ["route update", route, decodeRouteUpdate, 5],
+    ["fragment", fragment, decodeFragment, 9],
+  ];
+  for (const [name, frame, decode, extraKey] of cases) {
+    assert.ok(frame.length <= 200, `${name} frame fits 200 bytes`);
+    const extra = withExtraKey(frame, extraKey, 1);
+    assert.ok(extra.length <= 200, `${name} extra-key variant stays small`);
+    assert.throws(() => decode(extra), /unknown key/, name);
+    const oversized = withExtraKey(frame, extraKey, Buffer.alloc(160));
+    assert.ok(oversized.length > 200, `${name} oversized variant is over`);
+    assert.throws(() => decode(oversized), /200-byte/, name);
+    // The size gate runs before CBOR decoding: 201 bytes that are
+    // not CBOR at all still fail on size, not on syntax.
+    assert.throws(() => decode(Buffer.alloc(201, 0xff)), /200-byte/, name);
+  }
+  // Genuinely signed oversized frames with no extra key: a long
+  // beacon name, a long revocation reason, and two route entries
+  // whose seqnos encode wide.
+  const oversizedBeacon = signedFrame(beaconEntries("A".repeat(80)), [], 7);
+  assert.ok(oversizedBeacon.length > 200);
+  assert.throws(() => decodeBeacon(oversizedBeacon), /200-byte/);
+  const oversizedRevocation = signedFrame(
+    revocationEntries("r".repeat(80)),
+    [[6, 5]],
+    7,
+  );
+  assert.ok(oversizedRevocation.length > 200);
+  assert.throws(() => decodeRevocation(oversizedRevocation), /200-byte/);
+  const oversizedRoute = signedFrame(
+    routeEntries([
+      [Buffer.from(other.nodeId, "hex"), 65_535, Number.MAX_SAFE_INTEGER],
+      [Buffer.from(signer.nodeId, "hex"), 65_535, Number.MAX_SAFE_INTEGER],
+    ]),
+    [],
+    4,
+  );
+  assert.ok(oversizedRoute.length > 200);
+  assert.throws(() => decodeRouteUpdate(oversizedRoute), /200-byte/);
+  assert.equal(isRouteUpdate(route), true);
+  assert.equal(isRouteUpdate(oversizedRoute), false);
+
+  // Node level: an extra-key or oversized beacon teaches no
+  // neighbor; the normal beacon does. A packet over 200 bytes is
+  // still a packet and still delivered.
+  const receiver = new MeshNode({ name: "receiver" });
+  assert.equal(receiver.receive(withExtraKey(beacon, 8, 1)), "invalid");
+  assert.equal(receiver.receive(oversizedBeacon), "invalid");
+  assert.equal(receiver.neighbors.size, 0);
+  assert.equal(receiver.receive(beacon), "beacon");
+  assert.deepEqual([...receiver.neighbors.keys()], [signer.nodeId]);
+  const { node: sender, frames: sent } = capturingNode({ name: "sender" });
+  sender.sendText(receiver.nodeId, "x".repeat(300), {
+    recipientEncKey: receiver.encryptionPubkey,
+  });
+  assert.ok(sent[0].length > 200, "the packet really is over 200 bytes");
+  assert.equal(receiver.receive(sent[0]), "delivered");
+  assert.equal(receiver.inbox[0].text, "x".repeat(300));
+
+  // The sender never emits over 200: a 32-character name of
+  // four-byte characters truncates to whole characters that fit,
+  // and the peer accepts the beacon.
+  const { node: loud } = capturingNode({ name: "\u{1F600}".repeat(32) });
+  const loudBeacon = loud.sendBeacon();
+  assert.ok(loudBeacon.length <= 200);
+  const heard = decodeBeacon(loudBeacon);
+  assert.ok([...heard.name].length < 32);
+  assert.ok([...heard.name].every((ch) => ch === "\u{1F600}"));
+  assert.equal(heard.verify(), true);
+  const peer = new MeshNode({ name: "peer" });
+  assert.equal(peer.receive(loudBeacon), "beacon");
+  assert.equal(peer.neighbors.get(loud.nodeId).name, heard.name);
+  // Same for a revocation reason of multibyte characters.
+  const { node: revoker } = capturingNode({ name: "revoker" });
+  const loudRevocation = revoker.revokeSelf("\u{1F600}".repeat(32));
+  assert.ok(loudRevocation.length <= 200);
+  const decodedRevocation = decodeRevocation(loudRevocation);
+  assert.ok([...decodedRevocation.reason].length < 32);
+  assert.ok([...decodedRevocation.reason].every((ch) => ch === "\u{1F600}"));
+  assert.equal(decodedRevocation.verify(), true);
 });
 
 console.log(`\n${checks} checks passed`);

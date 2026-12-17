@@ -146,6 +146,9 @@ use crate::{
     Revocation, Rotation, RouteEntry, RouteUpdate, Value, MAX_ACK_TTL, MAX_CONCURRENT_REASSEMBLIES,
     MAX_FRAGMENT_BYTES, MAX_REASSEMBLED_BYTES, REASSEMBLY_TIMEOUT_MS,
 };
+pub use crate::{
+    MAX_BEACON_BYTES, MAX_REVOCATION_BYTES, MAX_ROTATION_BYTES, MAX_ROUTE_UPDATE_BYTES,
+};
 
 pub const DEFAULT_TTL: i32 = 5;
 pub const BROADCAST_DESTINATION: &str = "*";
@@ -192,6 +195,12 @@ pub const CONTROL_FRAME_BUDGET: usize = 256;
 pub const CONTROL_FRAME_WINDOW_MS: i64 = 60_000;
 const MAX_TRACKED_BEACON_SENDERS: usize = 1_024;
 const MAX_BEACON_NAME_LEN: usize = 32;
+/// Largest frame any control type (beacon, fragment, ACK, route
+/// update, rotation, revocation) may occupy: one 200-byte LoRa
+/// frame (SPEC 6.3). Each control decoder enforces its own
+/// MAX_*_BYTES cap of the same value before decoding; this is
+/// the shared bound receive classification checks first.
+const MAX_CONTROL_FRAME_BYTES: usize = 200;
 // Distance-vector routing (SPEC section 4.7, rmp/routing.py).
 /// Cost of one perfect link, in metric units (Babel's units).
 pub const LINK_COST: i64 = 256;
@@ -215,8 +224,6 @@ pub const MAX_SEEN_DESTINATIONS: usize = 1_024;
 /// Routes one update frame carries at most: 2 entries are 192
 /// bytes and fit a 200-byte LoRa frame; 3 are 231 and do not.
 pub const MAX_ROUTES_PER_UPDATE: usize = 2;
-/// Largest frame a route update may occupy (the LoRa frame size).
-pub const MAX_ROUTE_UPDATE_BYTES: usize = 200;
 // Fragment ACKs and retransmission (SPEC section 6.6, rmp/ack.py
 // and rmp/node.py): every table below is bounded, oldest entries
 // evicted first, so a flood of fragments or ACKs cannot grow
@@ -231,12 +238,6 @@ pub const MAX_COMPLETED_FRAGMENTS: usize = 256;
 pub const MAX_LAST_ACK_SENT: usize = 256;
 // Key rotation and revocation (SPEC section 4.6, rmp/rotation.py
 // and rmp/node.py): every cap below is the Python reference's.
-/// Largest frame a rotation announcement may occupy (the LoRa
-/// frame size). A rotation is 197 bytes.
-pub const MAX_ROTATION_BYTES: usize = 200;
-/// Largest frame a revocation may occupy (the LoRa frame size).
-/// A revocation with a short reason is 175 bytes.
-pub const MAX_REVOCATION_BYTES: usize = 200;
 /// Longest revocation reason, in characters: a short label
 /// ("compromised", "lost", "retired"), not a paragraph.
 pub const MAX_REASON_LEN: usize = 32;
@@ -408,6 +409,27 @@ fn coordinate_in_range(value: Option<&Value>, low: f64, high: f64) -> bool {
 /// reserved packet type (SPEC section 2): no API creates one,
 /// so only its unicast destination is checked (in
 /// `packet_schema_valid`).
+/// The control-frame marker (key 1) of a frame that could be a
+/// control frame, or `None` when it cannot be one. A frame over
+/// MAX_CONTROL_FRAME_BYTES is never a control frame (SPEC 6.3)
+/// and is answered `None` WITHOUT decoding it, so large junk
+/// reaches the packet decoder exactly once; only a frame that
+/// fits the cap pays the classification decode. `None` also
+/// covers undecodable bytes and CBOR without a text key 1 —
+/// those are the packet decoder's to reject.
+fn control_marker(frame: &[u8]) -> Option<String> {
+    if frame.len() > MAX_CONTROL_FRAME_BYTES {
+        return None;
+    }
+    match decode_cbor(frame) {
+        Ok(decoded) => match decoded.get_int_key(1) {
+            Some(Value::Text(marker)) => Some(marker.clone()),
+            _ => None,
+        },
+        Err(_) => None,
+    }
+}
+
 fn payload_schema_valid(packet: &Packet) -> bool {
     if !matches!(packet.payload, Value::Map(_)) {
         return false;
@@ -2745,7 +2767,12 @@ impl MeshNode {
     // Build and sign a revocation of `revoked_pubkey` with this
     // node's key (self-revocation when it is the node's own key,
     // an official revocation otherwise). The reason is truncated
-    // to MAX_REASON_LEN characters.
+    // to MAX_REASON_LEN characters, and further (whole
+    // characters only) until the encoded frame fits
+    // MAX_REVOCATION_BYTES: 32 multibyte characters are up to
+    // 128 bytes of reason and would push the frame past the
+    // 200-byte LoRa cap receivers now enforce (SPEC 6.3), so a
+    // sender must never emit a revocation its peers reject.
     fn create_revocation(
         &mut self,
         revoked_pubkey: [u8; 32],
@@ -2761,6 +2788,15 @@ impl MeshNode {
             ttl: MAX_KEY_FRAME_TTL,
             signature: vec![0u8; 64],
         };
+        // The dummy signature has the real signature's length,
+        // so the encoded size measured here is the size signed
+        // below; truncation happens before signing because the
+        // reason is signed content.
+        while encode_revocation(&revocation)
+            .map_or(false, |frame| frame.len() > MAX_REVOCATION_BYTES)
+        {
+            revocation.reason.pop();
+        }
         let signing_bytes = revocation
             .signing_bytes()
             .map_err(|e| NodeError(e.to_string()))?;
@@ -3223,6 +3259,19 @@ impl MeshNode {
             name: self.name.chars().take(MAX_BEACON_NAME_LEN).collect(),
             signature: vec![0u8; 64],
         };
+        // Truncate the name further (whole characters only)
+        // until the encoded frame fits MAX_BEACON_BYTES: 32
+        // multibyte characters are up to 128 bytes of name and
+        // would push the frame past the 200-byte LoRa cap
+        // receivers now enforce (SPEC 6.3), so a sender must
+        // never emit a beacon its peers reject. The dummy
+        // signature has the real signature's length, so the
+        // size measured here is the size signed below, and the
+        // truncation happens before signing because the name
+        // is signed content.
+        while encode_beacon(&beacon).map_or(false, |frame| frame.len() > MAX_BEACON_BYTES) {
+            beacon.name.pop();
+        }
         // The signature covers keys 1-6 as canonical CBOR, as in
         // rmp/presence.py Beacon.signing_bytes.
         let signing_bytes = beacon
@@ -3539,7 +3588,16 @@ impl MeshNode {
     // nothing.
     fn advertise_entries(&mut self, entries: Vec<(String, i64, i64)>) -> NodeResult<usize> {
         let mut frames = 0;
-        for chunk in entries.chunks(MAX_ROUTES_PER_UPDATE) {
+        // Two entries fit the 200-byte cap at ordinary metric /
+        // sequence-number widths; a chunk whose entries encode
+        // wider (a sequence number near i64::MAX) is split and
+        // retried one entry per frame rather than emitted over
+        // MAX_ROUTE_UPDATE_BYTES, which receivers reject
+        // (SPEC 6.3).
+        let mut chunks: Vec<Vec<(String, i64, i64)>> =
+            entries.chunks(MAX_ROUTES_PER_UPDATE).map(<[_]>::to_vec).collect();
+        chunks.reverse();
+        while let Some(chunk) = chunks.pop() {
             let mut sorted: Vec<(String, i64, i64)> = chunk.to_vec();
             sorted.sort_by(|a, b| a.0.cmp(&b.0));
             let mut update = RouteUpdate {
@@ -3559,6 +3617,12 @@ impl MeshNode {
                 .map_err(|e| NodeError(e.to_string()))?;
             update.signature = self.identity.sign(&signing_bytes).to_vec();
             let frame = encode_route_update(&update).map_err(|e| NodeError(e.to_string()))?;
+            if frame.len() > MAX_ROUTE_UPDATE_BYTES && chunk.len() > 1 {
+                for entry in chunk.into_iter().rev() {
+                    chunks.push(vec![entry]);
+                }
+                continue;
+            }
             self.transmit_frame(&frame);
             frames += 1;
         }
@@ -4274,12 +4338,17 @@ impl MeshNode {
         if frame[0] == b'{' {
             return self.receive_packet_bytes(frame, from); // JSON packet
         }
-        let marker = match decode_cbor(frame) {
-            Ok(decoded) => match decoded.get_int_key(1) {
-                Some(Value::Text(marker)) => marker.clone(),
-                _ => return self.receive_packet_bytes(frame, from),
-            },
-            Err(_) => return ReceiveStatus::Invalid,
+        // Control frames fit one 200-byte LoRa frame (SPEC 6.3),
+        // so classification never decodes a longer frame: a
+        // large junk frame reaches the packet decoder exactly
+        // once instead of paying a full CBOR decode per control
+        // type first, and a genuine packet over 200 bytes is
+        // likewise decoded once, as a packet. An oversized
+        // would-be control frame falls through to the packet
+        // decoder and is invalid there, exactly as its own
+        // decoder rejects it on length.
+        let Some(marker) = control_marker(frame) else {
+            return self.receive_packet_bytes(frame, from);
         };
         match marker.as_str() {
             "RMP-BEACON" => self.handle_beacon(frame),
@@ -7720,6 +7789,217 @@ mod tests {
         // copy forwards nothing.
         assert_eq!(b.receive(&rotation_frame), ReceiveStatus::Rotation);
         assert_eq!(b_frames.borrow().len(), 4);
+    }
+
+
+    #[test]
+    fn control_frames_over_200_bytes_or_extra_keys_are_rejected() {
+        // SPEC 6.3: every control frame (beacon, ACK, rotation,
+        // revocation, route update, fragment) fits one 200-byte
+        // LoRa frame and carries exactly the keys its encoder
+        // writes. A frame over 200 bytes is rejected on length
+        // before decoding, and an extra key is rejected even
+        // when small and the signature over the signed prefix
+        // is genuine — the extra key is unsigned content. The
+        // oracle is the literal 200 and the genuine signed
+        // frames below, not the implementation's own constants.
+        // Simulation only: frames are captured, no radio.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _b_frames, _) = capturing_node("B", 2);
+        let c = plain_node("C", 3);
+        a.send_beacon().unwrap();
+        let beacon_frame = a_frames.borrow()[0].clone();
+        let ack_frame = signed_ack(&a, &"00".repeat(16), 2, vec![0], MAX_ACK_TTL);
+        let rotation_frame = encode_rotation(&make_rotation(&a, &c)).unwrap();
+        let revocation_frame = encode_revocation(&make_revocation(&a, &a)).unwrap();
+        let route_frame = signed_route_frame(&a, vec![(&b.node_id, 0, 1)]);
+        let fragment_frame = encode_fragment(&Fragment {
+            packet_id: "00".repeat(16),
+            index: 0,
+            total: 1,
+            chunk: b"hi".to_vec(),
+            destination: Some(b.node_id.clone()),
+            ttl: Some(DEFAULT_TTL),
+        })
+        .unwrap();
+        // The genuine frames all decode: the variants below are
+        // rejected for the extra key / the length, nothing else.
+        assert!(decode_beacon(&beacon_frame).unwrap().verify());
+        assert!(decode_ack(&ack_frame).unwrap().verify_signer());
+        assert!(decode_rotation(&rotation_frame).unwrap().verify());
+        assert!(decode_revocation(&revocation_frame).unwrap().verify(&[]));
+        assert!(decode_route_update(&route_frame)
+            .unwrap()
+            .verify(&a.node_id));
+        assert!(decode_fragment(&fragment_frame).is_ok());
+
+        // The same frame with one more map entry. The signature
+        // covers only the encoder's keys, so it stays genuine;
+        // only the key set (small variant) or the length
+        // (padded variant) is wrong.
+        fn with_extra_key(frame: &[u8], value: Value) -> Vec<u8> {
+            let Value::Map(mut entries) = decode_cbor(frame).unwrap() else {
+                panic!("control frame is not a CBOR map");
+            };
+            entries.push((Value::Int(99), value));
+            encode_cbor(&Value::Map(entries)).unwrap()
+        }
+        let cases: Vec<(&str, Vec<u8>, fn(&[u8]) -> bool)> = vec![
+            (
+                "beacon",
+                beacon_frame.clone(),
+                |f| decode_beacon(f).is_err(),
+            ),
+            ("ack", ack_frame, |f| decode_ack(f).is_err()),
+            (
+                "rotation",
+                rotation_frame,
+                |f| decode_rotation(f).is_err(),
+            ),
+            (
+                "revocation",
+                revocation_frame,
+                |f| decode_revocation(f).is_err(),
+            ),
+            (
+                "route update",
+                route_frame,
+                |f| decode_route_update(f).is_err(),
+            ),
+            (
+                "fragment",
+                fragment_frame,
+                |f| decode_fragment(f).is_err(),
+            ),
+        ];
+        for (name, frame, rejects) in &cases {
+            assert!(
+                frame.len() <= 200,
+                "genuine {name} frame is {} bytes",
+                frame.len()
+            );
+            let extra = with_extra_key(frame, Value::Int(0));
+            assert!(
+                extra.len() <= 200,
+                "extra-key {name} variant is {} bytes; it must stay \
+                 small so only the key set can reject it",
+                extra.len()
+            );
+            assert!(rejects(&extra), "{name} with an extra key was accepted");
+            let oversized = with_extra_key(frame, Value::Bytes(vec![0u8; 160]));
+            assert!(
+                oversized.len() > 200,
+                "oversized {name} variant is {} bytes",
+                oversized.len()
+            );
+            assert!(
+                rejects(&oversized),
+                "{name} over 200 bytes was accepted"
+            );
+        }
+        // Keys must be exact integers too: a text key is an
+        // extra key however small the frame stays.
+        let Value::Map(mut entries) = decode_cbor(&beacon_frame).unwrap() else {
+            panic!("beacon frame is not a CBOR map");
+        };
+        entries.push((Value::text("x"), Value::Int(0)));
+        let text_key = encode_cbor(&Value::Map(entries)).unwrap();
+        assert!(text_key.len() <= 200);
+        assert!(decode_beacon(&text_key).is_err());
+
+        // Oversized with exactly the encoder's keys and a
+        // genuine signature over the oversized content itself:
+        // only the length can reject these.
+        let mut long_beacon = decode_beacon(&beacon_frame).unwrap();
+        long_beacon.name = "n".repeat(64);
+        long_beacon.signature = a
+            .identity
+            .sign(&long_beacon.signing_bytes().unwrap())
+            .to_vec();
+        assert!(long_beacon.verify(), "long-name beacon is genuinely signed");
+        let long_beacon_frame = encode_beacon(&long_beacon).unwrap();
+        assert!(long_beacon_frame.len() > 200);
+        assert!(decode_beacon(&long_beacon_frame).is_err());
+        let mut long_revocation = make_revocation(&a, &a);
+        long_revocation.reason = "r".repeat(64);
+        long_revocation.signature = a
+            .identity
+            .sign(&long_revocation.signing_bytes().unwrap())
+            .to_vec();
+        assert!(long_revocation.verify(&[]));
+        let long_revocation_frame = encode_revocation(&long_revocation).unwrap();
+        assert!(long_revocation_frame.len() > 200);
+        assert!(decode_revocation(&long_revocation_frame).is_err());
+        // Three route entries do not fit one frame (two are
+        // ~192 bytes); the signature over all three is genuine.
+        let long_route_frame = signed_route_frame(
+            &a,
+            vec![(&a.node_id, 0, 1), (&b.node_id, 256, 1), (&c.node_id, 512, 1)],
+        );
+        assert!(long_route_frame.len() > 200);
+        assert!(decode_route_update(&long_route_frame).is_err());
+
+        // Node level: classification answers a frame over 200
+        // bytes without decoding it, so neither variant teaches
+        // a neighbor; the normal beacon still does, and a
+        // genuine packet over 200 bytes is still delivered.
+        assert_eq!(
+            control_marker(&beacon_frame).as_deref(),
+            Some("RMP-BEACON")
+        );
+        assert_eq!(control_marker(&long_beacon_frame), None);
+        assert_eq!(
+            b.receive(&with_extra_key(&beacon_frame, Value::Int(0))),
+            ReceiveStatus::Invalid
+        );
+        assert!(b.neighbors().is_empty(), "extra-key beacon taught a neighbor");
+        assert_eq!(b.receive(&long_beacon_frame), ReceiveStatus::Invalid);
+        assert!(b.neighbors().is_empty(), "oversized beacon taught a neighbor");
+        assert_eq!(b.receive(&beacon_frame), ReceiveStatus::Beacon);
+        assert_eq!(b.neighbors().len(), 1);
+        assert_eq!(b.neighbors()[0].node_id, a.node_id);
+        a.send_text(&b.node_id.clone(), &"x".repeat(300), Encryption::Plain)
+            .unwrap();
+        let packet_frame = a_frames.borrow().last().unwrap().clone();
+        assert!(packet_frame.len() > 200);
+        assert_eq!(control_marker(&packet_frame), None);
+        assert_eq!(b.receive(&packet_frame), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some("x".repeat(300).as_str()));
+
+        // Sender side: a name of 40 four-byte characters is
+        // truncated in whole characters so the emitted beacon
+        // fits 200 bytes, verifies, and is accepted by a peer;
+        // the same holds for a revocation reason.
+        let (mut crab, _crab_frames, _) = capturing_node(&"🦀".repeat(40), 4);
+        let crab_frame = crab.send_beacon().unwrap();
+        assert!(
+            crab_frame.len() <= 200,
+            "multibyte-name beacon is {} bytes",
+            crab_frame.len()
+        );
+        let decoded = decode_beacon(&crab_frame).unwrap();
+        assert!(decoded.verify());
+        assert!(!decoded.name.is_empty());
+        assert!(decoded.name.chars().count() <= 32);
+        assert!(decoded.name.chars().all(|ch| ch == '🦀'));
+        let (mut peer, _peer_frames, _) = capturing_node("peer", 5);
+        assert_eq!(peer.receive(&crab_frame), ReceiveStatus::Beacon);
+        assert_eq!(peer.neighbors().len(), 1);
+        assert_eq!(peer.neighbors()[0].node_id, crab.node_id);
+
+        let (mut doomed, doomed_frames, _) = capturing_node("doomed", 6);
+        doomed.revoke_self(&"🦀".repeat(40)).unwrap();
+        let revocation_frame = doomed_frames.borrow().last().unwrap().clone();
+        assert!(
+            revocation_frame.len() <= 200,
+            "multibyte-reason revocation is {} bytes",
+            revocation_frame.len()
+        );
+        let decoded = decode_revocation(&revocation_frame).unwrap();
+        assert!(decoded.verify(&[]));
+        assert!(!decoded.reason.is_empty());
+        assert!(decoded.reason.chars().count() <= 32);
+        assert!(decoded.reason.chars().all(|ch| ch == '🦀'));
     }
 
     // -- distance-vector routing (SPEC section 4.7) --------------------

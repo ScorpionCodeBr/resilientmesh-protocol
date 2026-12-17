@@ -159,8 +159,20 @@ cap equals the fragment-reassembly cap (section 6.5), so a packet
 that could never arrive fragmented cannot arrive whole either —
 without it, an unfragmented multi-megabyte packet bypassed the
 reassembly cap and the per-origin packet-count rate limit (section
-4.5) became a byte flood. Every other frame type is already capped
-at 200 bytes. A sender whose packet would exceed the cap must not
+4.5) became a byte flood. Every other frame type — ACK, beacon,
+route update, rotation, revocation, fragment — is capped at
+**200 bytes** (`MAX_*_BYTES`, section 6.3) at the receiver too: a
+longer control frame is malformed and must be rejected before CBOR
+decoding, so dispatch on a large frame never pays repeated decodes
+trying each control type — large junk reaches only the packet
+decoder, once. Control frames also carry exactly the encoder's
+keys (ACK/beacon/rotation/revocation 1–7, route update 1–4,
+fragment 1–6 plus optional 7/8), with exact-integer keys; an extra
+key is malformed even on a genuinely signed frame. Senders must
+never emit an over-cap control frame: beacon names and revocation
+reasons are shortened by whole characters until the frame fits,
+and a route chunk whose wide metric/seqno encodings would exceed
+the cap is split into single-entry frames. A sender whose packet would exceed the cap must not
 send it as one frame; in practice the fragmentation path already
 keeps reassembled packets at or under the same bound, so nothing
 legitimate is lost. The behavioral conformance matrix pins the same
