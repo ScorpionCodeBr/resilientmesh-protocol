@@ -245,20 +245,48 @@ object Cbor {
                 for (item in value.items) writeValue(out, item, canonical)
             }
             is CborValue.Map -> {
-                val entries = if (canonical) {
-                    value.entries.sortedWith(Comparator { a, b ->
-                        val ka = encode(a.first, canonical = true)
-                        val kb = encode(b.first, canonical = true)
-                        val byLength = ka.size - kb.size
-                        if (byLength != 0) byLength else compareBytesUnsigned(ka, kb)
-                    })
+                writeHead(out, 5, value.entries.size.toLong())
+                if (canonical) {
+                    // Each key encoded once, then sorted on those
+                    // bytes and written from them. The comparator
+                    // used to re-encode both keys on every
+                    // comparison -- a fresh stream and byte array
+                    // per key per comparison, the same key encoded
+                    // as many times as the sort touched it, then
+                    // encoded once more to write it (measured
+                    // Dec/2026 on the JVM, shared loaded machine,
+                    // main-thread CPU over repeated runs, simulation
+                    // only: a 1,024-entry text-key map -- the frame
+                    // entry cap -- encoded canonically in roughly a
+                    // third of the CPU, an int-key one in roughly
+                    // two thirds, and an ordinary packet, whose maps
+                    // are small, some 15-20% less).
+                    // The order is the old one exactly -- shortest
+                    // encoded key first, then bytewise unsigned,
+                    // a stable sort so equal keys keep their given
+                    // order -- and the bytes written are the
+                    // encoder's own, so the output is unchanged; a
+                    // test holds it against the re-encoding
+                    // comparator as oracle.
+                    val keyed = value.entries
+                        .map { (k, v) -> encode(k, canonical = true) to v }
+                        .sortedWith(Comparator { a, b ->
+                            val byLength = a.first.size - b.first.size
+                            if (byLength != 0) {
+                                byLength
+                            } else {
+                                compareBytesUnsigned(a.first, b.first)
+                            }
+                        })
+                    for ((k, v) in keyed) {
+                        out.write(k)
+                        writeValue(out, v, canonical = true)
+                    }
                 } else {
-                    value.entries
-                }
-                writeHead(out, 5, entries.size.toLong())
-                for ((k, v) in entries) {
-                    writeValue(out, k, canonical)
-                    writeValue(out, v, canonical)
+                    for ((k, v) in value.entries) {
+                        writeValue(out, k, canonical = false)
+                        writeValue(out, v, canonical = false)
+                    }
                 }
             }
         }

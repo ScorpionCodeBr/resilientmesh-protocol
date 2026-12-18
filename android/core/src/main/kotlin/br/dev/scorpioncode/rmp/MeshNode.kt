@@ -5438,6 +5438,68 @@ const val DEFAULT_MAX_PACKETS = 500
  * a node option, in all four implementations. */
 const val DEFAULT_MAX_STORE_BYTES = 8_000_000
 
+/** One queued entry as cap enforcement reads it: its key, when it
+ * was stored and the bytes it charges. Internal so the tests can
+ * hold [storeCapVictims] against the naive loop it replaced. */
+internal class StoreCapRow(
+    val key: Pair<String, String>,
+    val storedAtMs: Long,
+    val bytes: Int,
+)
+
+/**
+ * The keys cap enforcement drops, in the order it drops them:
+ * exactly the evictions the one-at-a-time loop made -- rescan for
+ * the oldest unprotected entry (stored_at, ties earliest
+ * inserted), drop it, repeat while either cap is exceeded and
+ * more than one entry remains -- chosen in one sort instead of
+ * refiltering and rescanning the whole queue per victim. On load
+ * the file cap admits tens of thousands of minimal packets
+ * against a 500-packet queue, and that loop was quadratic in the
+ * excess (measured Dec/2026 on the JVM, shared loaded machine,
+ * main-thread CPU, simulation only: loading 5,000 / 10,000 /
+ * 20,000 valid minimal packets took about 0.72 / 2.8 / 9.8 s of
+ * CPU while parsing the 20,000-entry file took about 0.08 s --
+ * the excess growing with the square, at startup, before the
+ * node answers anything; sorted once, the same loads took
+ * about 0.12 / 0.20 / 0.41 s of CPU -- linear in the file,
+ * some 24 times less at 20,000 entries, the rest being the
+ * parse and the per-packet re-spelling the load cap already
+ * bounds). Victims are the loop's
+ * order and the count is where the loop stopped: one entry left,
+ * both caps holding, or only the protected entry un-dropped.
+ * [rows] are in insertion order, [totalBytes] their exact byte
+ * sum, and the caps arrive already coerced to at least 0. A test
+ * holds survivors, order and count against the naive loop.
+ */
+internal fun storeCapVictims(
+    rows: List<StoreCapRow>,
+    countCap: Int,
+    byteCap: Long,
+    totalBytes: Long,
+    protected: Pair<String, String>?,
+): List<Pair<String, String>> {
+    if (rows.size <= 1 || (rows.size <= countCap && totalBytes <= byteCap)) {
+        return emptyList()
+    }
+    val order = rows.indices
+        .filter { rows[it].key != protected }
+        .sortedWith(Comparator { a, b ->
+            val byAge = rows[a].storedAtMs.compareTo(rows[b].storedAtMs)
+            if (byAge != 0) byAge else a - b
+        })
+    val victims = ArrayList<Pair<String, String>>()
+    var remaining = rows.size
+    var bytes = totalBytes
+    for (index in order) {
+        if (remaining <= 1 || (remaining <= countCap && bytes <= byteCap)) break
+        victims.add(rows[index].key)
+        bytes -= rows[index].bytes
+        remaining -= 1
+    }
+    return victims
+}
+
 class PacketStore(
     val maxAgeSeconds: Int = DEFAULT_MAX_AGE_SECONDS,
     val maxPackets: Int = DEFAULT_MAX_PACKETS,
@@ -5608,33 +5670,42 @@ class PacketStore(
     }
 
     /**
-     * Evict oldest first until both caps hold -- a loop, not one
-     * eviction, because one large packet can put the queue many
-     * packets past the byte cap. Oldest is by stored_at, ties in
-     * insertion order, as the count cap always read it. The
-     * [protected] entry (the one just added or replaced, or the
-     * newest on load) is never the one dropped, and the loop
-     * stops at one entry: the newest packet is kept even when it
-     * alone exceeds the cap, exactly as the inbox keeps the
-     * just-delivered message. Evictions count in [evicted].
-     * There is no per-origin quota: a flood of large packets
-     * evicts honest queued mail faster than the count cap did,
-     * the same trust model as before, declared rather than
-     * smuggled into a new rule here.
+     * Evict oldest first until both caps hold -- never one
+     * eviction only, because one large packet can put the queue
+     * many packets past the byte cap. Oldest is by stored_at,
+     * ties in insertion order, as the count cap always read it.
+     * The [protected] entry (the one just added or replaced, or
+     * the newest on load) is never the one dropped, and
+     * enforcement stops at one entry: the newest packet is kept
+     * even when it alone exceeds the cap, exactly as the inbox
+     * keeps the just-delivered message. Evictions count in
+     * [evicted]. There is no per-origin quota: a flood of large
+     * packets evicts honest queued mail faster than the count
+     * cap did, the same trust model as before, declared rather
+     * than smuggled into a new rule here. The victims are chosen
+     * in one sort ([storeCapVictims], which records why and what
+     * the rescan per victim cost on load); a queue already
+     * within both caps -- the ordinary add -- pays only the two
+     * comparisons below, as it always did. Survivors keep their
+     * insertion order: removal from the linked map moves nothing
+     * else.
      */
     private fun evictPastCaps(protected: Pair<String, String>?) {
         val countCap = maxPackets.coerceAtLeast(0)
         val byteCap = maxBytes.coerceAtLeast(0).toLong()
-        while (entries.size > 1 &&
-            (entries.size > countCap || totalBytes > byteCap)
+        if (entries.size <= 1 ||
+            (entries.size <= countCap && totalBytes <= byteCap)
         ) {
-            val oldest = entries.entries
-                .filter { it.key != protected }
-                .minByOrNull { it.value.storedAtMs }
-                ?.key ?: break
-            removeEntry(oldest)
-            evicted += 1
+            return
         }
+        val victims = storeCapVictims(
+            entries.map { (key, entry) ->
+                StoreCapRow(key, entry.storedAtMs, entry.bytes)
+            },
+            countCap, byteCap, totalBytes, protected,
+        )
+        for (victim in victims) removeEntry(victim)
+        evicted += victims.size
     }
 
     /**

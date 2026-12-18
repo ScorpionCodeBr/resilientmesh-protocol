@@ -4229,6 +4229,254 @@ check("store load trims past the byte cap without quarantine", () => {
   });
 });
 
+check("store cap enforcement matches the naive one-at-a-time loop", () => {
+  // The oracle is the original loop, transcribed plainly: rescan
+  // the whole queue for the oldest unprotected entry (a strict
+  // `<` from Infinity, so ties go to the earliest-inserted and a
+  // non-finite stored_at is never picked), drop it, repeat while
+  // either cap is exceeded and more than one entry remains. The
+  // sort-once implementation must leave the same survivors in
+  // the same insertion order, count the same evictions and keep
+  // the same byte accounting -- across ties (-0 against 0
+  // included), a protected entry that is the oldest or the
+  // newest, an absent or undefined protected key, one packet
+  // alone past the byte cap, count-only, bytes-only and both
+  // caps together, exact boundaries, and queues already within
+  // both caps. Rows go straight into the store's maps: the
+  // eviction rule reads keys, stored_at and charged bytes only,
+  // and the load and add paths that fill those maps for real are
+  // checked around this one.
+  const naive = (rows, maxPackets, maxBytes, protectedKey) => {
+    const kept = [...rows];
+    let storedBytes = rows.reduce((sum, row) => sum + row[2], 0);
+    let evicted = 0;
+    while (
+      kept.length > 1 &&
+      (kept.length > maxPackets || storedBytes > maxBytes)
+    ) {
+      let oldest = -1;
+      let oldestAt = Infinity;
+      for (let i = 0; i < kept.length; i++) {
+        if (kept[i][0] === protectedKey) continue;
+        if (kept[i][1] < oldestAt) {
+          oldestAt = kept[i][1];
+          oldest = i;
+        }
+      }
+      if (oldest < 0) break;
+      storedBytes -= kept[oldest][2];
+      kept.splice(oldest, 1);
+      evicted += 1;
+    }
+    return { keys: kept.map((row) => row[0]), evicted, storedBytes };
+  };
+  const run = (label, rows, maxPackets, maxBytes, protectedKey) => {
+    const store = new PacketStore({ maxPackets, maxBytes });
+    for (const [key, storedAt, bytes] of rows) {
+      store._entries.set(key, {
+        destination: "dest",
+        packet: {},
+        stored_at: storedAt,
+        attempts: 0,
+      });
+      store._entryBytes.set(key, bytes);
+      store._packetBuffer.set(key, Buffer.from("x"));
+      store._storedBytes += bytes;
+    }
+    store._enforceCaps(protectedKey);
+    const expected = naive(rows, maxPackets, maxBytes, protectedKey);
+    const where =
+      `${label}: rows=${rows.map((row) => row.join("/")).join(" ")} ` +
+      `caps=${maxPackets}/${maxBytes} protected=${String(protectedKey)}`;
+    assert.deepEqual([...store._entries.keys()], expected.keys, where);
+    assert.equal(store.evicted, expected.evicted, where);
+    assert.equal(store._storedBytes, expected.storedBytes, where);
+    // The side maps leave with the entry, never behind it.
+    assert.deepEqual([...store._entryBytes.keys()], expected.keys, where);
+    assert.deepEqual([...store._packetBuffer.keys()], expected.keys, where);
+    return expected;
+  };
+  const huge = 1_000_000_000;
+  // Ties, -0 against 0 among them: earliest-inserted goes first.
+  assert.deepEqual(
+    run("ties", [["a", -0, 10], ["b", 0, 10], ["c", -0, 10],
+                 ["d", 1, 10], ["e", 1, 10]], 2, huge, "e").keys,
+    ["d", "e"],
+  );
+  // The protected entry oldest (a replacement keeping its
+  // stored_at) and newest (a fresh add, or load's newest).
+  assert.deepEqual(
+    run("protected oldest", [["a", 0, 10], ["b", 1, 10], ["c", 2, 10],
+                             ["d", 3, 10]], 2, huge, "a").keys,
+    ["a", "d"],
+  );
+  assert.deepEqual(
+    run("protected newest", [["a", 0, 10], ["b", 1, 10], ["c", 2, 10],
+                             ["d", 3, 10]], 2, huge, "d").keys,
+    ["c", "d"],
+  );
+  // No such key, and none at all (load of an empty queue spells
+  // it undefined): nothing is spared, the last entry still stays.
+  run("absent protected", [["a", 0, 900], ["b", 1, 900], ["c", 2, 900]],
+      500, 100, "absent");
+  run("undefined protected", [["a", 0, 10], ["b", 1, 10]], 1, huge, undefined);
+  // One packet larger than the whole byte budget, kept alone --
+  // protected as the newest, and as the oldest.
+  assert.deepEqual(
+    run("alone past byte cap", [["a", 0, 100], ["b", 1, 100],
+                                ["c", 2, 5_000]], 500, 1_000, "c").keys,
+    ["c"],
+  );
+  assert.deepEqual(
+    run("oldest past byte cap", [["a", 0, 5_000], ["b", 1, 100],
+                                 ["c", 2, 100]], 500, 1_000, "a").keys,
+    ["a"],
+  );
+  // Each cap alone, then both, each the stricter once.
+  run("count only", [["a", 3, 10], ["b", 1, 10], ["c", 2, 10], ["d", 0, 10]],
+      2, huge, "a");
+  run("bytes only", [["a", 3, 400], ["b", 1, 400], ["c", 2, 400],
+                     ["d", 0, 400]], 500, 900, "a");
+  run("both, count stricter", [["a", 0, 100], ["b", 1, 100], ["c", 2, 100],
+                               ["d", 3, 100]], 2, 350, "d");
+  run("both, bytes stricter", [["a", 0, 100], ["b", 1, 100], ["c", 2, 100],
+                               ["d", 3, 100]], 3, 250, "d");
+  // Exactly at either cap is within it, including landing
+  // exactly on the byte cap partway through the evictions.
+  assert.equal(
+    run("exact caps", [["a", 0, 100], ["b", 1, 100]], 2, 200, "b").evicted,
+    0,
+  );
+  run("lands exact", [["a", 0, 100], ["b", 1, 100], ["c", 2, 100]],
+      500, 200, "c");
+  run("within caps", [["a", 0, 10]], 500, huge, "a");
+  run("single past byte cap", [["a", 0, 5_000]], 500, 100, "a");
+  run("empty", [], 500, 100, undefined);
+  // A stored_at the old scan could never pick -- Infinity or
+  // NaN, from a broken injected clock, never from a store file
+  // -- is still never a victim, even left over the cap.
+  assert.deepEqual(
+    run("non-finite", [["a", NaN, 10], ["b", Infinity, 10], ["c", 1, 10],
+                       ["d", 2, 10], ["e", 3, 10]], 1, huge, "e").keys,
+    ["a", "b", "e"],
+  );
+  run("minus infinity", [["a", -Infinity, 10], ["b", -Infinity, 10],
+                         ["c", 0, 10]], 1, huge, "c");
+  // Deterministic rounds over the same shapes: a fixed-seed
+  // generator, stamps chosen for ties, the cap shapes rotated
+  // so count-only, bytes-only, both tight and both generous all
+  // occur by construction, not by luck.
+  let state = 0x2545f491;
+  const next = () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state >>> 8;
+  };
+  const stamps = [-0, 0, 1, 1, 1, 2.5, 3, 3, 4, 10, 99, 99,
+                  NaN, Infinity, -Infinity];
+  for (let round = 0; round < 400; round++) {
+    const n = next() % 41;
+    const rows = Array.from({ length: n }, (_, i) => [
+      `k${i}`,
+      stamps[next() % stamps.length],
+      1 + (next() % 900),
+    ]);
+    const [maxPackets, maxBytes] = [
+      [1 + (next() % 12), huge],
+      [1000, 1 + (next() % 6_000)],
+      [1 + (next() % 12), 1 + (next() % 6_000)],
+      [1 + (next() % 50), 1 + (next() % 30_000)],
+    ][round % 4];
+    const pick = next() % 5;
+    const protectedKey =
+      pick === 0 ? "absent"
+      : pick === 1 ? undefined
+      : n === 0 ? undefined
+      : pick === 2 ? "k0"
+      : pick === 3 ? `k${n - 1}`
+      : `k${next() % n}`;
+    run(`round ${round}`, rows, maxPackets, maxBytes, protectedKey);
+  }
+});
+
+check("store load trims a large queue once, eviction not quadratic", () => {
+  withTempDir((dir) => {
+    // A hand-grown file far past the count cap, through the real
+    // load path: 50 entries already expired (dropped, never
+    // counted as evictions) and 2,000 live ones against a
+    // 500-packet queue. One packet dict rekeyed under 2,050
+    // origins -- load validates a stored packet's shape and
+    // ttl_proof, not its signature, which the node checked when
+    // the packet arrived. The survivors are exactly the newest
+    // 500 in file order, and a trim with nothing clamped owes
+    // no save: the file's bytes are what they were.
+    const nowMs = 1_700_000_000_000;
+    const nowSeconds = nowMs / 1000;
+    const { packets } = storeTestPackets(["ordinary queued mail"]);
+    const dict = packets[0].toDict();
+    const entries = {};
+    for (let i = 0; i < 50; i++)
+      entries[`k-x${i}`] = {
+        packet: { ...dict, origin: `x${i}` },
+        stored_at: nowSeconds - 90_000 - i,
+        attempts: 0,
+      };
+    for (let i = 0; i < 2_000; i++)
+      entries[`k-o${i}`] = {
+        packet: { ...dict, origin: `o${i}` },
+        stored_at: nowSeconds - 2_000 + i,
+        attempts: 0,
+      };
+    const path = join(dir, "store.json");
+    writeFileSync(path, JSON.stringify(entries), "utf8");
+    const before = readFileSync(path);
+    const store = new PacketStore({
+      path,
+      maxAgeSeconds: 86_400,
+      now: () => nowMs,
+    });
+    assert.equal(store.lastLoadError, null);
+    assert.equal(store.evicted, 1_500);
+    assert.deepEqual(
+      [...store._entries.keys()],
+      Array.from(
+        { length: 500 },
+        (_, i) => `o${1_500 + i}:${packets[0].packet_id}`,
+      ),
+    );
+    assert.ok(readFileSync(path).equals(before), "a trim alone rewrote the file");
+  });
+  // The scaling bound, on the eviction itself: 40,000 entries
+  // in no particular age order against a 500-packet queue. The
+  // rescanning loop walked roughly 800 million map entries here
+  // (the 20,000-entry load alone measured about 7 s of CPU,
+  // Dec/2026, shared machine); sorting once is tens of
+  // milliseconds. Best of three, and a bound only the quadratic
+  // could cross, so a loaded machine does not flake it; the
+  // survivors are asserted, not just the time.
+  let best = Infinity;
+  for (let rep = 0; rep < 3; rep++) {
+    const store = new PacketStore({ maxPackets: 500, maxBytes: 1_000_000_000 });
+    for (let i = 0; i < 40_000; i++) {
+      store._entries.set(`k${i}`, {
+        destination: "dest",
+        packet: {},
+        stored_at: (i * 7_919) % 40_000,
+        attempts: 0,
+      });
+      store._entryBytes.set(`k${i}`, 300);
+      store._storedBytes += 300;
+    }
+    const started = performance.now();
+    store._enforceCaps("k0");
+    best = Math.min(best, performance.now() - started);
+    assert.equal(store._entries.size, 500);
+    assert.equal(store.evicted, 39_500);
+    assert.equal(store._entries.has("k0"), true); // protected, age 0
+    assert.equal(store._storedBytes, 500 * 300);
+  }
+  assert.ok(best < 2_000, `40,000-entry eviction took ${best.toFixed(1)} ms`);
+});
+
 check("store load cap: exact cap loads, cap+1 refused untouched", () => {
   // The declared cap, pinned as literals from the contract
   // (4 * maxBytes + 1,000,000 + 65,536), not recomputed.

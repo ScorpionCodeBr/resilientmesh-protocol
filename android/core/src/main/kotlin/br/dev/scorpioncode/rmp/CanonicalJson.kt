@@ -167,16 +167,47 @@ object CanonicalJson {
     }
 }
 
-/** Compare two strings by Unicode code point (like Python's string sort). */
+/**
+ * Compare two strings by Unicode code point (like Python's string
+ * sort), walking both in place. This is the comparator behind
+ * every canonical-JSON key sort and the store file's key sort, and
+ * it used to materialize both strings' whole code-point arrays on
+ * every comparison -- a stream and an int array per key per
+ * comparison, for keys that usually differ in their first
+ * characters (measured Dec/2026 on the JVM, shared loaded
+ * machine, main-thread CPU over repeated runs, simulation
+ * only: sorting a full queue's 500 store keys took roughly a
+ * quarter of the CPU, and spelling an ordinary packet dict,
+ * whose maps are small, roughly a third less).
+ * The verdict is the old one exactly, sign and magnitude: the
+ * first differing code points' difference, else the code-point
+ * counts' difference. `codePointAt` reads an unpaired surrogate
+ * as itself, as the code-point stream did, so even ill-formed
+ * strings order as before; a test holds this against the array
+ * form as oracle.
+ */
 fun compareCodePoints(a: String, b: String): Int {
-    val ac = a.codePoints().toArray()
-    val bc = b.codePoints().toArray()
-    val n = minOf(ac.size, bc.size)
-    for (i in 0 until n) {
-        val d = ac[i] - bc[i]
-        if (d != 0) return d
+    var i = 0
+    var j = 0
+    while (i < a.length && j < b.length) {
+        val ac = a.codePointAt(i)
+        val bc = b.codePointAt(j)
+        if (ac != bc) return ac - bc
+        i += Character.charCount(ac)
+        j += Character.charCount(bc)
     }
-    return ac.size - bc.size
+    // One string is a code-point prefix of the other: the old
+    // counts' difference, so count only what remains.
+    var rest = 0
+    while (i < a.length) {
+        i += Character.charCount(a.codePointAt(i))
+        rest += 1
+    }
+    while (j < b.length) {
+        j += Character.charCount(b.codePointAt(j))
+        rest -= 1
+    }
+    return rest
 }
 
 // ---------------------------------------------------------------------------

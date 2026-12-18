@@ -2758,6 +2758,59 @@ limiting against DoS; no PKI/automatic key exchange.
   library tests + 48 vector tests, demo ALL SCENARIOS PASSED;
   Kotlin was untouched and its unit suite and live interop were
   not re-run, declared).
+* **No implementation evicts quadratically at startup any more, and
+  the entry cap is designed with numbers (Dec/2026):** response-speed
+  round, simulation only, shared loaded machine, CPU time quoted.
+  (1) Kotlin's two read-only findings from the previous round are
+  fixed with the compiled core tested, plus the allocation-free
+  comparator candidate: load-time cap eviction refiltered and
+  rescanned the whole queue per victim (20,000 valid minimal packets
+  took about 9.8 s of CPU to load against 0.08 s to parse; sorted
+  once, about 0.41 s, linear -- its rekey and clamped-key check were
+  already hash lookups, so Kotlin had one quadratic, not Rust's
+  three), the canonical-CBOR comparator re-encoded both keys on
+  every comparison (a 1,024-entry text-key map now encodes in roughly
+  a third of the CPU, an ordinary packet some 15-20% less), and the
+  code-point comparator behind every canonical-JSON and store key
+  sort materialized both strings' code-point arrays per comparison
+  (a full queue's 500 keys sort in roughly a quarter of the CPU).
+  Equivalence: victims, survivors and eviction count held against the
+  naive one-at-a-time loop over 600 deterministic rounds (ties,
+  protected oldest, absent protected key, zero caps, one packet past
+  the byte cap), canonical CBOR bytes against the re-encoding
+  comparator over a 435-key corpus, code-point order against the
+  materialized arrays including unpaired surrogates. (2) Measuring
+  the entry cap found a defect the previous round had not named:
+  JavaScript eviction also rescanned the whole map per victim
+  (20,000 minimal valid entries about 7.0 s of CPU, a file at the
+  byte cap extrapolated past two minutes). Victims are now chosen in
+  one stable sort, as in Python and Rust -- same survivors, order,
+  eviction count and byte accounting against the naive loop as
+  oracle, including the old scan's quirk that a non-finite stamp is
+  never a victim; the same load took about 1.2 s of CPU, linear
+  parse and validation only, an honest 500-packet queue unchanged
+  within noise (about 85 ms). Its rekey, clamped-key check and byte
+  accounting were checked already linear. (3) The store-file entry
+  cap was measured in Python, JavaScript and Rust at the declared
+  byte cap (103,378 minimal valid entries, 2.85 million tiny members,
+  one 16.5-million-item array, honest 500-packet queues including a
+  max-container one): the linear remainder is still seconds of CPU
+  and up to roughly 20x the file in memory at startup, and a cap
+  enforced only after parsing would not save the hand parsers'
+  parse. Designed, not yet implemented: two caps refused intact
+  (never trimmed to cap), top-level entries at four times the packet
+  cap plus 512 and total containers at 1,040 times the packet cap
+  plus 65,536, inside the hand parsers and after the platform parse
+  in Python, with the declared break that shrinking a configuration
+  past those multiples refuses the file untouched instead of trimming
+  it. That implementation, in all four languages with the compiled
+  Kotlin core, is the named next slice; the payment queue's same
+  shape and Python's depth pre-scan cost (about 2.3 s of CPU at the
+  cap) are separate named residuals. Simulation only -- no radio
+  claim (469 Kotlin :core tests on the JVM, 0 failures; 87 JS wire
+  checks + 148 node checks + 13 transport checks; Python and Rust
+  code untouched and their suites not re-run, nor the :app module or
+  Kotlin live interop, declared).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

@@ -884,23 +884,57 @@ export class PacketStore {
   // protected entry, the one just added or replaced (on load,
   // the newest), so that packet is kept even alone over the
   // byte cap. Evictions count in `evicted`, as they always have.
+  //
+  // The same evictions the one-at-a-time loop made, chosen in
+  // one sort instead of rescanning the whole map per victim, as
+  // the Python and Rust stores do: on load the file byte cap
+  // admits some 103,000 minimal valid packets against a
+  // 500-packet queue, and that loop was quadratic in the excess
+  // (measured Dec/2026 in simulation, shared loaded machine,
+  // CPU time: loading 20,000 minimal valid entries took about
+  // 7.0 s, most of it the rescans, and a file at the cap
+  // extrapolated past two minutes at startup, before the node
+  // answers anything; sorted once, the same 20,000-entry load
+  // took about 1.2 s of CPU, the linear parse and validation
+  // only, and an honest 500-packet queue loaded unchanged
+  // within noise, about 85 ms either way). The victim order is
+  // exactly the loop's: stored_at never changes while caps are
+  // enforced, the sort is stable so ties keep insertion order
+  // (-0 tying with 0 included, the comparison being the loop's
+  // own `<` rather than a subtraction), the protected entry is
+  // never among the victims, and the stopping condition is
+  // rechecked before every eviction against the running byte
+  // total `_deleteEntry` maintains, never a re-summed one. An
+  // entry the loop could never pick stays unpickable: its scan
+  // started at Infinity and took a strict `<`, so a stored_at
+  // of Infinity or NaN — unreachable from a store file, which
+  // load refuses non-finite and clamps, but reachable from a
+  // broken injected clock on add — is never a victim, even
+  // when that leaves the queue over a cap, as before. A queue
+  // already within both caps returns before collecting
+  // anything, so an ordinary add pays no sort. A check in
+  // test-node.mjs holds survivors, order, `evicted` and the
+  // byte accounting against the naive loop. What this does not
+  // bound is the linear part: a file at the byte cap still
+  // parses and validates every entry once, seconds of CPU and
+  // the memory to match — an entry cap for the store file is a
+  // separate four-implementation decision, not this fix.
   _enforceCaps(protectedKey) {
-    while (
+    const overCaps = () =>
       this._entries.size > 1 &&
       (this._entries.size > this.maxPackets ||
-        this._storedBytes > this.maxBytes)
-    ) {
-      let oldestKey = null;
-      let oldestAt = Infinity;
-      for (const [key, entry] of this._entries) {
-        if (key === protectedKey) continue;
-        if (entry.stored_at < oldestAt) {
-          oldestAt = entry.stored_at;
-          oldestKey = key;
-        }
-      }
-      if (oldestKey === null) break;
-      this._deleteEntry(oldestKey);
+        this._storedBytes > this.maxBytes);
+    if (!overCaps()) return;
+    const victims = [];
+    for (const [key, entry] of this._entries) {
+      if (key === protectedKey) continue;
+      if (!(entry.stored_at < Infinity)) continue;
+      victims.push([key, entry.stored_at]);
+    }
+    victims.sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+    for (const [key] of victims) {
+      if (!overCaps()) break;
+      this._deleteEntry(key);
       this.evicted += 1;
     }
   }
