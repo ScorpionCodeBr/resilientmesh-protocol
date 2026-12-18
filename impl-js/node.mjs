@@ -145,6 +145,7 @@ import {
   FragmentReassembler,
   MAX_CONTROL_FRAME_BYTES,
   MAX_FRAGMENT_BYTES,
+  MAX_WIRE_COUNTER,
   Packet,
   REASSEMBLY_MAX_CONCURRENT,
   REASSEMBLY_MAX_TOTAL_BYTES,
@@ -1986,7 +1987,14 @@ export class MeshNode {
     if (this._revokedSelf)
       throw new Error("cannot beacon: this identity was revoked");
     this.pruneNeighbors();
-    this._beaconCounter += 1;
+    // A counter that would pass the wire cap (SPEC 4.4) resets to
+    // 1 instead of wrapping or throwing: receivers already accept
+    // a lower counter with a newer signed timestamp as a restart,
+    // so the node stays visible on a defined path. At the default
+    // interval the cap is some two thousand years away; this only
+    // keeps a pathological interval or a driven counter honest.
+    this._beaconCounter =
+      this._beaconCounter >= MAX_WIRE_COUNTER ? 1 : this._beaconCounter + 1;
     const fields = {
       signing_pubkey: this.signingPubkey,
       encryption_pubkey: this.encryptionPubkey,
@@ -2201,8 +2209,12 @@ export class MeshNode {
     } catch {
       return "invalid";
     }
+    // The decoder already held the counter to 1..MAX_WIRE_COUNTER;
+    // the same bound at the presence door keeps the table honest
+    // whatever built the beacon object.
     if (
       beacon.counter < 1 ||
+      beacon.counter > MAX_WIRE_COUNTER ||
       beacon.timestamp_us <= 0 ||
       [...beacon.name].length > MAX_BEACON_NAME_LEN
     )

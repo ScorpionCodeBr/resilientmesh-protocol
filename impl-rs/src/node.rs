@@ -185,7 +185,8 @@ use crate::{
     fragment_bytes, iso_to_micros, micros_to_iso, needs_fragmentation, node_id_from_public_key,
     to_hex, ttl_chain_packet_id, verify_signature, Ack, Beacon, Fragment, FragmentReassembler,
     Packet, Revocation, Rotation, RouteEntry, RouteUpdate, Value, MAX_ACK_TTL,
-    MAX_CONCURRENT_REASSEMBLIES, MAX_FRAGMENT_BYTES, MAX_REASSEMBLED_BYTES, REASSEMBLY_TIMEOUT_MS,
+    MAX_CONCURRENT_REASSEMBLIES, MAX_FRAGMENT_BYTES, MAX_REASSEMBLED_BYTES, MAX_WIRE_COUNTER,
+    REASSEMBLY_TIMEOUT_MS,
 };
 pub use crate::{
     MAX_BEACON_BYTES, MAX_REVOCATION_BYTES, MAX_ROTATION_BYTES, MAX_ROUTE_UPDATE_BYTES,
@@ -1709,8 +1710,18 @@ impl RouteTable {
     /// Increment this node's router sequence number and return it.
     /// Used when the node must override stale information about
     /// itself; not called periodically (see `own_seqno`).
+    /// Saturates at `MAX_WIRE_COUNTER` rather than wrapping or
+    /// issuing an over-cap generation every peer would drop
+    /// whole-frame: a node at the cap must rotate identity (a new
+    /// origin, whose generations start at 1 — see `reidentify`)
+    /// to issue a newer generation. Nothing bumps periodically,
+    /// so the cap is a defined end state, not one node
+    /// operation reaches.
     pub fn bump_own_seqno(&mut self) -> i64 {
-        self.own_seqno += 1;
+        self.own_seqno = self
+            .own_seqno
+            .saturating_add(1)
+            .min(MAX_WIRE_COUNTER as i64);
         self.own_seqno
     }
 
@@ -1720,12 +1731,17 @@ impl RouteTable {
     /// Routes via the old address are left in place, as in
     /// Python: the next hop is no longer a current neighbor
     /// under that name, so they fall back to flooding until they
-    /// expire.
+    /// expire. The own sequence number starts at 1 again, like
+    /// the beacon counter: the new address is a new origin, and
+    /// inheriting the old origin's generation
+    /// would leave a node that rotated at `MAX_WIRE_COUNTER`
+    /// still unable to issue a newer generation.
     pub fn reidentify(&mut self, new_node_id: String) {
         let old = std::mem::replace(&mut self.own_node_id, new_node_id);
         if !self.self_ids.contains(&old) {
             self.self_ids.push(old);
         }
+        self.own_seqno = 1;
     }
 
     fn is_self(&self, node_id: &str) -> bool {
@@ -1768,7 +1784,11 @@ impl RouteTable {
         if self.is_self(destination) || self.is_self(next_hop) {
             return RouteUpdateOutcome::Rejected; // never route to/via self
         }
-        if !(1..=i64::MAX as i128).contains(&seqno) {
+        // Positive int32 (MAX_WIRE_COUNTER), checked in i128
+        // before the narrowing cast below: the wire decoder
+        // already refuses an over-cap frame whole, and the table
+        // refuses on its own so no caller can store one either.
+        if !(1..=MAX_WIRE_COUNTER).contains(&seqno) {
             return RouteUpdateOutcome::Rejected;
         }
         if !(0..=INFINITY_METRIC as i128).contains(&advertised_metric) {
@@ -3361,8 +3381,9 @@ impl MeshNode {
     /// the announcement, and switches to the new key. The old
     /// address stays valid as a delivery alias, so packets
     /// addressed to it are still delivered, and the beacon
-    /// counter restarts at 1 (the new identity announces itself
-    /// like a restarted node). The old encryption secret is
+    /// counter and the own route sequence number restart at 1
+    /// (the new identity announces itself like a restarted node,
+    /// and is a new route origin). The old encryption secret is
     /// dropped with the old identity, as in Python: a packet
     /// encrypted to the old key and addressed to the retired
     /// address is delivered but no longer readable here. With an
@@ -3935,7 +3956,19 @@ impl MeshNode {
             return fail("cannot beacon: this identity was revoked");
         }
         self.prune_neighbors();
-        self.beacon_counter += 1;
+        // A counter that would pass the positive-int32 cap resets
+        // to 1 instead of wrapping or emitting a frame every peer
+        // drops: receivers already accept a lower counter with a
+        // newer signed timestamp as a restart, so this is a
+        // defined path, not new semantics. Unreachable honestly
+        // (millennia of beacon rounds), guarded anyway — the
+        // comparison also covers any state past the cap, so the
+        // increment itself can never overflow.
+        self.beacon_counter = if self.beacon_counter >= MAX_WIRE_COUNTER as u64 {
+            1
+        } else {
+            self.beacon_counter + 1
+        };
         let mut beacon = Beacon {
             node_id: self.node_id.clone(),
             signing_pubkey: self.identity.signing_pubkey().to_vec(),
@@ -4098,7 +4131,11 @@ impl MeshNode {
             Ok(beacon) => beacon,
             Err(_) => return ReceiveStatus::Invalid,
         };
-        if beacon.counter < 1
+        // The decoder already holds the counter to positive
+        // int32 (MAX_WIRE_COUNTER); the presence entry point
+        // checks it again, as the route table does its sequence
+        // number.
+        if !(1..=MAX_WIRE_COUNTER).contains(&beacon.counter)
             || beacon.timestamp_us <= 0
             || beacon.name.chars().count() > MAX_BEACON_NAME_LEN
         {
@@ -4387,10 +4424,10 @@ impl MeshNode {
         let mut frames = 0;
         // Two entries fit the 200-byte cap at ordinary metric /
         // sequence-number widths; a chunk whose entries encode
-        // wider (a sequence number near i64::MAX) is split and
-        // retried one entry per frame rather than emitted over
-        // MAX_ROUTE_UPDATE_BYTES, which receivers reject
-        // (SPEC 6.3).
+        // wider (two retractions at the int32 sequence-number cap
+        // are 202 bytes) is split and retried one entry per frame
+        // rather than emitted over MAX_ROUTE_UPDATE_BYTES, which
+        // receivers reject (SPEC 6.3).
         let mut chunks: Vec<Vec<(String, i64, i64)>> =
             entries.chunks(MAX_ROUTES_PER_UPDATE).map(<[_]>::to_vec).collect();
         chunks.reverse();
@@ -4476,12 +4513,14 @@ impl MeshNode {
         // Structure the wire layer does not check (the Python
         // decoder rejects the whole frame for any of these): at
         // most MAX_ROUTES_PER_UPDATE entries, no destination twice,
-        // metric and sequence number in range.
+        // metric in range. The sequence number is already held to
+        // positive int32 at decode (MAX_WIRE_COUNTER) and checked
+        // again here and in the table, whole frame either way.
         let mut destinations: Vec<&str> = Vec::new();
         for entry in &update.entries {
             if destinations.contains(&entry.destination.as_str())
                 || !(0..=INFINITY_METRIC as i128).contains(&entry.metric)
-                || !(1..=i64::MAX as i128).contains(&entry.seqno)
+                || !(1..=MAX_WIRE_COUNTER).contains(&entry.seqno)
             {
                 return ReceiveStatus::RouteUpdate;
             }
@@ -10979,6 +11018,81 @@ mod tests {
         encode_route_update(&update).unwrap()
     }
 
+    // Genuinely signed beacon / route frames built as raw
+    // canonical CBOR, bypassing `encode_beacon` /
+    // `encode_route_update`: creation refuses a counter or
+    // sequence number past the positive-int32 cap, so a crafted
+    // peer's over-cap frame can only arrive as raw wire bytes
+    // like these. The signature covers exactly the signed prefix
+    // the wire layer verifies, so only the range can reject them.
+    fn raw_signed_beacon_frame(signer: &MeshNode, counter: i128, timestamp_ms: i64) -> Vec<u8> {
+        let mut beacon = Beacon {
+            node_id: signer.node_id.clone(),
+            signing_pubkey: signer.signing_pubkey().to_vec(),
+            encryption_pubkey: signer.encryption_pubkey().to_vec(),
+            counter,
+            timestamp_us: timestamp_ms as i128 * 1000,
+            name: "raw".to_string(),
+            signature: vec![0u8; 64],
+        };
+        let signing_bytes = beacon.signing_bytes().unwrap();
+        beacon.signature = signer.identity.sign(&signing_bytes).to_vec();
+        encode_cbor(&Value::Map(vec![
+            (Value::Int(1), Value::text("RMP-BEACON")),
+            (Value::Int(2), Value::Bytes(beacon.signing_pubkey)),
+            (Value::Int(3), Value::Bytes(beacon.encryption_pubkey)),
+            (Value::Int(4), Value::Int(beacon.counter)),
+            (Value::Int(5), Value::Int(beacon.timestamp_us)),
+            (Value::Int(6), Value::Text(beacon.name)),
+            (Value::Int(7), Value::Bytes(beacon.signature)),
+        ]))
+        .unwrap()
+    }
+
+    fn raw_signed_route_frame(
+        signer: &MeshNode,
+        entries: Vec<(&str, i128, i128)>,
+    ) -> Vec<u8> {
+        let mut entries: Vec<RouteEntry> = entries
+            .into_iter()
+            .map(|(destination, metric, seqno)| RouteEntry {
+                destination: destination.to_string(),
+                metric,
+                seqno,
+            })
+            .collect();
+        entries.sort_by(|a, b| a.destination.cmp(&b.destination));
+        let mut update = RouteUpdate {
+            signer_pubkey: signer.signing_pubkey().to_vec(),
+            entries,
+            signature: vec![0u8; 64],
+        };
+        let signing_bytes = update.signing_bytes().unwrap();
+        update.signature = signer.identity.sign(&signing_bytes).to_vec();
+        let entries = Value::Array(
+            update
+                .entries
+                .iter()
+                .map(|entry| {
+                    Value::Array(vec![
+                        Value::Bytes(
+                            crate::from_hex(&entry.destination, "route destination").unwrap(),
+                        ),
+                        Value::Int(entry.metric),
+                        Value::Int(entry.seqno),
+                    ])
+                })
+                .collect(),
+        );
+        encode_cbor(&Value::Map(vec![
+            (Value::Int(1), Value::text("RMP-ROUTE")),
+            (Value::Int(2), Value::Bytes(update.signer_pubkey)),
+            (Value::Int(3), entries),
+            (Value::Int(4), Value::Bytes(update.signature)),
+        ]))
+        .unwrap()
+    }
+
     fn frame_entries(frame: &[u8]) -> Vec<(String, i128, i128)> {
         assert!(frame.len() <= MAX_ROUTE_UPDATE_BYTES, "frame fits LoRa");
         let update = crate::decode_route_update(frame).unwrap();
@@ -11896,7 +12010,8 @@ mod tests {
 
         // And a round that splits is charged per real frame: two
         // retractions whose sequence numbers encode too wide for
-        // one 200-byte frame become two frames, of which a budget
+        // one 200-byte frame (at the int32 cap, 2147483647, the
+        // pair is 202 bytes) become two frames, of which a budget
         // of 1 lets exactly one out -- the split itself is never
         // charged, and the suppressed half records nothing.
         let (mut a2, a2_frames, _) = capturing_node("A2", 5);
@@ -11908,7 +12023,7 @@ mod tests {
         let wide: Vec<String> = vec!["44".repeat(32), "55".repeat(32)];
         beacon_to(&mut a2, &a2_frames, &mut b2);
         for dest in &wide {
-            b2.receive(&signed_route_frame(&a2, vec![(dest.as_str(), 0, i64::MAX)]));
+            b2.receive(&signed_route_frame(&a2, vec![(dest.as_str(), 0, 2147483647)]));
         }
         assert_eq!(drain(&b2_frames).len(), 1); // second suppressed
         assert_eq!(b2.routes().len(), 2);
@@ -11922,8 +12037,265 @@ mod tests {
         assert!(wide.contains(&entries[0].0));
         assert_eq!(
             (entries[0].1, entries[0].2),
-            (INFINITY_METRIC as i128, i64::MAX as i128)
+            (INFINITY_METRIC as i128, 2147483647)
         );
+    }
+
+    // -- positive-int32 wire counters (SPEC sections 4.4/4.7) ---------
+    // The beacon counter and the route sequence number are both
+    // 1..=2147483647 on the wire. Every oracle below is the fixed
+    // literal 2147483647 / 2147483648 and observable table state,
+    // never the implementation's own cap constant read back.
+    // Simulation only: frames are captured and handed over by the
+    // test; no radio is involved.
+
+    #[test]
+    fn route_seqno_past_int32_cap_rejected_whole_frame() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let c = plain_node("C", 3);
+        let ghost = plain_node("G", 7);
+        beacon_to(&mut b, &b_frames, &mut a);
+        // One genuinely signed frame from the real neighbor B: a
+        // finite ghost route one past the cap, plus an innocent
+        // route to C. Whole-frame rejection, never clamping and
+        // never keeping the innocent half: a clamped sequence
+        // number would be a generation no origin issued, and the
+        // implementations that used to accept this frame
+        // re-advertised the poison into chunks stricter peers
+        // dropped whole, innocent route included.
+        let poisoned = raw_signed_route_frame(
+            &b,
+            vec![(&ghost.node_id, 0, 2147483648), (&c.node_id, 0, 1)],
+        );
+        assert!(
+            poisoned.len() <= 200,
+            "poisoned frame is {} bytes; only the range may reject it",
+            poisoned.len()
+        );
+        assert_eq!(a.receive(&poisoned), ReceiveStatus::RouteUpdate);
+        assert_eq!(a.route_to(&ghost.node_id), None);
+        assert_eq!(a.route_to(&c.node_id), None, "innocent entry kept");
+        assert!(a.routes().is_empty());
+        assert!(drain(&a_frames).is_empty(), "poison triggered traffic");
+        // B's next clean frame installs C at once: the refusal
+        // remembered nothing about either destination.
+        a.receive(&signed_route_frame(&b, vec![(&c.node_id, 0, 1)]));
+        let route = a.route_to(&c.node_id).unwrap();
+        assert_eq!((route.seqno, route.metric), (1, 256));
+        drain(&a_frames);
+        // Boundary twin through the same raw helper, so its
+        // signature is proven genuine too: exactly the cap is a
+        // legitimate generation, accepted and stored as itself.
+        let at_cap = raw_signed_route_frame(&b, vec![(&ghost.node_id, 0, 2147483647)]);
+        assert!(at_cap.len() <= 200);
+        assert_eq!(a.receive(&at_cap), ReceiveStatus::RouteUpdate);
+        let route = a.route_to(&ghost.node_id).unwrap();
+        assert_eq!((route.seqno, route.metric), (2147483647, 256));
+        assert_eq!(route.next_hop, b.node_id);
+    }
+
+    #[test]
+    fn beacon_counter_past_int32_cap_rejected_cap_accepted() {
+        let (mut a, _a_frames, _) = capturing_node("A", 1);
+        let b = plain_node("B", 2);
+        // Genuinely signed, fresh, one past the cap: not a
+        // neighbor, and nothing about the sender is remembered
+        // (the accepted-beacon rate clock included, as the
+        // same-millisecond boundary twin below proves).
+        let over = raw_signed_beacon_frame(&b, 2147483648, T0);
+        assert!(
+            over.len() <= 200,
+            "over-cap beacon is {} bytes; only the range may reject it",
+            over.len()
+        );
+        assert_eq!(a.receive(&over), ReceiveStatus::Invalid);
+        assert!(a.neighbors().is_empty());
+        assert_eq!(a.known_encryption_key(&b.node_id), None);
+        // Exactly the cap, through the same raw helper: a neighbor
+        // holding that counter.
+        let at_cap = raw_signed_beacon_frame(&b, 2147483647, T0);
+        assert!(at_cap.len() <= 200);
+        assert_eq!(a.receive(&at_cap), ReceiveStatus::Beacon);
+        assert_eq!(a.neighbors().len(), 1);
+        assert_eq!(a.neighbors()[0].node_id, b.node_id);
+        assert_eq!(a.neighbors()[0].counter, 2147483647);
+    }
+
+    #[test]
+    fn own_beacon_counter_resets_at_cap_peer_accepts_restart() {
+        let (mut a, _a_frames, a_clock) = capturing_node("A", 1);
+        let (mut b, b_frames, b_clock) = capturing_node("B", 2);
+        // Drive B's own counter to one below the cap in-process:
+        // reaching it honestly takes millennia of beacon rounds,
+        // but the guard must still be a defined path, not a wrap
+        // or a sender that goes silent.
+        b.beacon_counter = 2147483646;
+        let at_cap = b.send_beacon().unwrap();
+        assert_eq!(decode_beacon(&at_cap).unwrap().counter, 2147483647);
+        assert_eq!(a.receive(&at_cap), ReceiveStatus::Beacon);
+        assert_eq!(a.neighbors()[0].counter, 2147483647);
+        drain(&b_frames);
+        // The next beacon would pass the cap, so the counter
+        // resets to 1 instead. Signed a second later, it is a
+        // lower counter with a newer timestamp: the restart path
+        // receivers already accept, not new semantics.
+        a_clock.set(T0 + 1_000);
+        b_clock.set(T0 + 1_000);
+        let restarted = b.send_beacon().unwrap();
+        assert_eq!(decode_beacon(&restarted).unwrap().counter, 1);
+        assert_eq!(a.receive(&restarted), ReceiveStatus::Beacon);
+        assert_eq!(a.neighbors().len(), 1);
+        assert_eq!(a.neighbors()[0].counter, 1);
+        assert_eq!(a.link_quality(&b.node_id), Some(1.0));
+        drain(&b_frames);
+        // And the node that reset still advertises routes: its own
+        // route goes out and the peer installs it.
+        assert_eq!(b.advertise_routes().unwrap(), 1);
+        let frames = drain(&b_frames);
+        assert_eq!(frame_entries(&frames[0]), vec![(b.node_id.clone(), 0, 1)]);
+        assert_eq!(a.receive(&frames[0]), ReceiveStatus::RouteUpdate);
+        let route = a.route_to(&b.node_id).unwrap();
+        assert_eq!((route.seqno, route.metric), (1, 256));
+    }
+
+    #[test]
+    fn beacon_gap_at_int32_cap_clamps_etx_window() {
+        // Counter 1, then the cap: the gap arithmetic stays in
+        // i128 and the missed count clamps to the 16-beacon
+        // window instead of allocating or wrapping by the gap.
+        let (mut a, _a_frames, a_clock) = capturing_node("A", 1);
+        let b = plain_node("B", 2);
+        assert_eq!(
+            a.receive(&raw_signed_beacon_frame(&b, 1, T0)),
+            ReceiveStatus::Beacon
+        );
+        a_clock.set(T0 + 1_000); // past the 0.5 s accepted-beacon gap
+        assert_eq!(
+            a.receive(&raw_signed_beacon_frame(&b, 2147483647, T0 + 1_000)),
+            ReceiveStatus::Beacon
+        );
+        assert_eq!(a.neighbors()[0].counter, 2147483647);
+        assert_eq!(a.neighbors()[0].reception.len(), 16);
+        assert_eq!(a.link_quality(&b.node_id), Some(1.0 / 16.0));
+    }
+
+    #[test]
+    fn int32_cap_creation_and_table_refuse_past_cap() {
+        let b = plain_node("B", 2);
+        let c = plain_node("C", 3);
+        // Creation refuses past the cap (and below 1), so this
+        // node can never emit a frame its peers must drop; exactly
+        // the cap still encodes.
+        let beacon = |counter: i128| Beacon {
+            node_id: b.node_id.clone(),
+            signing_pubkey: b.signing_pubkey().to_vec(),
+            encryption_pubkey: b.encryption_pubkey().to_vec(),
+            counter,
+            timestamp_us: T0 as i128 * 1000,
+            name: "B".to_string(),
+            signature: vec![0u8; 64],
+        };
+        assert!(encode_beacon(&beacon(2147483647)).is_ok());
+        assert!(encode_beacon(&beacon(2147483648)).is_err());
+        assert!(encode_beacon(&beacon(0)).is_err());
+        let update = |seqno: i128| RouteUpdate {
+            signer_pubkey: b.signing_pubkey().to_vec(),
+            entries: vec![
+                RouteEntry {
+                    destination: c.node_id.clone(),
+                    metric: 0,
+                    seqno: 1,
+                },
+                RouteEntry {
+                    destination: "66".repeat(32),
+                    metric: 0,
+                    seqno,
+                },
+            ],
+            signature: vec![0u8; 64],
+        };
+        assert!(encode_route_update(&update(2147483647)).is_ok());
+        assert!(encode_route_update(&update(2147483648)).is_err());
+        assert!(encode_route_update(&update(0)).is_err());
+        // Decode refuses the whole frame, extremes included:
+        // nothing wraps or truncates back into range (2^32 + 1
+        // would read as 1 through a 32-bit truncation, and the
+        // CBOR u64 ceiling must stay a refusal, not a panic).
+        for counter in [2147483648, 4294967297, u64::MAX as i128, 0, -1] {
+            assert!(
+                decode_beacon(&raw_signed_beacon_frame(&b, counter, T0)).is_err(),
+                "beacon counter {counter} decoded"
+            );
+        }
+        assert!(decode_beacon(&raw_signed_beacon_frame(&b, 2147483647, T0)).is_ok());
+        for seqno in [2147483648, 4294967297, u64::MAX as i128, 0, -1] {
+            assert!(
+                crate::decode_route_update(&raw_signed_route_frame(
+                    &b,
+                    vec![(&c.node_id, 0, 1), (&"66".repeat(32), 0, seqno)],
+                ))
+                .is_err(),
+                "route seqno {seqno} decoded"
+            );
+        }
+        assert!(crate::decode_route_update(&raw_signed_route_frame(
+            &b,
+            vec![(&c.node_id, 0, 2147483647)],
+        ))
+        .is_ok());
+        // The table entry point refuses on its own, finite and
+        // retracted alike, and remembers no generation for the
+        // refusal: the cap itself still wins afterwards, and an
+        // over-cap retraction cannot remove the stored route.
+        let own = "11".repeat(32);
+        let hop = "bb".repeat(32);
+        let dest = "dd".repeat(32);
+        let mut table = RouteTable::new(
+            own,
+            ROUTE_EXPIRY_MS,
+            MAX_ROUTES,
+            MAX_SEEN_DESTINATIONS,
+        );
+        assert_eq!(
+            table.update(&dest, &hop, 2147483648, 0, 256, T0),
+            RouteUpdateOutcome::Rejected
+        );
+        assert_eq!(table.lookup(&dest, T0), None);
+        assert_eq!(table.seen_seqno(&dest, T0), None);
+        assert_eq!(
+            table.update(&dest, &hop, 2147483647, 0, 256, T0),
+            RouteUpdateOutcome::Accepted
+        );
+        assert_eq!(table.lookup(&dest, T0).unwrap().seqno, 2147483647);
+        assert_eq!(
+            table.update(&dest, &hop, 2147483648, INFINITY_METRIC as i128, 256, T0),
+            RouteUpdateOutcome::Rejected
+        );
+        assert_eq!(table.lookup(&dest, T0).unwrap().seqno, 2147483647);
+    }
+
+    #[test]
+    fn bump_own_seqno_saturates_at_int32_cap() {
+        let mut table = RouteTable::new(
+            "11".repeat(32),
+            ROUTE_EXPIRY_MS,
+            MAX_ROUTES,
+            MAX_SEEN_DESTINATIONS,
+        );
+        table.own_seqno = 2147483646;
+        assert_eq!(table.bump_own_seqno(), 2147483647);
+        // Saturates, never wraps to a negative or over-cap
+        // generation every peer would drop whole-frame.
+        assert_eq!(table.bump_own_seqno(), 2147483647);
+        assert_eq!(table.bump_own_seqno(), 2147483647);
+        assert_eq!(table.own_seqno(), 2147483647);
+        // The documented way out works: a new identity is a new
+        // origin, so its generations start at 1 again instead of
+        // inheriting the spent cap.
+        table.reidentify("22".repeat(32));
+        assert_eq!(table.own_seqno(), 1);
+        assert_eq!(table.bump_own_seqno(), 2);
     }
 
     #[test]

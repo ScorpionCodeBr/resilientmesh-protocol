@@ -375,6 +375,24 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "alias ACK forgery and broken chain refused"),
         "Rust": (f"{RS}/node.rs", "alias_ack_forgery_and_broken_chain_refused"),
     },
+    "route seqno past int32 cap rejected whole frame": {
+        "Python": (f"{PY}/test_wire_counter_cap.py", "test_route_seqno_past_int32_cap_rejected_whole_frame"),
+        "Kotlin": (f"{KT}/WireCounterCapTest.kt", "route seqno past int32 cap rejected whole frame"),
+        "JavaScript": (f"{JS}/test-node.mjs", "route seqno past int32 cap rejected whole frame"),
+        "Rust": (f"{RS}/node.rs", "route_seqno_past_int32_cap_rejected_whole_frame"),
+    },
+    "beacon counter past int32 cap rejected, cap accepted": {
+        "Python": (f"{PY}/test_wire_counter_cap.py", "test_beacon_counter_past_int32_cap_rejected_cap_accepted"),
+        "Kotlin": (f"{KT}/WireCounterCapTest.kt", "beacon counter past int32 cap rejected, cap accepted"),
+        "JavaScript": (f"{JS}/test-node.mjs", "beacon counter past int32 cap rejected, cap accepted"),
+        "Rust": (f"{RS}/node.rs", "beacon_counter_past_int32_cap_rejected_cap_accepted"),
+    },
+    "own beacon counter resets at cap, peer accepts restart": {
+        "Python": (f"{PY}/test_wire_counter_cap.py", "test_own_beacon_counter_resets_at_cap_peer_accepts_restart"),
+        "Kotlin": (f"{KT}/WireCounterCapTest.kt", "own beacon counter resets at cap, peer accepts restart"),
+        "JavaScript": (f"{JS}/test-node.mjs", "own beacon counter resets at cap, peer accepts restart"),
+        "Rust": (f"{RS}/node.rs", "own_beacon_counter_resets_at_cap_peer_accepts_restart"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

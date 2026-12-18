@@ -28,6 +28,29 @@ const val CBOR_VERSION = 2
 const val DEFAULT_TTL = 5
 const val BROADCAST_DESTINATION = "*"
 
+/**
+ * Largest beacon counter and route sequence number the wire carries
+ * (SPEC sections 4.4/4.7): both fields are 1..MAX_WIRE_COUNTER,
+ * positive int32, in every implementation. The bound used to be
+ * accidental -- Kotlin's fields are [Int], so it rejected more,
+ * while the other implementations accepted crafted values past it,
+ * and an honest node that learned a poisoned route re-advertised a
+ * chunk every Kotlin neighbor had to drop whole, innocent
+ * co-chunked route included. A value past the cap is malformed at
+ * decode (whole frame, never clamped: a clamped counter is a
+ * generation no origin issued), refused again at the table and
+ * creation entry points, and never produced: an own beacon counter
+ * that would pass it resets to 1 (receivers accept a lower counter
+ * with a newer signed timestamp as a restart), and an own route
+ * sequence number saturates here. No legitimate frame comes near
+ * it -- two thousand years of 30 s beacons, and a route seqno that
+ * only changes on restart or retraction. The cap is a conformance
+ * bound, not authentication: a malicious neighbor can still
+ * advertise any generation up to it until expiry (the declared
+ * Babel trust model, SPEC 4.7).
+ */
+const val MAX_WIRE_COUNTER = 2_147_483_647
+
 /** Length of a TTL hash-chain value (seed, proof and packet_id alike). */
 const val TTL_PROOF_BYTES = 16
 

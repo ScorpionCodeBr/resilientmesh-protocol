@@ -2612,6 +2612,33 @@ pub fn encode_ack(ack: &Ack) -> Result<Vec<u8>> {
     ]))
 }
 
+/// Largest beacon counter (SPEC 4.4) or route sequence number
+/// (SPEC 4.7) the wire carries: both fields are positive int32,
+/// `1..=MAX_WIRE_COUNTER`, in every implementation. The bound is
+/// conformance, not authentication — a malicious neighbor can
+/// still advertise an in-range generation nobody issued — but
+/// without one shared range, a crafted over-cap route accepted
+/// here was re-advertised in two-entry chunks a stricter peer
+/// dropped whole, innocent route included, so the
+/// implementations silently diverged on reachability. Rejected
+/// at decode, whole frame, never clamped: a clamped value is a
+/// counter or generation no origin issued. No legitimate frame
+/// comes near it (millennia of beacon rounds; nothing bumps a
+/// route sequence number periodically). `i128`, the
+/// wire integer type, so the range check runs before any
+/// narrowing cast and nothing can wrap or truncate into range.
+pub const MAX_WIRE_COUNTER: i128 = 2_147_483_647;
+
+// A beacon counter / route sequence number in the normative
+// positive-int32 range, or a malformed frame. Shared by decode
+// and creation, so this node never emits what it would refuse.
+fn require_wire_counter(value: i128, what: &str) -> Result<i128> {
+    if !(1..=MAX_WIRE_COUNTER).contains(&value) {
+        return fail(format!("{what} out of range: {value}"));
+    }
+    Ok(value)
+}
+
 /// Largest frame a presence beacon may occupy (the LoRa frame
 /// size, SPEC 6.3). A beacon with a short name is ~165 bytes;
 /// `send_beacon` truncates the name (whole characters) so the
@@ -2666,7 +2693,10 @@ pub fn decode_beacon(buf: &[u8]) -> Result<Beacon> {
         "beacon encryption_pubkey",
     )?
     .to_vec();
-    let counter = require_int(map_field(map, 4, "beacon")?, "beacon counter")?;
+    let counter = require_wire_counter(
+        require_int(map_field(map, 4, "beacon")?, "beacon counter")?,
+        "beacon counter",
+    )?;
     let timestamp_us = require_int(map_field(map, 5, "beacon")?, "beacon timestamp_us")?;
     let name = require_text(map_field(map, 6, "beacon")?, "beacon name")?.to_string();
     let signature =
@@ -2683,6 +2713,7 @@ pub fn decode_beacon(buf: &[u8]) -> Result<Beacon> {
 }
 
 pub fn encode_beacon(beacon: &Beacon) -> Result<Vec<u8>> {
+    require_wire_counter(beacon.counter, "beacon counter")?;
     encode_cbor(&Value::Map(vec![
         (Value::Int(1), Value::text("RMP-BEACON")),
         (Value::Int(2), Value::Bytes(beacon.signing_pubkey.clone())),
@@ -2992,7 +3023,10 @@ pub fn decode_route_update(buf: &[u8]) -> Result<RouteUpdate> {
         entries.push(RouteEntry {
             destination: to_hex(require_bytes(&items[0], Some(32), "route destination")?),
             metric: require_int(&items[1], "route metric")?,
-            seqno: require_int(&items[2], "route seqno")?,
+            // One entry past the cap makes the whole frame
+            // malformed, innocent entries included (see
+            // MAX_WIRE_COUNTER).
+            seqno: require_wire_counter(require_int(&items[2], "route seqno")?, "route seqno")?,
         });
     }
     let signature = require_bytes(
@@ -3009,6 +3043,9 @@ pub fn decode_route_update(buf: &[u8]) -> Result<RouteUpdate> {
 }
 
 pub fn encode_route_update(update: &RouteUpdate) -> Result<Vec<u8>> {
+    for entry in &update.entries {
+        require_wire_counter(entry.seqno, "route seqno")?;
+    }
     encode_cbor(&Value::Map(vec![
         (Value::Int(1), Value::text("RMP-ROUTE")),
         (Value::Int(2), Value::Bytes(update.signer_pubkey.clone())),

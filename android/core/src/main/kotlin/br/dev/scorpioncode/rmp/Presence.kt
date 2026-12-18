@@ -131,7 +131,7 @@ data class Beacon(
     val signingPubkey: ByteArray,
     /** Raw X25519 public key (32 bytes). */
     val encryptionPubkey: ByteArray,
-    /** Strictly increasing per node (starts at 1). */
+    /** Strictly increasing per node (starts at 1, at most [MAX_WIRE_COUNTER]). */
     val counter: Int,
     /** Wall-clock time, microseconds since the epoch. */
     val timestampUs: Long,
@@ -220,7 +220,9 @@ data class Beacon(
             timestampUs: Long? = null,
             name: String? = null,
         ): Beacon {
-            require(counter >= 1) { "beacon counter must be >= 1, got $counter" }
+            require(counter in 1..MAX_WIRE_COUNTER) {
+                "beacon counter must be in 1..$MAX_WIRE_COUNTER, got $counter"
+            }
             val stamp = timestampUs ?: System.currentTimeMillis() * 1000L
             var displayName = (name ?: identity.name).takeCodePoints(MAX_BEACON_NAME_LEN)
             // Fit the encoded frame, not just the character count:
@@ -288,7 +290,11 @@ data class Beacon(
                     ?: throw IllegalArgumentException("beacon signature must be bytes")
                 if (signingPubkey.size != 32) throw IllegalArgumentException("beacon signing key must be 32 raw bytes")
                 if (encryptionPubkey.size != 32) throw IllegalArgumentException("beacon encryption key must be 32 raw bytes")
-                if (counter < 1) throw IllegalArgumentException("beacon counter out of range: $counter")
+                // The normative cap (see MAX_WIRE_COUNTER), checked on
+                // the wire Long itself: past it the frame is malformed
+                // in every implementation, not merely unrepresentable
+                // in this one's Int.
+                if (counter < 1 || counter > MAX_WIRE_COUNTER) throw IllegalArgumentException("beacon counter out of range: $counter")
                 if (timestampUs <= 0) throw IllegalArgumentException("beacon timestamp out of range: $timestampUs")
                 if (name.codePointLength() > MAX_BEACON_NAME_LEN) throw IllegalArgumentException("beacon name must be at most $MAX_BEACON_NAME_LEN characters")
                 if (signature.size != 64) throw IllegalArgumentException("beacon signature must be 64 raw bytes")
@@ -421,6 +427,12 @@ class NeighborTable(
 
     @Synchronized
     fun update(beacon: Beacon, now: Long? = null): String {
+        // Defense in depth (see MAX_WIRE_COUNTER): the wire decoder
+        // refuses an out-of-range counter first, but a directly built
+        // Beacon must not plant one either -- a negative counter in
+        // the table would also break the link-quality gap arithmetic
+        // below. Refused before anything is read or written.
+        if (beacon.counter !in 1..MAX_WIRE_COUNTER) return "counter-out-of-range"
         val current = now ?: clock()
         // Rate limit first (before the expensive signature check),
         // measured from the last ACCEPTED beacon of the claimed
@@ -508,8 +520,14 @@ class NeighborTable(
             // (it is negative, which repeat() would refuse).
             reception.clear()
         } else if (existing != null) {
-            val missed = beacon.counter - existing.counter - 1
-            repeat(minOf(missed, LINK_QUALITY_WINDOW)) { reception.addLast(false) }
+            // Long arithmetic, clamped to the window before it is an
+            // Int again: a counter at MAX_WIRE_COUNTER after one at 1
+            // is a two-billion-beacon gap, and the window only ever
+            // keeps its last LINK_QUALITY_WINDOW expected beacons.
+            val missed = beacon.counter.toLong() - existing.counter.toLong() - 1L
+            repeat(minOf(missed, LINK_QUALITY_WINDOW.toLong()).toInt()) {
+                reception.addLast(false)
+            }
         }
         reception.addLast(true)
         while (reception.size > LINK_QUALITY_WINDOW) reception.removeFirst()

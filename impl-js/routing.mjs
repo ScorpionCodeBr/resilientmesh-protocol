@@ -47,6 +47,7 @@
 
 import {
   MAX_CONTROL_FRAME_BYTES,
+  MAX_WIRE_COUNTER,
   decodeCbor,
   decodeRouteUpdate,
   encodeRouteUpdate,
@@ -218,18 +219,27 @@ export class RouteTable {
   // Used when the node must override stale information about itself
   // (a retraction of its own route). Not called periodically: a
   // newer sequence number must always mean genuinely newer
-  // information, or metrics could count upward around a loop.
+  // information, or metrics could count upward around a loop. It
+  // saturates at MAX_WIRE_COUNTER rather than wrapping or passing
+  // the cap every peer enforces: a node at the cap must rotate
+  // identity to issue a newer generation, and the new address
+  // starts at 1 (reidentify below).
   bumpOwnSeqno() {
-    this.ownSeqno += 1;
+    if (this.ownSeqno < MAX_WIRE_COUNTER) this.ownSeqno += 1;
     return this.ownSeqno;
   }
 
   // Move this table to a new own address (key rotation, SPEC 4.6).
   // The old address stays in the self set, so updates about it are
-  // still ignored as self-routes.
+  // still ignored as self-routes. The own sequence number restarts
+  // at 1, like the beacon counter: a sequence number is per origin,
+  // peers remember nothing about the new address, and carrying the
+  // old value over would leave a node that rotated at the cap
+  // already capped under its new identity.
   reidentify(newNodeId) {
     this._selfIds.add(this.ownNodeId);
     this.ownNodeId = newNodeId;
+    this.ownSeqno = 1;
   }
 
   // -- updates ------------------------------------------------------------
@@ -291,7 +301,16 @@ export class RouteTable {
       return "rejected"; // never route to self via a neighbor
     if (this._selfIds.has(nextHop) || nextHop === this.ownNodeId)
       return "rejected"; // never route via self
-    if (!Number.isInteger(seqno) || seqno < 1) return "rejected";
+    // The wire cap again at the table door (defense in depth: the
+    // decoder already refused a past-cap frame whole): a seqno
+    // outside 1..MAX_WIRE_COUNTER is rejected unremembered, so a
+    // clean generation for the same destination can still win.
+    if (
+      !Number.isInteger(seqno) ||
+      seqno < 1 ||
+      seqno > MAX_WIRE_COUNTER
+    )
+      return "rejected";
     if (
       !Number.isInteger(advertisedMetric) ||
       advertisedMetric < 0 ||

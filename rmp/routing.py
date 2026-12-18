@@ -144,7 +144,12 @@ from dataclasses import dataclass
 import cbor2
 
 from rmp import crypto
-from rmp.cborframe import has_exact_keys, loads_frame
+from rmp.cborframe import (
+    MAX_WIRE_COUNTER,
+    has_exact_keys,
+    loads_frame,
+    wire_counter_in_range,
+)
 from rmp.presence import LINK_QUALITY_WINDOW
 
 # CBOR map keys of a route-update frame (see the module docstring).
@@ -331,9 +336,14 @@ class RouteTable:
         periodically: a newer sequence number must always mean
         genuinely newer information, or metrics could count upward
         around a loop (see the module docstring).
+
+        Saturates at MAX_WIRE_COUNTER rather than wrapping or
+        passing the wire cap: a node at the cap has no strictly
+        greater generation to issue under this identity and must
+        rotate identity (``reidentify``) for a newer one.
         """
         with self._lock:
-            self.own_seqno += 1
+            self.own_seqno = min(MAX_WIRE_COUNTER, self.own_seqno + 1)
             return self.own_seqno
 
     def reidentify(self, new_node_id: str) -> None:
@@ -348,6 +358,13 @@ class RouteTable:
         with self._lock:
             self._self_ids.add(self.own_node_id)
             self.own_node_id = new_node_id
+            # A new identity is a new origin: its sequence number
+            # starts at 1, like the beacon counter. Keeping the old
+            # value would also defeat the one escape from the wire
+            # cap -- a node saturated at MAX_WIRE_COUNTER rotates
+            # identity for a newer generation, and must not arrive
+            # saturated under the new address too.
+            self.own_seqno = 1
 
     # -- updates ------------------------------------------------------------
 
@@ -402,11 +419,12 @@ class RouteTable:
                 return "rejected"  # never route to self via a neighbor
             if next_hop in self._self_ids or next_hop == self.own_node_id:
                 return "rejected"  # never route via self
-            if (
-                isinstance(seqno, bool)
-                or not isinstance(seqno, int)
-                or seqno < 1
-            ):
+            if not wire_counter_in_range(seqno):
+                # Past the int32 cap (or below 1): rejected and not
+                # remembered, a retraction included, so it can plant
+                # neither a route nor a tombstone. The decoder drops
+                # such a frame whole; this is the same bound at the
+                # table entry point.
                 return "rejected"
             if (
                 isinstance(advertised_metric, bool)
@@ -767,12 +785,24 @@ class RouteUpdate:
             canonical=True,
         )
 
+    def _check_entry_seqnos(self) -> None:
+        """Refuse an entry seqno outside 1..MAX_WIRE_COUNTER: such a
+        frame is malformed whole at every conforming peer, innocent
+        co-chunked destination included, so it must never be signed
+        or encoded here either."""
+        for _destination, _metric, seqno in self.entries:
+            if not wire_counter_in_range(seqno):
+                raise ValueError(
+                    f"route entry seqno out of range: {seqno!r}"
+                )
+
     def sign(self, sign_fn, signer_pubkey: bytes) -> "RouteUpdate":
         """Return a copy signed by `sign_fn` (an Ed25519 signing
         function, e.g. `Identity.sign`) with `signer_pubkey` the
         signer's raw 32-byte public key."""
         if len(signer_pubkey) != 32:
             raise ValueError("signer public key must be 32 raw bytes")
+        self._check_entry_seqnos()
         return RouteUpdate(
             signer_pubkey=signer_pubkey,
             entries=self.entries,
@@ -802,7 +832,12 @@ class RouteUpdate:
     # -- encoding -------------------------------------------------------
 
     def to_bytes(self) -> bytes:
-        """Encode the update as CBOR bytes for transmission."""
+        """Encode the update as CBOR bytes for transmission.
+
+        Refuses an entry seqno outside 1..MAX_WIRE_COUNTER, so an
+        update assembled directly instead of through ``sign``
+        cannot put a whole-frame-malformed update on the wire."""
+        self._check_entry_seqnos()
         ordered = sorted(self.entries, key=lambda e: e[0])
         return cbor2.dumps(
             {
@@ -845,8 +880,9 @@ def decode_route_update(raw: bytes) -> RouteUpdate:
     Validation: CBOR map with the ``"RMP-ROUTE"`` marker, a 32-byte
     signer key, a 64-byte signature, and at most
     MAX_ROUTES_PER_UPDATE entries, each a 32-byte destination with a
-    metric in range and a sequence number >= 1, with no destination
-    twice. This checks structure only — whether the signature is
+    metric in range and a sequence number in 1..MAX_WIRE_COUNTER
+    (past the cap the whole frame is malformed, never clamped),
+    with no destination twice. This checks structure only — whether the signature is
     *genuine* is decided by `RouteUpdate.verify`, which needs the
     expected sender node_id.
     """
@@ -892,7 +928,7 @@ def decode_route_update(raw: bytes) -> RouteUpdate:
             or metric > INFINITY_METRIC
         ):
             raise ValueError(f"route entry metric out of range: {metric!r}")
-        if isinstance(seqno, bool) or not isinstance(seqno, int) or seqno < 1:
+        if not wire_counter_in_range(seqno):
             raise ValueError(f"route entry seqno out of range: {seqno!r}")
         dest = dest_raw.hex()
         if dest in seen_dests:

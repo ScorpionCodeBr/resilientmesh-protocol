@@ -7,8 +7,8 @@ package br.dev.scorpioncode.rmp
 // neighborhood, but the scale evaluation (`docs/ROUTING_AT_SCALE.md`)
 // measured what it costs as the mesh grows — 9 transmissions per
 // message at 10 nodes, ~79 at 200, 5-25x the shortest path — and
-// recommended a Babel-inspired distance-vector, approved by the author
-// on 2026-12-08 (BATMAN and OLSR set aside). This file is the Kotlin
+// recommended a Babel-inspired distance-vector, approved by the
+// author on 2026-12-08 (BATMAN and OLSR set aside). This file is the Kotlin
 // port of `rmp/routing.py`: same frame format (byte-identical, see
 // the cross-language vectors), same table rules.
 //
@@ -204,8 +204,9 @@ class RouteTable(
     var ownNodeId: String = ownNodeId
         private set
 
-    /** This node's router sequence number (starts at 1; only changes
-     * when the node retracts or restarts — never periodically). */
+    /** This node's router sequence number (starts at 1, at most
+     * [MAX_WIRE_COUNTER]; only changes when the node retracts or
+     * restarts — never periodically). */
     var ownSeqno: Int = 1
         private set
 
@@ -244,18 +245,37 @@ class RouteTable(
         selfIds.add(ownNodeId)
     }
 
-    /** Increment this node's router sequence number and return it. */
+    /**
+     * Increment this node's router sequence number and return it,
+     * saturating at [MAX_WIRE_COUNTER]: past the cap there is no
+     * newer generation to issue, and wrapping negative would
+     * advertise a sequence number every peer rejects whole-frame,
+     * innocent co-chunked routes included. A node at the cap must
+     * rotate its identity to issue a newer generation -- the new
+     * address is a new destination, and [reidentify] starts its
+     * generation at 1 again. (Unreachable in practice: the seqno
+     * only changes on restart or retraction, never periodically.)
+     */
     @Synchronized
     fun bumpOwnSeqno(): Int {
-        ownSeqno += 1
+        if (ownSeqno < MAX_WIRE_COUNTER) ownSeqno += 1
         return ownSeqno
     }
 
-    /** Move this table to a new own address (key rotation, v0.7). */
+    /**
+     * Move this table to a new own address (key rotation, v0.7).
+     * The own sequence number starts at 1 again, like the beacon
+     * counter: the new address is a new destination no peer holds a
+     * generation for, and carrying the retired address's value over
+     * would leave a node saturated at [MAX_WIRE_COUNTER] saturated
+     * under its new identity too -- rotation is the documented way
+     * out of the cap (see [bumpOwnSeqno]), so it has to work.
+     */
     @Synchronized
     fun reidentify(newNodeId: String) {
         selfIds.add(ownNodeId)
         ownNodeId = newNodeId
+        ownSeqno = 1
     }
 
     /**
@@ -298,7 +318,9 @@ class RouteTable(
         val now = nowMs ?: clock()
         if (destination in selfIds || destination == ownNodeId) return "rejected"
         if (nextHop in selfIds || nextHop == ownNodeId) return "rejected"
-        if (seqno < 1) return "rejected"
+        // Defense in depth (see MAX_WIRE_COUNTER): the wire decoder
+        // refuses an out-of-range seqno whole-frame first.
+        if (seqno !in 1..MAX_WIRE_COUNTER) return "rejected"
         if (advertisedMetric < 0 || advertisedMetric > INFINITY_METRIC) return "rejected"
         if (linkCost < 1 || linkCost > MAX_LINK_COST) return "rejected"
 
@@ -599,10 +621,12 @@ data class RouteUpdate(
      * with `signerPubkey` the signer's raw 32-byte public key. */
     fun sign(privateKey: java.security.PrivateKey, signerPubkey: ByteArray): RouteUpdate {
         require(signerPubkey.size == 32) { "signer public key must be 32 raw bytes" }
-        return copy(
-            signerPubkey = signerPubkey,
-            signature = Crypto.sign(privateKey, signingBytes()),
-        )
+        // Sign the copy that carries the key, not this update: the
+        // signing bytes include the signer key, so an update built
+        // without one was signed over an empty key and verified
+        // nowhere -- every in-tree caller happened to preset it.
+        val withKey = copy(signerPubkey = signerPubkey)
+        return withKey.copy(signature = Crypto.sign(privateKey, withKey.signingBytes()))
     }
 
     /** True when this update genuinely comes from `senderNodeId`:
@@ -661,6 +685,10 @@ fun encodeRouteUpdate(update: RouteUpdate): ByteArray {
     require(update.signerPubkey.size == 32 && update.signature.size == 64) {
         "route update must be signed before encoding (see RouteUpdate.sign)"
     }
+    require(update.entries.all { it.seqno in 1..MAX_WIRE_COUNTER }) {
+        "route entry seqno must be in 1..$MAX_WIRE_COUNTER, got " +
+            update.entries.map { it.seqno }
+    }
     require(update.entries.size <= MAX_ROUTES_PER_UPDATE) {
         "route update has ${update.entries.size} entries, at most " +
             "$MAX_ROUTES_PER_UPDATE fit a LoRa frame — split the table"
@@ -713,11 +741,17 @@ fun decodeRouteUpdate(raw: ByteArray): RouteUpdate {
                 ?: throw IllegalArgumentException("route entry destination must be bytes")
             val metric = ((parts[1] as? CborValue.IntVal)?.value
                 ?: throw IllegalArgumentException("route entry metric must be an int")).toIntExact("route entry metric")
-            val seqno = ((parts[2] as? CborValue.IntVal)?.value
-                ?: throw IllegalArgumentException("route entry seqno must be an int")).toIntExact("route entry seqno")
+            val seqnoWire = (parts[2] as? CborValue.IntVal)?.value
+                ?: throw IllegalArgumentException("route entry seqno must be an int")
             if (destRaw.size != 32) throw IllegalArgumentException("route entry destination must be 32 raw bytes")
             if (metric < 0 || metric > INFINITY_METRIC) throw IllegalArgumentException("route entry metric out of range: $metric")
-            if (seqno < 1) throw IllegalArgumentException("route entry seqno out of range: $seqno")
+            // The normative cap (see MAX_WIRE_COUNTER), checked on the
+            // wire Long itself and whole-frame, as a metric past
+            // infinity already was: past it the frame is malformed in
+            // every implementation, never clamped into a generation
+            // no origin issued.
+            if (seqnoWire < 1 || seqnoWire > MAX_WIRE_COUNTER) throw IllegalArgumentException("route entry seqno out of range: $seqnoWire")
+            val seqno = seqnoWire.toIntExact("route entry seqno")
             val dest = destRaw.toHex()
             if (dest in seenDests) throw IllegalArgumentException("route update lists $dest twice")
             seenDests.add(dest)

@@ -2718,7 +2718,20 @@ class MeshNode(
         check(!revokedSelf) { "cannot beacon: this identity was revoked" }
         pruneNeighbors()
         val beacon = lock.withLock {
-            beaconCounter += 1
+            // At MAX_WIRE_COUNTER the next counter resets to 1, never
+            // wraps: wrapping negative made Beacon.create throw
+            // inside the beacon thread's one try block, which also
+            // carries periodic routes and queue retries, so the node
+            // went permanently silent on all three until restart.
+            // Receivers already accept a lower counter carrying a
+            // newer signed timestamp as a restart, so the reset is a
+            // defined path, not new semantics. (Two thousand years
+            // of 30 s beacons away; a pathological interval or a test
+            // harness is how it is ever reached. If the wall clock
+            // has not moved since the cap beacon, that one reset
+            // beacon reads as a replay and the next, newer-stamped
+            // one is the restart -- one beacon lost, never silence.)
+            beaconCounter = if (beaconCounter >= MAX_WIRE_COUNTER) 1 else beaconCounter + 1
             Beacon.create(identity, beaconCounter)
         }
         broadcastRaw(beacon.toBytes())

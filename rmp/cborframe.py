@@ -32,6 +32,33 @@ import cbor2
 #: bound the Android decoder enforces.
 MAX_FRAME_DEPTH = 64
 
+#: Largest beacon counter or route sequence number on the wire:
+#: both fields are 1..2,147,483,647, the positive int32 range
+#: (SPEC sections 4.4 and 4.7). The bound used to be unstated, so
+#: the implementations invented different ranges and a crafted
+#: huge route seqno -- the seqno is not origin-authenticated --
+#: was stored and re-advertised by honest relays in two-entry
+#: chunks that strict neighbors rejected whole, taking the
+#: innocent co-chunked destination with it. A value past the cap
+#: makes the whole frame malformed at decode, never clamped (a
+#: clamped seqno is a generation no origin issued); the table,
+#: presence and creation paths refuse it too. No legitimate frame
+#: comes close: the beacon counter would need some 2,000 years of
+#: uninterrupted uptime, and the route seqno changes only on
+#: restart or retraction.
+MAX_WIRE_COUNTER = 2_147_483_647
+
+
+def wire_counter_in_range(value: Any) -> bool:
+    """True when `value` is a legal beacon counter / route seqno:
+    an int (never a bool -- CBOR ``true`` decodes to ``True``,
+    which equals 1) in 1..``MAX_WIRE_COUNTER``."""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= MAX_WIRE_COUNTER
+    )
+
 
 def has_exact_keys(data: Any, required, optional=()) -> bool:
     """True when `data` is a map carrying exactly the encoder's keys.

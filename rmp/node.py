@@ -43,6 +43,7 @@ from rmp.broadcast import (  # noqa: F401  (OfficialChannel re-exported)
     OfficialChannel,
     is_authentic_official_broadcast,
 )
+from rmp.cborframe import MAX_WIRE_COUNTER
 from rmp.fragment import (
     DEFAULT_MAX_CONCURRENT as DEFAULT_REASSEMBLY_MAX_CONCURRENT,
     DEFAULT_MAX_TOTAL_BYTES as DEFAULT_REASSEMBLY_MAX_TOTAL_BYTES,
@@ -2562,7 +2563,16 @@ class Node:
             if self._revoked_self:
                 raise RuntimeError("cannot beacon: this identity was revoked")
             self.prune_neighbors()
-            self._beacon_counter += 1
+            # At the wire cap the counter resets to 1 instead of
+            # passing it (a frame every peer rejects whole) or
+            # throwing inside the beacon loop and going silent:
+            # receivers already accept a lower counter with a newer
+            # signed timestamp as a restart, so this is a defined
+            # path, not new semantics.
+            self._beacon_counter = (
+                1 if self._beacon_counter >= MAX_WIRE_COUNTER
+                else self._beacon_counter + 1
+            )
             beacon = Beacon.create(self.identity, self._beacon_counter)
             self._broadcast_raw(
                 beacon.to_bytes(), f"beacon:{self.node_id}:{beacon.counter}"

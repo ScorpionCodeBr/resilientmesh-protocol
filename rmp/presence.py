@@ -77,7 +77,12 @@ from dataclasses import dataclass, field
 import cbor2
 
 from rmp import crypto
-from rmp.cborframe import has_exact_keys, loads_frame
+from rmp.cborframe import (
+    MAX_WIRE_COUNTER,
+    has_exact_keys,
+    loads_frame,
+    wire_counter_in_range,
+)
 
 # CBOR map keys of a beacon frame (see the module docstring).
 _BEACON_MARKER = 1
@@ -183,8 +188,11 @@ class Beacon:
         a replay. The name defaults to the identity's name and is
         truncated to ``MAX_BEACON_NAME_LEN`` characters.
         """
-        if counter < 1:
-            raise ValueError(f"beacon counter must be >= 1, got {counter}")
+        if not wire_counter_in_range(counter):
+            raise ValueError(
+                f"beacon counter must be in 1..{MAX_WIRE_COUNTER}, "
+                f"got {counter!r}"
+            )
         display_name = (identity.name if name is None else name)[:MAX_BEACON_NAME_LEN]
         ts_us = (
             timestamp_us
@@ -261,7 +269,15 @@ class Beacon:
     # -- encoding -------------------------------------------------------
 
     def to_bytes(self) -> bytes:
-        """Encode the beacon as CBOR bytes for transmission."""
+        """Encode the beacon as CBOR bytes for transmission.
+
+        Refuses a counter outside 1..MAX_WIRE_COUNTER, so a beacon
+        assembled directly instead of through ``create`` cannot put
+        a frame on the wire that every conforming peer rejects."""
+        if not wire_counter_in_range(self.counter):
+            raise ValueError(
+                f"beacon counter out of range: {self.counter!r}"
+            )
         return cbor2.dumps(
             {
                 _BEACON_MARKER: BEACON_MARKER,
@@ -309,7 +325,7 @@ class Beacon:
             raise ValueError("beacon signing key must be 32 raw bytes")
         if not isinstance(encryption_pubkey, bytes) or len(encryption_pubkey) != 32:
             raise ValueError("beacon encryption key must be 32 raw bytes")
-        if isinstance(counter, bool) or not isinstance(counter, int) or counter < 1:
+        if not wire_counter_in_range(counter):
             raise ValueError(f"beacon counter out of range: {counter!r}")
         if (
             isinstance(timestamp_us, bool)
@@ -453,7 +469,11 @@ class NeighborTable:
           last accepted one and not a restart either (a lower
           counter with a newer signed timestamp is a restarted
           node, accepted);
-        * ``"table-full"`` — unknown node and the table is full.
+        * ``"table-full"`` — unknown node and the table is full;
+        * ``"counter-out-of-range"`` — the counter is outside
+          1..MAX_WIRE_COUNTER (the decoder already rejects such a
+          frame whole; this keeps a directly assembled beacon from
+          entering the table either).
 
         A rejected beacon changes nothing: it does not refresh the
         neighbor's last-seen time, and it does not advance the
@@ -463,6 +483,8 @@ class NeighborTable:
         """
         now = self._clock() if now is None else now
         with self._lock:
+            if not wire_counter_in_range(beacon.counter):
+                return "counter-out-of-range"
             # Rate limit first (before the expensive signature
             # check), measured from the last ACCEPTED beacon of the
             # claimed sender. Nothing is written here: writing the

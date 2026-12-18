@@ -683,7 +683,7 @@ frame (`rmp/presence.py`).
 | `1` | `"RMP-BEACON"` (marker — a packet has the int `2` here, a fragment has `"RMP-FRAG"`, an ACK has `"RMP-ACK"`) |
 | `2` | Ed25519 public key, 32 raw bytes (the `node_id` is its SHA-256) |
 | `3` | X25519 public key, 32 raw bytes (for receiving encrypted messages) |
-| `4` | counter, strictly increasing per node (starts at 1) |
+| `4` | counter, strictly increasing per node (starts at 1, at most 2,147,483,647 — `MAX_WIRE_COUNTER`, below) |
 | `5` | timestamp, wall-clock microseconds since the Unix epoch |
 | `6` | readable name (display only, at most 32 characters — longer names are truncated) |
 | `7` | Ed25519 signature (64 bytes) over keys 1–6, as canonical CBOR |
@@ -746,6 +746,33 @@ frame (`rmp/presence.py`).
   minutes and the fix (automatic date and time on both phones);
   the warning clears when that neighbor's beacon is accepted
   again, and another neighbor's acceptance does not clear it.
+* **The counter is a positive int32.** A beacon counter outside
+  1..2,147,483,647 (`MAX_WIRE_COUNTER`, the same bound as the route
+  sequence number in section 4.7) is malformed in every
+  implementation: rejected whole at decode, never clamped, and
+  refused again at the presence table and at creation, so no node
+  emits what it would refuse. Fixed (Dec/2026, all four): the spec
+  once stated no range, so each implementation invented one —
+  Kotlin held an int32, Python and Rust accepted without an upper
+  bound, and JavaScript silently rounded wire counters above 2^53,
+  so one crafted node was a neighbor to some implementations and
+  invisible to others. The bound costs nothing legitimate: at the
+  default 30 s interval, reaching it takes about 2,000 years of
+  uninterrupted uptime. A node whose own counter would pass the cap
+  resets it to 1 instead of wrapping — receivers already accept a
+  lower counter with a newer signed timestamp as a restart, so this
+  is a defined path, not new semantics (if the wall clock has not
+  moved since the cap beacon, that one reset beacon is refused as a
+  replay and the next, newer-stamped one is the restart). This also
+  closes a real Kotlin failure: the counter once wrapped negative,
+  creation threw, and because beacons, periodic routes and queue
+  retries share one guarded block, the node went permanently silent
+  until restart. The cap is a conformance bound, not authentication
+  (section 10). Pinned by the behavioral-matrix cases "beacon
+  counter past int32 cap rejected, cap accepted" and "own beacon
+  counter resets at cap, peer accepts restart" in all four
+  implementations, with genuinely signed frames at the exact
+  boundary. Simulation only.
 * **Expiry by silence.** A neighbor stays listed while its beacons
   keep arriving; after 3 missed intervals (default 90 s) of silence
   it is removed — and its learned X25519 key is removed with it, so
@@ -1316,6 +1343,47 @@ implementations, including the exact boundary (65,534 stored,
 ghost that no longer erases the victim's own advertisement.
 Simulation only.
 
+**The sequence number is a positive int32.** A route entry whose
+seqno is outside 1..2,147,483,647 (`MAX_WIRE_COUNTER`, the same
+bound as the beacon counter in section 4.4) makes the whole frame
+malformed in every implementation — rejected at decode, never
+clamped, for the metric's reason above: a clamped seqno is a
+generation no origin issued, and equal clamped values can close
+what feasibility exists to prevent. The table refuses it again,
+unremembered (a past-cap retraction plants no tombstone), and
+creation refuses to emit it. Fixed (Dec/2026, all four): with no
+range stated, Kotlin alone held an int32 while Python, JavaScript
+and Rust accepted far larger seqnos, so a malicious neighbor could
+poison one honest non-Kotlin node with a ghost at seqno 3,000,000,000
+and let honest periodic traffic do the rest — every Kotlin neighbor
+rejected the re-advertisement chunk whole, every round, and the
+innocent destination sharing the 2-entry chunk expired from their
+tables while other implementations kept it. Implementations silently
+diverged on reachability, caused by an honest node's traffic; that
+is the same failure shape the metric rule above already closed,
+left open for seqno. Every legitimate seqno today is 1 (nothing in
+production bumps it), so the bound invalidates no honest frame ever
+produced; encoding is untouched — this is a tightening, not a
+wire-format change. A node's own seqno saturates at the cap rather
+than wrapping: a node at the cap must rotate identity to issue a
+newer generation, and rotation starts the new origin's seqno (like
+its beacon counter) at 1 in all four — before this fix rotation
+inherited the old seqno, so the documented way out would have
+arrived already capped. Honest residuals: a malicious neighbor can
+still poison a destination at any seqno from 2 to the cap until
+expiry — the cap is a conformance bound, not authentication, and
+the Babel trust model in section 10 stands; a tombstone at the
+maximum seqno has no strictly-greater successor, so non-renewal
+(below) makes it die at expiry definitively; and a future version
+that actually bumps seqnos must revisit persistence (restart-at-1
+against remembered tombstones) before relying on generations.
+Pinned by the behavioral-matrix case "route seqno past int32 cap
+rejected whole frame" in all four implementations, exact boundary
+included, and in the reference by the chunk-collateral case: the
+poisoned relay never stores the ghost, so its periodic
+advertisement installs the innocent destination at the victim.
+Simulation only.
+
 **The route-update frame.** A signed CBOR link-layer frame, like a
 beacon or an ACK — not a packet — so it is never forwarded and has
 no TTL field:
@@ -1324,7 +1392,7 @@ no TTL field:
 |---|---|
 | `1` | `"RMP-ROUTE"` (marker) |
 | `2` | Ed25519 public key, 32 raw bytes (the advertiser) |
-| `3` | Entries: an array of `[destination node_id (32 bytes), metric, seqno]` |
+| `3` | Entries: an array of `[destination node_id (32 bytes), metric, seqno]` (seqno 1..2,147,483,647, above) |
 | `4` | Ed25519 signature (64 bytes) over keys 1–3, as canonical CBOR |
 
 At most **2 entries per frame**: 1 entry is 153 bytes, 2 entries
@@ -2597,7 +2665,12 @@ Honest list — each item is a real limitation, not a detail:
    lying neighbor can delay or drop a message but never forge or
    read one. Flooding is still the fallback when a route is missing
    or the next hop is unreachable, which limits how much traffic one
-   liar can attract.
+   liar can attract. The int32 cap on beacon counters and route
+   sequence numbers (sections 4.4, 4.7) is a conformance bound, not
+   authentication: a malicious neighbor can still poison a
+   destination at any seqno from 2 to 2,147,483,647 until expiry,
+   and a future version that actually bumps seqnos must revisit
+   persistence before relying on generations.
 3. **Flooding (DoS) is only partly defended.** Since v0.7 (partial,
    section 4.5), each node rate-limits valid packets per origin
    (30 per minute by default, 5-minute block on crossing) and the

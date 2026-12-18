@@ -78,6 +78,7 @@ import {
   decodeRevocation,
   decodeRotation,
   encodeAck,
+  encodeBeacon,
   encodeCbor,
   encodeFragment,
   encodeRevocation,
@@ -7098,6 +7099,238 @@ check("pending order is by stored_at, not file order", () => {
       expected,
     );
   });
+});
+
+// -- int32 beacon counter / route seqno cap (SPEC sections 4.4, 4.7) --
+//
+// Both wire counters live in 1..2147483647 (positive int32) in every
+// implementation. The literals below are the oracle, never the code's
+// own cap constant read back. Over-cap frames are genuinely signed raw
+// CBOR, built by hand because the encoders themselves now refuse to
+// create them, so rejection cannot be blamed on a bad signature.
+// Simulation only; no radio.
+
+function rawSignedBeacon(signer, counter, timestampMs) {
+  const entries = [
+    [1, "RMP-BEACON"],
+    [2, signer.signingPubkey],
+    [3, signer.encryptionPubkey],
+    [4, counter],
+    [5, timestampMs * 1000],
+    [6, signer.name],
+  ];
+  return encodeCbor(
+    new Map([
+      ...entries,
+      [
+        7,
+        cryptoSign(
+          null,
+          encodeCbor(new Map(entries)),
+          signer._signingPrivateKey,
+        ),
+      ],
+    ]),
+  );
+}
+
+function rawSignedRouteFrame(signer, entries) {
+  const sorted = [...entries].sort((x, y) =>
+    x.destination < y.destination ? -1 : x.destination > y.destination ? 1 : 0,
+  );
+  const fields = [
+    [1, "RMP-ROUTE"],
+    [2, signer.signingPubkey],
+    [
+      3,
+      sorted.map((e) => [Buffer.from(e.destination, "hex"), e.metric, e.seqno]),
+    ],
+  ];
+  return encodeCbor(
+    new Map([
+      ...fields,
+      [
+        4,
+        cryptoSign(
+          null,
+          encodeCbor(new Map(fields)),
+          signer._signingPrivateKey,
+        ),
+      ],
+    ]),
+  );
+}
+
+check("route seqno past int32 cap rejected whole frame", () => {
+  // A route seqno is authenticated to the advertising neighbor, not
+  // to the origin, so a neighbor could advertise a third party past
+  // the cap; an honest node that stored it would re-advertise it in
+  // 2-entry chunks that stricter peers drop whole, starving the
+  // innocent co-chunked destination. The cap makes every
+  // implementation refuse the same frame, whole, at decode.
+  const nowMs = 1_700_000_000_000;
+  const now = () => nowMs;
+  const { node: a, frames: aOut } = capturingNode({ name: "A", now });
+  const { node: b, frames: bOut } = capturingNode({ name: "B", now });
+  const c = new MeshNode({ name: "C", now });
+  beaconTo(b, bOut, a); // B is a real current neighbor first
+  const ghost = "d1".repeat(32);
+  const poisoned = rawSignedRouteFrame(b, [
+    { destination: ghost, metric: 256, seqno: 2147483648 },
+    { destination: c.nodeId, metric: 0, seqno: 1 },
+  ]);
+  assert.ok(poisoned.length <= 200, "the poisoned frame fits one frame");
+  assert.equal(a.receive(poisoned), "route-update");
+  // Whole-frame rejection, pinned honestly: neither the ghost nor
+  // the innocent destination in the same frame is installed, and
+  // nothing is triggered onward.
+  assert.equal(a.routes.lookup(ghost), null);
+  assert.equal(a.routes.lookup(c.nodeId), null);
+  assert.equal(aOut.length, 0);
+  assert.throws(() => decodeRouteUpdate(poisoned), /seqno out of range/);
+  // B's next clean frame installs the innocent destination: the
+  // refused frame remembered nothing.
+  assert.equal(a.receive(signedRouteFrame(b, c.nodeId, 0, 1)), "route-update");
+  assert.equal(a.routes.lookup(c.nodeId).nextHop, b.nodeId);
+  assert.equal(a.routes.lookup(c.nodeId).seqno, 1);
+  // Boundary twin: the cap itself is a legitimate generation,
+  // accepted and stored exactly.
+  const atCap = rawSignedRouteFrame(b, [
+    { destination: ghost, metric: 256, seqno: 2147483647 },
+  ]);
+  assert.equal(a.receive(atCap), "route-update");
+  assert.equal(a.routes.lookup(ghost).nextHop, b.nodeId);
+  assert.equal(a.routes.lookup(ghost).seqno, 2147483647);
+  assert.equal(a.routes.lookup(ghost).metric, 512);
+});
+
+check("beacon counter past int32 cap rejected, cap accepted", () => {
+  const nowMs = 1_700_000_000_000;
+  const now = () => nowMs;
+  const { node: a } = capturingNode({ name: "A", now });
+  const b = new MeshNode({ name: "B", now });
+  // Genuinely signed, fresh, and one past the cap: not a neighbor,
+  // and the refusal advances no rate-limiter clock, so the boundary
+  // twin at the same instant is judged on its own merits.
+  const pastCap = rawSignedBeacon(b, 2147483648, nowMs);
+  assert.equal(a.receive(pastCap), "invalid");
+  assert.equal(a.neighbors.size, 0);
+  assert.throws(() => decodeBeacon(pastCap), /beacon counter out of range/);
+  const atCap = rawSignedBeacon(b, 2147483647, nowMs);
+  assert.equal(a.receive(atCap), "beacon");
+  assert.equal(a.neighbors.get(b.nodeId).counter, 2147483647);
+  assert.deepEqual(a.neighbors.get(b.nodeId).reception, [true]);
+});
+
+check("own beacon counter resets at cap, peer accepts restart", () => {
+  // A counter that would pass the cap resets to 1 instead of wrapping
+  // or throwing: receivers already accept a lower counter with a
+  // newer signed timestamp as a restart, so the node stays visible
+  // and keeps advertising routes.
+  let nowMs = 1_700_000_000_000;
+  const now = () => nowMs;
+  const { node: a } = capturingNode({ name: "A", now });
+  const { node: b, frames: bOut } = capturingNode({ name: "B", now });
+  b._beaconCounter = 2147483646;
+  const atCap = b.sendBeacon();
+  assert.equal(decodeBeacon(atCap).counter, 2147483647);
+  assert.equal(a.receive(atCap), "beacon");
+  assert.equal(a.neighbors.get(b.nodeId).counter, 2147483647);
+  nowMs += 30_000; // the next round: newer signed timestamp
+  const reset = b.sendBeacon();
+  assert.equal(decodeBeacon(reset).counter, 1);
+  assert.equal(a.receive(reset), "beacon"); // accepted as a restart
+  assert.equal(a.neighbors.get(b.nodeId).counter, 1);
+  assert.deepEqual(a.neighbors.get(b.nodeId).reception, [true]);
+  // Routes still go out after the reset, and the peer installs them.
+  bOut.length = 0;
+  assert.ok(b.advertiseRoutes() >= 1);
+  for (const frame of bOut) a.receive(frame);
+  assert.equal(a.routes.lookup(b.nodeId).nextHop, b.nodeId);
+  assert.equal(a.routes.lookup(b.nodeId).seqno, 1);
+});
+
+check("int32 counter cap: creation and table refuse past cap, seqno bump saturates", () => {
+  const nowMs = 1_700_000_000_000;
+  const now = () => nowMs;
+  const b = new MeshNode({ name: "B", now });
+  // The table refuses a past-cap seqno even when a caller bypasses
+  // the wire decoder, and remembers nothing: a clean generation for
+  // the same destination still wins, finite or after a past-cap
+  // retraction. The cap itself is accepted.
+  const table = new RouteTable("self", { now });
+  assert.equal(table.update("d1", "n", 2147483648, 0), "rejected");
+  assert.equal(table.lookup("d1"), null);
+  assert.equal(table.update("d1", "n", 1, 0), "accepted");
+  assert.equal(table.update("d2", "n", 2147483648, 65_535), "rejected");
+  assert.equal(table.update("d2", "n", 1, 0), "accepted");
+  assert.equal(table.update("d3", "n", 2147483647, 0), "accepted");
+  assert.equal(table.lookup("d3").seqno, 2147483647);
+  // Creation refuses too: no encoder or signer emits a counter or
+  // seqno outside 1..2147483647, while the cap encodes and decodes
+  // exactly.
+  const beacon = (counter) => ({
+    signing_pubkey: b.signingPubkey,
+    encryption_pubkey: b.encryptionPubkey,
+    counter,
+    timestamp_us: nowMs * 1000,
+    name: "B",
+    signature: Buffer.alloc(64),
+  });
+  assert.throws(() => encodeBeacon(beacon(2147483648)), /out of range/);
+  assert.throws(() => encodeBeacon(beacon(0)), /out of range/);
+  assert.equal(decodeBeacon(encodeBeacon(beacon(2147483647))).counter, 2147483647);
+  const ghost = "d1".repeat(32);
+  assert.throws(
+    () =>
+      signRouteUpdate(
+        [{ destination: ghost, metric: 0, seqno: 2147483648 }],
+        b.signingPubkey,
+        (bytes) => cryptoSign(null, bytes, b._signingPrivateKey),
+      ),
+    /out of range/,
+  );
+  assert.throws(
+    () =>
+      encodeRouteUpdate({
+        signer_pubkey: b.signingPubkey,
+        entries: [{ destination: ghost, metric: 0, seqno: 2147483648 }],
+        signature: Buffer.alloc(64),
+      }),
+    /out of range/,
+  );
+  // The own seqno saturates at the cap rather than wrapping or
+  // passing it; rotating identity is the way to a newer generation,
+  // and the new address starts at 1 like its beacon counter.
+  table.ownSeqno = 2147483646;
+  assert.equal(table.bumpOwnSeqno(), 2147483647);
+  assert.equal(table.bumpOwnSeqno(), 2147483647);
+  table.reidentify("self2");
+  assert.equal(table.ownSeqno, 1);
+  // Past 2^53 a CBOR integer stays a BigInt, and the cap is judged
+  // before any Number conversion could round it: 2^53 + 1 (which
+  // Number would silently spell 2^53) is refused on the wire for
+  // both fields, and teaches no neighbor.
+  const { node: a } = capturingNode({ name: "A", now });
+  const hugeBeacon = rawSignedBeacon(b, 9007199254740993n, nowMs);
+  assert.throws(() => decodeBeacon(hugeBeacon), /beacon counter out of range/);
+  assert.equal(a.receive(hugeBeacon), "invalid");
+  assert.equal(a.neighbors.size, 0);
+  const hugeRoute = rawSignedRouteFrame(b, [
+    { destination: ghost, metric: 0, seqno: 9007199254740993n },
+  ]);
+  assert.throws(() => decodeRouteUpdate(hugeRoute), /seqno out of range/);
+  // A counter jump straight to the cap prices the link, it does not
+  // blow up the window: the gap is clamped to the 16-beacon ETX
+  // window, one received beacon in it.
+  let t = nowMs;
+  const { node: peer } = capturingNode({ name: "P", now: () => t });
+  assert.equal(peer.receive(rawSignedBeacon(b, 1, t)), "beacon");
+  t += 30_000;
+  assert.equal(peer.receive(rawSignedBeacon(b, 2147483647, t)), "beacon");
+  const reception = peer.neighbors.get(b.nodeId).reception;
+  assert.equal(reception.length, 16);
+  assert.equal(reception.filter(Boolean).length, 1);
 });
 
 console.log(`\n${checks} checks passed`);

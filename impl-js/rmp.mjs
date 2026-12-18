@@ -1030,6 +1030,30 @@ export function crc32(buf) {
 // encoders refuse to emit one.
 export const MAX_CONTROL_FRAME_BYTES = 200;
 
+// Wire-counter bound (SPEC sections 4.4 and 4.7): the beacon
+// counter and the route sequence number both live in
+// 1..MAX_WIRE_COUNTER, the positive int32 range every
+// implementation can carry exactly. A frame past the cap is
+// malformed whole, never clamped — a clamped counter or seqno is
+// a value no origin issued, and equal clamped generations can
+// close what feasibility exists to prevent. Without one shared
+// cap, an honest node that stored a past-cap route would
+// re-advertise it in 2-entry chunks that stricter peers drop
+// whole, starving the innocent co-chunked destination.
+export const MAX_WIRE_COUNTER = 2_147_483_647;
+
+// One wire counter (beacon counter or route seqno), exact: the
+// range is judged in BigInt before any Number conversion, because
+// a CBOR integer past 2^53 decodes as a BigInt and Number(BigInt)
+// would silently round it to a counter nobody signed.
+function requireWireCounter(value, what) {
+  requireInt(value, what);
+  const exact = typeof value === "bigint" ? value : BigInt(value);
+  if (exact < 1n || exact > BigInt(MAX_WIRE_COUNTER))
+    fail(`${what} out of range: ${value}`);
+  return Number(exact);
+}
+
 function requireControlFrameBytes(buf, what) {
   if (!(buf instanceof Uint8Array)) fail(`${what} frame is not bytes`);
   if (buf.length > MAX_CONTROL_FRAME_BYTES)
@@ -1413,7 +1437,7 @@ export function decodeBeacon(buf) {
   const map = signedFrame(buf, "RMP-BEACON", "beacon", [1, 2, 3, 4, 5, 6, 7]);
   const signing_pubkey = requireBytes(mapField(map, 2, "beacon"), 32, "beacon signing_pubkey");
   const encryption_pubkey = requireBytes(mapField(map, 3, "beacon"), 32, "beacon encryption_pubkey");
-  const counter = Number(requireInt(mapField(map, 4, "beacon"), "beacon counter"));
+  const counter = requireWireCounter(mapField(map, 4, "beacon"), "beacon counter");
   const timestamp_us = Number(requireInt(mapField(map, 5, "beacon"), "beacon timestamp_us"));
   const name = requireText(mapField(map, 6, "beacon"), "beacon name");
   const signature = requireBytes(mapField(map, 7, "beacon"), 64, "beacon signature");
@@ -1433,13 +1457,18 @@ export function decodeBeacon(buf) {
 }
 
 export function encodeBeacon(beacon) {
+  // Creation refuses what decode would: a counter outside
+  // 1..MAX_WIRE_COUNTER never goes on the wire from here (the node
+  // resets its own counter to 1 at the cap, so an honest node
+  // never asks).
+  const counter = requireWireCounter(beacon.counter, "beacon counter");
   return controlFrameBytes(
     encodeCbor(
       new Map([
         [1, "RMP-BEACON"],
         [2, beacon.signing_pubkey],
         [3, beacon.encryption_pubkey],
-        [4, beacon.counter],
+        [4, counter],
         [5, beacon.timestamp_us],
         [6, beacon.name],
         [7, beacon.signature],
@@ -1570,11 +1599,12 @@ export function encodeRevocation(revocation) {
 // is the wire form, with the reference's structural validation
 // (rmp/routing.py decode_route_update): at most 2 entries (a frame
 // must fit LoRa), each destination 32 raw bytes, metric in
-// [0, 65535] (65535 is a retraction), seqno >= 1, no destination
-// twice. Entries are sorted by destination in the signing bytes
-// and on the wire, so the same table always signs and encodes the
-// same bytes. A seqno past the safe-integer range is malformed
-// here, where Python's big ints would carry it.
+// [0, 65535] (65535 is a retraction), seqno in 1..MAX_WIRE_COUNTER
+// (positive int32, the same cap as the beacon counter), no
+// destination twice. Entries are sorted by destination in the
+// signing bytes and on the wire, so the same table always signs
+// and encodes the same bytes. A seqno past the cap is malformed
+// whole-frame here, never clamped.
 const MAX_ROUTES_PER_UPDATE = 2;
 const INFINITY_METRIC = 65_535;
 
@@ -1585,6 +1615,9 @@ function sortedRouteEntries(entries) {
 }
 
 export function routeUpdateSigningBytes(signerPubkey, entries) {
+  // The seqno cap is judged here too, so signing (creation) and
+  // verifying a hand-built update object refuse what decode would;
+  // a decoded frame's entries already passed it.
   return encodeCbor(
     new Map([
       [1, "RMP-ROUTE"],
@@ -1594,7 +1627,7 @@ export function routeUpdateSigningBytes(signerPubkey, entries) {
         sortedRouteEntries(entries).map((e) => [
           Buffer.from(e.destination, "hex"),
           e.metric,
-          e.seqno,
+          requireWireCounter(e.seqno, "route entry seqno"),
         ]),
       ],
     ]),
@@ -1616,15 +1649,13 @@ export function decodeRouteUpdate(buf) {
       fail("route entry is not a 3-element array");
     const destination = requireBytes(entry[0], 32, "route destination").toString("hex");
     const metric = requireInt(entry[1], "route metric");
-    const seqno = requireInt(entry[2], "route seqno");
     if (metric < 0 || metric > INFINITY_METRIC)
       fail(`route entry metric out of range: ${metric}`);
-    if (seqno < 1 || seqno > BigInt(Number.MAX_SAFE_INTEGER))
-      fail(`route entry seqno out of range: ${seqno}`);
+    const seqno = requireWireCounter(entry[2], "route entry seqno");
     if (seenDestinations.has(destination))
       fail(`route update lists ${destination} twice`);
     seenDestinations.add(destination);
-    return { destination, metric: Number(metric), seqno: Number(seqno) };
+    return { destination, metric: Number(metric), seqno };
   });
   const signature = requireBytes(mapField(map, 4, "route update"), 64, "route signature");
   return {
@@ -1648,7 +1679,9 @@ export function decodeRouteUpdate(buf) {
 export function encodeRouteUpdate(update) {
   // Updates are always signed, and at most 2 entries fit a LoRa
   // frame — an unsigned or oversized update never goes on the wire
-  // (rmp/routing.py encode_route_update).
+  // (rmp/routing.py encode_route_update). A seqno outside
+  // 1..MAX_WIRE_COUNTER never does either, even in a hand-built
+  // update that skipped the signing helpers.
   if (update.signer_pubkey?.length !== 32 || update.signature?.length !== 64)
     fail("route update must be signed before encoding");
   if (update.entries.length > MAX_ROUTES_PER_UPDATE)
@@ -1666,7 +1699,7 @@ export function encodeRouteUpdate(update) {
           sortedRouteEntries(update.entries).map((e) => [
             Buffer.from(e.destination, "hex"),
             e.metric,
-            e.seqno,
+            requireWireCounter(e.seqno, "route entry seqno"),
           ]),
         ],
         [4, update.signature],
