@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Iterable
 
-from rmp.packet import Packet
+from rmp.packet import MAX_JSON_DEPTH, Packet, json_nesting_too_deep
 
 # How long a stored packet stays valid (24h), how many packets fit
 # in storage, and how many encoded bytes they may add up to (limits
@@ -162,8 +162,28 @@ class PacketStore:
             self._foreign_file = True
             self.last_load_error = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
             return
+        if json_nesting_too_deep(text):
+            # Deeper than any queue this software writes (a stored
+            # packet nests a handful of levels), and malformed by
+            # the other three implementations' parsers: corrupt,
+            # quarantined with its evidence, never a crash and
+            # never a silent entry-by-entry drop.
+            self._quarantine_corrupt(
+                "corrupt store file: JSON nesting deeper than "
+                f"{MAX_JSON_DEPTH} levels"
+            )
+            return
         try:
             data = json.loads(text)
+        except RecursionError:
+            # Backstop for malformed text the depth scan read
+            # differently than the parser does: still corrupt,
+            # still quarantined, never out of construction.
+            self._quarantine_corrupt(
+                "corrupt store file: JSON nesting deeper than "
+                f"{MAX_JSON_DEPTH} levels"
+            )
+            return
         except ValueError as exc:
             # Corrupted file (an empty file counts): quarantine it
             # and start empty instead of crashing the node or

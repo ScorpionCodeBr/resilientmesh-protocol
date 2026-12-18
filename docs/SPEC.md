@@ -282,6 +282,16 @@ non-finite float that way, so a signed packet with a NaN latitude
 verified there), while the other rejected the same bytes. A
 non-finite float can still arrive over CBOR, where it is a real
 float value; it simply has no JSON spelling.
+Nesting has the same cap in both encodings: a JSON value deeper
+than 64 levels is malformed, counted by value (the top value is
+level 0, an array item or object value is its container's level
+plus one, an object key is not a value — so 65 empty nested arrays
+parse and 65 arrays around a scalar do not). Three implementations
+always enforced it in their strict parsers; the Python reference,
+whose JSON module has no cap, decoded a payload nested 100 arrays
+deep that the others rejected, and a store file nested tens of
+thousands deep crashed its node construction instead of being
+quarantined as corrupt like everywhere else.
 
 ### 2.1 Message types and `payload`
 

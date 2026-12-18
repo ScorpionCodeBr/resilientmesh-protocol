@@ -51,6 +51,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import secrets
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -69,6 +70,88 @@ BROADCAST_DESTINATION = "*"
 #: over the cap are malformed at the receiver, rejected before
 #: parsing or signature verification, in all four implementations.
 MAX_PACKET_BYTES = 1_000_000
+
+# The nesting cap the JavaScript, Rust and Kotlin strict JSON parsers
+# already enforce on the wire and in the store (a value deeper than
+# 64 levels is malformed). Python's json module has no cap, and both
+# doors showed it: a queue file nested a few tens of thousands of
+# arrays deep crashed node construction with an uncaught
+# RecursionError (a merely deep one was dropped entry by entry in
+# silence where the other three quarantine the evidence), and a
+# packet whose payload nested 100 arrays decoded here while the
+# other three rejected the same bytes -- one node relaying what the
+# others drop, the divergence SPEC 2.2 exists to prevent. The CBOR
+# side always had its cap (MAX_FRAME_DEPTH). Same cap, same
+# value-depth counting (the top value is level 0, an object key is
+# not a value), checked before json.loads ever sees the text.
+MAX_JSON_DEPTH = 64
+
+# One JSON token: a whole string (brackets inside a message text are
+# not structure), one structural character, or a scalar run.
+_JSON_STRING = r'"[^"\\]*(?:\\.[^"\\]*)*"'
+_JSON_TOKEN = re.compile(
+    _JSON_STRING + r'|[{}\[\],:]|[^\s{}\[\],:"]+')
+_JSON_STRINGS = re.compile(_JSON_STRING)
+_JSON_BRACKETS = re.compile(r"[{}\[\]]")
+
+
+def json_nesting_too_deep(text: str) -> bool:
+    """True when some JSON value in `text` sits deeper than
+    `MAX_JSON_DEPTH`, counted exactly as the other three
+    implementations' strict parsers count: the top value is level
+    0, an array item or object value is its container's level + 1,
+    and an object key is not a value (so 65 empty nested arrays
+    pass and 65 arrays around a scalar do not). Best effort on
+    malformed text -- `json.loads` is still the judge of validity,
+    with its RecursionError caught as a backstop -- but never a
+    false verdict on well-formed JSON.
+
+    Two phases, because response speed is part of the point: a bracket
+    count over the string-blanked text first (a few milliseconds
+    of CPU for a full 500-packet queue, measured), and only a file
+    whose containers could pass the cap pays the exact token scan
+    below. No value sits deeper than the containers around it, so
+    a file nesting at most `MAX_JSON_DEPTH` containers is clear
+    without another look. An honest packet never even reaches the
+    bracket count: passing the cap needs more opening brackets in
+    the whole text than the cap itself, and two C-speed counts say
+    so."""
+    if text.count("[") + text.count("{") <= MAX_JSON_DEPTH:
+        return False
+    depth = deepest = 0
+    for match in _JSON_BRACKETS.finditer(_JSON_STRINGS.sub('""', text)):
+        if match.group() in "[{":
+            depth += 1
+            deepest = max(deepest, depth)
+            if deepest > MAX_JSON_DEPTH:
+                break  # the exact scan decides; no need to count on
+        else:
+            depth -= 1
+    if deepest <= MAX_JSON_DEPTH:
+        return False
+    stack: list[str] = []
+    value_next = True  # the next token starts a value, not a key
+    for match in _JSON_TOKEN.finditer(text):
+        token = match.group()
+        if token == "{" or token == "[":
+            if len(stack) > MAX_JSON_DEPTH:
+                return True
+            stack.append(token)
+            value_next = token == "["
+        elif token == "}" or token == "]":
+            if stack:
+                stack.pop()
+            value_next = False
+        elif token == ",":
+            value_next = bool(stack) and stack[-1] == "["
+        elif token == ":":
+            value_next = True
+        else:  # a string (key or value) or a scalar
+            if value_next and len(stack) > MAX_JSON_DEPTH:
+                return True
+            value_next = False
+    return False
+
 
 
 class PacketType(str, Enum):
@@ -439,8 +522,16 @@ class Packet:
             raise ValueError(f"non-JSON constant: {name}")
 
         try:
+            text = raw.decode("utf-8")
+            if json_nesting_too_deep(text):
+                # The other three parsers reject a value deeper
+                # than 64 levels; accepting it here relayed what
+                # they drop (see MAX_JSON_DEPTH).
+                raise ValueError(
+                    f"JSON nesting deeper than {MAX_JSON_DEPTH} levels"
+                )
             data = json.loads(
-                raw.decode("utf-8"),
+                text,
                 object_pairs_hook=_no_duplicate_keys,
                 parse_constant=_no_non_json_constants,
             )

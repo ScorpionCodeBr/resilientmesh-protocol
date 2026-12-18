@@ -260,3 +260,30 @@ def test_from_bytes_rejeita_campo_faltando():
 
     with pytest.raises(ValueError):
         Packet.from_bytes(json.dumps(data).encode())
+
+
+def test_json_nesting_cap_matches_the_other_parsers():
+    """A JSON value deeper than 64 levels is malformed in all four
+    implementations (SPEC 2.2). The strict JavaScript, Rust and
+    Kotlin parsers always enforced it; Python's json module has no
+    cap, so a payload nested 100 arrays deep decoded here while the
+    others rejected the same bytes. Boundary, measured against the
+    JavaScript parser on these exact shapes: the packet object is
+    level 0 and the payload object level 1, so 62 arrays around a
+    scalar put it at level 64 and parse, and 63 do not. Brackets
+    inside message text are not structure at any count."""
+
+    def nested(n):
+        value = 1
+        for _ in range(n):
+            value = [value]
+        return value
+
+    _, ok = _signed_packet(payload={"x": nested(62)})
+    assert Packet.from_bytes(ok.to_bytes()).packet_id == ok.packet_id
+    for n in (63, 100):
+        _, deep = _signed_packet(payload={"x": nested(n)})
+        with pytest.raises(ValueError, match="deeper than 64"):
+            Packet.from_bytes(deep.to_bytes())
+    _, texty = _signed_packet(payload={"text": 'say "hi" ' + "[{" * 5000})
+    assert Packet.from_bytes(texty.to_bytes()).packet_id == texty.packet_id

@@ -337,3 +337,19 @@ def test_payment_queue_save_never_destroys_a_neighbor_tmp_file(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         "queue.json", "queue.tmp",
     ]
+
+
+def test_payment_queue_corrupt_file_never_crashes_construction(tmp_path):
+    """A queue file nested tens of thousands deep, a scalar top
+    level and an object top level each used to escape construction
+    (RecursionError / TypeError); all are simply a corrupt queue,
+    starting empty like every other unreadable file here."""
+    for name, text in (
+        ("deep", "[" * 20000 + "1" + "]" * 20000),
+        ("scalar", "123"),
+        ("object", '{"a": 1}'),
+        ("entries", "[1, 2]"),
+    ):
+        path = tmp_path / f"{name}.json"
+        path.write_text(text, encoding="utf-8")
+        assert len(PaymentQueue(path=path)) == 0, name

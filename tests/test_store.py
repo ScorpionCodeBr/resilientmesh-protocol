@@ -568,6 +568,63 @@ def test_store_quarantine_rename_failure_still_starts_empty(tmp_path, monkeypatc
     assert "rename refused" in store.last_load_error
 
 
+def test_store_json_nested_past_the_cap_is_quarantined_not_a_crash(tmp_path):
+    """A queue file nested deeper than 64 value levels is corrupt in
+    all four implementations. The JavaScript, Rust and Kotlin strict
+    parsers always said so; Python's json module has no cap, so a
+    file nested 20,000 arrays deep crashed node construction with
+    an uncaught RecursionError here, and a merely deep one was
+    dropped entry by entry in silence where the others quarantine
+    the evidence. The boundary is counted as their parsers count:
+    the top value is level 0, an object key is not a value, so under
+    one object 63 arrays around a scalar (or 64 empty ones) still
+    parse and one level more does not."""
+    deep = tmp_path / "deep.json"
+    content = '{"k": ' + "[" * 20000 + "1" + "]" * 20000 + "}"
+    deep.write_text(content, encoding="utf-8")
+    store = PacketStore(deep)  # construction must not raise
+    assert len(store) == 0
+    assert store.quarantined_path == tmp_path / "deep.json.corrupt"
+    assert store.quarantined_path.read_text(encoding="utf-8") == content
+    assert "deeper than 64" in store.last_load_error
+
+    for name, text, quarantined in (
+        ("scalar63", '{"k": ' + "[" * 63 + "1" + "]" * 63 + "}", False),
+        ("scalar64", '{"k": ' + "[" * 64 + "1" + "]" * 64 + "}", True),
+        ("empty64", '{"k": ' + "[" * 64 + "]" * 64 + "}", False),
+        ("empty65", '{"k": ' + "[" * 65 + "]" * 65 + "}", True),
+        ("deep100", '{"k": ' + "[" * 100 + "1" + "]" * 100 + "}", True),
+    ):
+        path = tmp_path / f"{name}.json"
+        path.write_text(text, encoding="utf-8")
+        loaded = PacketStore(path)
+        assert len(loaded) == 0, name
+        assert (loaded.quarantined_path is not None) is quarantined, name
+        assert path.exists() is not quarantined, name
+
+
+def test_store_brackets_inside_message_text_are_not_structure(tmp_path):
+    """Brackets and escaped quotes inside a stored message are text,
+    not nesting: a packet carrying thousands of them loads back
+    untouched, with no quarantine."""
+    path = tmp_path / "store.json"
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    pkt = Packet(
+        type=PacketType.TEXT,
+        origin=a.node_id,
+        origin_pubkey=a.public_key_bytes,
+        destination=b.node_id,
+        payload={"text": 'say "hi" ' + "[{" * 5000 + "}]" * 5000},
+    )
+    pkt.sign(a.sign)
+    PacketStore(path).add(pkt)
+    loaded = PacketStore(path)
+    assert loaded.quarantined_path is None
+    assert loaded.last_load_error is None
+    assert [p.packet_id for p in loaded.all_pending()] == [pkt.packet_id]
+
+
 def test_malformed_store_entries_dropped_load_capped_and_clamped(tmp_path):
     """Behavioral-matrix case: a valid-JSON store file with malformed
     entries must not crash load or later retries; the entry cap and

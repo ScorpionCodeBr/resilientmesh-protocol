@@ -32,7 +32,7 @@ from pathlib import Path
 
 from rmp import crypto
 from rmp.identity import Identity
-from rmp.packet import Packet, PacketType, _b64decode
+from rmp.packet import Packet, PacketType, _b64decode, json_nesting_too_deep
 
 #: Largest amount a locally created payment intent may promise, in
 #: cents. A local bound, not a settlement rule: without it a typo or
@@ -425,11 +425,21 @@ class PaymentQueue:
 
     def _load(self) -> None:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            text = self.path.read_text(encoding="utf-8")
+            if json_nesting_too_deep(text):
+                # Same cap as the wire and the packet store: a file
+                # nested tens of thousands deep crashed construction
+                # with an uncaught RecursionError.
+                raise ValueError("payment queue JSON nested too deep")
+            data = json.loads(text)
+            if not isinstance(data, list):
+                raise ValueError("payment queue file is not a JSON list")
             for item in data:
                 intent = PaymentIntent.from_dict(item)
                 self._intents[intent.intent_id] = intent
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            # TypeError: a scalar or object top level, or a non-object
+            # entry, used to escape construction the same way.
             self._intents = {}
 
 
