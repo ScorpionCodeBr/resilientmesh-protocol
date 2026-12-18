@@ -332,8 +332,8 @@ What the cap does not bound is stated plainly: work proportional to
 the bytes themselves (a near-cap packet of long strings still costs
 its 1,000,000 bytes to read, hash and verify, and an escape-dense
 string costs its escapes). The size of a local store file at load
-has its own declared cap (section 4.3); the payment queue file
-does not yet, for the reason stated there. The exact boundary
+has its own declared cap (section 4.3), and the payment queue file
+has its own (section 8). The exact boundary
 (1,024 decodes, 1,025 is malformed, nested, in CBOR keys, as many
 small containers, and with structural-looking strings) is pinned by
 the same constructed cases in all four implementations, in each
@@ -742,12 +742,12 @@ neighbor sent something (discovery) or via an explicit attempt
   the 1,000,000-byte wire cap no node path accepts, can still write
   a file a tiny budget then refuses at load (refused untouched, not
   lost); and work within the cap is bounded, not cheap — a file at
-  the cap still parses whole once. The payment queue file remains
-  without a load cap, deliberately for now: no count or byte budget
-  exists for queued intents yet, so a load cap alone could refuse a
-  queue the software itself legitimately grew; the intent budget and
-  its load cap must land together, and that is the next named queue
-  item, not a hidden gap.
+  the cap still parses whole once. The payment queue file was left
+  without a load cap at that point, deliberately: no count or byte
+  budget existed for queued intents yet, so a load cap alone could
+  have refused a queue the software itself legitimately grew. That
+  named item has since landed as one piece — the intent budget, its
+  declared load cap and corruption quarantine together (section 8).
 * Fixed (Dec/2026, all four implementations): pending packets read
   oldest first by `stored_at`, ties in the order the entries
   arrived in — the same tie rule eviction uses. Retrieval used to
@@ -2647,8 +2647,12 @@ What RMP does **NOT** do — and no honest protocol promises offline:
 
 Intent rules: value in **cents (integer)**, currency as a code
 (`BRL`, `USD`...), unique `intent_id` (avoids settling twice), validity
-(default 7 days). The queue rejects an intent with an invalid signature,
-expired, or duplicated.
+(default 7 days). The queue rejects an intent with an invalid
+signature — `add` verifies it against the payer public key the
+caller supplies — or one expired, duplicated, malformed or
+over-budget. That key is not stored, so load cannot reverify what
+a file carries; whoever settles an intent verifies it again
+(below).
 
 Local creation bounds (every implementation, before anything is stored
 or sent): a unicast destination — text, reliable text, location and
@@ -2698,6 +2702,115 @@ continues, because the destination's gate is the one that decides and
 a relay dropping it would censor a genuine intent downstream. Even a
 delivered intent is only a signed promise: not money received, not
 settled, no balance or double-spend check.
+
+### The persisted queue: budget, load cap and quarantine (Dec/2026)
+
+The persisted queue (`PaymentQueue`) exists only in the Python
+reference (`rmp/payment.py`). The other three implementations send
+and deliver intents, but hold no persisted settlement queue, so
+there is no cross-implementation parity to mirror here; that is
+declared, not a hidden gap. Before this change the queue had no
+count or byte budget and no load cap at all: measured (Dec/2026,
+simulation on the reference machine, shared CPU, so the seconds
+are indicative, not a benchmark), a 40,850,000-byte file of 95,000
+entries parsed whole in roughly 1.6 seconds of CPU with nothing
+bounding it, ten good entries plus one malformed one loaded as a
+queue of zero, an `expires_at` spelled as text crashed `len()`
+with a `TypeError`, and a corrupt file was neither quarantined nor
+preserved — the next save overwrote it. The budget, the load cap
+and the quarantine landed together, for the reason section 4.3
+records: a load cap alone could have refused a queue the software
+itself legitimately grew.
+
+The budget is `max_intents`, 10,000 by default — the same number
+as `MAX_DELIVERED_PAYMENT_INTENTS` — and `max_bytes`, 8,000,000 by
+default, the same number as the store and inbox budgets, charged
+by each intent's JSON bytes exactly as the file writes them. Both
+are configurable and must be at least 1. For scale, an honest
+intent measures 421 bytes with no memo, 1,423 bytes with a maximum
+ASCII memo and 3,421 bytes with a maximum non-ASCII one, escapes
+included.
+
+A full queue **refuses the new intent** — `add` returns `False`,
+counted in `refused_full` — and never evicts a signed promise it
+already holds. That is deliberately unlike store-and-forward,
+which evicts the oldest mail: evicting here would silently destroy
+the evidence of a promise someone is relying on, while refusing
+hands the decision back to the caller, who still has the intent.
+Expired intents are pruned before the check, since an expired
+intent never settles and is never listed or exported, so it must
+not be what makes the queue full. A single intent larger than the
+whole byte budget is refused too: there is no "newest kept alone"
+exception like the store's, because keeping it alone would mean
+discarding every promise already stored. An intent landing exactly
+on either ceiling fits.
+
+The queue file has a declared load cap, checked by file size
+before any of it is read: `4 * max_bytes + 65,536` bytes —
+32,065,536 at the default budget. Past it, the file is refused
+untouched: not read, not parsed, not quarantined, and no later
+save overwrites it. The queue starts empty in memory,
+`last_load_error` names the actual size and the cap, and a mutation
+that would need to save raises `OSError` with that reason instead
+of pretending to have persisted; the operator can raise
+`max_bytes` or move the file. A file of exactly the cap loads.
+Within the cap, a legacy queue over the budget — one grown before
+any budget existed — loads **whole**, with no promise trimmed away:
+the 4x is legacy headroom, as in the store, but where the store
+then trims its oldest mail, this queue keeps every promise and
+`add` simply refuses until settled and expired intents bring it
+back under the budget.
+
+Corruption is quarantined as in the store. A file that was read but
+is corrupt — not UTF-8, invalid JSON, nesting past 64 levels, or a
+top level that is not a list — is renamed to `<path>.corrupt`
+(`.corrupt.1` and on, never overwriting an earlier quarantine),
+with `quarantined_path` and `last_load_error` recording it, so the
+evidence survives and the next save cannot destroy it. A file that
+cannot be read at all (an `OSError`, a directory pointed at by
+mistake) is not corrupt: the failure is recorded, the queue starts
+empty, and nothing is renamed. An identity PEM file pointed at by
+mistake is refused untouched, and saving raises `OSError` with a
+reason of its own, never the load-cap one.
+
+Entries are validated one by one at load, and `add` requires the
+same shape, so nothing the software writes is discarded when the
+file is read back: `intent_id`, `payer`, `payee` and `currency`
+non-empty strings, `memo` a string, `amount` a positive integer
+(a boolean is not one), `created_at` and `expires_at` finite
+numbers, and the signature canonical base64 of exactly 64 bytes.
+A malformed entry is dropped alone — before, one bad entry erased
+the whole queue in silence, and a text `expires_at` survived load
+only to crash `len()`. A repeated `intent_id` in the file keeps
+the first copy, expired entries are dropped at load, and extra
+fields on an entry do not survive a rewrite. The signature is
+**not** reverified at load: the queue does not hold the payer's
+public key, and whoever settles an intent is who must verify it.
+That is an honest limit, stated rather than papered over — a
+hand-edited queue file can carry a well-formed intent nobody
+signed, and it will be listed until the settler checks it.
+
+Persistence is honest about failure. With a path, `add` or
+`mark_settled` returning `True` means the file was saved; a write
+failure rolls the in-memory mutation back and propagates the
+`OSError`, where before the mutation stayed in memory on top of the
+old file, so the queue and its file disagreed until some later save
+happened to succeed. Without a path the queue is memory only, and
+nothing claims otherwise.
+
+Honest limits: the file size is measured once, before reading —
+one writer at a time is the queue's model, so a file growing
+mid-load under a second writer is not rechecked; past the cap the
+refusal is by `stat` alone, without reading the file, but within
+the cap the file still parses whole once, bounded, not cheap. The
+whole file is rewritten on every mutation, now bounded by the
+budget (a legacy over-budget queue excepted, until it drains); a
+journal or database is post-v1.0. There is no per-payer quota, so
+one payer can fill the queue with genuine promises and later
+intents are refused — the same trust model as the rest of the
+protocol (section 10), with refusing rather than evicting at least
+protecting what was stored first. And, as above, load does not
+reverify signatures.
 
 Implementation: `rmp/payment.py` (intent, queue, authenticity check);
 sending and the delivery gate in each node (`rmp/node.py`,

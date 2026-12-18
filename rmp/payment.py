@@ -32,7 +32,13 @@ from pathlib import Path
 
 from rmp import crypto
 from rmp.identity import Identity
-from rmp.packet import Packet, PacketType, _b64decode, json_nesting_too_deep
+from rmp.packet import (
+    MAX_JSON_DEPTH,
+    Packet,
+    PacketType,
+    _b64decode,
+    json_nesting_too_deep,
+)
 
 #: Largest amount a locally created payment intent may promise, in
 #: cents. A local bound, not a settlement rule: without it a typo or
@@ -345,6 +351,99 @@ def create_intent(
     return intent
 
 
+# Queue budget (SPEC section 8). The persisted payment queue
+# exists only in this Python reference -- the other three
+# implementations send and deliver intents, but keep no settlement
+# queue -- so there is no parity copy to mirror. The numbers are
+# the ones already in the protocol: 10,000 is the node's
+# remembered-delivered-intents bound (MAX_DELIVERED_PAYMENT_INTENTS)
+# and 8,000,000 is the store/inbox byte budget. An honest intent
+# measures 421 JSON bytes with no memo, 1,423 with a maximum ASCII
+# memo and 3,421 with a maximum non-ASCII one (escapes), so the
+# count binds ordinary traffic and the bytes bind large memos --
+# including a received intent whose memo no creation-side bound
+# ever measured. Without a budget the queue, and the whole-file
+# rewrite on every mutation, grew without limit.
+DEFAULT_MAX_PAYMENT_INTENTS = 10_000
+DEFAULT_MAX_PAYMENT_QUEUE_BYTES = 8_000_000
+
+# Declared queue-file load cap: 4 * max_bytes + 64 KiB (32,065,536
+# bytes at the default budget). A file this software writes holds
+# at most max_bytes of intents plus list punctuation far under the
+# slack; the 4x is legacy headroom, as in the packet store, so a
+# queue grown before the budget existed still loads -- whole,
+# never trimmed (see `PaymentQueue._load`). Past the cap, reading
+# and parsing would be unbounded work and memory at startup, so
+# the file is refused by its stat size, before any of it is read.
+PAYMENT_QUEUE_LOAD_SLACK_BYTES = 65_536
+
+
+def payment_queue_file_load_cap_bytes(max_bytes: int) -> int:
+    """Largest payment queue file, in bytes, a queue with this byte
+    budget will read at startup (see
+    `PAYMENT_QUEUE_LOAD_SLACK_BYTES`). A file exactly at the cap
+    loads normally; one byte past it is refused untouched."""
+    return 4 * max_bytes + PAYMENT_QUEUE_LOAD_SLACK_BYTES
+
+
+def _queue_entry_intent(data: object) -> PaymentIntent | None:
+    """One queue entry, validated, or None when it is not an intent
+    this queue can hold.
+
+    The same shape is required on `add` and on load, so nothing
+    this software writes is dropped on the way back in, and one
+    malformed entry in a file is dropped alone -- it used to take
+    the whole queue with it in silence, and a string `expires_at`
+    survived load only to crash `len()` with a TypeError. This is
+    shape, not authenticity: the signature must be canonical
+    base64 of exactly one Ed25519 signature, but it is not
+    reverified here, because the queue does not hold the payer's
+    public key (`add` verifies before storing; whoever settles
+    verifies again). Extra fields do not survive: an entry is
+    kept as the nine intent fields, so a rewrite drops them.
+    """
+    if not isinstance(data, dict):
+        return None
+    amount = data.get("amount")
+    created_at = data.get("created_at")
+    expires_at = data.get("expires_at")
+    signature = data.get("signature")
+    if (
+        not isinstance(data.get("intent_id"), str)
+        or not data["intent_id"]
+        or not isinstance(data.get("payer"), str)
+        or not data["payer"]
+        or not isinstance(data.get("payee"), str)
+        or not data["payee"]
+        or type(amount) is not int
+        or amount <= 0
+        or not isinstance(data.get("currency"), str)
+        or not data["currency"]
+        or not isinstance(data.get("memo", ""), str)
+        or not isinstance(signature, str)
+    ):
+        return None
+    for moment in (created_at, expires_at):
+        if type(moment) not in (int, float):
+            return None
+        try:
+            if not math.isfinite(moment):
+                return None
+        except OverflowError:
+            # A JSON integer with hundreds of digits is valid JSON
+            # but no epoch time.
+            return None
+    try:
+        signature_bytes = base64.b64decode(signature, validate=True)
+    except ValueError:
+        return None
+    if len(signature_bytes) != 64 or (
+        base64.b64encode(signature_bytes).decode() != signature
+    ):
+        return None
+    return PaymentIntent.from_dict(data)
+
+
 class PaymentQueue:
     """Queue of payment intents awaiting future settlement.
 
@@ -353,23 +452,106 @@ class PaymentQueue:
     method) and tries to settle each intent — and it is THE ONE that
     decides whether there is balance, whether it was already settled
     before (by intent_id) and whether the intent is still valid.
+
+    The queue is budgeted (count and JSON bytes, SPEC section 8),
+    and when it is full it REFUSES the new intent -- it never
+    evicts a signed promise already held. That is the opposite of
+    the packet store, on purpose: evicting old mail loses a retry,
+    evicting a promise destroys the evidence of who promised what,
+    in silence. Refusing hands the decision back to the caller,
+    who can settle, export or raise the budget. There is no
+    per-payer quota: one payer can fill the queue with genuine
+    promises and later ones are refused, the same trust model as
+    the rest of the node, with what is already held protected.
     """
 
-    def __init__(self, path: str | Path | None = None):
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        max_intents: int = DEFAULT_MAX_PAYMENT_INTENTS,
+        max_bytes: int = DEFAULT_MAX_PAYMENT_QUEUE_BYTES,
+    ):
+        if max_intents < 1:
+            raise ValueError(f"max_intents must be >= 1, got {max_intents}")
+        if max_bytes < 1:
+            raise ValueError(f"max_bytes must be >= 1, got {max_bytes}")
         self.path = Path(path) if path else None
+        self.max_intents = max_intents
+        self.max_bytes = max_bytes
         self._intents: dict[str, PaymentIntent] = {}
+        # JSON size per intent, and their sum, cached in memory
+        # only: the file format is unchanged and old files load.
+        # The size charged is the intent as the file writes it --
+        # len(json.dumps(intent.to_dict())) -- so the budget
+        # bounds the file and its whole-file rewrites, not an
+        # abstraction of them. List punctuation is not charged.
+        self._sizes: dict[str, int] = {}
+        self._queued_bytes = 0
+        # Genuine intents refused because the budget was full,
+        # since this queue was created. Duplicates and invalid
+        # intents do not count here.
+        self.refused_full = 0
+        # Corrupt-file quarantine, as in the packet store: a file
+        # that was read and does not parse is renamed aside
+        # instead of being silently overwritten by the next save.
+        # `quarantined_path` names where it went (None when
+        # nothing was quarantined); `last_load_error` describes
+        # whatever load refused or could not read.
+        self.quarantined_path: Path | None = None
+        self.last_load_error: str | None = None
+        # The file at `path` must not be touched at all: a PEM
+        # identity file pointed at by mistake, or a file past the
+        # declared load cap whose unread contents are unknown.
+        # Holds the refusal message; a mutation that would have
+        # to save raises it as an OSError instead of pretending
+        # the promise was persisted (see `_save`).
+        self._blocked_file_refusal: str | None = None
         if self.path and self.path.exists():
             self._load()
 
     def add(self, intent: PaymentIntent, payer_pubkey: bytes) -> bool:
-        """Add an intent to the queue, if the signature is valid and it
-        is not already in the queue. Returns False if it is invalid or a duplicate."""
-        if intent.intent_id in self._intents:
+        """Add an intent to the queue, if the signature is valid, it
+        is not already in the queue and the budget has room.
+        Returns False if it is malformed, invalid, a duplicate, or
+        refused because the queue is full (`refused_full` counts
+        only the last). Expired intents are pruned first: an
+        expired promise cannot settle and is never listed or
+        exported, so it must not hold the room a live one needs.
+
+        With a `path`, True means persisted: a failed write undoes
+        the in-memory change and raises the OSError, rather than
+        leaving a promise that only exists until restart.
+        """
+        self._prune_expired()
+        try:
+            held = _queue_entry_intent(intent.to_dict())
+        except (TypeError, ValueError):
+            held = None
+        if held is None or held.intent_id in self._intents:
             return False
-        if not intent.verify(payer_pubkey):
+        if not held.verify(payer_pubkey):
             return False
-        self._intents[intent.intent_id] = intent
-        self._save()
+        size = len(json.dumps(held.to_dict()).encode("utf-8"))
+        if (
+            len(self._intents) >= self.max_intents
+            or self._queued_bytes + size > self.max_bytes
+        ):
+            # Full -- including one intent larger than the whole
+            # byte budget, which gets no "newest kept alone"
+            # exception here: that exception exists in the packet
+            # store so the newest mail is not refused, and here it
+            # would mean evicting every promise held for one.
+            self.refused_full += 1
+            return False
+        snapshot = self._snapshot()
+        self._intents[held.intent_id] = held
+        self._sizes[held.intent_id] = size
+        self._queued_bytes += size
+        try:
+            self._save()
+        except BaseException:
+            self._restore(snapshot)
+            raise
         return True
 
     def list_pending(self) -> list[PaymentIntent]:
@@ -378,23 +560,65 @@ class PaymentQueue:
 
     def mark_settled(self, intent_id: str) -> bool:
         """Remove a settled intent from the queue (called by the
-        settlement system, external to the RMP)."""
-        if intent_id in self._intents:
-            del self._intents[intent_id]
+        settlement system, external to the RMP). With a `path`,
+        True means persisted, as in `add`."""
+        if intent_id not in self._intents:
+            return False
+        snapshot = self._snapshot()
+        self._drop(intent_id)
+        try:
             self._save()
-            return True
-        return False
+        except BaseException:
+            self._restore(snapshot)
+            raise
+        return True
 
     def export(self) -> list[dict]:
         """Export the queue as JSON, for the settlement system to read."""
         return [i.to_dict() for i in self.list_pending()]
 
+    @property
+    def file_load_cap_bytes(self) -> int:
+        """Declared cap on the queue file this queue will read at
+        startup: 4 * `max_bytes` + 64 KiB (see
+        `payment_queue_file_load_cap_bytes`)."""
+        return payment_queue_file_load_cap_bytes(self.max_bytes)
+
+    @property
+    def queued_bytes(self) -> int:
+        """JSON bytes of the intents currently held, expired ones
+        pruned first. May exceed `max_bytes` only for a legacy
+        file loaded whole within the load cap."""
+        self._prune_expired()
+        return self._queued_bytes
+
     def __len__(self) -> int:
         return len(self.list_pending())
+
+    def _drop(self, intent_id: str) -> None:
+        self._queued_bytes -= self._sizes.pop(intent_id)
+        del self._intents[intent_id]
+
+    def _prune_expired(self) -> None:
+        now = time.time()
+        for intent_id in [
+            i.intent_id
+            for i in self._intents.values()
+            if now > i.expires_at
+        ]:
+            self._drop(intent_id)
+
+    def _snapshot(self):
+        return dict(self._intents), dict(self._sizes), self._queued_bytes
+
+    def _restore(self, snapshot) -> None:
+        self._intents, self._sizes, self._queued_bytes = snapshot
 
     def _save(self) -> None:
         if not self.path:
             return
+        if self._blocked_file_refusal is not None:
+            raise OSError(self._blocked_file_refusal)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Unique temp name, as in the packet store: the
         # deterministic stem + ".tmp" could be a file the user
@@ -424,23 +648,120 @@ class PaymentQueue:
             raise
 
     def _load(self) -> None:
+        # The declared load cap, checked by stat before any of the
+        # file is read: past it, parsing is unbounded work and
+        # memory at startup. A refused file is left exactly as
+        # found -- not read, not quarantined, and never overwritten
+        # by a later save, because unread content may be a queue
+        # written under a far larger budget, evidence, or a file
+        # that was never a queue. The queue starts empty in memory,
+        # with the refusal recorded; the operator moves or shrinks
+        # the file, or raises the budget, and restarts. A stat
+        # failure falls through to the read below.
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            size = None
+        if size is not None and size > self.file_load_cap_bytes:
+            self._blocked_file_refusal = (
+                f"payment queue file is {size} bytes, past the "
+                f"{self.file_load_cap_bytes}-byte load cap — refusing "
+                "to read, quarantine, or overwrite it; move or "
+                "shrink it, or raise the queue budget"
+            )
+            self.last_load_error = self._blocked_file_refusal
+            return
         try:
             text = self.path.read_text(encoding="utf-8")
-            if json_nesting_too_deep(text):
-                # Same cap as the wire and the packet store: a file
-                # nested tens of thousands deep crashed construction
-                # with an uncaught RecursionError.
-                raise ValueError("payment queue JSON nested too deep")
+        except UnicodeDecodeError as exc:
+            self._quarantine_corrupt(f"corrupt payment queue file: {exc}")
+            return
+        except OSError as exc:
+            # Unreadable is not corrupt: the path may be a
+            # directory or lack permission, and quarantining would
+            # rename something that was never a queue file.
+            self.last_load_error = f"could not read payment queue file: {exc}"
+            return
+        if text.lstrip().startswith("-----BEGIN "):
+            # A PEM identity file pointed at by mistake: not a
+            # corrupt queue, so no quarantine -- and _save must
+            # never overwrite it either.
+            self._blocked_file_refusal = "payment queue file looks like a PEM identity file, not a queue — refusing to touch it; point the queue at its own file"
+            self.last_load_error = self._blocked_file_refusal
+            return
+        if json_nesting_too_deep(text):
+            # Same cap as the wire and the packet store: a file
+            # nested tens of thousands deep crashed construction
+            # with an uncaught RecursionError.
+            self._quarantine_corrupt(
+                "corrupt payment queue file: JSON nesting deeper "
+                f"than {MAX_JSON_DEPTH} levels"
+            )
+            return
+        try:
             data = json.loads(text)
-            if not isinstance(data, list):
-                raise ValueError("payment queue file is not a JSON list")
-            for item in data:
-                intent = PaymentIntent.from_dict(item)
-                self._intents[intent.intent_id] = intent
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            # TypeError: a scalar or object top level, or a non-object
-            # entry, used to escape construction the same way.
-            self._intents = {}
+        except RecursionError:
+            self._quarantine_corrupt(
+                "corrupt payment queue file: JSON nesting deeper "
+                f"than {MAX_JSON_DEPTH} levels"
+            )
+            return
+        except ValueError as exc:
+            self._quarantine_corrupt(f"corrupt payment queue file: {exc}")
+            return
+        if not isinstance(data, list):
+            self._quarantine_corrupt(
+                "corrupt payment queue file: top level is not a JSON list"
+            )
+            return
+        # Entries are validated one by one (see
+        # `_queue_entry_intent`): a malformed entry is dropped
+        # alone, an expired one with it, and a repeated intent_id
+        # keeps the first, as `add` refuses the later duplicate.
+        # No budget is enforced here, on purpose: a legacy queue
+        # over the budget but within the load cap loads WHOLE --
+        # trimming it would destroy signed promises in silence --
+        # and `add` simply refuses until settled and expired
+        # intents bring it back under the budget. The honest cost
+        # is that one load within the cap parses the whole file.
+        now = time.time()
+        for item in data:
+            intent = _queue_entry_intent(item)
+            if (
+                intent is None
+                or now > intent.expires_at
+                or intent.intent_id in self._intents
+            ):
+                continue
+            size = len(json.dumps(intent.to_dict()).encode("utf-8"))
+            self._intents[intent.intent_id] = intent
+            self._sizes[intent.intent_id] = size
+            self._queued_bytes += size
+
+    def _quarantine_corrupt(self, reason: str) -> None:
+        """Move a corrupt queue file aside and start empty, as in
+        the packet store: `<path>.corrupt`, or `.corrupt.1`, ...
+        when earlier quarantines are already there, so no
+        quarantine ever overwrites another. If the rename itself
+        fails, the queue still starts empty, `quarantined_path`
+        stays None, and `last_load_error` records both."""
+        self._intents = {}
+        self._sizes = {}
+        self._queued_bytes = 0
+        self.last_load_error = reason
+        candidate = Path(f"{self.path}.corrupt")
+        suffix = 0
+        while candidate.exists():
+            suffix += 1
+            candidate = Path(f"{self.path}.corrupt.{suffix}")
+        try:
+            self.path.rename(candidate)
+        except OSError as exc:
+            self.last_load_error = (
+                f"{reason}; could not quarantine it aside: {exc}"
+            )
+            return
+        self.quarantined_path = candidate
 
 
 def format_amount(amount_cents: int, currency: str = "BRL") -> str:
