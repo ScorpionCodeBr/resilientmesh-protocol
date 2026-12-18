@@ -393,6 +393,18 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "own beacon counter resets at cap, peer accepts restart"),
         "Rust": (f"{RS}/node.rs", "own_beacon_counter_resets_at_cap_peer_accepts_restart"),
     },
+    "TTL-only better copy saves nothing, piggybacks on next real save": {
+        "Python": (f"{PY}/test_store_ttl_frame_saves.py", "test_ttl_only_copy_saves_nothing_and_piggybacks_on_next_save"),
+        "Kotlin": (f"{KT}/PacketStoreTtlOnlyFrameTest.kt", "a TTL-only better copy saves nothing, improves memory, and rides the next real save"),
+        "JavaScript": (f"{JS}/test-node.mjs", "TTL-only better copy: no save, piggybacks on the next real one"),
+        "Rust": (f"{RS}/store.rs", "ttl_only_replacement_requests_no_save_and_piggybacks"),
+    },
+    "one received frame rewrites the store file at most once": {
+        "Python": (f"{PY}/test_store_ttl_frame_saves.py", "test_one_received_frame_saves_at_most_once"),
+        "Kotlin": (f"{KT}/PacketStoreTtlOnlyFrameTest.kt", "a frame that discovers a neighbor and stores its packet is one save, not two"),
+        "JavaScript": (f"{JS}/test-node.mjs", "one received frame pays at most one store save"),
+        "Rust": (f"{RS}/node.rs", "one_received_frame_rewrites_the_store_file_at_most_once"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

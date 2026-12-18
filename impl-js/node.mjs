@@ -2982,7 +2982,28 @@ export class MeshNode {
   receive(frame, fromNode = null) {
     this._receiveDepth += 1;
     try {
-      return this._receiveFrame(frame, fromNode);
+      // One store batch for the whole frame: a new neighbor's
+      // discovery sweep and the routing store that follows it used
+      // to rewrite the whole queue file once each, so one received
+      // frame could pay two full-file saves. Every frame type runs
+      // through here -- beacon, fragment, ACK, route, rotation,
+      // revocation and packet alike -- and a nested receive() (a
+      // synchronous transport feeding a neighbor's answer back
+      // during this node's own relay) joins the same batch by
+      // depth, so the outermost frame pays at most one save, at
+      // its exit. Transmit order is untouched (a save transmits
+      // nothing; the sweep still goes out before the relay), the
+      // batch's finally saves on the exception path before the
+      // exception propagates, and the callback drain below stays
+      // outside the batch, so application code still observes the
+      // frame's mutations already on disk -- and a packet a
+      // callback itself queues saves as its own action. Durability,
+      // plainly: a crash mid-frame leaves the pre-frame file, as a
+      // crash mid-sweep always did; no packet stored before the
+      // frame is lost, and a packet this frame stored is durable
+      // when receive() returns, the window being one synchronous
+      // cascade.
+      return this.store.batch(() => this._receiveFrame(frame, fromNode));
     } finally {
       this._receiveDepth -= 1;
       if (this._receiveDepth === 0) this._drainMessageCallbacks();

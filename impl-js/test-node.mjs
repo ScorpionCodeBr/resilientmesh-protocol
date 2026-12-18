@@ -3788,14 +3788,24 @@ check("store: cap eviction, expiry, attempts, higher-TTL replacement", () => {
     assert.equal(store.add(packets[0]), true); // TTL 5 beats TTL 3
     assert.equal(store.add(packets[0]), false); // equal: no change
     assert.equal(store.add(detour), false); // worse: no change
+    // TTL-only: improved in memory, no save of its own (the
+    // dedicated check at the end of this file counts them); the
+    // file still holds the old-TTL entry until a real mutation.
+    assert.equal(store.allPending()[0].ttl, 5);
+    assert.equal(
+      JSON.parse(readFileSync(join(dir, "store.json"), "utf8"))[
+        `${a.nodeId}:${packets[0].packet_id}`
+      ].packet.ttl,
+      3,
+    );
+    const impostor = new Packet({ ...packets[0], origin: b.nodeId });
+    assert.equal(store.add(impostor), true); // real: saves, improvement in it
     const entry = JSON.parse(
       readFileSync(join(dir, "store.json"), "utf8"),
     )[`${a.nodeId}:${packets[0].packet_id}`];
     assert.equal(entry.packet.ttl, 5);
     assert.equal(entry.attempts, 1);
     assert.equal(entry.stored_at, 1_700_000_000); // first stored, kept
-    const impostor = new Packet({ ...packets[0], origin: b.nodeId });
-    assert.equal(store.add(impostor), true);
     assert.equal(store.size, 2);
     assert.equal(store.remove(packets[0].packet_id, a.nodeId), true);
     assert.equal(store.contains(packets[0].packet_id, b.nodeId), true);
@@ -7841,6 +7851,285 @@ check("old and legacy store files load and re-save byte-identical", () => {
         ],
       ]),
     );
+  });
+});
+
+// -- TTL-only improvement and one save per received frame -----------
+// A better-TTL copy of an already-stored packet is not charged to
+// the rate limiter (an honest mesh delivers better copies
+// naturally), so rewriting the whole queue file for it let anyone
+// replaying such copies buy a full-file save per copy. When the
+// replacement is truly TTL-only -- equal except ttl and ttl_proof,
+// encoded size unchanged -- it updates memory only and piggybacks
+// on the next real save; a crash before that leaves the old-TTL
+// entry durable, no mail lost. Any other replacement saves as
+// always. And one received frame pays at most one store save: the
+// discovery sweep and the routing store share one batch.
+
+check("TTL-only better copy: no save, piggybacks on the next real one", () => {
+  withTempDir((dir) => {
+    const path = join(dir, "store.json");
+    let nowMs = 1_700_000_000_000;
+    const now = () => nowMs;
+    const { node: a } = capturingNode({ name: "A", now });
+    const b = new MeshNode({ name: "B", now });
+    const store = new PacketStore({ path, maxAgeSeconds: 60, now });
+    const better = a.sendText(b.nodeId, "same packet, more hops");
+    const detour = better.forwarded().forwarded(); // TTL 3
+    const other = a.sendText(b.nodeId, "other");
+    assert.equal(store.add(detour), true);
+    assert.equal(store.add(other), true);
+    store.markAttempt(detour.packet_id, detour.origin);
+    const counter = countFileSaves(store);
+    const before = readFileSync(path, "utf8");
+    const bytesBefore = store.storedBytes;
+
+    // The genuine TTL-5 copy: changed in memory (packet, proof and
+    // cached text), zero saves, file still the old-TTL queue, byte
+    // accounting unchanged, stored_at/attempts kept.
+    assert.equal(store.add(better), true);
+    assert.equal(counter.saves, 0);
+    assert.equal(readFileSync(path, "utf8"), before);
+    assert.equal(store.storedBytes, bytesBefore);
+    const inMemory = store
+      .allPending()
+      .find((packet) => packet.packet_id === better.packet_id);
+    assert.equal(inMemory.ttl, better.ttl);
+    assert.ok(inMemory.ttl_proof.equals(better.ttl_proof));
+    // A crash here (a reload of the untouched file) loses only the
+    // improvement, never the mail.
+    const crashed = new PacketStore({ path, maxAgeSeconds: 60, now });
+    assert.equal(
+      crashed.allPending().find((p) => p.packet_id === better.packet_id).ttl,
+      detour.ttl,
+    );
+    assert.equal(crashed.size, 2);
+
+    // The next real mutation saves once, improvement included, and
+    // the file is the uncached serializer's bytes for the improved
+    // queue (attempts and stored_at of the replaced entry kept).
+    store.markAttempt(other.packet_id, other.origin);
+    assert.equal(counter.saves, 1);
+    assertStoreFile(
+      path,
+      new Map([
+        [
+          `${better.origin}:${better.packet_id}`,
+          expectedEntry(better, nowMs / 1000, 1),
+        ],
+        [
+          `${other.origin}:${other.packet_id}`,
+          expectedEntry(other, nowMs / 1000, 1),
+        ],
+      ]),
+    );
+    const reloaded = new PacketStore({ path, maxAgeSeconds: 60, now });
+    assert.equal(
+      reloaded.allPending().find((p) => p.packet_id === better.packet_id).ttl,
+      better.ttl,
+    );
+
+    // Inside a batch: a TTL-only improvement alone owes no save at
+    // exit; with a real mutation it is one save, improvement in it.
+    const second = a.sendText(b.nodeId, "batched improvement");
+    const secondDetour = second.forwarded().forwarded(); // TTL 3
+    assert.equal(store.add(secondDetour), true);
+    counter.saves = 0;
+    const ttl4 = second.forwarded();
+    store.batch(() => assert.equal(store.add(ttl4), true));
+    assert.equal(counter.saves, 0);
+    assert.equal(
+      JSON.parse(readFileSync(path, "utf8"))[
+        `${second.origin}:${second.packet_id}`
+      ].packet.ttl,
+      secondDetour.ttl,
+    );
+    store.batch(() => {
+      assert.equal(store.add(second), true);
+      store.markAttempt(other.packet_id, other.origin);
+    });
+    assert.equal(counter.saves, 1);
+    assert.equal(
+      JSON.parse(readFileSync(path, "utf8"))[
+        `${second.origin}:${second.packet_id}`
+      ].packet.ttl,
+      second.ttl,
+    );
+
+    // An expiry pruned by the same add is a real mutation and
+    // saves once, as in the other three implementations; the
+    // TTL-only improvement itself adds no save on top, the file
+    // keeps the old-TTL entry (the prune saved first), and no
+    // later free copy can re-trigger the prune's save.
+    const stalePath = join(dir, "stale.json");
+    const stale = new PacketStore({ path: stalePath, maxAgeSeconds: 60, now });
+    const expiring = a.sendText(b.nodeId, "expiring");
+    const kept = a.sendText(b.nodeId, "kept");
+    const keptDetour = kept.forwarded().forwarded();
+    assert.equal(stale.add(expiring), true);
+    nowMs += 30_000;
+    assert.equal(stale.add(keptDetour), true);
+    const staleCounter = countFileSaves(stale);
+    nowMs += 31_000; // expiring is 61 s old, kept 31 s
+    assert.equal(stale.add(kept.forwarded()), true); // TTL 3 -> 4
+    assert.equal(staleCounter.saves, 1); // the prune, once
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(stalePath, "utf8"))), [
+      `${kept.origin}:${kept.packet_id}`,
+    ]);
+    assert.equal(stale.add(kept), true); // TTL 4 -> 5
+    assert.equal(staleCounter.saves, 1); // not re-triggerable
+    assert.deepEqual(
+      stale.allPending().map((packet) => packet.packet_id),
+      [kept.packet_id],
+    );
+    const staleReload = new PacketStore({
+      path: stalePath,
+      maxAgeSeconds: 60,
+      now,
+    });
+    assert.deepEqual(
+      staleReload.allPending().map((packet) => [packet.packet_id, packet.ttl]),
+      [[kept.packet_id, keptDetour.ttl]],
+    );
+  });
+});
+
+check("any replacement that is not TTL-only saves normally", () => {
+  withTempDir((dir) => {
+    const nowMs = 1_700_000_000_000;
+    const now = () => nowMs;
+    const { node: a } = capturingNode({ name: "A", now });
+    const b = new MeshNode({ name: "B", now });
+    const c = new MeshNode({ name: "C", now });
+    // One fresh store per case: an id-reusing better copy differing
+    // in destination (same encoded size), in payload at the same
+    // size, in size, and in ttl digit count alone (9 -> 10 grows
+    // the encoding by a byte, so it is not TTL-only by the rule).
+    const cases = [];
+    {
+      const p = a.sendText(b.nodeId, "redirect me");
+      cases.push([
+        p.forwarded().forwarded(),
+        new Packet({ ...p, destination: c.nodeId }),
+      ]);
+    }
+    {
+      const p = a.sendText(b.nodeId, "aaaa");
+      cases.push([
+        p.forwarded().forwarded(),
+        new Packet({ ...p, payload: { ...p.payload, text: "bbbb" } }),
+      ]);
+    }
+    {
+      const p = a.sendText(b.nodeId, "small");
+      cases.push([
+        p.forwarded().forwarded(),
+        new Packet({ ...p, payload: { ...p.payload, text: "x".repeat(500) } }),
+      ]);
+    }
+    {
+      const p = a.sendText(b.nodeId, "digit count");
+      cases.push([new Packet({ ...p, ttl: 9 }), new Packet({ ...p, ttl: 10 })]);
+    }
+    cases.forEach(([stored, replacement], index) => {
+      const path = join(dir, `case-${index}.json`);
+      const store = new PacketStore({ path, now });
+      assert.equal(store.add(stored), true);
+      const counter = countFileSaves(store);
+      assert.equal(store.add(replacement), true);
+      assert.equal(counter.saves, 1, `case ${index} must save`);
+      const onDisk = JSON.parse(readFileSync(path, "utf8"));
+      assert.equal(
+        onDisk[`${replacement.origin}:${replacement.packet_id}`].packet.ttl,
+        replacement.ttl,
+      );
+      assert.equal(store.storedBytes, jsonPacketBytes(replacement));
+    });
+    // The same-size cases really are the same size, so only the
+    // field comparison -- never the size -- sent them to disk.
+    assert.equal(jsonPacketBytes(cases[0][0]), jsonPacketBytes(cases[0][1]));
+    assert.equal(jsonPacketBytes(cases[1][0]), jsonPacketBytes(cases[1][1]));
+  });
+});
+
+check("one received frame pays at most one store save", () => {
+  withTempDir((dir) => {
+    const nowMs = 1_700_000_000_000;
+    const now = () => nowMs;
+    const { node: origin } = capturingNode({ name: "O", now });
+    const neighbor = new MeshNode({ name: "N", now });
+    const destination = new MeshNode({ name: "D", now });
+
+    // A new neighbor's packet: discovery retries what was stored
+    // for that neighbor (an attempt mark, one save on its own) and
+    // routing then stores the incoming unicast that reached nobody
+    // (a second save before the frame shared one batch). Transmit
+    // order is the old one -- sweep first, then the relay -- and
+    // both mutations are on disk when receive() returns.
+    const path = join(dir, "relay.json");
+    const store = new PacketStore({ path, now });
+    const relay = new MeshNode({ name: "R", store, now });
+    const queued = origin.sendText(neighbor.nodeId, "waiting for N");
+    assert.equal(store.add(queued), true);
+    const sent = [];
+    relay.transmit = (frame, meta) => {
+      sent.push(meta?.packetId);
+      return 0;
+    };
+    const counter = countFileSaves(store);
+    const incoming = origin.sendText(destination.nodeId, "for D");
+    assert.equal(relay.receive(incoming.toCbor(), neighbor.nodeId), "stored");
+    assert.equal(counter.saves, 1);
+    assert.deepEqual(sent, [queued.packet_id, incoming.packet_id]);
+    const onDisk = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(onDisk[`${queued.origin}:${queued.packet_id}`].attempts, 1);
+    assert.ok(onDisk[`${incoming.origin}:${incoming.packet_id}`]);
+
+    // Reentrancy: a synchronous transport that feeds a second frame
+    // back into this node during the first frame's relay joins the
+    // same batch -- still one save, both packets stored.
+    const nestedPath = join(dir, "nested.json");
+    const nestedStore = new PacketStore({ path: nestedPath, now });
+    const nested = new MeshNode({ name: "R2", store: nestedStore, now });
+    const first = origin.sendText(destination.nodeId, "first");
+    const second = origin.sendText(destination.nodeId, "second");
+    let reentered = false;
+    nested.transmit = () => {
+      if (!reentered) {
+        reentered = true;
+        assert.equal(nested.receive(second.toCbor(), neighbor.nodeId), "stored");
+      }
+      return 0;
+    };
+    const nestedCounter = countFileSaves(nestedStore);
+    assert.equal(nested.receive(first.toCbor(), neighbor.nodeId), "stored");
+    assert.equal(nestedCounter.saves, 1);
+    assert.equal(new PacketStore({ path: nestedPath, now }).size, 2);
+
+    // Application callbacks still run after the save: a broadcast
+    // from a new neighbor sweeps the queue, and onMessage observes
+    // the sweep already on disk, as before the batch existed.
+    const cbPath = join(dir, "callback.json");
+    const cbStore = new PacketStore({ path: cbPath, now });
+    const waiting = origin.sendText(neighbor.nodeId, "also waiting");
+    assert.equal(cbStore.add(waiting), true);
+    let attemptsAtCallback = null;
+    const listener = new MeshNode({
+      name: "L",
+      store: cbStore,
+      now,
+      onMessage: () => {
+        attemptsAtCallback = JSON.parse(readFileSync(cbPath, "utf8"))[
+          `${waiting.origin}:${waiting.packet_id}`
+        ].attempts;
+      },
+    });
+    listener.transmit = () => 0;
+    const cbCounter = countFileSaves(cbStore);
+    const broadcast = origin.sendBroadcast("meeting at 18h", "info");
+    listener.receive(broadcast.toCbor(), neighbor.nodeId);
+    assert.equal(attemptsAtCallback, 1);
+    assert.equal(cbCounter.saves, 1);
   });
 });
 

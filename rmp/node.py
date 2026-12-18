@@ -2442,7 +2442,26 @@ class Node:
             # frame over the reassembly cap could never have arrived
             # fragmented, so nothing legitimate is lost.
             return "invalid"
-        with self._lock:
+        # One frame, one store batch: a frame from a new neighbor
+        # used to write the store file twice -- the discovery sweep
+        # saved in its own batch, then routing the frame itself
+        # stored the packet outside any batch. The whole dispatch
+        # is the scope (packets and beacons are the paths that
+        # mutate the store today; ACK, route, rotation and
+        # revocation frames mutate none of it, and fragments reach
+        # the store only through `_handle_packet`), so a received
+        # frame costs at most one whole-file write, whatever it
+        # triggers. Nothing else moves: transmit order inside the
+        # frame is unchanged, the batch exits -- and saves, if
+        # anything changed, also on the exception path -- before
+        # the lock is released and its deferred callbacks drain,
+        # and a synchronous transport that loops a transmit back
+        # into this node's receive nests by depth (the lock is
+        # re-entrant), so the whole cascade still saves once, at
+        # the outermost exit. Durability is the batch's, stated in
+        # `PacketStore.batch`: a crash mid-frame leaves the
+        # pre-frame file, nothing stored beforehand lost.
+        with self._lock, self.store.batch():
             # ACK frames first: they are not packets — record them
             # (sender side) and flood them onward (see _handle_ack).
             if is_ack(raw):

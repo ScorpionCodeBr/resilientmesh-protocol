@@ -2596,6 +2596,29 @@ limiting against DoS; no PKI/automatic key exchange.
   checks + 133 node checks + 13 transport checks, 433 Kotlin
   `:core` tests, 211 Rust tests, demo ALL SCENARIOS PASSED;
   Kotlin live interop not re-run this round).
+* **A free copy no longer buys a whole-file save (Dec/2026):** a
+  truly TTL-only better copy (equal except `ttl`/`ttl_proof`, same
+  encoded size) requests no store save in all four implementations --
+  it is not rate-charged, so it must not price a whole-queue rewrite
+  either; it lands in memory, piggybacks on the next real save, and a
+  crash before that loses only the improvement, never the mail.
+  Id-reuse, size changes, evictions and an expiry pruned by the same
+  add still save; the rate limiter is untouched. One received frame
+  now runs inside one store batch, so it rewrites the file at most
+  once (Kotlin: a synchronous reply is a second frame, one save
+  each). Measured in simulation at a full queue: a better-TTL copy
+  fell from roughly 21.7 to 0.5 ms of CPU in Python and 188 to 2.1 ms
+  in JavaScript, saves counted in tests (0 per copy, 1 per frame).
+  The isolated add at the 8 MB byte cap (roughly 24.1/30.1/15.4/8.8 ms
+  of CPU, Python/JavaScript/Kotlin/Rust; ordinary text caps by count
+  near 0.4 MB) is recorded in SPEC section 4.3 as an honest limit: an
+  append-only journal was re-examined and stays post-v1.0, with named
+  revisit triggers. Two new behavioral-matrix cases, 248/248 cells
+  (62 cases). Simulation only -- no radio claim (697 Python tests
+  outside the interop suites plus 23 Python/JavaScript/Rust interop
+  tests, 83 JS wire checks + 146 node checks + 13 transport checks,
+  463 Kotlin `:core` tests, 230 Rust tests, demo ALL SCENARIOS
+  PASSED; Kotlin live interop not re-run this round).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

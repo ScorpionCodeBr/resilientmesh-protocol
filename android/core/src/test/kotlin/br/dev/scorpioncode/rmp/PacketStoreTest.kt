@@ -108,11 +108,20 @@ class PacketStoreTest {
         // An equal or worse copy changes nothing.
         assertFalse(store.add(fresh))
         assertFalse(store.add(stale.forwarded()))
+        // A truly TTL-only improvement requests no save of its own
+        // (see PacketStoreTtlOnlyFrameTest): memory holds the fresh
+        // copy, the file still the stale one. A real mutation -- one
+        // more attempt -- persists the improvement with it.
+        assertEquals(5, store.allPending().single().ttl)
+        assertEquals(2, storeAt(path).allPending().single().ttl)
+        store.markAttempt(fresh.packetId, fresh.origin)
 
         val entry = fileEntries(path).values.single()
-        // Expiry still runs from the first store; retries still count.
+        // Expiry still runs from the first store; retries still count
+        // (the one before the replacement plus the one after it --
+        // a replacement that reset the count would read 1 here).
         assertEquals(1_760_000_000.123, entry["stored_at"])
-        assertEquals(1L, entry["attempts"])
+        assertEquals(2L, entry["attempts"])
 
         val reloaded = storeAt(path)
         assertEquals(5, reloaded.allPending().single().ttl)

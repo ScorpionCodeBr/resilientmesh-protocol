@@ -39,7 +39,12 @@
 // clean load never rewrites the file). A copy of a stored
 // packet with more TTL left replaces the stored one, keeping
 // the original stored_at and attempt count; a copy with as much or less
-// changes nothing. A corrupt file (unparseable, empty, or not
+// changes nothing. A truly TTL-only improvement (equal except
+// ttl and ttl_proof, size unchanged) requests no save -- better
+// copies are not rate-charged, so they must not each buy a
+// whole-file rewrite -- and piggybacks on the next real save,
+// a crash before it losing only the improvement (see add).
+// A corrupt file (unparseable, empty, or not
 // a JSON object) is quarantined aside — renamed to
 // "<path>.corrupt" (or
 // ".corrupt.1", ".corrupt.2", ... when that name is taken) — and
@@ -140,6 +145,18 @@ function measurePacket(packet) {
   // construction the bytes of the text that will be written.
   const text = canonicalJson(dict, true);
   return { dict, text, bytes: Buffer.byteLength(text, "utf8") };
+}
+
+// Whether two packet dicts are the same packet at a different
+// TTL: equal in every field except ttl and ttl_proof, compared
+// through the canonical JSON spelling so a float payload value
+// (CborFloat), a big integer and key order all judge exactly as
+// the file would spell them. The cost is proportional to the
+// packet itself, never to the queue -- a sender replaying copies
+// pays for the bytes it sent, not for everyone else's mail.
+function samePacketExceptTtl(one, other) {
+  const strip = ({ ttl, ttl_proof, ...rest }) => rest;
+  return canonicalJson(strip(one)) === canonicalJson(strip(other));
 }
 
 function isPlainObject(value) {
@@ -632,23 +649,65 @@ export class PacketStore {
   // mutated or evicted — that is not an I/O failure, and it is
   // never stored at a silent zero bytes. Save failures never
   // throw (see _save).
+  //
+  // One change requests no save: a truly TTL-only improvement --
+  // the stored packet equal to the new copy except ttl and
+  // ttl_proof, encoded size unchanged, nothing evicted. A
+  // better-TTL copy is not charged to the rate limiter (an honest
+  // mesh delivers better copies naturally), so rewriting the
+  // whole queue file for one let replayed copies buy a full-file
+  // save each, at the byte cap the most expensive thing the store
+  // does. The improvement lands in memory, cached text included,
+  // and piggybacks on the next real save; a crash before that
+  // leaves the old-TTL entry durable -- the improvement is lost,
+  // never the mail. An expiry pruned by the same add is a real
+  // mutation and keeps its own save, once, in all four
+  // implementations -- the expired entry is gone, so no later
+  // free copy can re-trigger it (a reload would drop it by its
+  // stored_at anyway); the TTL-only improvement itself adds no
+  // save on top of it. Inside a
+  // batch() a TTL-only improvement alone owes no save at exit;
+  // with a real mutation the one exit save includes it. Any other
+  // replacement -- an id reusing a different destination, payload
+  // or size, even a ttl digit-count change that grows the
+  // encoding -- saves normally.
   add(packet) {
-    this._prune();
+    // Prune without saving yet: a saving add's own save covers
+    // it (one save for the whole add), while a no-change copy and
+    // a TTL-only improvement pay the prune's own save below, as
+    // the other implementations do.
+    const pruned = this._prune(false);
     const key = `${packet.origin}:${packet.packet_id}`;
     const existing = this._entries.get(key);
     if (existing !== undefined) {
-      if (packet.ttl <= existing.packet.ttl) return false;
+      if (packet.ttl <= existing.packet.ttl) {
+        if (pruned) this._save();
+        return false;
+      }
       // The key is only (origin, packet_id), so an id-reusing
       // better copy can swap a small packet for a large one:
       // re-account its bytes and evict others, never itself.
       const measured = measurePacket(packet);
+      const ttlOnly =
+        measured.bytes === this._entryBytes.get(key) &&
+        samePacketExceptTtl(existing.packet, measured.dict);
+      // The prune's save, before the improvement lands: outside a
+      // batch the file keeps the old-TTL entry, exactly as in the
+      // other implementations, where the prune saves first;
+      // inside one it only dirties the scope, and the exit save
+      // includes the improvement.
+      if (ttlOnly && pruned) this._save();
       existing.packet = measured.dict;
       existing.destination = packet.destination;
       this._storedBytes += measured.bytes - this._entryBytes.get(key);
       this._entryBytes.set(key, measured.bytes);
       this._packetText.set(key, measured.text);
+      const evictedBefore = this.evicted;
       this._enforceCaps(key);
-      this._save();
+      // Size and count unchanged, a TTL-only improvement evicts
+      // nothing from a queue the caps already held; if one ever
+      // did, that eviction is a real mutation and saves.
+      if (!ttlOnly || this.evicted !== evictedBefore) this._save();
       return true;
     }
     const measured = measurePacket(packet);
@@ -765,7 +824,10 @@ export class PacketStore {
 
   // -- cleanup --------------------------------------------------------
 
-  _prune() {
+  // Drop expired entries; returns whether any went. add() prunes
+  // with persist false and lets its own outcome decide the save
+  // (see there); every other caller persists a prune at once.
+  _prune(persist = true) {
     const nowSeconds = this._now() / 1000;
     let expired = false;
     for (const [key, entry] of this._entries) {
@@ -774,7 +836,8 @@ export class PacketStore {
         expired = true;
       }
     }
-    if (expired) this._save();
+    if (expired && persist) this._save();
+    return expired;
   }
 
   // The one place an entry leaves the queue, so the byte

@@ -525,7 +525,9 @@ neighbor sent something (discovery) or via an explicit attempt
   `{destination, packet, stored_at, attempts}` with `stored_at` in
   epoch seconds, rewritten atomically (temp file + rename) on every
   change — a retry sweep's many changes coalesce into one rewrite
-  at the end of the sweep, see the fixed entry below — owner-only
+  at the end of the sweep, one received frame writes at most once,
+  and a truly TTL-only better copy requests no rewrite at all --
+  see the fixed entries below — owner-only
   (mode 0600) where the platform has file modes;
   a corrupt or unreadable file starts empty (quarantined aside,
   evidence preserved). Inside a valid object, malformed entries
@@ -822,6 +824,78 @@ neighbor sent something (discovery) or via an explicit attempt
   the file again, and the first save after a load may spell entries
   the load did not. Simulation and code measurement only — no
   phone, radio or field measurement is claimed.
+
+* Fixed (Dec/2026, all four implementations): a truly TTL-only
+  better copy requests no store save, and one received frame
+  rewrites the store file at most once. A better-TTL copy is not
+  charged to the origin's rate limit -- an honest mesh delivers
+  better copies naturally, and charging for them would block honest
+  origins -- so rewriting the whole queue file for each one priced a
+  free, replayable frame at the most expensive thing the store does.
+  Now a replacement equal to the stored packet in every field except
+  `ttl` and `ttl_proof`, at the same encoded size, with nothing
+  evicted, lands in memory (cached text included) and requests no
+  save: it piggybacks on the next real save, which serializes the
+  current queue whole. Durability, plainly: a crash before that save
+  leaves the old-TTL entry durable -- the same packet with fewer
+  hops left, its original `stored_at` and attempts intact -- so only
+  the improvement is lost, never the mail; and inside a batch a
+  TTL-only improvement alone does not dirty the scope, while with a
+  real mutation the one exit save includes it. Anything else reusing
+  the id saves normally: a different destination or payload even at
+  the same size (the fields are compared, not just the size), a
+  changed encoded size -- a second TTL digit included -- and any cap
+  eviction. An expiry pruned by the same add is a real mutation and
+  keeps its own save, once, in all four implementations; the expired
+  entry is gone, so no later free copy can re-trigger it, and the
+  TTL-only improvement itself adds no save on top of it. The rate
+  limiter is untouched. Measured in simulation at a full queue
+  (shared reference machine, CPU time, indicative): a better-TTL
+  copy fell from roughly 21.7 to 0.5 ms in the Python reference and
+  from roughly 188 to 2.1 ms in JavaScript (380 packets, a roughly
+  7.9 MB file), with the saves counted in tests -- 0 where one per
+  copy ran before. The frame scope is the same idea one level up: a
+  frame from a new neighbor used to write the file twice, once for
+  the discovery sweep and once for storing the frame's own packet;
+  the whole receive dispatch now runs inside one store batch, so a
+  received frame costs at most one whole-file write, at the outermost
+  exit, exception path included, transmit order unchanged and
+  application callbacks still observing the frame's mutations already
+  on disk. A crash mid-frame leaves the pre-frame file, as a crash
+  mid-sweep always did: nothing stored beforehand is lost, and a
+  packet the frame stored is durable when receive returns. One
+  recorded shape difference, not a divergence of the bound: the
+  Kotlin batch is per-thread and transmission runs outside it, so
+  mail a synchronous reply stores mid-frame is a second frame with
+  its own one save, durable at once. No wire format, acceptance rule
+  or store-file format changed (section 14.3); pinned by two
+  behavioral-matrix cases (TTL-only better copy, one save per
+  received frame). Honest limit, re-examined against these numbers:
+  a single real change outside a batch still rewrites the whole store
+  file, bounded near 8 MB plus bookkeeping at the default cap.
+  Measured in simulation at that cap (shared reference machine, CPU
+  time, indicative): an isolated add costs roughly 24.1 ms in Python,
+  30.1 ms in JavaScript, 15.4 ms in Kotlin and 8.8 ms in Rust,
+  write-bound. That cap is a large-payload shape -- ordinary text
+  reaches the 500-packet cap near 0.4 MB, where a save costs a few
+  milliseconds -- and one origin is rate-limited to 30 packets a
+  minute, with the rate-free better-TTL hole above now closed, so the
+  cost is user-invisible in honest use. Where a fast local link (a
+  Wi-Fi or TCP shape, not LoRa) can actually deliver it, sustained
+  many-origin flooding at the byte cap can still spend a substantial
+  fraction of a core and, where the save fsyncs (Kotlin), amplify
+  flash writes far beyond the bytes stored; that is the same Sybil
+  regime in which honest queued mail is already evicted (section 10),
+  declared rather than fixed. An append-only journal was re-examined
+  against these numbers and remains rejected for v1.0, post-v1.0 at
+  most: it is a store-format change in four implementations
+  (compaction, torn tail, quarantine and cross-implementation
+  loading) bought for a regime honest traffic does not reach.
+  Revisit if the byte cap is raised, if large-payload
+  store-and-forward becomes a primary use, or if a real device
+  measurement -- none is claimed here -- shows the save stalling
+  honest traffic. Simulation and code measurement only -- no phone,
+  radio or field measurement is claimed.
 
 Implementation: `rmp/router.py`, `rmp/store.py`.
 

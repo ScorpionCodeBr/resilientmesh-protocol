@@ -323,10 +323,16 @@ def test_cached_file_is_byte_identical_through_every_mutation(
     assert path.read_bytes() == _old_serializer(logical)
 
     store.mark_attempt(stale.packet_id, stale.origin)
+    logical[_key(stale)] = _entry(stale, T0, attempts=1)
     clock[0] = T0 + 60.25
     assert store.add(live) is True  # better copy replaces, in place
-    logical[_key(live)] = _entry(live, T0, attempts=1)
+    # A TTL-only copy requests no save (see
+    # test_store_ttl_frame_saves.py): the file still holds the
+    # stale entry, byte for byte, until the next real mutation --
+    # the removal below -- writes the improved one, also byte
+    # for byte (its cached text was dropped with the replacement).
     assert path.read_bytes() == _old_serializer(logical)
+    logical[_key(live)] = _entry(live, T0, attempts=1)
 
     assert store.remove(plain.packet_id, plain.origin) is True
     del logical[_key(plain)]

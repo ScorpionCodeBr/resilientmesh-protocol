@@ -2706,8 +2706,26 @@ class MeshNode(
                 Crypto.nodeIdFromPublicKey(packet.originPubkey) == packet.origin &&
                 packet.verify()
         }
-        noteNeighbor(directSender)
-        return router.handle(packet)
+        // One batch for the whole frame: a new neighbor's discovery
+        // sweeps and this packet's own routing store are one
+        // whole-file save, not the sweep's exit save plus a second
+        // rewrite outside any batch (see PacketStore.batch). The
+        // batch is per thread and holds no lock, the sweeps nest
+        // inside it, and every transmission still runs outside it
+        // (the sweep's and the router's), so mail a synchronous
+        // reply stores mid-transmission is durable at once in that
+        // reply frame's own save, never owed to this exit. A crash
+        // mid-frame leaves the pre-frame file, the batch's stated
+        // argument: nothing stored before the frame is lost, a
+        // packet the sweep delivered may be retried, and this
+        // packet -- stored last, after its transmission -- is
+        // durable at the exit, before receive returns or any
+        // delivery callback fires. An exception still saves what
+        // the frame already did, in the batch's finally.
+        return store.batch {
+            noteNeighbor(directSender)
+            router.handle(packet)
+        }
     }
 
     // -- presence beacons (v0.5, SPEC section 4.4) --------------------------
@@ -5219,7 +5237,16 @@ class Router(
         // processed and relayed.
         if (packet.ttl <= 1) return if (isBroadcast) "delivered" else "dropped"
 
-        val reached = transmitFn(packet.forwarded())
+        // Outside any batch this thread has open, as the retry
+        // sweep's transmission already was: a received frame now
+        // runs in one batch (see handlePacket), and a synchronous
+        // transport can bring a reply back into this node on this
+        // thread -- a packet that reply stores is new mail, durable
+        // at once, not at the outer frame's exit (see
+        // PacketStore.outsideBatch). With no store or no batch open
+        // this is the transmission exactly as before.
+        val reached = store?.outsideBatch { transmitFn(packet.forwarded()) }
+            ?: transmitFn(packet.forwarded())
 
         // 5. Store-and-forward: specific destination nobody reached.
         if (!isBroadcast && store != null && packet.destination !in reached) {
@@ -5385,10 +5412,12 @@ class Router(
 // load and on a higher-TTL replacement, where the reference keeps
 // the entry's original field. Saves are atomic (a fresh temp file
 // in the same directory, fsynced, then renamed over the target —
-// the [Identity.save] pattern), rewritten on every change --
-// a retry sweep's changes coalesced into one rewrite at its exit
-// ([PacketStore.batch], whose durability argument is recorded
-// there), each rewrite joined from the entries' cached texts so
+// the [Identity.save] pattern), rewritten on every real change --
+// a retry sweep's (and one received frame's) changes coalesced
+// into one rewrite at its exit ([PacketStore.batch], whose
+// durability argument is recorded there), and a truly TTL-only
+// better copy requesting no rewrite at all (see [PacketStore.add]),
+// each rewrite joined from the entries' cached texts so
 // only a changed entry is re-spelled: simple and robust at this
 // scale, and no longer quadratic in the queue.
 //
@@ -5711,11 +5740,14 @@ class PacketStore(
      * recorded before its transmission, it is only durable at
      * the exit). What a batch never does is defer a packet that
      * arrives from outside it: the state is per thread, so a
-     * receive on a radio callback thread saves at once, and the
-     * sweep transmits outside its batch (see outsideBatch), so
-     * even a synchronous transport delivering a reply back into
-     * this node on the sweep's own thread stores that packet
-     * durably, not at the sweep's exit.
+     * receive on a radio callback thread saves at once, and every
+     * transmission runs outside its batch (the sweep's and the
+     * router's -- see outsideBatch), so even a synchronous
+     * transport delivering a reply back into this node on the
+     * batch's own thread stores that packet durably in the reply
+     * frame's own save, not at the outer exit. One received packet
+     * frame runs in one batch for the same reason a sweep does
+     * (see handlePacket).
      *
      * Coalescing, not a transaction: there is no isolation and no
      * rollback. Reads inside see the mutations, another thread
@@ -6152,6 +6184,22 @@ class PacketStore(
     // -- operations -------------------------------------------------------
 
     /**
+     * True when two packets are equal in every field except ttl
+     * and ttl_proof -- [RmpPacket.equals] with exactly those two
+     * left out, arrays by content. This is what a genuine copy of
+     * one packet looks like (relaying spends a hop and advances the
+     * proof, nothing else moves); an id reused for different
+     * content fails it on whichever field moved.
+     */
+    private fun sameExceptTtl(a: RmpPacket, b: RmpPacket): Boolean =
+        a.type == b.type && a.origin == b.origin &&
+            a.originPubkey.contentEquals(b.originPubkey) &&
+            a.destination == b.destination && a.payload == b.payload &&
+            a.packetId == b.packetId && a.timestamp == b.timestamp &&
+            (a.signature == null) == (b.signature == null) &&
+            (a.signature == null || a.signature.contentEquals(b.signature))
+
+    /**
      * Store a packet to try delivering later. Returns true when the
      * store changed: a new packet, or a stored packet replaced by a
      * better copy. Returns false when nothing changed (already stored
@@ -6170,6 +6218,31 @@ class PacketStore(
      * origin reusing the same packetId is a different packet: it
      * gets its own entry and can neither replace nor block this one
      * (the id travels in cleartext, so anyone can reuse it).
+     *
+     * A truly TTL-only replacement requests no save. The router
+     * deliberately does not charge a better-TTL copy to the origin's
+     * rate limit again (the origin already paid for this packet
+     * once), so saving here let an uncharged frame buy the store's
+     * most expensive operation -- the whole file rewritten and
+     * fsynced, flash wear included on a phone. When the stored
+     * packet is equal to the new one except ttl and ttl_proof and
+     * the encoded size is unchanged, the entry is updated in memory
+     * only (a fresh entry, so no cached text spells the stale copy)
+     * and the improvement rides the next real save, whoever's it
+     * is: alone in a batch it is not even a dirty mark, with a real
+     * mutation it is in that one save. Durability, stated plainly:
+     * the old entry is already durable, so a crash or kill before
+     * that save loses only the TTL improvement, never mail, and the
+     * reloaded queue is the pre-improvement one intact. The rate
+     * limiter is not charged either -- the fix removes the cost,
+     * not the exemption. Anything else is a real mutation and saves
+     * exactly as before: an id reused for a different destination,
+     * payload, signature or encoded size, and this call's own prune
+     * or eviction side effects (an expiry pruned above saved before
+     * the replacement, so reload keeps it gone and the old TTL
+     * intact). The store's lock covers the deferred entry like any
+     * other, so another thread reads the improved copy whole, never
+     * torn, and its save persists it.
      */
     @Synchronized
     fun add(packet: RmpPacket): Boolean {
@@ -6189,18 +6262,36 @@ class PacketStore(
             // attempts: its cached serialization starts empty, so
             // the better copy can never be saved as the stale
             // one's text (see Entry).
+            val bytes = encodedStoreBytes(packet)
+            // Truly TTL-only (see above): equal except ttl and
+            // ttl_proof, the entry's destination the packet's own,
+            // and the encoded size -- so the byte accounting and
+            // both caps -- unchanged. Anything the comparison cannot
+            // prove equal (a payload value with no structural
+            // equality, say) reads as different and saves, the safe
+            // side.
+            val ttlOnly = bytes == existing.bytes &&
+                existing.destination == packet.destination &&
+                sameExceptTtl(existing.packet, packet)
             putEntry(
                 key,
                 Entry(
                     destination = packet.destination,
                     packet = packet,
                     storedAtMs = existing.storedAtMs,
-                    bytes = encodedStoreBytes(packet),
+                    bytes = bytes,
                     attempts = existing.attempts,
                 ),
             )
+            val evictedBefore = evicted
             evictPastCaps(key)
-            save()
+            // No save requested for the improvement alone -- not
+            // even a batch's dirty mark, since save() is what marks
+            // it. An eviction is a real mutation and still saves;
+            // with the size and count unchanged the caps that held
+            // before still hold, so that guard is for the invariant,
+            // not a path a TTL-only copy can reach.
+            if (!ttlOnly || evicted != evictedBefore) save()
             return true
         }
         putEntry(

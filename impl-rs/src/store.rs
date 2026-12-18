@@ -40,7 +40,12 @@
 //! owner-only (0600) on Unix. A copy of a stored packet with more
 //! TTL left replaces the stored one, keeping the original
 //! `stored_at` and attempt count; a copy with as much or less
-//! changes nothing. A corrupt or unreadable file is quarantined
+//! changes nothing. A truly TTL-only replacement (equal except
+//! `ttl`/`ttl_proof`, same encoded size) requests no save -- a
+//! better-TTL copy is rate-limit-free, so it must not price a
+//! whole-file rewrite either: it updates memory and piggybacks
+//! on the next real save, a crash before that leaving the old
+//! entry durable; any other id-reuse saves normally. A corrupt or unreadable file is quarantined
 //! — renamed to `<path>.corrupt` (or `.corrupt.1`, `.corrupt.2`,
 //! ... when taken), recorded in `quarantined_path` and
 //! `last_load_error` — and the store starts empty instead of
@@ -937,6 +942,57 @@ impl PacketStore {
             // re-account it and evict others, never itself — it
             // keeps the original stored_at and may well be the
             // oldest entry in the queue.
+            // A truly TTL-only copy -- equal to the stored packet
+            // except `ttl` and `ttl_proof`, at the same encoded
+            // size -- requests no save, in all four
+            // implementations: a better-TTL copy is not charged to
+            // the node's rate limiter (the origin already paid for
+            // the packet once), so rewriting the whole queue file
+            // for it priced a free frame at a full-store save, as
+            // often as an attacker cared to replay it. The
+            // improvement lives in memory (cache replaced below)
+            // and piggybacks on the next real save; a crash before
+            // that leaves the old entry durable -- same packet,
+            // fewer hops, no mail lost. Anything else reusing the
+            // id (different destination or payload, or a changed
+            // encoded size, a second TTL digit included) is a real
+            // replacement and saves normally. The prune above and
+            // the cap enforcement below stay real mutations: either
+            // actually changing the queue still requests the save,
+            // once -- the expired or evicted entry is gone, so no
+            // later free frame can re-trigger it, and load drops
+            // expired entries anyway. Equality is the struct's own
+            // (every field, payload included) with ttl/proof taken
+            // from the copy; a payload float that equals nothing
+            // (NaN, hand-built only) simply never reads TTL-only
+            // and saves, the safe side. Destructured, so a field
+            // added to `Packet` stops compiling here until it is
+            // classified, and compared in place, so a large stored
+            // payload is never cloned for a free frame.
+            let ttl_only = {
+                let existing = &self.entries[index].1;
+                let Packet {
+                    packet_type,
+                    packet_id,
+                    origin,
+                    origin_pubkey,
+                    destination,
+                    ttl: _,
+                    ttl_proof: _,
+                    timestamp,
+                    payload,
+                    signature,
+                } = &existing.packet;
+                existing.packet_json.len() == packet_json.len()
+                    && *packet_type == packet.packet_type
+                    && *packet_id == packet.packet_id
+                    && *origin == packet.origin
+                    && *origin_pubkey == packet.origin_pubkey
+                    && *destination == packet.destination
+                    && *timestamp == packet.timestamp
+                    && *payload == packet.payload
+                    && *signature == packet.signature
+            };
             // The cached text is replaced with the packet, in the
             // same breath: it is the only invalidation the cache
             // has, and the byte charge is its length.
@@ -944,8 +1000,11 @@ impl PacketStore {
             existing.destination = packet.destination.clone();
             existing.packet = packet;
             existing.packet_json = packet_json;
+            let evicted_before = self.evicted;
             self.enforce_caps(Some(&key));
-            self.save();
+            if !ttl_only || self.evicted != evicted_before {
+                self.save();
+            }
             return true;
         }
         self.entries.push((
@@ -1264,11 +1323,16 @@ mod tests {
         assert!(store.add(packets[0].clone()).unwrap()); // TTL 5 beats TTL 3
         assert!(!store.add(packets[0].clone()).unwrap()); // equal: no change
         assert!(!store.add(detour).unwrap()); // worse: no change
+        // TTL-only, so no save was requested: memory holds TTL 5,
+        // the file still the TTL 3 copy (see
+        // `ttl_only_replacement_requests_no_save_and_piggybacks`);
+        // the kept stored_at and attempts read the same either way.
+        assert_eq!(store.all_pending().unwrap()[0].ttl, 5);
         let on_disk: Value = parse_json_strict(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let entry = on_disk.get_text_key(&format!("origin-a:{}", id_for("id-0"))).unwrap();
         assert_eq!(
             entry.get_text_key("packet").unwrap().get_text_key("ttl"),
-            Some(&Value::Int(5))
+            Some(&Value::Int(3))
         );
         assert_eq!(entry.get_text_key("attempts"), Some(&Value::Int(1)));
         // First stored, kept (epoch seconds, float spelling).
@@ -2597,6 +2661,106 @@ mod tests {
         assert!(!text.contains("wrong"), "destination from the packet");
         assert!(text.contains(&format!("origin-a:{}", id_for("id-old"))));
         assert_file_matches_oracle(&legacy, &legacy_path);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ttl_only_replacement_requests_no_save_and_piggybacks() {
+        // A better-TTL copy is not charged to the rate limiter, so
+        // rewriting the whole queue file for it priced a free frame
+        // at a full-store save. A truly TTL-only replacement (equal
+        // except ttl/ttl_proof, same encoded size) updates memory
+        // only and piggybacks on the next real save; a crash before
+        // that leaves the old, still-deliverable entry durable.
+        let dir = temp_dir("ttl-only");
+        let path = dir.join("store.json");
+        let mut store =
+            PacketStore::with_limits(Some(path.clone()), 315_360_000.0, 500).unwrap();
+        store.set_clock(|| 1_700_000_000_000);
+        assert!(store.add(packet("origin-a", "id-0", 3)).unwrap());
+        let file_before = std::fs::read_to_string(&path).unwrap();
+        let before = store.save_count();
+        assert!(store.add(packet("origin-a", "id-0", 5)).unwrap());
+        assert_eq!(store.save_count(), before, "TTL-only: no save");
+        assert_eq!(store.all_pending().unwrap()[0].ttl, 5, "memory improved");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file_before, "file old");
+        // Reload of the old file loses no mail, only the TTL gain.
+        let mut reloaded =
+            PacketStore::with_limits(Some(path.clone()), 315_360_000.0, 500).unwrap();
+        assert_eq!(reloaded.all_pending().unwrap()[0].ttl, 3);
+        // The next real mutation persists the improvement, once.
+        assert!(store.add(packet("origin-a", "id-1", 5)).unwrap());
+        assert_eq!(store.save_count() - before, 1);
+        let mut reloaded =
+            PacketStore::with_limits(Some(path.clone()), 315_360_000.0, 500).unwrap();
+        let ttls: Vec<i32> = reloaded.all_pending().unwrap().iter().map(|p| p.ttl).collect();
+        assert_eq!(ttls, vec![5, 5]);
+
+        // TTL-only alone in a batch: zero saves; with a real
+        // mutation: exactly one.
+        assert!(store.add(packet("origin-a", "id-2", 3)).unwrap());
+        let before = store.save_count();
+        store.batch(|s| assert!(s.add(packet("origin-a", "id-2", 5)).unwrap()));
+        assert_eq!(store.save_count(), before);
+        assert!(store.add(packet("origin-a", "id-3", 3)).unwrap());
+        let before = store.save_count();
+        store.batch(|s| {
+            assert!(s.add(packet("origin-a", "id-3", 5)).unwrap());
+            assert!(s.add(packet("origin-a", "id-4", 5)).unwrap());
+        });
+        assert_eq!(store.save_count() - before, 1);
+
+        // Id-reuse that is not TTL-only saves normally, even at the
+        // same encoded size: different payload, different
+        // destination; and TTL/proof-only at a changed size
+        // (a second TTL digit) saves too.
+        for (label, mutate) in [
+            ("id-payload", 0u8),
+            ("id-dest", 1),
+            ("id-size", 2),
+        ] {
+            assert!(store.add(packet("origin-a", label, 3)).unwrap());
+            let mut copy = packet("origin-a", label, 5);
+            match mutate {
+                0 => {
+                    copy.payload = Value::Map(vec![(
+                        Value::Text("text".to_string()),
+                        Value::Text("yo".to_string()),
+                    )]);
+                }
+                1 => copy.destination = "west".to_string(),
+                _ => copy.ttl = 10,
+            }
+            let before = store.save_count();
+            assert!(store.add(copy).unwrap(), "{label}");
+            assert_eq!(store.save_count() - before, 1, "{label} must save");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ttl_only_add_pruning_expired_saves_once_and_reload_is_safe() {
+        // The add's lazy prune is a real, one-time mutation: it
+        // still requests the save (the expired entry is gone from
+        // memory, so no later free frame can re-trigger it), and
+        // had it not, load drops expired entries anyway.
+        let dir = temp_dir("ttl-prune");
+        let path = dir.join("store.json");
+        let now_ms = Rc::new(Cell::new(1_700_000_000_000i64));
+        let clock = { let n = now_ms.clone(); move || n.get() };
+        let mut store = PacketStore::with_limits(Some(path.clone()), 60.0, 500).unwrap();
+        store.set_clock(clock);
+        assert!(store.add(packet("origin-a", "id-old", 5)).unwrap());
+        now_ms.set(now_ms.get() + 30_000);
+        assert!(store.add(packet("origin-a", "id-live", 3)).unwrap());
+        now_ms.set(now_ms.get() + 31_000); // id-old expired, id-live not
+        let before = store.save_count();
+        assert!(store.add(packet("origin-a", "id-live", 4)).unwrap());
+        assert_eq!(store.save_count() - before, 1, "the prune, once");
+        assert_eq!(store.len().unwrap(), 1);
+        let before = store.save_count();
+        assert!(store.add(packet("origin-a", "id-live", 5)).unwrap());
+        assert_eq!(store.save_count(), before, "not re-triggerable");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

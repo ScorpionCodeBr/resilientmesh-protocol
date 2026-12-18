@@ -5255,8 +5255,32 @@ impl MeshNode {
         // in the inbox, and a queue kept across receives would
         // grow without bound under a transport that panics on
         // every frame.
+        // One store batch for the whole frame, in all four
+        // implementations: a packet from a newly heard sender
+        // runs the discovery retry sweep (its own, nested batch)
+        // and can then be stored itself when the relay reaches
+        // nobody, which rewrote the whole queue file twice for
+        // one received frame. `begin_batch`/`end_batch`, not the
+        // closure form: the cascade needs `&mut MeshNode` between
+        // store mutations. The batch ends here, on the panic path
+        // too (the catch above all else), before any application
+        // callback drains -- so a message is still reported only
+        // after the cascade, persistence included, has settled,
+        // and the mutations made before a panic are what its one
+        // save persists. Transmit order is untouched; only
+        // persistence moves to the frame's end. A crash mid-frame
+        // leaves the pre-frame file: swept packets may be retried
+        // (at-least-once, as in `retry_pending`) and a packet
+        // first stored by this frame is durable only at its exit,
+        // the same call -- no packet stored before the frame is
+        // lost. Nesting is the store's own, so a frame received
+        // inside an outer batch only marks it dirty; this node's
+        // callbacks cannot re-enter it (`&mut`), so in practice
+        // the frame batch is the outermost.
+        self.store.begin_batch();
         let outcome =
             catch_unwind(AssertUnwindSafe(|| self.receive_from_inner(frame, from)));
+        self.store.end_batch();
         self.receive_depth -= 1;
         if self.receive_depth == 0 {
             self.drain_message_callbacks();
@@ -15794,5 +15818,76 @@ mod tests {
         assert_eq!(a.retry_pending().len(), 2, "retry not disabled");
         assert_eq!(std::fs::read_to_string(&store_path).unwrap(), "{}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_received_frame_rewrites_the_store_file_at_most_once() {
+        // A packet from a newly heard sender first runs the
+        // discovery retry sweep (one batched save) and can then be
+        // stored itself when the relay reaches nobody: two
+        // whole-file rewrites for one frame before the receive
+        // batch. Transmit order is unchanged (sweep first, then
+        // the relay), and a transport panic mid-frame still ends
+        // the batch with one save and propagates.
+        let dir = persistence_temp_dir("frame-batch");
+        let store_path = dir.join("store.json");
+        let (mut x, x_frames, _) = capturing_node("X", 7);
+        let z = plain_node("Z", 8);
+        let (mut r, _, _) = capturing_node_with(
+            NodeOptions { store_path: Some(store_path.clone()), ..NodeOptions::named("R") },
+            9,
+        );
+        r.transmit = None;
+        let queued = r.send_text(&x.node_id.clone(), "queued for X", Encryption::Plain).unwrap();
+        let sent: Frames = Rc::new(RefCell::new(Vec::new()));
+        let captured = sent.clone();
+        r.transmit = Some(Box::new(move |frame| {
+            captured.borrow_mut().push(frame.to_vec());
+            0 // nobody reached: sweep keeps its packet, relay stores
+        }));
+        let incoming = x.send_text(&z.node_id.clone(), "for Z", Encryption::Plain).unwrap();
+        let frame = x_frames.borrow()[0].clone();
+        let before = r.store.save_count();
+        assert_eq!(r.receive_from(&frame, Some(&x.node_id.clone())), ReceiveStatus::Stored);
+        assert_eq!(r.store.save_count() - before, 1, "one frame, one save");
+        let ids: Vec<String> = sent.borrow().iter()
+            .map(|f| Packet::from_bytes(f).unwrap().packet_id).collect();
+        assert_eq!(ids, vec![queued.packet_id.clone(), incoming.packet_id.clone()],
+                   "sweep transmits before the relay, as before");
+        assert_eq!(r.pending().len(), 2);
+
+        // Transport panic on the relay, after the sweep mutated
+        // the store: panic propagates, batch ended with one save,
+        // node still usable (no batch or retry guard left open).
+        let dir2 = persistence_temp_dir("frame-batch-panic");
+        let (mut y, y_frames, _) = capturing_node("Y", 10);
+        let (mut r2, _, _) = capturing_node_with(
+            NodeOptions { store_path: Some(dir2.join("store.json")), ..NodeOptions::named("R2") },
+            11,
+        );
+        r2.transmit = None;
+        r2.send_text(&y.node_id.clone(), "queued for Y", Encryption::Plain).unwrap();
+        let calls = Rc::new(Cell::new(0usize));
+        let counted = calls.clone();
+        r2.transmit = Some(Box::new(move |_| {
+            counted.set(counted.get() + 1);
+            assert!(counted.get() < 2, "transport blew up");
+            0
+        }));
+        y.send_text(&z.node_id.clone(), "for Z too", Encryption::Plain).unwrap();
+        let frame = y_frames.borrow()[0].clone();
+        let y_id = y.node_id.clone();
+        let before = r2.store.save_count();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r2.receive_from(&frame, Some(&y_id))
+        }));
+        assert!(outcome.is_err(), "panic propagates unchanged");
+        assert_eq!(r2.store.save_count() - before, 1, "batch ended on panic");
+        r2.transmit = None;
+        let before = r2.store.save_count();
+        r2.send_text(&z.node_id.clone(), "still works", Encryption::Plain).unwrap();
+        assert_eq!(r2.store.save_count() - before, 1, "no batch left open");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir2).unwrap();
     }
 }

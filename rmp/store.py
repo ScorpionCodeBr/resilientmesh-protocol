@@ -595,6 +595,8 @@ class PacketStore:
         # entry is evicted to make room for a packet that then
         # fails to encode, as the old evict-first order did.
         size = len(packet.to_bytes())
+        packet_dict = packet.to_dict()
+        old_size = self._sizes.get(key)
         if existing is not None:
             # The original stored_at and attempts stay (see the
             # docstring), which makes this entry possibly the
@@ -604,19 +606,63 @@ class PacketStore:
             # one, so the bytes are re-accounted here.
             self._set_entry(key, {
                 **existing,
-                "packet": packet.to_dict(),
+                "packet": packet_dict,
                 "destination": packet.destination,
             }, size)
         else:
             self._set_entry(key, {
                 "destination": packet.destination,
-                "packet": packet.to_dict(),
+                "packet": packet_dict,
                 "stored_at": time.time(),
                 "attempts": 0,
             }, size)
+        if existing is not None and self._is_ttl_only(
+                existing, packet_dict, size, old_size):
+            # Truly the same packet with more hops left: the entry
+            # above is already updated in memory (and its cached
+            # text dropped by `_set_entry`), and NO save is
+            # requested. A better copy is not charged to the
+            # origin's rate limit -- an honest mesh delivers them
+            # naturally, and charging would block honest origins --
+            # so rewriting the whole file for one made up to four
+            # full writes per packet, only the first rate-charged,
+            # tens of milliseconds of CPU each at the byte cap. The
+            # improvement piggybacks on the next real save, which
+            # serializes the current entries; a crash before that
+            # leaves the old-TTL entry durable -- no mail lost,
+            # only the TTL improvement. Inside a batch this does
+            # not dirty the scope either. The expiry prune at the
+            # top of `add` keeps its own behavior: drops it made
+            # request their own save, and had they not been
+            # persisted a reload would simply prune them again.
+            return True
         self._enforce_caps(protected=key)
         self._request_save()
         return True
+
+    def _is_ttl_only(self, existing, packet_dict, size, old_size) -> bool:
+        """True when a replacement changes nothing but the hops
+        left: the stored packet dict and the new one equal except
+        `ttl` and `ttl_proof`, the encoded size unchanged, and no
+        cap eviction in play. Called after `_set_entry`, so the
+        queue read here is the post-replacement one; `existing` is
+        the entry as it was. An id-reusing copy with a different
+        destination, payload or size is never TTL-only, however
+        close -- the dicts are compared, not just the size -- and
+        a queue over either cap (a state load and add both trim,
+        so only a hand-built one) takes the normal evict-and-save
+        path rather than leaving an eviction unpersisted."""
+        if size != old_size:
+            return False
+        old = existing["packet"]
+        if {k: v for k, v in old.items()
+                if k not in ("ttl", "ttl_proof")} != {
+                k: v for k, v in packet_dict.items()
+                if k not in ("ttl", "ttl_proof")}:
+            return False
+        return not (len(self._entries) > 1 and (
+            len(self._entries) > self.max_packets
+            or self._stored_bytes > self.max_bytes))
 
     def _oldest_first(self) -> list[dict]:
         # Oldest first by `stored_at`, ties in insertion order
