@@ -880,4 +880,49 @@ class PacketStoreTest {
         assertTrue(PacketStore(path = path).contains(unicast.packetId, unicast.origin))
         relay.stop()
     }
+
+    @Test
+    fun `pending order is by stored_at not file order`() {
+        // Oldest first means by stored_at, not by however the
+        // file lists entries: this store saves canonical JSON
+        // with sorted keys, so a reloaded queue used to iterate
+        // by random packet id (two queue tests passed or failed
+        // on the coin flip of the ids they drew), and a
+        // hand-edited file can be in any order. This file lists
+        // the newest first and the oldest last, written by hand
+        // so no encoder reorders it; a same-timestamp pair keeps
+        // the order it arrived in (the tie rule eviction uses),
+        // in all four implementations.
+        val dir = Files.createTempDirectory("rmp-store-order")
+        val nowSeconds = nowMs / 1000.0
+        val oldest = packet("old")
+        val tieFirst = packet("t1")
+        val tieSecond = packet("t2")
+        val newest = packet("new")
+        fun entry(packet: RmpPacket, storedAt: Double) =
+            "\"${packet.origin}:${packet.packetId}\": " +
+                CanonicalJson.dumps(
+                    linkedMapOf<String, JsonValue>(
+                        "destination" to bob.nodeId,
+                        "packet" to packet.toDict(),
+                        "stored_at" to storedAt,
+                        "attempts" to 0L,
+                    ),
+                )
+        val path = dir.resolve("store.json")
+        Files.writeString(
+            path,
+            "{" + listOf(
+                entry(newest, nowSeconds - 10),
+                entry(tieFirst, nowSeconds - 20),
+                entry(tieSecond, nowSeconds - 20),
+                entry(oldest, nowSeconds - 30),
+            ).joinToString(", ") + "}",
+        )
+        val store = storeAt(path)
+        val expected = listOf(oldest, tieFirst, tieSecond, newest)
+            .map { it.packetId }
+        assertEquals(expected, store.allPending().map { it.packetId })
+        assertEquals(expected, store.pendingFor(bob.nodeId).map { it.packetId })
+    }
 }

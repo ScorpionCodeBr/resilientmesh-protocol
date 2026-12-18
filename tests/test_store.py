@@ -1126,3 +1126,40 @@ def test_full_disk_does_not_crash_receive(tmp_path):
     assert [p.packet_id for p in b.store.all_pending()] == [pkt.packet_id]
     assert b.store_error
     assert b.store_error == b.store.last_save_error
+
+
+def test_pending_order_is_by_stored_at_not_file_order(tmp_path):
+    """Oldest first means by `stored_at`, not by however the file
+    lists entries: the Kotlin, JavaScript and Rust stores save
+    sorted keys, so a queue file from one of them is ordered by
+    random packet id, and a hand-edited file can be in any order.
+    This file lists the newest first and the oldest last; a
+    same-timestamp pair keeps the order it arrived in (the tie
+    rule eviction uses), in all four implementations."""
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    oldest, tie_first, tie_second, newest = (
+        _packet(a, b.node_id) for _ in range(4)
+    )
+    now = time.time()
+    entries = {}
+    for packet, stored_at in (
+        (newest, now - 10),
+        (tie_first, now - 20),
+        (tie_second, now - 20),
+        (oldest, now - 30),
+    ):
+        entries[f"{packet.origin}:{packet.packet_id}"] = {
+            "destination": b.node_id,
+            "packet": packet.to_dict(),
+            "stored_at": stored_at,
+            "attempts": 0,
+        }
+    path = tmp_path / "store.json"
+    path.write_text(json.dumps(entries), encoding="utf-8")
+    store = PacketStore(path=path)
+    expected = [
+        p.packet_id for p in (oldest, tie_first, tie_second, newest)
+    ]
+    assert [p.packet_id for p in store.all_pending()] == expected
+    assert [p.packet_id for p in store.pending_for(b.node_id)] == expected

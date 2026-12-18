@@ -42,7 +42,7 @@ spelling, canonical base64, timestamp conversion, strict JSON),
 unit tests in `src/node.rs` pin the node behavior below, unit
 tests in `src/identity.rs`/`src/store.rs` pin the persistence
 formats and semantics, and unit tests in `src/transport.rs` pin
-the transports — 206 Rust tests in total (46 vector and
+the transports — 207 Rust tests in total (46 vector and
 negative-case checks, 12 codec unit tests, 126 node unit tests,
 3 identity tests, 11 store tests, 8 transport tests).
 

@@ -5724,18 +5724,31 @@ class PacketStore(
         return true
     }
 
+    // Oldest first by stored_at, ties in insertion order (the sort
+    // is stable), in all four implementations. Map order alone is
+    // not that order: this store saves canonical JSON with sorted
+    // keys, so a reloaded queue iterated by "origin:packet_id" --
+    // random packet ids, not age -- and a hand-edited or foreign
+    // file can list entries in any order at all. Sorting on read
+    // (the queue holds at most a few hundred entries) makes the
+    // documented order hold however the entries arrived, while a
+    // same-timestamp tie keeps the order they arrived in, exactly
+    // as eviction reads it.
+    private fun oldestFirst(): List<Entry> =
+        entries.values.sortedBy { it.storedAtMs }
+
     /** Stored packets for a destination, oldest first. */
     @Synchronized
     fun pendingFor(destination: String): List<RmpPacket> {
         prune()
-        return entries.values.filter { it.destination == destination }.map { it.packet }
+        return oldestFirst().filter { it.destination == destination }.map { it.packet }
     }
 
-    /** All stored packets (any destination). */
+    /** All stored packets (any destination), oldest first. */
     @Synchronized
     fun allPending(): List<RmpPacket> {
         prune()
-        return entries.values.map { it.packet }
+        return oldestFirst().map { it.packet }
     }
 
     private fun keysFor(packetId: String, origin: String?): List<Pair<String, String>> =

@@ -6854,4 +6854,55 @@ await checkAsync("alias ACK routes multi-hop to the origin; poisoned alias repai
   }
 });
 
+check("pending order is by stored_at, not file order", () => {
+  // Oldest first means by stored_at, not by however the file
+  // lists entries: this store saves sorted keys, so a reloaded
+  // queue used to iterate by random packet id, and a hand-edited
+  // file can be in any order. This file lists the newest first
+  // and the oldest last; a same-timestamp pair keeps the order
+  // it arrived in (the tie rule eviction uses), in all four
+  // implementations.
+  withTempDir((dir) => {
+    const nowMs = 1_700_000_000_000;
+    const nowSeconds = nowMs / 1000;
+    const { b, packets } = storeTestPackets(["old", "t1", "t2", "new"]);
+    const [oldest, tieFirst, tieSecond, newest] = packets;
+    const path = join(dir, "store.json");
+    writeFileSync(
+      path,
+      JSON.stringify(
+        Object.fromEntries(
+          [
+            [newest, nowSeconds - 10],
+            [tieFirst, nowSeconds - 20],
+            [tieSecond, nowSeconds - 20],
+            [oldest, nowSeconds - 30],
+          ].map(([packet, storedAt]) => [
+            `${packet.origin}:${packet.packet_id}`,
+            {
+              destination: b.nodeId,
+              packet: packet.toDict(),
+              stored_at: storedAt,
+              attempts: 0,
+            },
+          ]),
+        ),
+      ),
+      "utf8",
+    );
+    const store = new PacketStore({ path, now: () => nowMs });
+    const expected = [oldest, tieFirst, tieSecond, newest].map(
+      (packet) => packet.packet_id,
+    );
+    assert.deepEqual(
+      store.allPending().map((pending) => pending.packet_id),
+      expected,
+    );
+    assert.deepEqual(
+      store.pendingFor(b.nodeId).map((pending) => pending.packet_id),
+      expected,
+    );
+  });
+});
+
 console.log(`\n${checks} checks passed`);

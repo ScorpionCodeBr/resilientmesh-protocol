@@ -701,8 +701,24 @@ impl PacketStore {
         Ok(true)
     }
 
-    /// Stored packets for a destination, oldest first (insertion
-    /// order, as in the reference).
+    // Oldest first by `stored_at`, ties in insertion order (the
+    // sort is stable), in all four implementations. Entry order
+    // alone is not that order: this store saves canonical JSON
+    // with sorted keys, so a reloaded queue iterated by
+    // `origin:packet_id` -- random packet ids, not age -- and a
+    // hand-edited or foreign file can list entries in any order
+    // at all. Sorting on read (the queue holds at most a few
+    // hundred entries) makes the documented order hold however
+    // the entries arrived, while a same-timestamp tie keeps the
+    // order they arrived in, exactly as eviction reads it.
+    fn oldest_first(&self) -> Vec<&Entry> {
+        let mut entries: Vec<&Entry> =
+            self.entries.iter().map(|(_, entry)| entry).collect();
+        entries.sort_by(|a, b| a.stored_at.total_cmp(&b.stored_at));
+        entries
+    }
+
+    /// Stored packets for a destination, oldest first.
     pub fn pending_for(&mut self, destination: &str) -> io::Result<Vec<Packet>> {
         let now = self.now_seconds();
         self.pending_for_at(destination, now)
@@ -715,10 +731,10 @@ impl PacketStore {
     ) -> io::Result<Vec<Packet>> {
         self.prune_at(now_seconds);
         Ok(self
-            .entries
+            .oldest_first()
             .iter()
-            .filter(|(_, entry)| entry.destination == destination)
-            .map(|(_, entry)| entry.packet.clone())
+            .filter(|entry| entry.destination == destination)
+            .map(|entry| entry.packet.clone())
             .collect())
     }
 
@@ -731,9 +747,9 @@ impl PacketStore {
     pub(crate) fn all_pending_at(&mut self, now_seconds: f64) -> io::Result<Vec<Packet>> {
         self.prune_at(now_seconds);
         Ok(self
-            .entries
+            .oldest_first()
             .iter()
-            .map(|(_, entry)| entry.packet.clone())
+            .map(|entry| entry.packet.clone())
             .collect())
     }
 
@@ -743,9 +759,9 @@ impl PacketStore {
     // clone what remains, oldest first.
     pub(crate) fn snapshot_at(&mut self, now_seconds: f64) -> Vec<Packet> {
         self.prune_at(now_seconds);
-        self.entries
+        self.oldest_first()
             .iter()
-            .map(|(_, entry)| entry.packet.clone())
+            .map(|entry| entry.packet.clone())
             .collect()
     }
 
@@ -1751,6 +1767,83 @@ mod tests {
             .last_save_error()
             .is_some_and(|error| error.contains("PEM")));
         assert_eq!(std::fs::read_to_string(&pem_path).unwrap(), pem);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pending_order_is_by_stored_at_not_file_order() {
+        // Oldest first means by stored_at, not by however the
+        // file lists entries: this store saves canonical JSON
+        // with sorted keys, so a reloaded queue used to iterate
+        // by random packet id, and a hand-edited file can be in
+        // any order. This file lists the newest first and the
+        // oldest last, written by hand so no encoder reorders
+        // it; a same-timestamp pair keeps the order it arrived
+        // in (the tie rule eviction uses), in all four
+        // implementations.
+        let dir = temp_dir("pending-order");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let oldest = packet("origin-a", "id-old", 5);
+        let tie_first = packet("origin-a", "id-t1", 5);
+        let tie_second = packet("origin-a", "id-t2", 5);
+        let newest = packet("origin-a", "id-new", 5);
+        let entry = |packet: &Packet, stored_at: f64| {
+            format!(
+                "\"{}:{}\": {}",
+                packet.origin,
+                packet.packet_id,
+                canonical_json(
+                    &Value::Map(vec![
+                        (
+                            Value::Text("destination".to_string()),
+                            Value::Text("dest".to_string()),
+                        ),
+                        (Value::Text("packet".to_string()), packet.to_dict()),
+                        (Value::Text("stored_at".to_string()), Value::Float(stored_at)),
+                        (Value::Text("attempts".to_string()), Value::Int(0)),
+                    ]),
+                    true,
+                )
+                .unwrap()
+            )
+        };
+        let path = dir.join("store.json");
+        std::fs::write(
+            &path,
+            format!(
+                "{{{}}}",
+                [
+                    entry(&newest, now - 10.0),
+                    entry(&tie_first, now - 20.0),
+                    entry(&tie_second, now - 20.0),
+                    entry(&oldest, now - 30.0),
+                ]
+                .join(", ")
+            ),
+        )
+        .unwrap();
+        let mut store = PacketStore::with_limits(Some(path), 3600.0, 500).unwrap();
+        let expected: Vec<String> = [&oldest, &tie_first, &tie_second, &newest]
+            .iter()
+            .map(|packet| packet.packet_id.clone())
+            .collect();
+        let pending: Vec<String> = store
+            .all_pending()
+            .unwrap()
+            .iter()
+            .map(|packet| packet.packet_id.clone())
+            .collect();
+        assert_eq!(pending, expected);
+        let for_dest: Vec<String> = store
+            .pending_for("dest")
+            .unwrap()
+            .iter()
+            .map(|packet| packet.packet_id.clone())
+            .collect();
+        assert_eq!(for_dest, expected);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

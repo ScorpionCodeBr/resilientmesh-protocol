@@ -414,20 +414,36 @@ class PacketStore:
         self._save()
         return True
 
+    def _oldest_first(self) -> list[dict]:
+        # Oldest first by `stored_at`, ties in insertion order
+        # (the sort is stable), in all four implementations. Dict
+        # order alone is not that order: the Kotlin, JavaScript
+        # and Rust stores save canonical JSON with sorted keys, so
+        # a queue file from one of them lists entries by
+        # "origin:packet_id" -- random packet ids, not age -- and
+        # a hand-edited file can list them in any order at all.
+        # Sorting on read (the queue holds at most a few hundred
+        # entries) makes the documented order hold however the
+        # entries arrived, while a same-timestamp tie keeps the
+        # order they arrived in, exactly as eviction reads it.
+        return sorted(
+            self._entries.values(), key=lambda entry: entry["stored_at"]
+        )
+
     def pending_for(self, destination: str) -> list[Packet]:
         """Stored packets for a destination, oldest first."""
         self._prune()
         packets = [
             Packet.from_dict(entry["packet"])
-            for entry in self._entries.values()
+            for entry in self._oldest_first()
             if entry["destination"] == destination
         ]
         return packets
 
     def all_pending(self) -> list[Packet]:
-        """All stored packets (any destination)."""
+        """All stored packets (any destination), oldest first."""
         self._prune()
-        return [Packet.from_dict(e["packet"]) for e in self._entries.values()]
+        return [Packet.from_dict(e["packet"]) for e in self._oldest_first()]
 
     def _keys_for(self, packet_id: str, origin: str | None) -> list[str]:
         if origin is not None:

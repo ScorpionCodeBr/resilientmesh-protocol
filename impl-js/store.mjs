@@ -462,11 +462,26 @@ export class PacketStore {
     return true;
   }
 
-  // Stored packets for a destination, oldest first (insertion
-  // order, as in the reference).
+  // Oldest first by stored_at, ties in insertion order (the sort
+  // is stable), in all four implementations. Map order alone is
+  // not that order: this store saves canonical JSON with sorted
+  // keys, so a reloaded queue iterated by "origin:packet_id" --
+  // random packet ids, not age -- and a hand-edited or foreign
+  // file can list entries in any order at all. Sorting on read
+  // (the queue holds at most a few hundred entries) makes the
+  // documented order hold however the entries arrived, while a
+  // same-timestamp tie keeps the order they arrived in, exactly
+  // as eviction reads it.
+  _oldestFirst() {
+    return [...this._entries.values()].sort(
+      (a, b) => a.stored_at - b.stored_at,
+    );
+  }
+
+  // Stored packets for a destination, oldest first.
   pendingFor(destination) {
     this._prune();
-    return [...this._entries.values()]
+    return this._oldestFirst()
       .filter((entry) => entry.destination === destination)
       .map((entry) => Packet.fromDict(entry.packet));
   }
@@ -474,7 +489,7 @@ export class PacketStore {
   // All stored packets, any destination, oldest first.
   allPending() {
     this._prune();
-    return [...this._entries.values()].map((entry) =>
+    return this._oldestFirst().map((entry) =>
       Packet.fromDict(entry.packet),
     );
   }
