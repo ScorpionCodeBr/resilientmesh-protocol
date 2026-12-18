@@ -106,13 +106,95 @@ MAX_JSON_DEPTH = 64
 # and thousands of entries, and their loads never call the check.
 MAX_JSON_PACKET_ENTRIES = 1_024
 
-# One JSON token: a whole string (brackets inside a message text are
-# not structure), one structural character, or a scalar run.
-_JSON_STRING = r'"[^"\\]*(?:\\.[^"\\]*)*"'
-_JSON_TOKEN = re.compile(
-    _JSON_STRING + r'|[{}\[\],:]|[^\s{}\[\],:"]+')
-_JSON_STRINGS = re.compile(_JSON_STRING)
-_JSON_BRACKETS = re.compile(r"[{}\[\]]")
+# The pre-parse scans below walk the text once, by hand, in or out
+# of a string. They used to tokenize with a regex whose string
+# alternative is quadratic on an
+# unterminated string full of escaped quotes: the match fails at
+# the opening quote, the engine retries at every escaped quote
+# after it, and each retry rewalks the rest of the frame
+# (measured Dec/2026: a 33 KB unauthenticated frame cost seconds
+# of CPU, four times more per doubling, so one frame at the
+# 1,000,000-byte cap would have held a node for the better part
+# of an hour before any signature was checked). A manual scanner
+# has no retries: every character is visited once, an unterminated
+# string simply ends the scan (the text is malformed either way
+# and `json.loads` is still the judge), and the cost is linear in
+# the frame size whatever a peer sends. Single-character searches
+# keep the walking at C speed between the characters that matter.
+_JSON_SPECIAL = re.compile(r'["{}\[\],:]')  # a string or structure
+_JSON_BRACKET_OR_QUOTE = re.compile(r'["{}\[\]]')
+
+
+def _skip_json_string(text: str, start: int) -> int | None:
+    """Index just past the string whose body starts at `start`
+    (the character after its opening quote), or None when the
+    string never closes. A quote closes the string unless an odd
+    run of backslashes stands immediately before it -- on
+    well-formed JSON that is exactly the escape rule (each pair
+    of backslashes escapes itself); on malformed text it only
+    decides where a scan that `json.loads` will overrule anyway
+    stops looking. The runs before distinct quotes never overlap,
+    so counting them keeps the whole walk linear."""
+    pos = start
+    while True:
+        quote = text.find('"', pos)
+        if quote < 0:
+            return None  # unterminated: the rest is string body
+        run = quote
+        while run > start and text[run - 1] == "\\":
+            run -= 1
+        if (quote - run) % 2 == 0:
+            return quote + 1
+        pos = quote + 1  # escaped quote; keep looking
+
+
+def _json_tokens(text: str):
+    """The tokens of `text`, once, left to right: one structural
+    character, a scalar run, or a whole string -- yielded as the
+    single character '"' rather than a slice, since the scans only
+    ever ask whether a token is a string, and brackets inside a
+    message text are not structure. An unterminated string ends
+    the scan: nothing after its opening quote is structure a
+    parser would see either. Same token sequence the old regex
+    produced on well-formed JSON; malformed text is best effort,
+    with `json.loads` the judge."""
+    pos = 0
+    while True:
+        match = _JSON_SPECIAL.search(text, pos)
+        if match is None:
+            yield from text[pos:].split()  # trailing scalar runs
+            return
+        if match.start() > pos:
+            yield from text[pos:match.start()].split()
+        char = match.group()
+        if char != '"':
+            yield char
+            pos = match.end()
+            continue
+        end = _skip_json_string(text, match.end())
+        if end is None:
+            return
+        yield '"'
+        pos = end
+
+
+def _json_brackets(text: str):
+    """The brackets of `text` that sit outside strings, once, left
+    to right; an unterminated string ends the scan, as above."""
+    pos = 0
+    while True:
+        match = _JSON_BRACKET_OR_QUOTE.search(text, pos)
+        if match is None:
+            return
+        char = match.group()
+        if char != '"':
+            yield char
+            pos = match.end()
+            continue
+        end = _skip_json_string(text, match.end())
+        if end is None:
+            return
+        pos = end
 
 
 def json_nesting_too_deep(text: str) -> bool:
@@ -126,9 +208,9 @@ def json_nesting_too_deep(text: str) -> bool:
     with its RecursionError caught as a backstop -- but never a
     false verdict on well-formed JSON.
 
-    Two phases, because response speed is part of the point: a bracket
-    count over the string-blanked text first (a few milliseconds
-    of CPU for a full 500-packet queue, measured), and only a file
+    Two phases, because response speed is part of the point: a
+    string-aware bracket count first (a few milliseconds of CPU
+    for a full 500-packet queue, measured), and only a file
     whose containers could pass the cap pays the exact token scan
     below. No value sits deeper than the containers around it, so
     a file nesting at most `MAX_JSON_DEPTH` containers is clear
@@ -139,8 +221,8 @@ def json_nesting_too_deep(text: str) -> bool:
     if text.count("[") + text.count("{") <= MAX_JSON_DEPTH:
         return False
     depth = deepest = 0
-    for match in _JSON_BRACKETS.finditer(_JSON_STRINGS.sub('""', text)):
-        if match.group() in "[{":
+    for bracket in _json_brackets(text):
+        if bracket in "[{":
             depth += 1
             deepest = max(deepest, depth)
             if deepest > MAX_JSON_DEPTH:
@@ -151,8 +233,7 @@ def json_nesting_too_deep(text: str) -> bool:
         return False
     stack: list[str] = []
     value_next = True  # the next token starts a value, not a key
-    for match in _JSON_TOKEN.finditer(text):
-        token = match.group()
+    for token in _json_tokens(text):
         if token == "{" or token == "[":
             if len(stack) > MAX_JSON_DEPTH:
                 return True
@@ -200,8 +281,7 @@ def json_packet_entries_too_many(text: str) -> bool:
     stack: list[str] = []
     value_next = True  # the next token starts a value, not a key
     key_next = False  # the next string is an object key
-    for match in _JSON_TOKEN.finditer(text):
-        token = match.group()
+    for token in _json_tokens(text):
         if token == "{" or token == "[":
             if value_next and stack and stack[-1] == "[":
                 entries += 1  # this container is an array item

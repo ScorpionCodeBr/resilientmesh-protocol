@@ -413,6 +413,62 @@ expectMalformed("nesting deeper than 64 is malformed", () => {
   });
 }
 
+// The JSON integer digit cap, exact boundary: 4,300 digits, the
+// Python reference's own bound (its json.loads refuses an integer
+// past 4,300 digits, sign not counted). Without it BigInt() on
+// decimal text is superlinear and a ~1 MB frame carrying one
+// ~1,000,000-digit integer cost hundreds of milliseconds of
+// synchronous CPU before any signature was checked (measured
+// Dec/2026: ~580 ms at best here, against a few milliseconds for
+// a ~1 MB float). Hundreds of digits must keep parsing: the same
+// parser reads the store-and-forward file, where an entry with
+// such a stored_at is dropped as a malformed entry, not a reason
+// to quarantine the whole file. Float spellings are not capped.
+{
+  const DIGITS = 4300; // spelled out: the test is the oracle
+  check("JSON integer at the 4,300-digit cap parses exactly", () => {
+    const atCap = "9".repeat(DIGITS);
+    assert.equal(String(parseJsonStrict(atCap)), atCap);
+    assert.equal(String(parseJsonStrict("-" + atCap)), "-" + atCap);
+    // Hundreds of digits, in the store file's shape: a BigInt the
+    // store then drops entry by entry.
+    const store = parseJsonStrict(`{"k":{"stored_at":${"9".repeat(300)}}}`);
+    assert.equal(typeof store.k.stored_at, "bigint");
+    // Ordinary integers unchanged: safe stays a Number, past safe
+    // stays an exact BigInt.
+    assert.equal(parseJsonStrict("9007199254740991"), 9007199254740991);
+    assert.equal(parseJsonStrict("-42"), -42);
+    assert.equal(parseJsonStrict("0"), 0);
+    assert.equal(parseJsonStrict("9007199254740993"), 9007199254740993n);
+    assert.equal(parseJsonStrict("-170141183460469231731687303715884105728"),
+      -170141183460469231731687303715884105728n);
+    // A float spelling past the digit cap still parses as a float.
+    assert.ok(parseJsonStrict("9".repeat(DIGITS + 1) + ".0") instanceof CborFloat);
+    assert.ok(parseJsonStrict("1e" + "9".repeat(DIGITS + 1)) instanceof CborFloat);
+  });
+  check("JSON integer past the 4,300-digit cap is malformed, fast", () => {
+    for (const text of [
+      "9".repeat(DIGITS + 1),
+      "-" + "9".repeat(DIGITS + 1),
+      `{"a":[1,${"9".repeat(DIGITS + 1)}]}`,
+    ])
+      assert.throws(() => parseJsonStrict(text), /more than 4300 digits/);
+    // The hostile frame itself, through the wire door: refused on
+    // the digit count, so the best of five runs stays far under the
+    // hundreds of milliseconds the conversion used to cost. The
+    // bound is generous for a loaded machine; the refusal itself
+    // is the assertion that matters.
+    const frame = Buffer.from(`{"a":${"9".repeat(1024 * 1024 - 6)}}`);
+    let best = Infinity;
+    for (let i = 0; i < 5; i++) {
+      const started = performance.now();
+      assert.throws(() => Packet.fromJsonBytes(frame), /more than 4300 digits/);
+      best = Math.min(best, performance.now() - started);
+    }
+    assert.ok(best < 250, `1 MB giant-integer frame took ${best.toFixed(1)} ms`);
+  });
+}
+
 expectMalformed("coerced ttl (text) in CBOR packet is malformed", () => {
   const map = decodeCbor(goodPacket);
   map.set(6, "5");

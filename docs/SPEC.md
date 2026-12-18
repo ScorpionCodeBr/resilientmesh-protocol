@@ -339,6 +339,47 @@ small containers, and with structural-looking strings) is pinned by
 the same constructed cases in all four implementations, in each
 encoding.
 
+Two hostile-cost shapes inside those caps were closed in Dec/2026,
+and the acceptance rules are stated here so a fifth implementation
+does not rediscover them. A JSON integer past **4,300 digits**
+(sign not counted) is malformed in the Python reference and in
+JavaScript, refused on its digit count before any conversion:
+4,300 digits parse exactly, 4,301 do not, and float spellings are
+not digit-capped (their conversion measured fast). The bound is
+the Python reference's own integer-string conversion limit, so
+both parsers accept and refuse the same integers; an integer of
+hundreds of digits still parses, leaving a store entry carrying
+one to be dropped as a malformed entry (section 4.3), not a
+reason to quarantine the file. Without the JavaScript cap, one
+~1,000,000-digit integer inside the byte cap cost hundreds of
+milliseconds of synchronous CPU to convert, before any signature
+was checked (measured in simulation, shared machine, indicative);
+refused on the digit count, the same frame costs a few
+milliseconds. Recorded divergences, pre-existing and not hidden:
+the Rust strict parser rejects any integer past i128 (section 4.3
+states the store-file consequence), and the Kotlin parser falls
+back to a double for an integer past a signed 64-bit long, which
+is lossy -- no protocol field legitimately carries an integer
+anywhere near either bound, so this is a malformed-input
+divergence, not a wire one. The residual is also plain: a 1 MB
+frame packed with at-cap 4,300-digit integers still costs on the
+order of a hundred milliseconds under load in JavaScript, linear
+in the bytes, with the same acceptance as the reference. And the
+pre-parse scans themselves must be linear: the Python reference's
+depth and entry pre-scans once tokenized with a regex that was
+quadratic on an unterminated string full of escaped quotes (a
+33 KB unauthenticated frame cost seconds of CPU, four times more
+per doubling, so one frame at the byte cap could have held a node
+for the better part of an hour, lock held, before any signature
+was checked). They now walk the text once by hand, every character
+visited once, an unterminated string ending the scan with the JSON
+parser still the judge of validity; the Kotlin and Rust hand
+parsers were checked and are linear by construction (Kotlin
+measured through a labeled transcription, Rust by inspection --
+its times are unmeasured, and its parser's character vector costs
+roughly 4 MB for a 1 MB packet, documented, not a correctness
+issue).
+
 ### 2.1 Message types and `payload`
 
 | Type | `payload` | Use |

@@ -543,6 +543,23 @@ export function parseJsonStrict(text, maxEntries = null) {
   function parseNumber() {
     const match = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(pos));
     if (!match) err("not a JSON value");
+    // An integer past 4,300 digits is malformed, refused on its
+    // digit count before any conversion: BigInt() on decimal text
+    // is superlinear, so a ~1 MB frame carrying one ~1,000,000-digit
+    // integer cost hundreds of milliseconds of synchronous CPU here
+    // before any signature was checked (measured Dec/2026), while
+    // 4,300 digits convert in well under a millisecond. The bound
+    // is the Python reference's own -- its json.loads refuses an
+    // integer past 4,300 digits (the interpreter's integer-string
+    // conversion limit, sign not counted) -- so both parsers accept
+    // and refuse the same integers, and an integer of hundreds of
+    // digits still parses, leaving a store entry carrying one to be
+    // dropped as a malformed entry rather than quarantining the
+    // whole file. Float spellings are not capped: Number() on a
+    // ~1 MB mantissa, fraction or exponent measured a few
+    // milliseconds.
+    if (!match[2] && !match[3] && match[1].length > 4300)
+      err("integer with more than 4300 digits");
     pos += match[0].length;
     if (match[2] || match[3]) return new CborFloat(Number(match[0]));
     const value = Number(match[0]);

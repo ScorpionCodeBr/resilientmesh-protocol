@@ -2642,6 +2642,58 @@ limiting against DoS; no PKI/automatic key exchange.
   checks, 230 Rust tests, demo ALL SCENARIOS PASSED; the Kotlin
   `:core` was untouched this round and not re-run, nor was Kotlin live
   interop).
+* **An unterminated string no longer holds a node for an hour
+  (Dec/2026):** response-speed round over the main paths and the
+  hostile inputs, two real defects found and fixed. (1) Python,
+  high: the JSON depth/entry pre-scans tokenized with a regex that
+  retried at every escaped quote of an unterminated string --
+  quadratic, unauthenticated, node lock held (measured in
+  simulation, shared loaded machine, indicative: 17 KB frame
+  1,313 ms of CPU, 33 KB 4,859 ms, roughly 75 minutes extrapolated
+  at the 1,000,000-byte cap). A hand scanner visits every character
+  once: 17 KB 3.3 ms, 33 KB 6.1 ms, 999 KB 172 ms under load, a
+  998 KB depth-hostile frame 2.9 ms; the honest packet fast path is
+  unchanged (0.028 against 0.038 ms/op). Honest caveat: the
+  store/queue depth walk is roughly 2.2x the old C regex in
+  isolation (about 9 ms for 500 packets, once at load) -- linear
+  and safe beats fast and quadratic. Equivalence proved against an
+  independent oracle (the standard JSON parser), a roughly 260-text
+  corpus plus the exact 64/65 depth and 1,024/1,025 entry
+  boundaries. (2) JavaScript: a ~1,000,000-digit JSON integer cost
+  roughly 619 ms median to convert before any signature check; an
+  integer past 4,300 digits is now refused on its digit count
+  first (the Python reference's own bound, verified: 4,300 parses,
+  sign included, 4,301 refused; the hostile frame fell to
+  12.4/5.2 ms median/min under load; floats stay uncapped and fast;
+  a hundreds-of-digits store entry is still dropped, not
+  quarantined). Residual, recorded in SPEC section 2: a 1 MB frame
+  packed with at-cap integers costs roughly 88-135 ms min under
+  load, linear, same acceptance as the reference. Kotlin and Rust
+  were checked, not vulnerable: hand parsers, linear (Kotlin
+  measured through a labeled Java transcription on a JVM -- 1 MB
+  unterminated 12 ms, 1,000,000-digit number about 6 ms; Rust by
+  inspection, unmeasured, i128, its character vector roughly 4 MB
+  for a 1 MB packet). Pre-existing divergence now written in SPEC
+  section 2: Kotlin integers past a signed 64-bit long fall to a
+  lossy double, Rust rejects past i128. Minor candidate, not done:
+  Kotlin parse-exception messages embed the raw token (log
+  amplification). Main paths measured healthy in simulation:
+  Python send over 2 hops about 1.1 ms of CPU, verify 0.17 ms,
+  receive flat with 10,000 seen ids (0.27 ms), routes/neighbors/
+  dedup flat; JavaScript end-to-end encrypted send across 2 nodes
+  about 0.94 ms min, verify 0.15 ms, routes linear/constant. Rust
+  times unmeasured (build space), compiled Kotlin/ART unmeasured --
+  labeled, not claimed. The Kotlin allocation-free comparator
+  candidate from the previous entry now has stronger numbers (JVM
+  simulation: an ordinary full-queue save -53 to -56% of CPU, the
+  8 MB plus 500-entry corner 12-21%) and stays a named candidate:
+  not implemented this round, because measuring it on the compiled
+  core was not feasible cheaply. Simulation only -- no radio claim
+  (973 Python tests outside the interop suites, the new pre-scan
+  corpus included, plus 23 Python/JavaScript/Rust interop tests,
+  85 JS wire checks + 146 node checks + 13 transport checks, demo
+  ALL SCENARIOS PASSED; the Rust and Kotlin unit suites were
+  untouched and not re-run, nor was Kotlin live interop).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a
