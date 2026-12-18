@@ -331,23 +331,47 @@ export function decodeCbor(buf) {
 // keys, no spaces, ASCII-escaped strings, Python-style float spelling.
 // The spaced form (", " / ": ") is the JSON wire encoding.
 
+// The characters a JSON string may not carry raw: the quote, the
+// backslash, controls, and (in this canonical ASCII spelling)
+// DEL and everything past ~. Without the u flag a pattern matches
+// code units, so a surrogate pair is two matches and a lone
+// surrogate one, exactly as the character-by-character spelling
+// treated them.
+const JSON_STRING_SPECIAL = /["\\]|[^\x20-\x7e]/g;
+// What ends an ordinary run when parsing: the closing quote, a
+// backslash, or a raw control. Shared and stateful (the g flag),
+// but lastIndex is set immediately before every exec and no
+// caller code runs in between, so no call can see another's.
+const JSON_STRING_END = /["\\\u0000-\u001f]/g;
+const JSON_ESCAPES = {
+  '"': '\\"',
+  "\\": "\\\\",
+  "\b": "\\b",
+  "\f": "\\f",
+  "\n": "\\n",
+  "\r": "\\r",
+  "\t": "\\t",
+};
+
 function escapeJsonString(s) {
-  let out = '"';
-  for (let i = 0; i < s.length; i++) {
-    const code = s.charCodeAt(i);
-    const ch = s[i];
-    if (ch === '"') out += '\\"';
-    else if (ch === "\\") out += "\\\\";
-    else if (ch === "\b") out += "\\b";
-    else if (ch === "\f") out += "\\f";
-    else if (ch === "\n") out += "\\n";
-    else if (ch === "\r") out += "\\r";
-    else if (ch === "\t") out += "\\t";
-    else if (code < 0x20 || code > 0x7e)
-      out += "\\u" + code.toString(16).padStart(4, "0");
-    else out += ch;
-  }
-  return out + '"';
+  // Only the special characters are visited, the ordinary runs
+  // between them copied whole by replace: a large packet is
+  // mostly one long base64 or text run, and visiting every
+  // character in JavaScript was most of the cost of serializing
+  // and loading a store at its byte cap. The spelling is
+  // unchanged, code unit by code unit — proved against the
+  // character-by-character spelling kept as an oracle in
+  // test.mjs, over every code unit among other corpora.
+  return (
+    '"' +
+    s.replace(
+      JSON_STRING_SPECIAL,
+      (ch) =>
+        JSON_ESCAPES[ch] ??
+        "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
+    ) +
+    '"'
+  );
 }
 
 function formatJsonFloat(value) {
@@ -478,9 +502,27 @@ export function parseJsonStrict(text, maxEntries = null) {
   }
   function parseString() {
     pos++; // opening quote
+    // The next character that is not ordinary string content —
+    // the closing quote, a backslash or a raw control — is found
+    // by pattern, and the ordinary run before it sliced whole,
+    // as in escapeJsonString: non-ASCII, DEL and lone surrogates
+    // are ordinary here and pass through in the slice.
+    // Acceptance, refusal and the position each error names are
+    // exactly the character-by-character parser's — an
+    // unterminated string is refused at the end of the text, a
+    // raw control is consumed before it is refused, a bad \u is
+    // refused at its first hex digit — proved against that
+    // parser kept as an oracle in test.mjs.
     let out = "";
     for (;;) {
-      if (pos >= text.length) err("unterminated string");
+      JSON_STRING_END.lastIndex = pos;
+      const found = JSON_STRING_END.exec(text);
+      if (found === null) {
+        pos = text.length;
+        err("unterminated string");
+      }
+      out += text.slice(pos, found.index);
+      pos = found.index;
       const ch = text[pos++];
       if (ch === '"') return out;
       if (ch === "\\") {
@@ -493,10 +535,8 @@ export function parseJsonStrict(text, maxEntries = null) {
           out += String.fromCharCode(parseInt(hex, 16));
           pos += 4;
         } else err("bad escape");
-      } else if (ch.charCodeAt(0) < 0x20) {
-        err("raw control character in string");
       } else {
-        out += ch;
+        err("raw control character in string");
       }
     }
   }

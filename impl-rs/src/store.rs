@@ -58,7 +58,21 @@
 //! on load and on a higher-TTL replacement, where the reference
 //! keeps the entry's original field. Saves are atomic (fresh
 //! unique temp file + rename), rewritten on
-//! every change: simple and robust at this scale, no locking —
+//! every change outside a batch (see [`PacketStore::batch`]:
+//! mutations inside one mark the store dirty and a single
+//! atomic save runs when the outermost batch ends, so a retry
+//! sweep over the whole queue rewrites the file once, not twice
+//! per packet; a crash mid-batch leaves the pre-batch file —
+//! packets delivered during the sweep may be retried after a
+//! restart, at-least-once, which dedup already handles, and
+//! attempt counts may lose the sweep's increments, but no
+//! packet stored before the batch is lost). Each entry caches
+//! its packet's canonical JSON text in memory, replaced only
+//! when that packet is, so a save joins cached packet texts
+//! with the small per-entry bookkeeping instead of
+//! re-serializing every packet; the file is byte-identical to
+//! the uncached canonical encoding of the same queue. Simple
+//! and robust at this scale, no locking —
 //! one writer at a time, as in Python. A save that fails (a
 //! full disk, say) never errors the mutation, in any of the
 //! four implementations: the failure is recorded in
@@ -83,7 +97,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{canonical_json, parse_json_strict, Packet, Value};
+use crate::{escape_json_string, format_json_float, parse_json_strict, Packet, Value};
 
 pub const DEFAULT_MAX_AGE_SECONDS: f64 = 24.0 * 3600.0;
 pub const DEFAULT_MAX_PACKETS: usize = 500;
@@ -124,20 +138,22 @@ pub fn store_file_load_cap(max_bytes: usize) -> u64 {
         .saturating_add(65_536)
 }
 
-// The size a stored packet charges against `max_bytes`: its
-// encoded JSON packet bytes ([`Packet::to_json`], the spaced
-// canonical form: the same separators, key order, ASCII
-// escaping and float spelling as the reference's
-// `json.dumps(sort_keys=True)`). The inbox charges
-// the CBOR-preferred frame instead (the node's
-// `encoded_packet_len`); the store is deliberately JSON in all
-// four implementations, because the store file is JSON. A
-// packet that cannot be spelled as JSON at all — only a
+// A stored packet's encoded JSON text ([`Packet::to_json`],
+// the spaced canonical form: the same separators, key order,
+// ASCII escaping and float spelling as the reference's
+// `json.dumps(sort_keys=True)`), kept per entry as its
+// serialization cache. Its length is exactly the size the
+// packet charges against `max_bytes`, so byte accounting reads
+// the cache itself and can never drift from what a save writes.
+// The inbox charges the CBOR-preferred frame instead (the
+// node's `encoded_packet_len`); the store is deliberately JSON
+// in all four implementations, because the store file is JSON.
+// A packet that cannot be spelled as JSON at all — only a
 // hand-built one can, with a byte string, a non-text key or a
 // repeated key in its payload; every wire-decoded packet can —
 // is refused here rather than stored at a silent zero charge.
-fn stored_packet_len(packet: &Packet) -> io::Result<usize> {
-    packet.to_json().map(|json| json.len()).map_err(|error| {
+fn stored_packet_json(packet: &Packet) -> io::Result<String> {
+    packet.to_json().map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("packet cannot be stored as JSON: {error}"),
@@ -150,9 +166,20 @@ struct Entry {
     packet: Packet,
     stored_at: f64, // epoch seconds, as the reference writes it
     attempts: u64,
-    // The packet's encoded JSON size, cached in memory only
-    // (the file format carries no size; load measures again).
-    bytes: usize,
+    // The packet's canonical JSON text, cached in memory only
+    // (the file format is unchanged; load serializes again from
+    // the validated packet, never trusting the file's spelling).
+    // It is the one expensive part of an entry — up to the wire
+    // cap — and the packet is immutable while stored, so this
+    // text is replaced only when the packet itself is (a
+    // higher-TTL copy) and dropped with the entry (remove,
+    // eviction, expiry). The small bookkeeping around it
+    // (attempts, stored_at, destination) is spelled fresh on
+    // every save, so counting an attempt never re-serializes a
+    // large packet and no cached text can go stale against a
+    // mutated field. Its length is the entry's `max_bytes`
+    // charge.
+    packet_json: String,
 }
 
 /// Queue of packets awaiting retransmission, with optional JSON
@@ -196,6 +223,16 @@ pub struct PacketStore {
     // `store_file_load_cap` at load: it was not read, and `save`
     // must never overwrite it either (see `load`).
     oversized_file: Option<(u64, u64)>,
+    // Open batch scopes (see `batch`): while this is non-zero a
+    // mutation only sets `batch_dirty`, and the outermost
+    // `end_batch` runs the one atomic save.
+    batch_depth: usize,
+    batch_dirty: bool,
+    // Whole-file writes actually attempted (a path was given and
+    // no refusal applied), so tests prove save coalescing by
+    // count, not by timing.
+    #[cfg(test)]
+    save_count: usize,
 }
 
 impl fmt::Debug for PacketStore {
@@ -306,6 +343,10 @@ impl PacketStore {
             last_load_error: None,
             foreign_file: false,
             oversized_file: None,
+            batch_depth: 0,
+            batch_dirty: false,
+            #[cfg(test)]
+            save_count: 0,
         };
         if store.path.is_some() {
             store.load();
@@ -338,15 +379,23 @@ impl PacketStore {
     }
 
     /// The total encoded JSON size of the packets currently
-    /// held, summed from the per-entry sizes cached when each
-    /// packet was stored, replaced or loaded, so the total can
+    /// held, summed from the per-entry packet texts cached when
+    /// each packet was stored, replaced or loaded, so the total
+    /// is exactly what a save writes for the packets and can
     /// never drift from the queue. Like `contains`, this does
     /// not prune expired entries first; expiry is lazy. It
     /// exceeds `max_bytes` only while a single kept packet does.
     pub fn stored_bytes(&self) -> usize {
-        self.entries
-            .iter()
-            .fold(0usize, |total, (_, entry)| total.saturating_add(entry.bytes))
+        self.entries.iter().fold(0usize, |total, (_, entry)| {
+            total.saturating_add(entry.packet_json.len())
+        })
+    }
+
+    // Whole-file writes actually attempted so far (tests only:
+    // save coalescing is proved by count, not by timing).
+    #[cfg(test)]
+    pub(crate) fn save_count(&self) -> usize {
+        self.save_count
     }
 
     /// The last save failure, if the file could not be written
@@ -376,6 +425,79 @@ impl PacketStore {
 
     fn now_seconds(&mut self) -> f64 {
         (self.now_ms)() as f64 / 1000.0
+    }
+
+    /// Run `run` as one batch: mutations inside it change the
+    /// in-memory queue at once but only mark the store dirty, and
+    /// a single atomic whole-file save runs when the outermost
+    /// batch ends — none when nothing changed. Batches nest;
+    /// only the outermost exit saves. This is what keeps a retry
+    /// sweep over a full queue at one file rewrite instead of
+    /// two per packet (an attempt counted, then the delivered
+    /// packet removed).
+    ///
+    /// Durability, exactly: the file on disk stays the pre-batch
+    /// file until that one save renames over it, so a crash (the
+    /// process dying) mid-batch loses only the batch's
+    /// bookkeeping — a packet delivered during the sweep is
+    /// still queued after a restart and may be sent again
+    /// (at-least-once; dedup already handles copies), and
+    /// attempt counts may lose the sweep's increments. No packet
+    /// stored before the batch is lost, and a packet first stored
+    /// inside the batch is durable only at its exit, so batch a
+    /// sweep over packets already stored, not the storing of new
+    /// mail. In the node's retry the attempt is still counted in
+    /// memory before transmitting; only its persistence moves to
+    /// the sweep's end, under the same at-least-once reasoning.
+    /// A panic inside `run` is not a crash: the batch is ended
+    /// (and the one save attempted) while unwinding, then the
+    /// panic propagates unchanged. A save failure is recorded in
+    /// `last_save_error` as always, never returned; the
+    /// in-memory queue stays authoritative and the next mutation
+    /// outside a batch (or the next dirty batch) saves it whole.
+    pub fn batch<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
+        self.begin_batch();
+        // Ended by `Drop`, so the save runs on the panic path
+        // too, before the panic leaves this call.
+        struct EndOnDrop<'a>(&'a mut PacketStore);
+        impl Drop for EndOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.end_batch();
+            }
+        }
+        let guard = EndOnDrop(self);
+        run(&mut *guard.0)
+    }
+
+    /// Open a batch scope by hand, for a loop a closure cannot
+    /// hold — the node's retry sweep transmits through
+    /// `&mut MeshNode` between store mutations, so the store
+    /// cannot stay borrowed by [`batch`](Self::batch) across it.
+    /// Same semantics as `batch`, nesting included, except the
+    /// caller owns the pairing: every `begin_batch` needs its
+    /// [`end_batch`](Self::end_batch), on the panic path too
+    /// (the node catches a transport panic, ends the batch, then
+    /// resumes it). Left open, the batch simply stays open:
+    /// mutations keep marking the store dirty and nothing is
+    /// written until it is ended.
+    pub fn begin_batch(&mut self) {
+        self.batch_depth = self.batch_depth.saturating_add(1);
+    }
+
+    /// Close one batch scope opened by
+    /// [`begin_batch`](Self::begin_batch): when the outermost
+    /// scope ends and anything changed inside it, run the one
+    /// atomic save. Ending a batch that is not open does
+    /// nothing.
+    pub fn end_batch(&mut self) {
+        if self.batch_depth == 0 {
+            return;
+        }
+        self.batch_depth -= 1;
+        if self.batch_depth == 0 && self.batch_dirty {
+            self.batch_dirty = false;
+            self.save_now();
+        }
     }
 
     // -- persistence ----------------------------------------------------
@@ -533,7 +655,13 @@ impl PacketStore {
             // A packet just parsed from JSON always spells as
             // JSON again; an entry that somehow does not is
             // dropped rather than held at a silent zero charge.
-            let Ok(bytes) = stored_packet_len(&packet) else {
+            // The text is this implementation's canonical spelling
+            // of the validated packet, never the file's own bytes,
+            // so a legacy or foreign spelling resaves exactly as
+            // the uncached encoder wrote it. Load already paid
+            // this serialization to measure the entry; the cache
+            // only keeps the string.
+            let Ok(packet_json) = stored_packet_json(&packet) else {
                 continue;
             };
             let key = format!("{}:{}", packet.origin, packet.packet_id);
@@ -542,7 +670,7 @@ impl PacketStore {
                 packet,
                 stored_at,
                 attempts,
-                bytes,
+                packet_json,
             };
             // A repeated rekeyed entry overwrites in place, keeping
             // the first insertion position (the reference's dict).
@@ -605,6 +733,20 @@ impl PacketStore {
     // memory on a full disk is still lost on restart —
     // `last_save_error` is the signal.
     fn save(&mut self) {
+        // Inside a batch a change is only marked; the outermost
+        // `end_batch` writes once. Every mutation calls this
+        // exactly where it used to write, so a change that was
+        // persisted before is dirty now, and a no-change call
+        // (a duplicate add, an absent remove) still writes
+        // nothing, batched or not.
+        if self.batch_depth > 0 {
+            self.batch_dirty = true;
+            return;
+        }
+        self.save_now();
+    }
+
+    fn save_now(&mut self) {
         let Some(path) = self.path.clone() else {
             return;
         };
@@ -621,10 +763,65 @@ impl PacketStore {
             ));
             return;
         }
+        #[cfg(test)]
+        {
+            self.save_count += 1;
+        }
         match self.write_file(&path) {
             Ok(()) => self.last_save_error = None,
             Err(error) => self.last_save_error = Some(error.to_string()),
         }
+    }
+
+    // The store file's text: the spaced canonical JSON object
+    // Python's json.dumps writes (sorted keys here; Python
+    // preserves insertion order — both load either), assembled
+    // from the cached packet texts instead of re-serializing
+    // every packet. Byte-identical to `canonical_json` of the
+    // same queue as one `Value` — the encoding this replaced —
+    // because every choice that encoder makes is repeated here
+    // and only here: keys sorted by the same string order (the
+    // queue's keys are unique, so its repeated-key refusal
+    // cannot fire), an entry's keys in that order (attempts,
+    // destination, packet, stored_at), ", " and ": "
+    // separators, the wire layer's own string escaping and float
+    // spelling for the bookkeeping, and each packet the canonical
+    // text cached when it was stored. The tests hold this
+    // against the uncached encoder as an independent oracle,
+    // across mutations, evictions, escapes and legacy loads.
+    // Infallible where the old path could refuse: a packet that
+    // cannot be spelled as JSON never enters the queue (add and
+    // load both check), and text, integers and floats always
+    // spell.
+    fn serialize_file(&self) -> String {
+        let mut entries: Vec<&(String, Entry)> = self.entries.iter().collect();
+        entries.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        // The packets dominate; 160 bytes an entry covers the key
+        // and bookkeeping of an ordinary entry, and a longer key
+        // only costs a reallocation, never a wrong byte.
+        let capacity = self
+            .stored_bytes()
+            .saturating_add(entries.len().saturating_mul(160))
+            .saturating_add(2);
+        let mut text = String::with_capacity(capacity);
+        text.push('{');
+        for (index, (key, entry)) in entries.iter().enumerate() {
+            if index > 0 {
+                text.push_str(", ");
+            }
+            escape_json_string(key, &mut text);
+            text.push_str(": {\"attempts\": ");
+            text.push_str(&entry.attempts.to_string());
+            text.push_str(", \"destination\": ");
+            escape_json_string(&entry.destination, &mut text);
+            text.push_str(", \"packet\": ");
+            text.push_str(&entry.packet_json);
+            text.push_str(", \"stored_at\": ");
+            text.push_str(&format_json_float(entry.stored_at));
+            text.push('}');
+        }
+        text.push('}');
+        text
     }
 
     fn write_file(&self, path: &Path) -> io::Result<()> {
@@ -633,36 +830,7 @@ impl PacketStore {
             _ => PathBuf::from("."),
         };
         std::fs::create_dir_all(&parent)?;
-        let entries = Value::Map(
-            self.entries
-                .iter()
-                .map(|(key, entry)| {
-                    (
-                        Value::Text(key.clone()),
-                        Value::Map(vec![
-                            (
-                                Value::Text("destination".to_string()),
-                                Value::Text(entry.destination.clone()),
-                            ),
-                            (Value::Text("packet".to_string()), entry.packet.to_dict()),
-                            (
-                                Value::Text("stored_at".to_string()),
-                                Value::Float(entry.stored_at),
-                            ),
-                            (
-                                Value::Text("attempts".to_string()),
-                                Value::Int(entry.attempts as i128),
-                            ),
-                        ]),
-                    )
-                })
-                .collect(),
-        );
-        // canonical_json spells the same JSON object Python's
-        // json.dumps writes (sorted keys here; Python preserves
-        // insertion order — both load either).
-        let text = canonical_json(&entries, true)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let text = self.serialize_file();
         // Fresh unique temp name in the same directory, created
         // with create_new so an existing file is never truncated
         // into service as the temp, then renamed over the target
@@ -738,7 +906,7 @@ impl PacketStore {
     /// A save failure never errors here: it is recorded in
     /// `last_save_error` and the in-memory queue stands. The one
     /// error left is a packet that cannot be spelled as JSON at
-    /// all (only a hand-built one; see `stored_packet_len`),
+    /// all (only a hand-built one; see `stored_packet_json`),
     /// refused before anything changes.
     pub fn add(&mut self, packet: Packet) -> io::Result<bool> {
         let now = self.now_seconds();
@@ -746,28 +914,39 @@ impl PacketStore {
     }
 
     pub(crate) fn add_at(&mut self, packet: Packet, now_seconds: f64) -> io::Result<bool> {
-        // Measured before anything changes, so an unencodable
-        // packet is refused whole and a stored one never carries
-        // a silent zero charge.
-        let bytes = stored_packet_len(&packet)?;
+        // Serialized before anything changes, so an unencodable
+        // packet is refused whole, a stored one never carries a
+        // silent zero charge, and the text measured here is the
+        // entry's cache — an add never serializes its packet
+        // twice. One batch around the rest: pruning expired
+        // entries and then storing this packet used to rewrite
+        // the whole file twice for one call.
+        let packet_json = stored_packet_json(&packet)?;
+        Ok(self.batch(|store| store.add_serialized(packet, packet_json, now_seconds)))
+    }
+
+    fn add_serialized(&mut self, packet: Packet, packet_json: String, now_seconds: f64) -> bool {
         self.prune_at(now_seconds);
         let key = format!("{}:{}", packet.origin, packet.packet_id);
         if let Some(index) = self.entries.iter().position(|(k, _)| *k == key) {
             if packet.ttl <= self.entries[index].1.packet.ttl {
-                return Ok(false);
+                return false;
             }
             // The key is only (origin, packet_id), so this copy
             // may be far larger than the packet it replaces:
             // re-account it and evict others, never itself — it
             // keeps the original stored_at and may well be the
             // oldest entry in the queue.
+            // The cached text is replaced with the packet, in the
+            // same breath: it is the only invalidation the cache
+            // has, and the byte charge is its length.
             let existing = &mut self.entries[index].1;
             existing.destination = packet.destination.clone();
             existing.packet = packet;
-            existing.bytes = bytes;
+            existing.packet_json = packet_json;
             self.enforce_caps(Some(&key));
             self.save();
-            return Ok(true);
+            return true;
         }
         self.entries.push((
             key.clone(),
@@ -776,12 +955,12 @@ impl PacketStore {
                 packet,
                 stored_at: now_seconds,
                 attempts: 0,
-                bytes,
+                packet_json,
             },
         ));
         self.enforce_caps(Some(&key));
         self.save();
-        Ok(true)
+        true
     }
 
     // Oldest first by `stored_at`, ties in insertion order (the
@@ -990,6 +1169,7 @@ impl PacketStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canonical_json;
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -2032,6 +2212,391 @@ mod tests {
         let mut reopened = open(&path);
         assert_eq!(reopened.len().unwrap(), 1);
         assert_eq!(reopened.last_load_error(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // The uncached serializer this round replaced, rebuilt as an
+    // independent oracle: the whole queue as one `Value` from the
+    // live fields (never the cached packet texts), through the
+    // wire layer's canonical encoder. A stale or misjoined cache
+    // cannot agree with it by construction.
+    fn uncached_file_text(store: &PacketStore) -> String {
+        let entries = Value::Map(
+            store
+                .entries
+                .iter()
+                .map(|(key, entry)| {
+                    (
+                        Value::Text(key.clone()),
+                        Value::Map(vec![
+                            (
+                                Value::Text("destination".to_string()),
+                                Value::Text(entry.destination.clone()),
+                            ),
+                            (Value::Text("packet".to_string()), entry.packet.to_dict()),
+                            (
+                                Value::Text("stored_at".to_string()),
+                                Value::Float(entry.stored_at),
+                            ),
+                            (
+                                Value::Text("attempts".to_string()),
+                                Value::Int(entry.attempts as i128),
+                            ),
+                        ]),
+                    )
+                })
+                .collect(),
+        );
+        canonical_json(&entries, true).unwrap()
+    }
+
+    fn assert_file_matches_oracle(store: &PacketStore, path: &Path) {
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            uncached_file_text(store).as_bytes(),
+            "cached save must be byte-identical to the uncached encoder"
+        );
+        // The byte-cap charge is the cached texts' length; hold it
+        // against the live packets, serialized here from scratch.
+        let live: usize = store
+            .entries
+            .iter()
+            .map(|(_, entry)| entry.packet.to_json().unwrap().len())
+            .sum();
+        assert_eq!(store.stored_bytes(), live);
+    }
+
+    fn clocked_store(path: &Path, max_age: f64, max_packets: usize) -> (PacketStore, Rc<Cell<i64>>) {
+        let now_ms = Rc::new(Cell::new(1_700_000_000_000i64));
+        let clock = now_ms.clone();
+        let mut store =
+            PacketStore::with_limits(Some(path.to_path_buf()), max_age, max_packets).unwrap();
+        store.set_clock(move || clock.get());
+        (store, now_ms)
+    }
+
+    #[test]
+    fn batch_sweep_is_one_save_where_unbatched_was_two_per_packet() {
+        // The measured defect, by count: a retry sweep counts an
+        // attempt and removes the delivered packet, and each
+        // mutation used to rewrite the whole file — 80 whole-file
+        // saves for 40 packets, quadratic in queue size. The same
+        // sweep in one batch is 1.
+        let dir = temp_dir("batch-sweep");
+        let packets: Vec<Packet> = (0..40)
+            .map(|i| sized_packet("origin-a", &format!("id-{i}"), 5, 1_000))
+            .collect();
+        let sweep = |store: &mut PacketStore| {
+            for packet in store.all_pending().unwrap() {
+                store
+                    .mark_attempt(&packet.packet_id, Some(&packet.origin))
+                    .unwrap();
+                assert!(store
+                    .remove(&packet.packet_id, Some(&packet.origin))
+                    .unwrap());
+            }
+        };
+
+        let old_path = dir.join("old.json");
+        let (mut old, _) = clocked_store(&old_path, 3600.0, 500);
+        old.batch(|store| {
+            for packet in &packets {
+                assert!(store.add(packet.clone()).unwrap());
+            }
+        });
+        assert_eq!(old.save_count(), 1, "40 batched adds, one save");
+        let before = old.save_count();
+        sweep(&mut old); // the old, unbatched path, still reachable
+        assert_eq!(old.save_count() - before, 80, "2 saves per packet");
+        assert_eq!(std::fs::read_to_string(&old_path).unwrap(), "{}");
+
+        let new_path = dir.join("new.json");
+        let (mut new, _) = clocked_store(&new_path, 3600.0, 500);
+        new.batch(|store| {
+            for packet in &packets {
+                assert!(store.add(packet.clone()).unwrap());
+            }
+        });
+        let pre_sweep = std::fs::read(&new_path).unwrap();
+        let before = new.save_count();
+        let swept = new.batch(|store| {
+            sweep(store);
+            // Mid-batch the disk still holds the pre-sweep file:
+            // that is the crash state — delivered packets retried
+            // after a restart, none stored before the batch lost.
+            assert_eq!(std::fs::read(&new_path).unwrap(), pre_sweep);
+            store.entries.len()
+        });
+        assert_eq!(swept, 0, "batch returns the closure's value");
+        assert_eq!(new.save_count() - before, 1, "one save for the sweep");
+        assert_eq!(std::fs::read_to_string(&new_path).unwrap(), "{}");
+
+        // A failed sweep (attempts counted, nobody reached) is
+        // also one save, and the attempts are what it persists.
+        new.batch(|store| {
+            for packet in &packets[..10] {
+                assert!(store.add(packet.clone()).unwrap());
+            }
+        });
+        let before = new.save_count();
+        new.batch(|store| {
+            for packet in store.all_pending().unwrap() {
+                store
+                    .mark_attempt(&packet.packet_id, Some(&packet.origin))
+                    .unwrap();
+            }
+        });
+        assert_eq!(new.save_count() - before, 1);
+        assert!(new.entries.iter().all(|(_, entry)| entry.attempts == 1));
+        assert_file_matches_oracle(&new, &new_path);
+
+        // Nothing changed, nothing written: an empty batch, a
+        // duplicate add, an absent remove and an unbalanced
+        // end_batch all write zero times, batched or not.
+        let before = new.save_count();
+        new.batch(|_| {});
+        new.batch(|store| {
+            assert!(!store.add(packets[0].clone()).unwrap());
+            assert!(!store.remove("absent", Some("origin-a")).unwrap());
+            store.mark_attempt("absent", Some("origin-a")).unwrap();
+        });
+        assert!(!new.add(packets[0].clone()).unwrap());
+        new.end_batch();
+        assert_eq!(new.save_count(), before);
+
+        // Nesting saves only at the outermost exit; the manual
+        // begin/end pair (the node sweep's form) behaves the same.
+        let before = new.save_count();
+        new.batch(|store| {
+            store.batch(|store| {
+                assert!(store.add(packets[10].clone()).unwrap());
+            });
+            assert_eq!(store.save_count(), before, "inner exit wrote nothing");
+            assert!(store.add(packets[11].clone()).unwrap());
+        });
+        assert_eq!(new.save_count() - before, 1);
+        let before = new.save_count();
+        new.begin_batch();
+        assert!(new.add(packets[12].clone()).unwrap());
+        assert!(new.remove(&packets[10].packet_id, Some("origin-a")).unwrap());
+        assert_eq!(new.save_count(), before);
+        new.end_batch();
+        assert_eq!(new.save_count() - before, 1);
+        assert_file_matches_oracle(&new, &new_path);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batch_panic_saves_once_and_add_prune_plus_store_is_one_save() {
+        let dir = temp_dir("batch-panic");
+        let path = dir.join("store.json");
+        let (mut store, now_ms) = clocked_store(&path, 60.0, 500);
+        assert!(store.add(packet("origin-a", "id-0", 5)).unwrap());
+
+        // A panic inside the closure is not a crash: the batch is
+        // ended while unwinding, the one save persists what was
+        // done before the panic, the panic propagates, and the
+        // store is not left holding an open batch.
+        let before = store.save_count();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.batch(|store| {
+                store.mark_attempt(&id_for("id-0"), Some("origin-a")).unwrap();
+                assert!(store.add(packet("origin-a", "id-1", 5)).unwrap());
+                panic!("sweep blew up");
+            })
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(store.save_count() - before, 1);
+        assert_file_matches_oracle(&store, &path);
+        let on_disk: Value = parse_json_strict(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            on_disk
+                .get_text_key(&format!("origin-a:{}", id_for("id-0")))
+                .unwrap()
+                .get_text_key("attempts"),
+            Some(&Value::Int(1))
+        );
+        let before = store.save_count();
+        store.mark_attempt(&id_for("id-1"), Some("origin-a")).unwrap();
+        assert_eq!(store.save_count() - before, 1, "no batch left open");
+
+        // One add that both prunes expired entries and stores a
+        // packet used to rewrite the file twice; it is one save.
+        now_ms.set(now_ms.get() + 61_000);
+        let before = store.save_count();
+        assert!(store.add(packet("origin-a", "id-2", 5)).unwrap());
+        assert_eq!(store.save_count() - before, 1);
+        assert_eq!(store.entries.len(), 1);
+        assert_file_matches_oracle(&store, &path);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cached_save_is_byte_identical_across_mutations_escapes_and_caps() {
+        let dir = temp_dir("cache-oracle");
+        let path = dir.join("store.json");
+        let (mut store, now_ms) = clocked_store(&path, 3600.0, 500);
+        now_ms.set(1_700_000_000_123); // a fractional stored_at
+
+        // Non-ASCII origin (in the key), destination and payload,
+        // every escape class, an astral character, a control and
+        // a DEL, floats in fixed and exponential spelling, a big
+        // integer, nesting: the cached join must spell all of it
+        // exactly as the canonical encoder does.
+        let mut fancy = packet("orig\u{e9}m-\"q\"", "id-fancy", 5);
+        fancy.destination = "destino-\u{e7}\u{e3}o \u{1f600}".to_string();
+        fancy.payload = Value::Map(vec![
+            (
+                Value::Text("text".to_string()),
+                Value::Text(
+                    "a\u{e7}\u{e3}o \u{1f600} \"quoted\" \\ \n\r\t\u{8}\u{c}\u{1}\u{7f} /"
+                        .to_string(),
+                ),
+            ),
+            (Value::Text("ratio".to_string()), Value::Float(0.1)),
+            (Value::Text("far".to_string()), Value::Float(1.5e20)),
+            (Value::Text("near".to_string()), Value::Float(-0.0)),
+            (
+                Value::Text("big".to_string()),
+                Value::Int(123_456_789_012_345_678_901_234_567_890),
+            ),
+            (
+                Value::Text("\u{fc}nested".to_string()),
+                Value::Array(vec![
+                    Value::Null,
+                    Value::Bool(true),
+                    Value::Map(vec![(
+                        Value::Text("k".to_string()),
+                        Value::Text("v".to_string()),
+                    )]),
+                ]),
+            ),
+        ]);
+        assert!(store.add(fancy).unwrap());
+        assert!(store.add(sized_packet("origin-a", "id-big", 3, 50_000)).unwrap());
+        assert!(store.add(packet("origin-b", "id-0", 5)).unwrap());
+        assert_file_matches_oracle(&store, &path);
+
+        // Attempts mutate only the bookkeeping: the large packet's
+        // cached text is reused, the file still matches.
+        for _ in 0..3 {
+            store.mark_attempt(&id_for("id-big"), Some("origin-a")).unwrap();
+        }
+        assert_file_matches_oracle(&store, &path);
+
+        // A higher-TTL copy is the cache's one invalidation: a
+        // different size, destination and payload, the original
+        // stored_at and attempts kept.
+        now_ms.set(now_ms.get() + 10_000);
+        let mut better = sized_packet("origin-a", "id-big", 5, 70_000);
+        better.destination = "elsewhere".to_string();
+        assert!(store.add(better).unwrap());
+        let entry = &store
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.packet.packet_id == id_for("id-big"))
+            .unwrap()
+            .1;
+        assert_eq!(entry.attempts, 3);
+        assert_eq!(entry.stored_at, 1_700_000_000.123);
+        assert_eq!(entry.destination, "elsewhere");
+        assert_file_matches_oracle(&store, &path);
+
+        // Removal and expiry prune, then the empty queue.
+        assert!(store.remove(&id_for("id-0"), Some("origin-b")).unwrap());
+        assert_file_matches_oracle(&store, &path);
+        now_ms.set(now_ms.get() + 3_601_000);
+        assert_eq!(store.len().unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert_file_matches_oracle(&store, &path);
+
+        // Eviction under both caps: count first, then a byte cap
+        // a replacement grows into. The charge after each step is
+        // the live packets' exact JSON length (the oracle helper
+        // checks it), so the caps decide on the old numbers.
+        let capped_path = dir.join("capped.json");
+        let (mut capped, _) = clocked_store(&capped_path, 3600.0, 2);
+        for i in 0..4 {
+            assert!(capped.add(packet("origin-a", &format!("id-{i}"), 5)).unwrap());
+            assert_file_matches_oracle(&capped, &capped_path);
+        }
+        assert_eq!(capped.evicted, 2);
+        let bytes_path = dir.join("bytes.json");
+        let budget = 2 * json_len(&sized_packet("origin-a", "id-a", 5, 1_000));
+        let mut by_bytes =
+            PacketStore::with_limits_and_bytes(Some(bytes_path.clone()), 3600.0, 500, budget)
+                .unwrap();
+        by_bytes.set_clock(|| 1_700_000_000_000);
+        assert!(by_bytes.add(sized_packet("origin-a", "id-a", 3, 1_000)).unwrap());
+        assert!(by_bytes.add(sized_packet("origin-a", "id-b", 5, 1_000)).unwrap());
+        // The better copy of id-a alone exceeds the budget: id-b is
+        // evicted, never the replaced entry itself.
+        assert!(by_bytes.add(sized_packet("origin-a", "id-a", 5, 5_000)).unwrap());
+        assert_eq!(by_bytes.entries.len(), 1);
+        assert!(by_bytes.stored_bytes() > budget, "kept alone over the cap");
+        assert_file_matches_oracle(&by_bytes, &bytes_path);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_and_reloaded_files_resave_byte_identically() {
+        let dir = temp_dir("cache-legacy");
+        // A file this implementation wrote, reloaded and resaved,
+        // is the same bytes — the cache is rebuilt from the
+        // validated packets, not copied from the file.
+        let path = dir.join("store.json");
+        let (mut store, _) = clocked_store(&path, 315_360_000.0, 500);
+        store.batch(|store| {
+            assert!(store.add(sized_packet("origin-a", "id-1", 5, 5_000)).unwrap());
+            assert!(store.add(packet("orig\u{e9}m", "id-2", 5)).unwrap());
+            store.mark_attempt(&id_for("id-1"), Some("origin-a")).unwrap();
+        });
+        let written = std::fs::read(&path).unwrap();
+        drop(store);
+        let mut reopened =
+            PacketStore::with_limits(Some(path.clone()), 315_360_000.0, 500).unwrap();
+        assert_eq!(reopened.entries.len(), 2);
+        assert_eq!(reopened.save_count(), 0, "a clean load rewrites nothing");
+        reopened.save(); // forced: no mutation to trigger it
+        assert_eq!(std::fs::read(&path).unwrap(), written);
+        assert_file_matches_oracle(&reopened, &path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "owner-only, batch or not"
+            );
+        }
+
+        // A legacy/foreign spelling: bare packet_id keys, keys in
+        // another order, compact separators, an integer stored_at,
+        // a destination field that lies, and a future stored_at
+        // the load clamps (a timestamp mutation after the cache is
+        // filled). It loads, the clamp's write-back is one save,
+        // and the file is byte-identical to the uncached encoder —
+        // not to the input spelling, exactly as before the cache.
+        let legacy_path = dir.join("legacy.json");
+        let old = packet("origin-a", "id-old", 5);
+        let future = sized_packet("origin-a", "id-future", 5, 2_000);
+        let input = format!(
+            "{{\"id-old\":{{\"attempts\":2,\"stored_at\":1700000000,\"packet\":{},\"destination\":\"wrong\"}},\
+             \"id-future\":{{\"attempts\":0,\"stored_at\":4102444800.5,\"packet\":{},\"destination\":\"wrong\"}}}}",
+            old.to_json().unwrap(),
+            future.to_json().unwrap()
+        );
+        std::fs::write(&legacy_path, &input).unwrap();
+        let legacy =
+            PacketStore::with_limits(Some(legacy_path.clone()), 315_360_000.0, 500).unwrap();
+        assert_eq!(legacy.entries.len(), 2);
+        assert_eq!(legacy.save_count(), 1, "the clamp write-back, once");
+        let text = std::fs::read_to_string(&legacy_path).unwrap();
+        assert_ne!(text, input);
+        assert!(text.contains("\"stored_at\": 1700000000.0"), "{text}");
+        assert!(!text.contains("wrong"), "destination from the packet");
+        assert!(text.contains(&format!("origin-a:{}", id_for("id-old"))));
+        assert_file_matches_oracle(&legacy, &legacy_path);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

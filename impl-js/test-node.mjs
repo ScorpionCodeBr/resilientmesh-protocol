@@ -7456,4 +7456,392 @@ check("int32 counter cap: creation and table refuse past cap, seqno bump saturat
   assert.equal(reception.filter(Boolean).length, 1);
 });
 
+
+// -- store save coalescing + per-entry packet-text cache ------------
+// The retry sweep used to rewrite the whole queue file twice per
+// stored packet (mark, then remove), quadratic in queue size and
+// measured at seconds of CPU at the caps; a save also
+// re-serialized every packet. batch() coalesces a sweep to one
+// atomic save and each packet's JSON text is cached from its
+// measurement. The proofs below are counts and bytes, never
+// timing: how many times the file was actually written, and
+// byte-identity against the uncached serializer this replaced,
+// canonicalJson(Object.fromEntries(entries), true), spelled out
+// here as the oracle over entries the check tracks itself.
+
+// Count real file writes by wrapping the one method that does
+// them, on the instance: test instrumentation only, no counter
+// in the store's own API.
+function countFileSaves(store) {
+  const counter = { saves: 0 };
+  const write = store._saveToFile.bind(store);
+  store._saveToFile = () => {
+    counter.saves += 1;
+    write();
+  };
+  return counter;
+}
+
+function uncachedStoreText(expected) {
+  return canonicalJson(Object.fromEntries(expected), true);
+}
+
+function expectedEntry(packet, storedAt, attempts = 0) {
+  return {
+    destination: packet.destination,
+    packet: packet.toDict(),
+    stored_at: storedAt,
+    attempts,
+  };
+}
+
+function assertStoreFile(path, expected) {
+  assert.equal(readFileSync(path, "utf8"), uncachedStoreText(expected));
+}
+
+check("store batch: one save, nesting, exception, pre-batch file", () => {
+  withTempDir((dir) => {
+    const path = join(dir, "store.json");
+    const { packets } = storeTestPackets(["one", "two", "three"]);
+    const store = new PacketStore({ path });
+    const counter = countFileSaves(store);
+    assert.equal(store.add(packets[0]), true);
+    assert.equal(counter.saves, 1); // unbatched: as always
+    const before = readFileSync(path, "utf8");
+
+    // Nested batches save once, at the outermost exit, and the
+    // file is still the pre-batch one in between — which is
+    // exactly what a crash mid-batch would leave behind.
+    const result = store.batch(() => {
+      assert.equal(store.add(packets[1]), true);
+      const inner = store.batch(() => {
+        assert.equal(store.add(packets[2]), true);
+        store.markAttempt(packets[0].packet_id, packets[0].origin);
+        return "inner";
+      });
+      assert.equal(inner, "inner");
+      assert.equal(
+        store.remove(packets[1].packet_id, packets[1].origin),
+        true,
+      );
+      assert.equal(counter.saves, 1);
+      assert.equal(readFileSync(path, "utf8"), before);
+      return "outer";
+    });
+    assert.equal(result, "outer");
+    assert.equal(counter.saves, 2);
+    assert.equal(new PacketStore({ path }).size, 2);
+
+    // A batch that changed nothing saves nothing, and neither
+    // does a duplicate or a missing removal outside one.
+    store.batch(() => {
+      assert.equal(store.add(packets[0]), false);
+      assert.equal(store.remove("00".repeat(16), packets[0].origin), false);
+      store.markAttempt("00".repeat(16), packets[0].origin);
+    });
+    assert.equal(store.add(packets[2]), false);
+    assert.equal(counter.saves, 2);
+
+    // The exception path saves in the finally, the exception
+    // still propagates, and the store is not left inside a batch.
+    assert.throws(
+      () =>
+        store.batch(() => {
+          store.markAttempt(packets[2].packet_id, packets[2].origin);
+          throw new Error("sweep failed");
+        }),
+      /sweep failed/,
+    );
+    assert.equal(counter.saves, 3);
+    const onDisk = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(
+      onDisk[`${packets[2].origin}:${packets[2].packet_id}`].attempts,
+      1,
+    );
+    store.markAttempt(packets[2].packet_id, packets[2].origin);
+    assert.equal(counter.saves, 4); // saving per mutation again
+
+    assert.throws(() => store.batch("not a function"), TypeError);
+    // An in-memory store batches the same way, minus the file.
+    const memory = new PacketStore();
+    memory.batch(() => memory.add(packets[0]));
+    assert.equal(memory.size, 1);
+  });
+});
+
+check("retry sweep writes the queue file once, not twice per packet", () => {
+  withTempDir((dir) => {
+    const path = join(dir, "store.json");
+    let nowMs = 1_700_000_000_000;
+    const now = () => nowMs;
+    const store = new PacketStore({ path, maxAgeSeconds: 60, now });
+    const a = new MeshNode({ name: "A", store, now });
+    const b = new MeshNode({ name: "B", now });
+    a.transmit = () => 1;
+    const stale = a.sendText(b.nodeId, "stale");
+    const packets = Array.from({ length: 20 }, (_, i) =>
+      a.sendText(b.nodeId, `queued ${i}`),
+    );
+    assert.equal(store.add(stale), true);
+    nowMs += 30_000;
+    for (const packet of packets) assert.equal(store.add(packet), true);
+    const counter = countFileSaves(store);
+
+    // Nobody in range, and the stale entry expires in the same
+    // sweep: the prune plus twenty attempt marks are one save
+    // (twenty-one before coalescing), and every attempt is on
+    // disk afterwards.
+    nowMs += 31_000;
+    a.transmit = () => 0;
+    assert.deepEqual(a.retryPending(), []);
+    assert.equal(counter.saves, 1);
+    const onDisk = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(Object.keys(onDisk).length, 20);
+    assert.ok(Object.values(onDisk).every((entry) => entry.attempts === 1));
+
+    // A neighbor in range: twenty marks and twenty removals are
+    // still one save (forty before), and the queue is empty.
+    counter.saves = 0;
+    a.transmit = () => 1;
+    assert.equal(a.retryPending().length, 20);
+    assert.equal(counter.saves, 1);
+    assert.equal(readFileSync(path, "utf8"), "{}");
+    // An empty sweep changes nothing and writes nothing.
+    assert.deepEqual(a.retryPending(), []);
+    assert.equal(counter.saves, 1);
+  });
+});
+
+check("cached store file byte-identical to the uncached serializer", () => {
+  withTempDir((dir) => {
+    const path = join(dir, "store.json");
+    const t0 = 1_700_000_000_123;
+    let nowMs = t0;
+    const now = () => nowMs;
+    const { node: a } = capturingNode({ name: "A", now });
+    const b = new MeshNode({ name: "B", now });
+    const c = new MeshNode({ name: "C", now });
+    const store = new PacketStore({ path, maxAgeSeconds: 60, now });
+    const expected = new Map();
+    const track = (packet, attempts = 0) =>
+      expected.set(
+        `${packet.origin}:${packet.packet_id}`,
+        expectedEntry(packet, nowMs / 1000, attempts),
+      );
+
+    // The oldest entry, pruned at the end; non-ASCII and a
+    // surrogate pair ride in its text until then.
+    const old = a.sendText(b.nodeId, "olá, mundo \u{1f600} ☂");
+    assert.equal(store.add(old), true);
+    track(old);
+    nowMs = t0 + 30_000;
+    const escapes = a.sendText(
+      b.nodeId,
+      'quote " backslash \\ \b\f\n\r\t\u0000\u0001\u001f\u007f end',
+    );
+    const lone = a.sendText(b.nodeId, "lone \ud800 and \udfff surrogates");
+    const long = a.sendText(b.nodeId, "x".repeat(20_000) + "é".repeat(500));
+    const place = a.sendLocation(b.nodeId, -15.793889, -47.882778, "aqui ☂");
+    const sos = a.sendSos("socorro", -15.5, -47.25);
+    const empty = a.sendText(b.nodeId, "");
+    for (const packet of [escapes, lone, long, place, sos, empty]) {
+      assert.equal(store.add(packet), true);
+      track(packet);
+    }
+    // A detour copy, replaced below by a better one; stored on an
+    // exact second so both stored_at spellings are covered.
+    const better = a.sendText(b.nodeId, "better copy wins");
+    const detour = better.forwarded().forwarded();
+    nowMs = 1_700_000_040_000;
+    assert.equal(store.add(detour), true);
+    track(detour);
+    assertStoreFile(path, expected);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.equal(
+      store.storedBytes,
+      [old, escapes, lone, long, place, sos, empty, detour]
+        .map(jsonPacketBytes)
+        .reduce((sum, bytes) => sum + bytes, 0),
+    );
+
+    // Every mutable field, one at a time. Attempts: spelled
+    // fresh over the cached packet text.
+    store.markAttempt(long.packet_id, long.origin);
+    store.markAttempt(long.packet_id, long.origin);
+    expected.get(`${long.origin}:${long.packet_id}`).attempts = 2;
+    store.markAttempt(detour.packet_id, detour.origin);
+    expected.get(`${detour.origin}:${detour.packet_id}`).attempts = 1;
+    assertStoreFile(path, expected);
+
+    // Packet and destination: an id-reusing better copy aimed
+    // elsewhere replaces both, keeping stored_at and attempts —
+    // the cached text must be the new packet's, and the byte
+    // accounting the new packet's exactly.
+    const redirected = new Packet({ ...better, destination: c.nodeId });
+    assert.equal(store.add(redirected), true);
+    const kept = expected.get(`${better.origin}:${better.packet_id}`);
+    kept.destination = c.nodeId;
+    kept.packet = redirected.toDict();
+    assertStoreFile(path, expected);
+    assert.equal(
+      store.storedBytes,
+      [old, escapes, lone, long, place, sos, empty, redirected]
+        .map(jsonPacketBytes)
+        .reduce((sum, bytes) => sum + bytes, 0),
+    );
+
+    // A duplicate changes nothing: no save, same bytes.
+    const counter = countFileSaves(store);
+    const before = readFileSync(path, "utf8");
+    assert.equal(store.add(long), false);
+    assert.equal(counter.saves, 0);
+    assert.equal(readFileSync(path, "utf8"), before);
+
+    // Removal, then expiry of the oldest entry alone.
+    assert.equal(store.remove(empty.packet_id, empty.origin), true);
+    expected.delete(`${empty.origin}:${empty.packet_id}`);
+    assertStoreFile(path, expected);
+    nowMs = t0 + 61_000;
+    assert.equal(store.size, expected.size - 1);
+    expected.delete(`${old.origin}:${old.packet_id}`);
+    assertStoreFile(path, expected);
+    // And the file the cache wrote loads back whole.
+    assert.equal(new PacketStore({ path, maxAgeSeconds: 60, now }).size, 6);
+
+    // Eviction, by count and by bytes: the survivors' cached
+    // texts, the victims gone from file and accounting alike.
+    let evictMs = 1_700_000_000_000;
+    const { packets } = storeTestPackets(["e1", "e2", "e3"]);
+    const counted = new PacketStore({
+      path: join(dir, "counted.json"),
+      maxPackets: 2,
+      now: () => evictMs,
+    });
+    const countedExpected = new Map();
+    for (const packet of packets) {
+      assert.equal(counted.add(packet), true);
+      countedExpected.set(
+        `${packet.origin}:${packet.packet_id}`,
+        expectedEntry(packet, evictMs / 1000),
+      );
+      evictMs += 1_000;
+    }
+    countedExpected.delete(`${packets[0].origin}:${packets[0].packet_id}`);
+    assert.equal(counted.evicted, 1);
+    assertStoreFile(join(dir, "counted.json"), countedExpected);
+
+    const sizes = packets.map(jsonPacketBytes);
+    const budgeted = new PacketStore({
+      path: join(dir, "budgeted.json"),
+      maxBytes: sizes[1] + sizes[2] + 10,
+      now: () => evictMs,
+    });
+    const budgetedExpected = new Map();
+    for (const packet of packets) {
+      assert.equal(budgeted.add(packet), true);
+      budgetedExpected.set(
+        `${packet.origin}:${packet.packet_id}`,
+        expectedEntry(packet, evictMs / 1000),
+      );
+      evictMs += 1_000;
+    }
+    budgetedExpected.delete(`${packets[0].origin}:${packets[0].packet_id}`);
+    assert.equal(budgeted.evicted, 1);
+    assert.equal(budgeted.storedBytes, sizes[1] + sizes[2]);
+    assertStoreFile(join(dir, "budgeted.json"), budgetedExpected);
+  });
+});
+
+check("old and legacy store files load and re-save byte-identical", () => {
+  withTempDir((dir) => {
+    const nowMs = 1_700_000_100_456;
+    const now = () => nowMs;
+    const { packets } = storeTestPackets(["héllo \u{1f600}", "plain", "temp"]);
+
+    // A file in the uncached serializer's exact bytes, integer
+    // and fractional stored_at, attempts already counted: a
+    // clean load does not rewrite it, and a save that returns
+    // the queue to the same logical contents reproduces it
+    // byte for byte from the cache filled on load.
+    const path = join(dir, "store.json");
+    const expected = new Map([
+      [
+        `${packets[0].origin}:${packets[0].packet_id}`,
+        expectedEntry(packets[0], 1_700_000_000, 3),
+      ],
+      [
+        `${packets[1].origin}:${packets[1].packet_id}`,
+        expectedEntry(packets[1], 1_700_000_000.123, 0),
+      ],
+    ]);
+    const original = uncachedStoreText(expected);
+    writeFileSync(path, original, "utf8");
+    const store = new PacketStore({ path, now });
+    assert.equal(store.size, 2);
+    assert.equal(readFileSync(path, "utf8"), original);
+    assert.equal(store.add(packets[2]), true);
+    assert.equal(store.remove(packets[2].packet_id, packets[2].origin), true);
+    assert.equal(readFileSync(path, "utf8"), original);
+
+    // A legacy file: bare packet_id key, another writer's
+    // spacing and field order. It rekeys from the packet, and
+    // its re-save is the uncached serializer's bytes for the
+    // same logical queue (the legacy spelling itself is not
+    // preserved, and never was).
+    const legacyPath = join(dir, "legacy.json");
+    writeFileSync(
+      legacyPath,
+      JSON.stringify({
+        [packets[0].packet_id]: {
+          attempts: 2,
+          stored_at: 1_700_000_000.5,
+          packet: packets[0].toDict(),
+          destination: packets[0].destination,
+        },
+      }),
+      "utf8",
+    );
+    const legacy = new PacketStore({ path: legacyPath, now });
+    assert.equal(legacy.size, 1);
+    legacy.markAttempt(packets[0].packet_id, packets[0].origin);
+    assertStoreFile(
+      legacyPath,
+      new Map([
+        [
+          `${packets[0].origin}:${packets[0].packet_id}`,
+          expectedEntry(packets[0], 1_700_000_000.5, 3),
+        ],
+      ]),
+    );
+
+    // stored_at's one mutation: a future time clamped on load
+    // and written back, byte-identical to the uncached spelling
+    // of the clamped queue.
+    const clampPath = join(dir, "clamp.json");
+    writeFileSync(
+      clampPath,
+      uncachedStoreText(
+        new Map([
+          [
+            `${packets[1].origin}:${packets[1].packet_id}`,
+            expectedEntry(packets[1], 1_900_000_000, 1),
+          ],
+        ]),
+      ),
+      "utf8",
+    );
+    const clamped = new PacketStore({ path: clampPath, now });
+    assert.equal(clamped.size, 1);
+    assertStoreFile(
+      clampPath,
+      new Map([
+        [
+          `${packets[1].origin}:${packets[1].packet_id}`,
+          expectedEntry(packets[1], nowMs / 1000, 1),
+        ],
+      ]),
+    );
+  });
+});
+
 console.log(`\n${checks} checks passed`);

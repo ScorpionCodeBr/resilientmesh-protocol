@@ -15,10 +15,12 @@ without confirmation (ACK).
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable
 
@@ -99,8 +101,12 @@ class PacketStore:
     another origin reusing the id replace (or block) the stored
     genuine one; the value holds the serialized
     packet, the destination, when it was stored and how many attempts
-    have been made. The file is rewritten on every change (simple and
-    robust for v0.1; high volumes would call for a database).
+    have been made. The file is rewritten whole, atomically, on every
+    change -- or once at the end of a `batch()` scope, which is how a
+    retry sweep avoids two whole-file rewrites per stored packet --
+    and each entry's serialized text is cached in memory, so a save
+    re-serializes only the entries that changed (simple and robust
+    for v0.1; high volumes would call for a database).
     """
 
     def __init__(
@@ -131,6 +137,34 @@ class PacketStore:
         # / `_drop_entry` so the sum cannot drift from the entries.
         self._sizes: dict[str, int] = {}
         self._stored_bytes = 0
+        # Serialized JSON text per entry -- the exact
+        # `"key": {entry}` fragment `json.dumps(self._entries)`
+        # would emit for it -- cached in memory only, filled lazily
+        # by the first save that needs it and dropped the moment
+        # that entry changes (`_set_entry`, `_drop_entry`,
+        # `mark_attempt` are the only doors). Re-serializing every
+        # queued entry on every save was measured at tens of
+        # milliseconds of CPU for one small packet stored at the
+        # byte cap, hundreds of times the receive path; joining
+        # cached texts makes a save write-bound. The file is
+        # byte-identical to the uncached serializer's (same
+        # `json.dumps` defaults, same insertion order, same ASCII
+        # escaping), which tests prove against that serializer
+        # rebuilt from the logical state. A cached text can only
+        # go stale if an entry changed behind the store's back, so
+        # entries are deep-copied on the way in (`_set_entry` --
+        # `Packet.to_dict` shares the packet's payload dict) and
+        # the packet dict is deep-copied on the way out
+        # (`pending_for`/`all_pending` -- `from_dict` copies the
+        # payload only shallowly). The copies walk structure only;
+        # the large strings inside are immutable and shared.
+        self._entry_texts: dict[str, str] = {}
+        # Batch scope state (see `batch`): nesting depth, and
+        # whether anything inside the outermost scope changed the
+        # queue. No lock of its own -- the store never had one; the
+        # node serializes its own paths (rmp/node_lock.py).
+        self._batch_depth = 0
+        self._batch_dirty = False
         # Queued packets evicted to make room (oldest first) since
         # this store was created. Expiry does not count here; the
         # node's `pending_dropped` reads this (mirrors the
@@ -275,6 +309,7 @@ class PacketStore:
         self._entries = {}
         self._sizes = {}
         self._stored_bytes = 0
+        self._entry_texts = {}
         clamped: set[str] = set()
         for entry in data.values():
             if not isinstance(entry, dict):
@@ -356,7 +391,7 @@ class PacketStore:
             # recorded in `last_save_error` by `_save`, never
             # raised out of construction: the in-memory queue is
             # already correct, only a restart could re-clamp.
-            self._save()
+            self._request_save()
 
     def _quarantine_corrupt(self, reason: str) -> None:
         """Move a corrupt store file aside and start empty.
@@ -371,6 +406,7 @@ class PacketStore:
         self._entries = {}
         self._sizes = {}
         self._stored_bytes = 0
+        self._entry_texts = {}
         self.last_load_error = reason
         candidate = Path(f"{self.path}.corrupt")
         suffix = 0
@@ -385,6 +421,82 @@ class PacketStore:
             )
             return
         self.quarantined_path = candidate
+
+    @contextmanager
+    def batch(self):
+        """Coalesce a sweep's mutations into one save at scope exit.
+
+        Inside the scope, mutations (add / remove / mark_attempt /
+        the expiry prune they trigger) change the in-memory queue
+        at once but only mark the store dirty; the outermost exit
+        writes the file once, atomically, if anything changed --
+        also on the exception path, before the exception
+        propagates, so the file never claims packets are queued
+        that memory already delivered. Batches nest by depth: an
+        inner exit saves nothing. A scope in which nothing changed
+        saves nothing.
+
+        Why: a retry sweep marks an attempt and removes each
+        delivered packet, and saving per mutation rewrote the
+        whole file twice per packet -- quadratic in queue size,
+        measured in seconds of CPU at the declared caps, stalling
+        the receive loop in exactly the moment a destination
+        reappears. One sweep is now one save.
+
+        Durability, stated plainly: a crash (or power loss) inside
+        the scope leaves the PRE-scope file. No packet stored
+        before the scope is lost -- the guarantee that matters.
+        Packets delivered during the scope may be retried after a
+        restart (at-least-once; deduplication already handles
+        copies), attempt counts may lose the scope's increments,
+        and a packet first stored inside the scope -- a re-entrant
+        receive during a synchronous transmit, say -- is durable
+        only at exit, like every other change the scope made. The
+        transmit order is unchanged (the router still marks the
+        attempt before transmitting and removes after the
+        destination is reached); only when those marks reach the
+        file moved, from each step to the end of the sweep. I/O
+        failure of the one deferred save is recorded in
+        `last_save_error`, never raised, exactly as a per-mutation
+        save's was.
+        """
+        self._batch_depth += 1
+        try:
+            yield self
+        finally:
+            self._batch_depth -= 1
+            if self._batch_depth == 0 and self._batch_dirty:
+                self._batch_dirty = False
+                self._save()
+
+    def _request_save(self) -> None:
+        """A mutation changed the queue: save now, or -- inside a
+        `batch()` scope -- only mark the store dirty for the one
+        save at the outermost exit."""
+        if self._batch_depth:
+            self._batch_dirty = True
+            return
+        self._save()
+
+    def _serialized(self) -> str:
+        """The file's text: cached entry fragments, joined.
+
+        Byte-identical to `json.dumps(self._entries)` -- that call
+        emits `{`, the `"key": {entry}` fragments in insertion
+        order separated by `, `, and `}`, with `json.dumps`
+        defaults (`, ` / `: ` separators, ASCII escaping) inside
+        each fragment, which is exactly how a fragment is built
+        here when its entry is new or changed. An empty queue is
+        `{}`, as before.
+        """
+        texts = []
+        for key, entry in self._entries.items():
+            text = self._entry_texts.get(key)
+            if text is None:
+                text = json.dumps(key) + ": " + json.dumps(entry)
+                self._entry_texts[key] = text
+            texts.append(text)
+        return "{" + ", ".join(texts) + "}"
 
     def _save(self) -> None:
         """Persist the queue, recording any I/O failure in
@@ -426,7 +538,7 @@ class PacketStore:
             )
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(json.dumps(self._entries))
+                    handle.write(self._serialized())
                 os.replace(tmp_name, self.path)
             except BaseException:
                 try:
@@ -503,7 +615,7 @@ class PacketStore:
                 "attempts": 0,
             }, size)
         self._enforce_caps(protected=key)
-        self._save()
+        self._request_save()
         return True
 
     def _oldest_first(self) -> list[dict]:
@@ -526,7 +638,7 @@ class PacketStore:
         """Stored packets for a destination, oldest first."""
         self._prune()
         packets = [
-            Packet.from_dict(entry["packet"])
+            Packet.from_dict(copy.deepcopy(entry["packet"]))
             for entry in self._oldest_first()
             if entry["destination"] == destination
         ]
@@ -535,7 +647,10 @@ class PacketStore:
     def all_pending(self) -> list[Packet]:
         """All stored packets (any destination), oldest first."""
         self._prune()
-        return [Packet.from_dict(e["packet"]) for e in self._oldest_first()]
+        return [
+            Packet.from_dict(copy.deepcopy(e["packet"]))
+            for e in self._oldest_first()
+        ]
 
     def _keys_for(self, packet_id: str, origin: str | None) -> list[str]:
         if origin is not None:
@@ -554,8 +669,12 @@ class PacketStore:
         keys = self._keys_for(packet_id, origin)
         for key in keys:
             self._entries[key]["attempts"] += 1
+            # The one in-place entry mutation: its cached text is
+            # stale now (every matched key, not just the first --
+            # an origin-less call touches each origin reusing the id).
+            self._entry_texts.pop(key, None)
         if keys:
-            self._save()
+            self._request_save()
 
     def remove(self, packet_id: str, origin: str | None = None) -> bool:
         """Remove a packet (delivered, or we gave up on it). With
@@ -566,7 +685,7 @@ class PacketStore:
         for key in keys:
             self._drop_entry(key)
         if keys:
-            self._save()
+            self._request_save()
             return True
         return False
 
@@ -610,16 +729,24 @@ class PacketStore:
         for pid in expired:
             self._drop_entry(pid)
         if expired:
-            self._save()
+            self._request_save()
 
     def _set_entry(self, key: str, entry: dict, size: int) -> None:
         self._stored_bytes += size - self._sizes.get(key, 0)
-        self._entries[key] = entry
+        # Deep copy: the caller may still hold the packet whose
+        # payload dict `to_dict` shared, and mutating it later
+        # must not rewrite the queue (or stale its cached text and
+        # charged size) behind the store's back.
+        self._entries[key] = copy.deepcopy(entry)
         self._sizes[key] = size
+        # New or replaced: any cached text describes the old entry.
+        # The next save serializes this one entry and caches it.
+        self._entry_texts.pop(key, None)
 
     def _drop_entry(self, key: str) -> None:
         self._stored_bytes -= self._sizes.pop(key)
         del self._entries[key]
+        self._entry_texts.pop(key, None)
 
     def _enforce_caps(self, protected: str) -> None:
         """Evict oldest first (FIFO by `stored_at`, ties in

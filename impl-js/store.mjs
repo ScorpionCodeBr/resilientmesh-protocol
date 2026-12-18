@@ -55,8 +55,15 @@
 // Saves are atomic (fresh unique temp file + rename) and
 // owner-only (mode 0600 where the platform
 // supports it, even when a wider-mode file was already there),
-// rewritten on every change: simple and robust at this scale,
-// no locking — one writer at a time, as in Python. A store
+// rewritten on every change outside a batch() scope, and once
+// at the exit of the outermost batch (the retry sweep, which
+// would otherwise rewrite the whole file twice per stored
+// packet): simple and robust at this scale,
+// no locking — one writer at a time, as in Python. Each
+// entry's packet JSON text is cached in memory from the
+// measurement that charged its bytes, so a save joins cached
+// texts instead of re-serializing every packet; the file is
+// byte-identical to the uncached serializer's. A store
 // mutation never throws for I/O: a failed save (full disk, the
 // foreign-PEM or over-load-cap refusal) is recorded in
 // `lastSaveError`, the
@@ -126,10 +133,13 @@ export function storeLoadCapBytes(maxBytes) {
 // packet is never stored, and never silently charged zero.
 function measurePacket(packet) {
   const dict = packet.toDict();
-  return {
-    dict,
-    bytes: Buffer.byteLength(canonicalJson(dict, true), "utf8"),
-  };
+  // The text itself is kept, not just its length: it is exactly
+  // the packet's spelling inside the store file, so caching it
+  // (see _packetText) means a save never re-serializes a packet
+  // that has not changed, and the charged bytes are by
+  // construction the bytes of the text that will be written.
+  const text = canonicalJson(dict, true);
+  return { dict, text, bytes: Buffer.byteLength(text, "utf8") };
 }
 
 function isPlainObject(value) {
@@ -186,7 +196,26 @@ export class PacketStore {
     // stays exactly {destination, packet, stored_at, attempts}:
     // memory only, re-measured on load.
     this._entryBytes = new Map(); // "origin:packet_id" -> bytes
+    // Each entry's packet JSON text (the spaced canonical
+    // spelling measurePacket charged), in the same kind of side
+    // map: a save joins these texts with each entry's cheap
+    // bookkeeping fields instead of re-serializing every packet,
+    // which at the byte cap was most of a save's cost. The packet
+    // dict is store-owned (Packet.toDict deep-copies the payload)
+    // and, through the store's own operations, only ever replaced
+    // whole, by add(); the cached text is
+    // replaced with it there and dropped in _deleteEntry, so no
+    // other mutation can stale it — attempts, destination and
+    // stored_at are spelled fresh on every save, which is also
+    // why marking an attempt on a large packet stays cheap.
+    // Memory only, roughly the file's size again; filled by the
+    // measurement on add and on load.
+    this._packetText = new Map(); // "origin:packet_id" -> JSON text
     this._storedBytes = 0;
+    // batch() nesting depth, and whether anything mutated inside
+    // the outermost batch and so is owed a save at its exit.
+    this._batchDepth = 0;
+    this._batchDirty = false;
     // Packets evicted to make room since this store was created
     // (the node's pendingDropped reads this). Expiry is not an
     // eviction and does not count here.
@@ -333,6 +362,7 @@ export class PacketStore {
           attempts: entry.attempts,
         },
         bytes: measured.bytes,
+        text: measured.text,
         seq: seq++,
       });
     }
@@ -362,9 +392,10 @@ export class PacketStore {
         }
         return true;
       });
-    for (const [key, { entry, bytes }] of live) {
+    for (const [key, { entry, bytes, text }] of live) {
       this._entries.set(key, entry);
       this._entryBytes.set(key, bytes);
+      this._packetText.set(key, text);
       this._storedBytes += bytes;
     }
     // Entries iterate in file order, so the shared cap loop
@@ -415,7 +446,51 @@ export class PacketStore {
       : `corrupt store file could not be quarantined: ${reason}`;
     this._entries = new Map();
     this._entryBytes = new Map();
+    this._packetText = new Map();
     this._storedBytes = 0;
+  }
+
+  // Run `fn` with saves coalesced: mutations inside mark the
+  // store dirty instead of rewriting the whole file each, and
+  // one atomic save runs at the exit of the outermost batch —
+  // in a finally, so the exception path saves too before the
+  // exception propagates. Batches nest by depth; only the
+  // outermost exit saves, and a batch that changed nothing
+  // saves nothing. Returns fn's result. Synchronous only: the
+  // scope ends when fn returns, so work an async fn does after
+  // an await is outside it (and saves per mutation, as usual).
+  //
+  // This exists for the retry sweep, which marks an attempt
+  // and often removes each stored packet: unbatched that is two
+  // whole-file rewrites per packet, quadratic in queue size and
+  // measured at seconds of CPU at the caps — a stall of the
+  // receive loop in exactly the moment the queue exists for.
+  // Batched it is one save.
+  //
+  // Durability, stated plainly: nothing mutated inside a batch
+  // is durable until the exit save (the atomic rename then
+  // leaves either the old file or the new one, never a half).
+  // A crash mid-batch therefore leaves the pre-batch file. For
+  // the sweep that means a delivered packet may be retried
+  // after restart and the sweep's attempt increments may be
+  // lost — at-least-once, which deduplication already handles —
+  // while no packet stored before the sweep is lost, the
+  // guarantee that matters. A packet added inside a batch is
+  // likewise only durable at exit, so batches should stay
+  // short; `lastSaveError` too is only updated by the exit save.
+  batch(fn) {
+    if (typeof fn !== "function")
+      throw new TypeError("batch expects a function");
+    this._batchDepth += 1;
+    try {
+      return fn();
+    } finally {
+      this._batchDepth -= 1;
+      if (this._batchDepth === 0 && this._batchDirty) {
+        this._batchDirty = false;
+        this._save();
+      }
+    }
   }
 
   // Never throws: a failed save (full disk, unwritable path, the
@@ -426,6 +501,11 @@ export class PacketStore {
   // the packet was already relayed or queued by the caller —
   // crashing that caller over the queue file protects nothing.
   _save() {
+    if (this._batchDepth > 0) {
+      // Inside a batch(): owed one save at the outermost exit.
+      this._batchDirty = true;
+      return;
+    }
     if (!this.path) return;
     if (this._foreignFile) {
       this.lastSaveError = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file";
@@ -451,6 +531,46 @@ export class PacketStore {
     this.lastSaveError = null;
   }
 
+  // The store file's text: byte-identical to the uncached
+  // canonicalJson(Object.fromEntries(this._entries), true) this
+  // replaced — keys sorted the same way (the default string
+  // sort), the same ", " / ": " spacing, each entry's four
+  // fields in sorted order (attempts, destination, packet,
+  // stored_at) — except that each packet's text comes from the
+  // _packetText cache instead of being re-serialized, and only
+  // the cheap bookkeeping fields are spelled fresh (through
+  // canonicalJson, so a stored_at float and a destination
+  // string keep their exact canonical spellings). Proved
+  // byte-identical against that uncached expression in
+  // test-node.mjs; if an entry ever gains a field, this spelling
+  // and that proof must gain it too.
+  _storeText() {
+    const members = [...this._entries.keys()].sort().map((key) => {
+      const entry = this._entries.get(key);
+      let packetText = this._packetText.get(key);
+      if (packetText === undefined) {
+        // No path should leave an entry uncached (add and load
+        // both measure); filling lazily keeps a future path
+        // correct instead of writing "undefined".
+        packetText = canonicalJson(entry.packet, true);
+        this._packetText.set(key, packetText);
+      }
+      return (
+        canonicalJson(key) +
+        ': {"attempts": ' +
+        canonicalJson(entry.attempts) +
+        ', "destination": ' +
+        canonicalJson(entry.destination) +
+        ', "packet": ' +
+        packetText +
+        ', "stored_at": ' +
+        canonicalJson(entry.stored_at) +
+        "}"
+      );
+    });
+    return "{" + members.join(", ") + "}";
+  }
+
   _saveToFile() {
     mkdirSync(dirname(this.path), { recursive: true });
     // Fresh unique temp file in the same directory, renamed over
@@ -458,16 +578,13 @@ export class PacketStore {
     // name must never be the deterministic stem + ".tmp": for a
     // store at queue.json that is queue.tmp, a file the user may
     // already own, and truncating + renaming it destroyed that
-    // file on the first save. canonicalJson spells the same JSON
+    // file on the first save. _storeText spells the same JSON
     // object Python's json.dumps writes (sorted keys here; Python
     // preserves insertion order — both load either). Owner-only:
     // stored packets are private queue contents, created 0600
     // with "wx" so an existing file is never truncated into
     // service as the temp.
-    const text = canonicalJson(
-      Object.fromEntries(this._entries),
-      true,
-    );
+    const text = this._storeText();
     const tmp =
       `${this.path}.${process.pid}.` +
       `${randomBytes(6).toString("hex")}.tmp`;
@@ -529,6 +646,7 @@ export class PacketStore {
       existing.destination = packet.destination;
       this._storedBytes += measured.bytes - this._entryBytes.get(key);
       this._entryBytes.set(key, measured.bytes);
+      this._packetText.set(key, measured.text);
       this._enforceCaps(key);
       this._save();
       return true;
@@ -541,6 +659,7 @@ export class PacketStore {
       attempts: 0,
     });
     this._entryBytes.set(key, measured.bytes);
+    this._packetText.set(key, measured.text);
     this._storedBytes += measured.bytes;
     this._enforceCaps(key);
     this._save();
@@ -664,6 +783,7 @@ export class PacketStore {
     if (!this._entries.delete(key)) return false;
     this._storedBytes -= this._entryBytes.get(key) ?? 0;
     this._entryBytes.delete(key);
+    this._packetText.delete(key);
     return true;
   }
 

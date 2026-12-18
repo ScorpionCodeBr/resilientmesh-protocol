@@ -2508,10 +2508,12 @@ class Node:
                 del self._heard_neighbors[forgotten]
                 self.neighbors.discard(forgotten)
         if is_new:
-            self.router.retry_pending(from_node)
-            # A new neighbor is also the first chance to hand over a
-            # broadcast/SOS stored when nobody was in range.
-            self.router.retry_pending(BROADCAST_DESTINATION)
+            # Both sweeps in one batch: one store-file write.
+            with self.store.batch():
+                self.router.retry_pending(from_node)
+                # A new neighbor is also the first chance to hand over a
+                # broadcast/SOS stored when nobody was in range.
+                self.router.retry_pending(BROADCAST_DESTINATION)
 
     def _handle_packet(self, packet: Packet, from_node: str | None) -> str:
         """A fully decoded packet: note the neighbor, then route it.
@@ -2784,8 +2786,10 @@ class Node:
         self._heard_neighbors.pop(beacon.node_id, None)
         self._remember_contact_key(beacon.node_id, beacon.encryption_pubkey)
         if is_new:
-            self.router.retry_pending(beacon.node_id)
-            self.router.retry_pending(BROADCAST_DESTINATION)
+            # Both sweeps in one batch: one store-file write.
+            with self.store.batch():
+                self.router.retry_pending(beacon.node_id)
+                self.router.retry_pending(BROADCAST_DESTINATION)
 
     # -- distance-vector routing (v0.7, SPEC section 4.7) -----------------
 
@@ -4543,10 +4547,14 @@ class Node:
         """Retry all stored packets, for every destination that has
         something pending. Returns {destination: [delivered packet_ids]}."""
         result: dict[str, list[str]] = {}
-        for destination in list(self.store.destinations()):
-            delivered = self.router.retry_pending(destination)
-            if delivered:
-                result[destination] = delivered
+        # One batch across destinations (each router sweep nests
+        # its own): the whole retry is one store-file write, not
+        # one per destination. See PacketStore.batch.
+        with self.store.batch():
+            for destination in list(self.store.destinations()):
+                delivered = self.router.retry_pending(destination)
+                if delivered:
+                    result[destination] = delivered
         return result
 
     def _retry_queued_for_known_neighbors(self) -> None:
@@ -4579,17 +4587,19 @@ class Node:
         neighbors = set(self.neighbors)
         if not neighbors:
             return
-        for destination in list(self.store.destinations()):
-            resolved = self.key_registry.resolve(destination)
-            if (
-                destination == BROADCAST_DESTINATION
-                or resolved in neighbors
-            ):
-                self.router.retry_pending(destination)
-                continue
-            route = self._route_to(destination)
-            if route is not None and route.next_hop in neighbors:
-                self.router.retry_pending(destination)
+        # One batch for the round, as in retry_pending above.
+        with self.store.batch():
+            for destination in list(self.store.destinations()):
+                resolved = self.key_registry.resolve(destination)
+                if (
+                    destination == BROADCAST_DESTINATION
+                    or resolved in neighbors
+                ):
+                    self.router.retry_pending(destination)
+                    continue
+                route = self._route_to(destination)
+                if route is not None and route.next_hop in neighbors:
+                    self.router.retry_pending(destination)
 
     # -- real TCP (localhost) ------------------------------------------------
 

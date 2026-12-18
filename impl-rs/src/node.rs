@@ -6979,8 +6979,15 @@ impl MeshNode {
     /// go out at their stored TTL and proof; relayed packets go
     /// out forwarded — one hop spent, proof advanced — as they
     /// would have. Each attempt is counted
-    /// in the store before transmitting (and persisted), as the
-    /// reference's router marks it; a packet that reaches at
+    /// in the store before transmitting, as the
+    /// reference's router marks it, and the whole sweep runs in
+    /// one store batch, so the queue file is rewritten once at
+    /// the end instead of twice per packet: a crash mid-sweep
+    /// leaves the pre-sweep file, a delivered packet may be
+    /// retried after a restart (at-least-once; dedup handles
+    /// copies) and attempt counts may lose this sweep's
+    /// increments, but no packet stored before the sweep is
+    /// lost. A packet that reaches at
     /// least one neighbor leaves the store. A stored relay copy
     /// with TTL 1 or less (a legacy or hand-edited store; the
     /// router no longer queues one) is removed without a
@@ -7000,6 +7007,36 @@ impl MeshNode {
             return Vec::new();
         }
         self.retrying = true;
+        // One batch for the whole sweep — the snapshot's expiry
+        // prune included — so a full queue costs one atomic file
+        // rewrite at the end, not two per packet (an attempt
+        // counted, then the delivered packet removed), which was
+        // quadratic in queue size in exactly the moment the store
+        // exists for. `begin_batch`/`end_batch`, not the closure
+        // form: transmitting needs `&mut MeshNode` between store
+        // mutations. A transport panic propagates unchanged, as
+        // in `transmit_frame`, but the batch is ended and the
+        // retry guard cleared first: left set, one transport
+        // panic would disable every later retry and hold every
+        // later save. The mutations made before the panic are
+        // what that one save persists; a crash instead leaves the
+        // pre-sweep file (see `retry_pending`).
+        self.store.begin_batch();
+        let outcome = catch_unwind(AssertUnwindSafe(|| self.retry_sweep(only_for)));
+        self.store.end_batch();
+        self.retrying = false;
+        match outcome {
+            Ok(sent) => sent,
+            Err(panic) => resume_unwind(panic),
+        }
+    }
+
+    // The sweep itself, run inside the store batch and retry
+    // guard `retry_pending_for` holds. Transmit order is the old
+    // one — attempt counted in memory, then transmit, then the
+    // delivered packet removed — only persistence moved to the
+    // batch's end.
+    fn retry_sweep(&mut self, only_for: Option<&str>) -> Vec<String> {
         let mut sent = Vec::new();
         let now_seconds = self.now_ms() as f64 / 1000.0;
         for packet in self.store.snapshot_at(now_seconds) {
@@ -7037,7 +7074,6 @@ impl MeshNode {
                 sent.push(packet.packet_id);
             }
         }
-        self.retrying = false;
         sent
     }
 }
@@ -14301,8 +14337,9 @@ mod tests {
         assert_eq!(second.pending().len(), 1);
         assert!(!second.pending()[0].relay); // originated here
         assert!(b.inbox().is_empty());
-        // A failed retry counts the attempt in the store file
-        // before transmitting, as the reference's router marks it.
+        // A failed retry counts the attempt before transmitting,
+        // as the reference's router marks it, and the sweep's one
+        // batched save persists it by the time the call returns.
         assert_eq!(second.retry_pending(), Vec::<String>::new());
         let on_disk: Value =
             crate::parse_json_strict(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
@@ -15679,5 +15716,83 @@ mod tests {
         assert_eq!(directed.len(), 1);
         assert_eq!(directed[0].0, other);
         assert!(drain(&r_frames).is_empty());
+    }
+
+    #[test]
+    fn retry_sweep_rewrites_the_store_file_once_even_on_a_transport_panic() {
+        // The measured quadratic, by count at the node: a sweep
+        // over 25 queued packets used to rewrite the whole queue
+        // file twice per packet (attempt counted, delivered packet
+        // removed); batched, it is one atomic save. A transport
+        // panic mid-sweep still ends the batch (one save, the
+        // mutations before it) and clears the retry guard, so the
+        // next sweep works.
+        let dir = persistence_temp_dir("retry-batch");
+        let store_path = dir.join("store.json");
+        let b = plain_node("B", 2);
+        let (mut a, _, _) = capturing_node_with(
+            NodeOptions {
+                store_path: Some(store_path.clone()),
+                ..NodeOptions::named("A")
+            },
+            1,
+        );
+        a.transmit = None; // nobody in range: every send queues
+        for i in 0..25 {
+            a.send_text(&b.node_id.clone(), &format!("queued {i}"), Encryption::Plain)
+                .unwrap();
+        }
+        assert_eq!(a.pending().len(), 25);
+        let frames: Frames = Rc::new(RefCell::new(Vec::new()));
+        let captured = frames.clone();
+        a.transmit = Some(Box::new(move |frame| {
+            captured.borrow_mut().push(frame.to_vec());
+            1
+        }));
+        let before = a.store.save_count();
+        assert_eq!(a.retry_pending().len(), 25);
+        assert_eq!(a.store.save_count() - before, 1, "one save, not 50");
+        assert_eq!(frames.borrow().len(), 25);
+        assert_eq!(std::fs::read_to_string(&store_path).unwrap(), "{}");
+        // An empty sweep changes nothing and writes nothing.
+        let before = a.store.save_count();
+        assert!(a.retry_pending().is_empty());
+        assert_eq!(a.store.save_count(), before);
+
+        // A transport that panics on the second packet: the panic
+        // propagates, the delivered first packet stays delivered
+        // on disk, the rest stay queued, and neither the batch nor
+        // the retry guard is left holding the node.
+        a.transmit = None;
+        for i in 0..3 {
+            a.send_text(&b.node_id.clone(), &format!("again {i}"), Encryption::Plain)
+                .unwrap();
+        }
+        let calls = Rc::new(Cell::new(0usize));
+        let counted = calls.clone();
+        a.transmit = Some(Box::new(move |_| {
+            counted.set(counted.get() + 1);
+            assert!(counted.get() < 2, "transport blew up");
+            1
+        }));
+        let before = a.store.save_count();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.retry_pending()));
+        assert!(outcome.is_err());
+        assert_eq!(a.store.save_count() - before, 1, "the batch was ended");
+        assert_eq!(a.pending().len(), 2);
+        // On disk too (a huge max age: the node's clock is T0,
+        // the file's stored_at would read as expired by now).
+        assert_eq!(
+            PacketStore::with_limits(Some(store_path.clone()), 315_360_000.0, 500)
+                .unwrap()
+                .len()
+                .unwrap(),
+            2
+        );
+        a.transmit = Some(Box::new(|_| 1));
+        assert_eq!(a.retry_pending().len(), 2, "retry not disabled");
+        assert_eq!(std::fs::read_to_string(&store_path).unwrap(), "{}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

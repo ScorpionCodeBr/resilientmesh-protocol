@@ -524,7 +524,9 @@ neighbor sent something (discovery) or via an explicit attempt
   one JSON object keyed by `origin:packet_id`, each entry
   `{destination, packet, stored_at, attempts}` with `stored_at` in
   epoch seconds, rewritten atomically (temp file + rename) on every
-  change, owner-only (mode 0600) where the platform has file modes;
+  change — a retry sweep's many changes coalesce into one rewrite
+  at the end of the sweep, see the fixed entry below — owner-only
+  (mode 0600) where the platform has file modes;
   a corrupt or unreadable file starts empty (quarantined aside,
   evidence preserved). Inside a valid object, malformed entries
   (unparseable packet, non-numeric `stored_at`, negative
@@ -761,6 +763,65 @@ neighbor sent something (discovery) or via an explicit attempt
   changed, and same-timestamp entries keep their arrival order
   within one run or one file (a sorted-key save cannot remember
   more than that for a tie).
+* Fixed (Dec/2026, all four implementations): a retry sweep writes
+  the store file once, not twice per packet, and a save no longer
+  re-serializes packets that did not change. The whole-file rewrite
+  per change above made the sweep quadratic in queue size — no rate
+  limit bounds it, and it fires in exactly the moment the store
+  exists for, when a destination reappears. Measured in simulation
+  at the declared caps (shared reference machine, CPU time, so the
+  numbers are indicative, not a benchmark): a full sweep cost
+  roughly 2.0-2.6 s of CPU in the Python reference and 6.5-12.8 s
+  in JavaScript, and one small honest packet stored at the byte cap
+  cost 27-164 ms across the four, most of it re-spelling unchanged
+  packets. Now the store has a batch scope (same semantics in all
+  four: mutations inside change the in-memory queue at once and
+  mark it dirty; the outermost exit writes once, atomically, if
+  anything changed, on the exception path too; batches nest; a
+  batch that changed nothing writes nothing), every retry sweep
+  runs inside one, and each stored packet's serialized text is
+  cached in memory and invalidated only when that entry changes,
+  so a save is a join plus the same atomic write. The file is
+  byte-identical to what the uncached serializer wrote, proven per
+  implementation against its own old output across mutations, caps,
+  prune, escapes and legacy files; no wire or store-file format
+  changed, old files load, and quarantine, caps, the load cap,
+  permissions and the save-error contract are untouched. A sweep
+  is proven by counting saves, not only by time: 1 where 2 per
+  packet ran before. Measured after, same simulation: a sweep that
+  delivers the whole queue costs a few milliseconds of CPU in all
+  four (a partial sweep pays one save of what remains), a small
+  packet stored at the byte cap costs roughly 9-30 ms, and the
+  JavaScript load at the cap fell from about 1.7 s to about 0.1 s
+  (its string spelling and strict parser no longer walk ordinary
+  characters one by one; rejection semantics proven unchanged
+  against the old implementations, wire vectors byte-identical).
+  Durability, stated plainly: a crash inside a sweep leaves the
+  pre-sweep file. No packet stored before the sweep is lost — the
+  guarantee that matters. Packets delivered during it may be
+  retried after a restart (at-least-once; deduplication already
+  handles copies), attempt counts may lose the sweep's increments,
+  and a packet first stored inside the scope is durable only at
+  its exit, like every other change the scope made (the Kotlin
+  store is the one exception: its batch is per-thread and
+  transmission runs outside it, so mail a synchronous reply stores
+  reaches the file at once). Transmit order is unchanged — the
+  attempt is still marked before transmitting and the delivered
+  packet removed after; only when those marks reach the file
+  moved, from each step to the end of the sweep. Honest limits: a
+  single change outside a sweep still rewrites the whole file,
+  bounded near 8 MB plus bookkeeping at the default cap — now
+  write-bound rather than serialization-bound, but not cheap, and
+  still above roughly 10 ms of CPU at the cap in three of the four,
+  which is the recorded trigger to re-examine an append-only
+  journal (rejected for now: a format change in four languages
+  with compaction, torn-tail and quarantine semantics). Only the
+  Kotlin store fsyncs before the rename; the other three rely on
+  the rename alone, so power loss can still lose the newest save
+  there, as before. The text cache costs memory about the size of
+  the file again, and the first save after a load may spell entries
+  the load did not. Simulation and code measurement only — no
+  phone, radio or field measurement is claimed.
 
 Implementation: `rmp/router.py`, `rmp/store.py`.
 

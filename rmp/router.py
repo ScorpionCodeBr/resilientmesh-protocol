@@ -267,37 +267,51 @@ class Router:
         if self.store is None:
             return []
         delivered: list[str] = []
-        for packet in self.store.pending_for(destination):
-            relay = (
-                packet.origin != self.node_id
-                and packet.origin not in self._aliases
-            )
-            if relay and packet.ttl <= 1:
-                # A relay copy with at most one hop left can never
-                # deliver: forwarded, it leaves at TTL 0, which every
-                # node drops without delivery — yet the link layer
-                # would report the destination reached and the retry
-                # would count it delivered. The router no longer
-                # stores such a copy, but a store file written by an
-                # older version (or by hand) can still hold one. Drop
-                # it honestly instead of transmitting a dead packet,
-                # reporting a false delivery, or retrying it until
-                # expiry. An own copy at TTL 1 is different: it goes
-                # out at its stored TTL and a neighbor still gets it.
-                self.store.remove(packet.packet_id, packet.origin)
-                continue
-            self.store.mark_attempt(packet.packet_id, packet.origin)
-            reached = self._transmit(
-                packet.forwarded() if relay else packet
-            )
-            # A broadcast has no single destination to reach: reaching
-            # any neighbor hands it to the mesh (which floods it on),
-            # so the stored copy has done its job.
-            if destination in reached or (
-                destination == BROADCAST_DESTINATION and reached
-            ):
-                self.store.remove(packet.packet_id, packet.origin)
-                delivered.append(packet.packet_id)
+        # One batch for the whole sweep: marking attempts and
+        # removing delivered packets used to rewrite the whole
+        # store file twice per packet -- quadratic in queue size,
+        # seconds of CPU at the declared caps, stalling the receive
+        # loop in exactly the moment a destination reappears. The
+        # order of work is unchanged (attempt marked before the
+        # transmit, removal after the destination is reached, the
+        # expiry prune inside pending_for included); only the file
+        # write moved to the end, once. A crash mid-sweep leaves
+        # the pre-sweep file: nothing stored beforehand is lost,
+        # delivered copies may simply be retried after a restart
+        # (at-least-once; deduplication handles copies) -- see
+        # PacketStore.batch.
+        with self.store.batch():
+            for packet in self.store.pending_for(destination):
+                relay = (
+                    packet.origin != self.node_id
+                    and packet.origin not in self._aliases
+                )
+                if relay and packet.ttl <= 1:
+                    # A relay copy with at most one hop left can never
+                    # deliver: forwarded, it leaves at TTL 0, which every
+                    # node drops without delivery — yet the link layer
+                    # would report the destination reached and the retry
+                    # would count it delivered. The router no longer
+                    # stores such a copy, but a store file written by an
+                    # older version (or by hand) can still hold one. Drop
+                    # it honestly instead of transmitting a dead packet,
+                    # reporting a false delivery, or retrying it until
+                    # expiry. An own copy at TTL 1 is different: it goes
+                    # out at its stored TTL and a neighbor still gets it.
+                    self.store.remove(packet.packet_id, packet.origin)
+                    continue
+                self.store.mark_attempt(packet.packet_id, packet.origin)
+                reached = self._transmit(
+                    packet.forwarded() if relay else packet
+                )
+                # A broadcast has no single destination to reach: reaching
+                # any neighbor hands it to the mesh (which floods it on),
+                # so the stored copy has done its job.
+                if destination in reached or (
+                    destination == BROADCAST_DESTINATION and reached
+                ):
+                    self.store.remove(packet.packet_id, packet.origin)
+                    delivered.append(packet.packet_id)
         return delivered
 
     # -- utilities -------------------------------------------------------

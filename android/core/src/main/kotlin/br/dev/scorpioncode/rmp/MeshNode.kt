@@ -2643,10 +2643,14 @@ class MeshNode(
             fresh
         }
         if (isNew) {
-            router.retryPending(fromNode)
-            // A new neighbor is also the first chance to hand over a
-            // broadcast/SOS stored when nobody was in range.
-            router.retryPending(BROADCAST_DESTINATION)
+            // Both sweeps in one batch: one save for the neighbor's
+            // arrival, not one per sweep (see PacketStore.batch).
+            store.batch {
+                router.retryPending(fromNode)
+                // A new neighbor is also the first chance to hand over a
+                // broadcast/SOS stored when nobody was in range.
+                router.retryPending(BROADCAST_DESTINATION)
+            }
         }
     }
 
@@ -2929,8 +2933,11 @@ class MeshNode(
             fresh
         }
         if (isNew) {
-            router.retryPending(beacon.nodeId)
-            router.retryPending(BROADCAST_DESTINATION)
+            // One batch for both sweeps, as in noteNeighbor.
+            store.batch {
+                router.retryPending(beacon.nodeId)
+                router.retryPending(BROADCAST_DESTINATION)
+            }
         }
     }
 
@@ -4969,14 +4976,18 @@ class MeshNode(
         get() = store.evicted
 
     /** Retry all stored packets, for every destination that has something pending. Returns {destination: [delivered packet_ids]}. */
-    fun retryPending(): Map<String, List<String>> {
-        val result = LinkedHashMap<String, List<String>>()
-        for (destination in store.destinations()) {
-            val delivered = router.retryPending(destination)
-            if (delivered.isNotEmpty()) result[destination] = delivered
+    fun retryPending(): Map<String, List<String>> =
+        // One batch over every destination (each router sweep
+        // nests inside it), so retrying the whole queue is one
+        // save, not one per destination -- see PacketStore.batch.
+        store.batch {
+            val result = LinkedHashMap<String, List<String>>()
+            for (destination in store.destinations()) {
+                val delivered = router.retryPending(destination)
+                if (delivered.isNotEmpty()) result[destination] = delivered
+            }
+            result
         }
-        return result
-    }
 
     /**
      * Retry queued packets whose path may exist again.
@@ -5011,15 +5022,20 @@ class MeshNode(
         // needs this node's lock back (see `receive`).
         val known = lock.withLock { neighbors.toSet() }
         if (known.isEmpty()) return
-        for (destination in store.destinations()) {
-            val resolved = keyRegistry.resolve(destination)
-            if (destination == BROADCAST_DESTINATION || resolved in known) {
-                router.retryPending(destination)
-                continue
-            }
-            val route = routeToInternal(destination)
-            if (route != null && route.nextHop in known) {
-                router.retryPending(destination)
+        // One batch for the round, like retryPending above: the
+        // transmissions still run outside it (and outside every
+        // lock), only the saves coalesce.
+        store.batch {
+            for (destination in store.destinations()) {
+                val resolved = keyRegistry.resolve(destination)
+                if (destination == BROADCAST_DESTINATION || resolved in known) {
+                    router.retryPending(destination)
+                    continue
+                }
+                val route = routeToInternal(destination)
+                if (route != null && route.nextHop in known) {
+                    router.retryPending(destination)
+                }
             }
         }
     }
@@ -5230,6 +5246,21 @@ class Router(
      */
     fun retryPending(destination: String): List<String> {
         val store = this.store ?: return emptyList()
+        // One batch for the whole sweep, the pendingFor prune
+        // included: markAttempt and remove per packet used to be
+        // two whole-file rewrites per packet, quadratic in the
+        // queue (see PacketStore.batch for the measured cost and
+        // the durability argument -- a crash mid-sweep leaves the
+        // pre-sweep file, delivered packets may be retried,
+        // nothing stored before the sweep is lost). The batch
+        // holds no lock, and the transmission itself runs outside
+        // it below, so locking here is exactly what it was: the
+        // router lock in short windows, never across a transport
+        // call, the store's lock per method.
+        return store.batch { retryPendingBatched(store, destination) }
+    }
+
+    private fun retryPendingBatched(store: PacketStore, destination: String): List<String> {
         val delivered = ArrayList<String>()
         for (packet in store.pendingFor(destination)) {
             val relay = lock.withLock { packet.origin != nodeId && packet.origin !in aliases }
@@ -5251,7 +5282,14 @@ class Router(
             if (!lock.withLock { retriesInFlight.add(claim) }) continue
             try {
                 store.markAttempt(packet.packetId, packet.origin)
-                val reached = transmitFn(if (relay) packet.forwarded() else packet)
+                // Outside the batch, as it is outside every lock: a
+                // synchronous transport can bring a reply back into
+                // this node on this thread, and a packet that reply
+                // stores must reach the file at once, not at the
+                // sweep's exit (see PacketStore.outsideBatch).
+                val reached = store.outsideBatch {
+                    transmitFn(if (relay) packet.forwarded() else packet)
+                }
                 // A broadcast has no single destination to reach: reaching
                 // any neighbor hands it to the mesh (which floods it on),
                 // so the stored copy has done its job.
@@ -5347,8 +5385,12 @@ class Router(
 // load and on a higher-TTL replacement, where the reference keeps
 // the entry's original field. Saves are atomic (a fresh temp file
 // in the same directory, fsynced, then renamed over the target —
-// the [Identity.save] pattern), rewritten on every change: simple
-// and robust at this scale.
+// the [Identity.save] pattern), rewritten on every change --
+// a retry sweep's changes coalesced into one rewrite at its exit
+// ([PacketStore.batch], whose durability argument is recorded
+// there), each rewrite joined from the entries' cached texts so
+// only a changed entry is re-spelled: simple and robust at this
+// scale, and no longer quadratic in the queue.
 //
 // This is NOT a guaranteed mailbox: stored packets expire and the
 // oldest are discarded when full. "Try again later" beats "lose
@@ -5385,7 +5427,12 @@ class PacketStore(
     // a crash and never an unbounded queue.
     val maxBytes: Int = DEFAULT_MAX_STORE_BYTES,
 ) {
-    private data class Entry(
+    // Deliberately not a data class: a changed entry is built
+    // fresh (a higher-TTL replacement, a clamped stored_at on
+    // load), so its cached serialization below starts empty by
+    // construction instead of a copy() silently carrying the old
+    // entry's text over to different fields.
+    private class Entry(
         val destination: String,
         val packet: RmpPacket,
         val storedAtMs: Long,
@@ -5394,7 +5441,30 @@ class PacketStore(
         // size is re-measured from the packet itself.
         val bytes: Int,
         var attempts: Int = 0,
-    )
+    ) {
+        // This entry's exact JSON text in the store file (see
+        // entryText), filled on the first save that includes it
+        // and reused by every later save. Re-spelling every entry
+        // on every save was most of a save's cost at the caps
+        // (measured Dec/2026 on the reference machine, not a
+        // phone: a small packet stored at the byte cap cost
+        // ~52 ms of CPU, and 500 ordinary entries ~12 ms for a
+        // ~0.4 MB file -- the packet dict, the string escapes and
+        // the stored_at float repr, redone for entries that had
+        // not changed). The only field that ever changes in place
+        // is attempts, and markAttempt clears this with it; every
+        // other change builds a fresh Entry (above), and a removed
+        // or evicted entry takes its text with it. In memory only,
+        // like bytes: the file format is unchanged, a loaded entry
+        // re-spells once on its first save, and the text is the
+        // uncached serializer's own output, so the file stays
+        // byte-identical (proved against an independent oracle in
+        // the tests). A stored packet is treated as immutable, as
+        // the cached byte count already treated it: mutating its
+        // arrays or payload map from outside after storing it is
+        // misuse no accounting here ever promised to follow.
+        var serialized: String? = null
+    }
 
     // Keyed by (origin, packet_id): a packet_id is only unique per
     // origin, so keying on the id alone let a packet from another
@@ -5408,6 +5478,28 @@ class PacketStore(
     // grown) before load trims it, and the accounting must not
     // wrap on the way there.
     private var totalBytes: Long = 0
+
+    // One thread's open batch (see batch): how deep it is nested,
+    // and whether a mutation inside it is owed a save at the
+    // outermost exit. Per thread, never shared: a batch holds no
+    // lock, so the retry sweep that runs inside one transmits
+    // with the store's lock as free as it always was, another
+    // thread's mutations save at once as they always did, and a
+    // second retry round is never parked behind the first.
+    private class BatchState(var depth: Int = 0, var dirty: Boolean = false)
+
+    private val batchState = ThreadLocal<BatchState>()
+
+    /**
+     * Whole-file saves that reached the rewrite (a path is set,
+     * no refusal, the queue spelled) since this store was
+     * created. Internal, for the tests: a retry sweep's cost is
+     * proved by counting saves, not by timing one on a shared
+     * machine. Written only under this store's lock (or in init).
+     */
+    @Volatile
+    internal var wholeFileSaves: Int = 0
+        private set
 
     /**
      * Most bytes the store file may hold and still be read at
@@ -5589,6 +5681,97 @@ class PacketStore(
         if (path != null) load()
     }
 
+    /**
+     * Run [block] with this thread's saves coalesced: a mutation
+     * inside (add, remove, markAttempt, a prune a read triggers)
+     * changes the in-memory queue at once and marks the batch
+     * dirty instead of rewriting the whole file, and the
+     * outermost exit writes it once, atomically, exactly as one
+     * mutation's save always did -- also when [block] throws, so
+     * an exception mid-sweep still persists what the sweep
+     * already did before it propagates. A batch that changed
+     * nothing writes nothing. Batches nest by depth; only the
+     * outermost exit saves. Returns [block]'s value.
+     *
+     * This exists for the retry sweep, the one store path no rate
+     * limit bounds: retrying a full queue did two whole-file
+     * rewrites per packet (markAttempt, then remove), quadratic
+     * in the queue and seconds of CPU at the caps (measured
+     * Dec/2026 on the reference machine, not a phone) -- a
+     * user-visible stall in exactly the moment the store exists
+     * for. Inside a batch the same sweep is one save.
+     *
+     * Durability, stated plainly: a crash (or a killed process)
+     * mid-batch leaves the file as it was before the batch. No
+     * packet stored before the batch is lost, which is the
+     * guarantee that matters; a packet the sweep delivered may be
+     * retried after a restart -- at-least-once, and deduplication
+     * already handles copies -- and the sweep's attempt
+     * increments may be lost with it (an attempt is still
+     * recorded before its transmission, it is only durable at
+     * the exit). What a batch never does is defer a packet that
+     * arrives from outside it: the state is per thread, so a
+     * receive on a radio callback thread saves at once, and the
+     * sweep transmits outside its batch (see outsideBatch), so
+     * even a synchronous transport delivering a reply back into
+     * this node on the sweep's own thread stores that packet
+     * durably, not at the sweep's exit.
+     *
+     * Coalescing, not a transaction: there is no isolation and no
+     * rollback. Reads inside see the mutations, another thread
+     * sees them too and its own save writes them out with its
+     * change (more durable, never less; the exit save then
+     * rewrites the same queue once more), and no lock is held
+     * across [block] -- the store's lock is taken per method and
+     * for the exit save, the same windows as before, so a batch
+     * can neither deadlock a transmission nor park another
+     * thread behind one. A failed exit save lands in
+     * [lastSaveError] like any save, and the next mutation
+     * retries it; the dirty mark is not kept past the exit.
+     */
+    fun <T> batch(block: () -> T): T {
+        val state = batchState.get() ?: BatchState().also { batchState.set(it) }
+        state.depth += 1
+        try {
+            return block()
+        } finally {
+            state.depth -= 1
+            if (state.depth == 0) {
+                // Cleared before the save, so the save itself is
+                // not deferred by the batch it is closing, and a
+                // pooled thread carries no state into its next job.
+                batchState.remove()
+                // save() expects this store's lock, as every
+                // synchronized mutation held it; it never throws,
+                // so an exception out of the block still propagates
+                // as itself after the queue is written.
+                if (state.dirty) synchronized(this) { save() }
+            }
+        }
+    }
+
+    /**
+     * Run [block] as if this thread had no batch open, then put
+     * the batch back. The retry sweep transmits through here: a
+     * transmission can deliver synchronously to a neighbor whose
+     * reply comes back into this node on the same thread, and a
+     * packet that reply stores is new mail, not sweep bookkeeping
+     * -- it must reach the file at once, not wait for a sweep
+     * that may crash first. A save in there writes the sweep's
+     * mutations so far with it (more durable, never less); the
+     * batch stays dirty, so its exit still writes the final
+     * queue once. With no batch open this is just [block].
+     */
+    internal fun <T> outsideBatch(block: () -> T): T {
+        val saved = batchState.get() ?: return block()
+        batchState.remove()
+        try {
+            return block()
+        } finally {
+            batchState.set(saved)
+        }
+    }
+
     // -- persistence ----------------------------------------------------
 
     private fun load() {
@@ -5734,7 +5917,11 @@ class PacketStore(
                 // future time plus the full max age; clamp it to
                 // now, so the entry ages from load like any other.
                 entry.storedAtMs > now -> {
-                    mutableEntry.setValue(entry.copy(storedAtMs = now))
+                    // A fresh entry, not a mutated one: its cached
+                    // serialization starts empty (see Entry).
+                    mutableEntry.setValue(
+                        Entry(entry.destination, entry.packet, now, entry.bytes, entry.attempts),
+                    )
                     clampedKeys.add(mutableEntry.key)
                 }
             }
@@ -5808,13 +5995,79 @@ class PacketStore(
     }
 
     /**
-     * Rewrite the file from the in-memory queue. Never throws: a
-     * failure lands in [lastSaveError] (see there for why).
-     * Callers hold this store's lock (every public method is
-     * synchronized; [load] runs in init, before the store is
-     * shared).
+     * One entry's exact JSON text in the store file, spelled by
+     * the same [CanonicalJson.dumps] the whole file always went
+     * through and then cached on the entry (see [Entry.serialized]
+     * for when the cache is dropped). Canonical spelling sorts
+     * keys at every level and depends on nothing outside the
+     * value, so an entry spelled alone is character for character
+     * what spelling the whole store put in its place.
+     */
+    private fun entryText(entry: Entry): String =
+        entry.serialized ?: CanonicalJson.dumps(
+            linkedMapOf<String, JsonValue>(
+                "destination" to entry.destination,
+                "packet" to entry.packet.toDict(),
+                // Epoch seconds as a JSON number, as Python
+                // writes it; milliseconds internally.
+                "stored_at" to entry.storedAtMs / 1000.0,
+                "attempts" to entry.attempts,
+            ),
+        ).also { entry.serialized = it }
+
+    /**
+     * The whole store file's text: the entries' cached texts
+     * joined under their "origin:packet_id" keys, keys sorted by
+     * code point and escaped exactly as [CanonicalJson.dumps] of
+     * the whole map sorted and escaped them, compact separators
+     * included -- byte-identical to the uncached serializer, an
+     * empty queue included ("{}"). Building the keyed map first,
+     * in entry order, keeps even a crafted key collision (an
+     * origin or packet_id carrying a ":", direct API misuse)
+     * resolving the way it always did: the later entry wins the
+     * one file key. Callers hold this store's lock.
+     */
+    private fun serializeStore(): String {
+        val byKey = LinkedHashMap<String, String>()
+        for ((key, entry) in entries) {
+            byKey["${key.first}:${key.second}"] = entryText(entry)
+        }
+        // Near the file's size, so an 8 MB queue is not re-copied
+        // at every doubling; bounded, so a hand-grown queue past
+        // the caps does not demand its whole size up front.
+        val out = StringBuilder(
+            minOf(totalBytes + 65_536L, 16_777_216L).coerceAtLeast(16L).toInt(),
+        )
+        out.append('{')
+        byKey.keys.sortedWith(::compareCodePoints).forEachIndexed { i, key ->
+            if (i > 0) out.append(',')
+            CanonicalJson.writeString(out, key)
+            out.append(':')
+            out.append(byKey[key])
+        }
+        out.append('}')
+        return out.toString()
+    }
+
+    /**
+     * Rewrite the file from the in-memory queue -- or, inside this
+     * thread's batch, mark it dirty and leave the rewrite to the
+     * batch's exit (see [batch]). Never throws: a failure lands
+     * in [lastSaveError] (see there for why). Callers hold this
+     * store's lock (every synchronized method does, the batch
+     * exit takes it for its save; [load] runs in init, before the
+     * store is shared).
      */
     private fun save() {
+        // Inside this thread's batch a mutation owes one save at
+        // the outermost exit, not a rewrite of its own (see
+        // batch). Checked before the path, so an in-memory store
+        // batches the same way and its exit save is the no-op
+        // below.
+        batchState.get()?.let {
+            it.dirty = true
+            return
+        }
         val file = path ?: return
         if (foreignFile) {
             lastSaveError = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
@@ -5830,21 +6083,13 @@ class PacketStore(
             return
         }
         try {
-            val byKey = LinkedHashMap<String, JsonValue>()
-            for ((key, entry) in entries) {
-                byKey["${key.first}:${key.second}"] = linkedMapOf<String, JsonValue>(
-                    "destination" to entry.destination,
-                    "packet" to entry.packet.toDict(),
-                    // Epoch seconds as a JSON number, as Python
-                    // writes it; milliseconds internally.
-                    "stored_at" to entry.storedAtMs / 1000.0,
-                    "attempts" to entry.attempts,
-                )
-            }
-            // CanonicalJson spells the same JSON object Python's
-            // json.dumps writes (sorted keys here; Python preserves
-            // insertion order — both load either).
-            val bytes = CanonicalJson.dumps(byKey).toByteArray(Charsets.UTF_8)
+            // The same JSON object Python's json.dumps writes
+            // (sorted keys here; Python preserves insertion order
+            // — both load either), joined from the entries' cached
+            // texts: byte-identical to spelling the whole queue
+            // again, at the cost of the entries that changed.
+            val bytes = serializeStore().toByteArray(Charsets.UTF_8)
+            wholeFileSaves += 1
             val dir = file.toAbsolutePath().parent
             Files.createDirectories(dir)
             val tmp = Files.createTempFile(dir, file.fileName.toString() + ".", ".tmp")
@@ -5940,12 +6185,18 @@ class PacketStore(
             // evicts the oldest OTHER entries -- the replaced entry
             // keeps its original stored_at and may itself be the
             // oldest, so it is the protected one.
+            // A fresh entry keeping the original stored_at and
+            // attempts: its cached serialization starts empty, so
+            // the better copy can never be saved as the stale
+            // one's text (see Entry).
             putEntry(
                 key,
-                existing.copy(
+                Entry(
                     destination = packet.destination,
                     packet = packet,
+                    storedAtMs = existing.storedAtMs,
                     bytes = encodedStoreBytes(packet),
+                    attempts = existing.attempts,
                 ),
             )
             evictPastCaps(key)
@@ -6006,7 +6257,12 @@ class PacketStore(
     fun markAttempt(packetId: String, origin: String? = null) {
         val keys = keysFor(packetId, origin)
         for (key in keys) {
-            entries[key]?.let { it.attempts += 1 }
+            entries[key]?.let {
+                it.attempts += 1
+                // The one in-place field change: the cached text
+                // spells the old count, so it goes with it.
+                it.serialized = null
+            }
         }
         if (keys.isNotEmpty()) save()
     }

@@ -537,7 +537,7 @@ pub fn decode_cbor(buf: &[u8]) -> Result<Value> {
 // keys, no spaces, ASCII-escaped strings, Python-style float
 // spelling. The spaced form (", " / ": ") is the JSON wire encoding.
 
-fn escape_json_string(s: &str, out: &mut String) {
+pub(crate) fn escape_json_string(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -573,7 +573,7 @@ fn escape_json_string(s: &str, out: &mut String) {
 /// notation unless the decimal point would sit at or before -4 or
 /// past 16, then exponential with a signed at-least-two-digit
 /// exponent; integral floats keep a trailing `.0` in fixed notation.
-fn format_json_float(value: f64) -> String {
+pub(crate) fn format_json_float(value: f64) -> String {
     if value.is_nan() {
         // No JSON spelling exists; the canonical signing form spells
         // it the way the reference does, and such a packet simply

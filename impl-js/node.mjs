@@ -4254,10 +4254,12 @@ export class MeshNode {
   // as they would have — except a relay copy with at most one hop
   // left, which can never deliver onward and is removed unsent
   // (see _retryPending). Each attempt is counted in the store
-  // before transmitting (and persisted), as the reference's
-  // router marks it; a packet that reaches at least one neighbor
-  // leaves the store. Returns the packet_ids that reached at
-  // least one neighbor; the rest stay queued.
+  // before transmitting, as the reference's router marks it,
+  // and the whole sweep persists in one atomic save at its exit
+  // (PacketStore.batch) instead of rewriting the queue file
+  // twice per packet; a packet that reaches at least one
+  // neighbor leaves the store. Returns the packet_ids that
+  // reached at least one neighbor; the rest stay queued.
   retryPending() {
     return this._retryPending(() => true);
   }
@@ -4266,37 +4268,53 @@ export class MeshNode {
     if (this._retrying) return [];
     this._retrying = true;
     try {
-      const sent = [];
-      for (const packet of this.store.allPending()) {
-        if (!worthRetrying(packet)) continue;
-        const relay =
-          packet.origin !== this.nodeId && !this._aliases.has(packet.origin);
-        if (relay && packet.ttl <= 1) {
-          // A relay copy with at most one hop left can never
-          // deliver onward: spending that hop would leave TTL 0
-          // (or less), which every receiver drops without
-          // delivery. The router no longer stores such a copy,
-          // but a legacy or hand-edited store file can still hold
-          // one. Remove it honestly — no transmission, and its id
-          // never joins the sent list — instead of sending a dead
-          // copy and reporting success, or retrying it until
-          // expiry. Own and alias copies are unchanged: an own
-          // TTL-1 packet still goes out at TTL 1 and can deliver
-          // to a neighbor in range.
-          this.store.remove(packet.packet_id, packet.origin);
-          continue;
-        }
-        const outgoing = relay ? packet.forwarded() : packet;
-        this.store.markAttempt(packet.packet_id, packet.origin);
-        if (this._transmitPacket(outgoing) > 0) {
-          this.store.remove(packet.packet_id, packet.origin);
-          sent.push(packet.packet_id);
-        }
-      }
-      return sent;
+      // One batch for the whole sweep, the expiry prune inside
+      // allPending() included: unbatched, marking and removing
+      // each packet rewrote the whole queue file twice per
+      // packet, quadratic in queue size. The attempt is still
+      // counted in memory before its transmission; it is only
+      // durable at the sweep's exit, so a crash mid-sweep leaves
+      // the pre-sweep file — delivered packets may be retried
+      // after restart (at-least-once, deduplication handles the
+      // copies), attempt increments may be lost, and no packet
+      // stored before the sweep is lost. A synchronous delivery
+      // that queues something back into this store mid-sweep is
+      // coalesced into the same save.
+      return this.store.batch(() => this._retrySweep(worthRetrying));
     } finally {
       this._retrying = false;
     }
+  }
+
+  _retrySweep(worthRetrying) {
+    const sent = [];
+    for (const packet of this.store.allPending()) {
+      if (!worthRetrying(packet)) continue;
+      const relay =
+        packet.origin !== this.nodeId && !this._aliases.has(packet.origin);
+      if (relay && packet.ttl <= 1) {
+        // A relay copy with at most one hop left can never
+        // deliver onward: spending that hop would leave TTL 0
+        // (or less), which every receiver drops without
+        // delivery. The router no longer stores such a copy,
+        // but a legacy or hand-edited store file can still hold
+        // one. Remove it honestly — no transmission, and its id
+        // never joins the sent list — instead of sending a dead
+        // copy and reporting success, or retrying it until
+        // expiry. Own and alias copies are unchanged: an own
+        // TTL-1 packet still goes out at TTL 1 and can deliver
+        // to a neighbor in range.
+        this.store.remove(packet.packet_id, packet.origin);
+        continue;
+      }
+      const outgoing = relay ? packet.forwarded() : packet;
+      this.store.markAttempt(packet.packet_id, packet.origin);
+      if (this._transmitPacket(outgoing) > 0) {
+        this.store.remove(packet.packet_id, packet.origin);
+        sent.push(packet.packet_id);
+      }
+    }
+    return sent;
   }
 
   // Retry queued packets whose path may exist again, on the beacon

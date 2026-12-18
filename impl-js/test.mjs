@@ -780,4 +780,225 @@ check("reassembly slot eviction under first-fragment flood", () => {
   }
 });
 
+
+// -- JSON string fast paths, against the slow spelling kept here ----
+// escapeJsonString and the strict parser's parseString slice runs
+// of ordinary characters instead of appending one by one (a large
+// packet is mostly one long run, and the character-by-character
+// versions were most of a store load's cost at the byte cap). The
+// oracles below are those character-by-character versions,
+// preserved verbatim in the check: the fast paths must spell,
+// accept, refuse and name error positions exactly as they did.
+// The conformance vectors above separately pin the wire bytes.
+
+function slowEscapeJsonString(s) {
+  let out = '"';
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    const ch = s[i];
+    if (ch === '"') out += '\\"';
+    else if (ch === "\\") out += "\\\\";
+    else if (ch === "\b") out += "\\b";
+    else if (ch === "\f") out += "\\f";
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\t") out += "\\t";
+    else if (code < 0x20 || code > 0x7e)
+      out += "\\u" + code.toString(16).padStart(4, "0");
+    else out += ch;
+  }
+  return out + '"';
+}
+
+// One JSON string literal through the old parseString, with the
+// strict parser's own trailing-character rule after it.
+function slowParseJsonString(text) {
+  let pos = 0;
+  const err = (m) => {
+    throw new Error(`malformed JSON: ${m} at ${pos}`);
+  };
+  pos++; // opening quote
+  let out = "";
+  for (;;) {
+    if (pos >= text.length) err("unterminated string");
+    const ch = text[pos++];
+    if (ch === '"') break;
+    if (ch === "\\") {
+      const esc = text[pos++];
+      const simple = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+      if (esc in simple) out += simple[esc];
+      else if (esc === "u") {
+        const hex = text.slice(pos, pos + 4);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) err("bad \\u escape");
+        out += String.fromCharCode(parseInt(hex, 16));
+        pos += 4;
+      } else err("bad escape");
+    } else if (ch.charCodeAt(0) < 0x20) {
+      err("raw control character in string");
+    } else {
+      out += ch;
+    }
+  }
+  while (pos < text.length && " \t\n\r".includes(text[pos])) pos++;
+  if (pos !== text.length) err("trailing characters");
+  return out;
+}
+
+function outcome(fn) {
+  try {
+    return { value: fn() };
+  } catch (error) {
+    return { error: error.message };
+  }
+}
+
+// Deterministic pseudo-random strings over an alphabet weighted
+// toward the boundaries: ordinary runs, quotes, backslashes,
+// controls, DEL, non-ASCII and both surrogate halves.
+function seededStrings(count, alphabet, maxLength) {
+  let state = 0x2f6e2b1;
+  const next = () =>
+    (state = (Math.imul(state, 1103515245) + 12345) & 0x7fffffff) /
+      0x80000000;
+  return Array.from({ length: count }, () =>
+    Array.from(
+      { length: Math.floor(next() * maxLength) },
+      () => alphabet[Math.floor(next() * alphabet.length)],
+    ).join(""),
+  );
+}
+
+check("JSON string spelling: run slicing equals character by character", () => {
+  const everyCodeUnit = Array.from({ length: 0x10000 }, (_, i) =>
+    String.fromCharCode(i),
+  ).join("");
+  const corpus = [
+    "",
+    "plain ordinary text 123 ~!@#$%^&*()_+-=[]{}|;':,.<>/?`",
+    everyCodeUnit,
+    // Every code unit again in slices, so runs start and end at
+    // every kind of boundary, not only where the whole string's
+    // runs happen to fall.
+    ...Array.from({ length: 256 }, (_, i) =>
+      everyCodeUnit.slice(i * 256, (i + 1) * 256),
+    ),
+    '"',
+    "\\",
+    '""""\\\\\\\\',
+    "\b\f\n\r\t\u0000\u000b\u001f\u007f",
+    "olá ☂ \u{1f600}\u{1f64f} éèê",
+    "\ud800",
+    "\udfff",
+    "\udfff\ud800", // reversed pair
+    "a\ud800b\udc00c",
+    "x".repeat(50_000),
+    "x".repeat(10_000) + '"' + "y".repeat(10_000) + "\\" + "é".repeat(1_000),
+    ...seededStrings(300, [
+      "a", "Z", "0", " ", "~", '"', "\\", "\n", "\t", "\u0000", "\u001f",
+      "\u007f", "é", "☂", "\ud83d", "\ude00", "\ud800", "\udfff", "/",
+    ], 200),
+  ];
+  for (const s of corpus) {
+    assert.equal(canonicalJson(s), slowEscapeJsonString(s));
+    assert.equal(canonicalJson(s, true), slowEscapeJsonString(s));
+    // As an object key and a value, the places packets carry it.
+    assert.equal(
+      canonicalJson({ [s]: s }),
+      "{" + slowEscapeJsonString(s) + ":" + slowEscapeJsonString(s) + "}",
+    );
+  }
+});
+
+check("strict JSON strings: same acceptance, refusal and positions", () => {
+  const valid = [
+    '""',
+    '"plain"',
+    '"\\"\\\\\\/\\b\\f\\n\\r\\t"',
+    '"\\u0000\\u0001\\u001f\\u0020\\u0022\\u005c\\u007e\\u007f"',
+    '"\\u00e9\\u00E9\\u2602\\uFFFF"',
+    '"\\ud83d\\ude00"', // surrogate pair
+    '"\\ud800"', // lone high
+    '"\\udfff"', // lone low
+    '"\\udfff\\ud800"', // reversed
+    '"raw é ☂ \u{1f600} \u007f \ud800 \udfff"',
+    '"\\nat the start"',
+    '"at the end\\n"',
+    '"\\u0061\\u0062"',
+    '"' + "x".repeat(50_000) + '"',
+    '"' + "x".repeat(10_000) + "\\n" + "é".repeat(5_000) + '\\""',
+    // Every code unit a raw string may carry, in one run.
+    '"' +
+      Array.from({ length: 0x10000 }, (_, i) => i)
+        .filter((i) => i >= 0x20 && i !== 0x22 && i !== 0x5c)
+        .map((i) => String.fromCharCode(i))
+        .join("") +
+      '"',
+  ];
+  const invalid = [
+    '"',
+    '"unterminated',
+    '"unterminated\\',
+    '"unterminated\\u12',
+    '"bad \\x escape"',
+    '"bad \\0 escape"',
+    "\"bad \\' escape\"",
+    '"bad \\u escape"',
+    '"\\uzzzz"',
+    '"\\u12g4"',
+    '"\\u123"',
+    '"\\u"',
+    '"a" trailing',
+    '"a""b"',
+    // Every raw control, alone and after an ordinary run.
+    ...Array.from({ length: 0x20 }, (_, i) => '"' + String.fromCharCode(i) + '"'),
+    ...Array.from(
+      { length: 0x20 },
+      (_, i) => '"ordinary run' + String.fromCharCode(i) + 'more"',
+    ),
+  ];
+  // Seeded mixtures of literal fragments, most of them malformed
+  // in some way: whatever each one is, both parsers must agree.
+  const mixtures = seededStrings(400, [
+    "a", "xy", " ", "é", "\\n", "\\u00e9", "\\u12", "\\x", "\\", '"',
+    "\u0001", "\u007f", "\ud800", "\\ud83d", "\\ude00", "/",
+  ], 30).map((body) => '"' + body + '"');
+
+  for (const text of [...valid, ...invalid, ...mixtures])
+    assert.deepEqual(
+      outcome(() => parseJsonStrict(text)),
+      outcome(() => slowParseJsonString(text)),
+      JSON.stringify(text.slice(0, 60)),
+    );
+  for (const text of valid) {
+    // Where the semantics coincide — one well-formed string
+    // literal, no repeated keys or float spellings in play —
+    // the platform parser is a third opinion.
+    assert.equal(parseJsonStrict(text), JSON.parse(text));
+  }
+  for (const text of invalid)
+    assert.ok("error" in outcome(() => parseJsonStrict(text)), text);
+
+  // Round trips over the spelling corpus's hard cases, and the
+  // same strings nested as keys and values.
+  const hard = [
+    "",
+    'quote " backslash \\ \b\f\n\r\t\u0000\u001f\u007f',
+    "olá ☂ \u{1f600}",
+    "\ud800 lone \udfff",
+    "x".repeat(20_000) + "é".repeat(1_000),
+  ];
+  for (const s of hard) {
+    assert.equal(parseJsonStrict(slowEscapeJsonString(s)), s);
+    assert.deepEqual(parseJsonStrict(canonicalJson({ [s]: [s, s] })), {
+      [s]: [s, s],
+    });
+  }
+  // The strict rules around strings are untouched: a repeated
+  // key spelled two ways is still repeated.
+  assert.throws(
+    () => parseJsonStrict('{"é": 1, "\\u00e9": 2}'),
+    /repeated JSON object key/,
+  );
+});
+
 console.log(`\n${checks} checks passed`);
