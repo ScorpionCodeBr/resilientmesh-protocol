@@ -597,6 +597,67 @@ fn cbor_container_entry_cap_exact_boundary() {
     }
 }
 
+/// The JSON packet entry cap (SPEC 2.2), exact boundary: the same
+/// 1,024 and counting as the CBOR cap -- an object member once,
+/// nested containers adding their own, strings not entries however
+/// structural-looking. The largest real JSON packet carries 21;
+/// without the cap a ~1 MB packet of ~450,000 items was built whole
+/// before any signature was checked. Wire packet only: the store
+/// file parses uncapped. The same constructed cases run in Python
+/// (tests/test_json_entry_cap.py), JavaScript and Kotlin.
+#[test]
+fn json_packet_entry_cap_exact_boundary() {
+    const CAP: usize = 1_024; // SPEC 2.2, spelled out: the test is the oracle
+    let zeros = |n: usize| format!("[{}]", vec!["0"; n].join(","));
+    let object = |n: usize| {
+        format!(
+            "{{{}}}",
+            (0..n)
+                .map(|i| format!("\"k{i}\":0"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    // Commas, brackets, a colon and an escaped quote, 10,000 times
+    // over, all inside one string: none of it is structure.
+    let junk = format!("\"{}\"", ",[{\\\"\\\\,:}]".repeat(10_000));
+    let at_cap = [
+        zeros(CAP),
+        object(CAP),
+        format!("[{},{}]", zeros(511), zeros(511)), // 2 + 511 + 511
+        format!("{{\"a\":{}}}", zeros(CAP - 1)),
+        format!("[{}]", vec!["[]"; CAP].join(",")),
+        format!("[{junk},\"{}\"]", "a".repeat(100_000)),
+    ];
+    for text in &at_cap {
+        assert!(
+            parse_json_strict_capped(text, Some(CAP)).is_ok(),
+            "{} bytes at the cap",
+            text.len()
+        );
+    }
+    let past_cap = [
+        zeros(CAP + 1),
+        object(CAP + 1),
+        format!("[{},{}]", zeros(511), zeros(512)),
+        format!("{{\"a\":{}}}", zeros(CAP)),
+        format!("[{}]", vec!["[]"; CAP + 1].join(",")),
+        format!("[{}]", vec![zeros(100); 100].join(",")), // 10,100 total
+    ];
+    for text in &past_cap {
+        let error = parse_json_strict_capped(text, Some(CAP))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("1024 container entries"), "{error}");
+    }
+    // The wire door itself, and the store shape uncapped.
+    let error = Packet::from_json_bytes(object(CAP + 1).as_bytes())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("1024 container entries"), "{error}");
+    assert!(parse_json_strict(&object(5_000)).is_ok());
+}
+
 #[test]
 fn coerced_ttl_text_in_cbor_packet_is_malformed() {
     let buf = mutated_packet(|entries| set_key(entries, 6, Value::text("5")));

@@ -201,8 +201,26 @@ object JsonParser {
      */
     private const val MAX_PARSE_DEPTH = 64
 
-    fun parse(text: String): JsonValue {
-        val parser = Parser(text)
+    /**
+     * Most container entries one JSON packet may carry in total
+     * (SPEC section 2.2) -- the same 1,024 as the CBOR frame cap,
+     * counted the same way: an object member once (key and value
+     * together), an array item once, nested containers adding
+     * their own, strings and scalars not entries however long.
+     * The largest JSON packet any encoder here produces carries
+     * 21, but payload extra fields from a newer sender are
+     * tolerated, so this is generous headroom. Without it the
+     * 1,000,000-byte packet cap still admitted hundreds of
+     * thousands of entries, materialized whole before any
+     * signature was checked (measured Dec/2026, on the reference
+     * machine, not a phone). Wire packet only: the
+     * store-and-forward file legitimately holds hundreds of
+     * packets and parses with no cap.
+     */
+    const val MAX_PACKET_ENTRIES = 1_024
+
+    fun parse(text: String, maxEntries: Int? = null): JsonValue {
+        val parser = Parser(text, maxEntries)
         val value = parser.parseValue()
         parser.skipWhitespace()
         if (parser.pos != text.length) {
@@ -211,8 +229,19 @@ object JsonParser {
         return value
     }
 
-    private class Parser(val text: String) {
+    private class Parser(val text: String, val maxEntries: Int?) {
         var pos = 0
+        var entries = 0
+
+        /** One container entry starting, charged before it is built. */
+        fun chargeEntry() {
+            entries++
+            if (maxEntries != null && entries > maxEntries) {
+                throw IllegalArgumentException(
+                    "JSON packet carries more than $maxEntries container entries"
+                )
+            }
+        }
 
         fun skipWhitespace() {
             while (pos < text.length && text[pos] in " \t\n\r") pos++
@@ -253,6 +282,7 @@ object JsonParser {
                 return map
             }
             while (true) {
+                chargeEntry()
                 skipWhitespace()
                 val key = parseString()
                 skipWhitespace()
@@ -295,6 +325,7 @@ object JsonParser {
                 return list
             }
             while (true) {
+                chargeEntry()
                 list.add(parseValue(depth + 1))
                 skipWhitespace()
                 when {

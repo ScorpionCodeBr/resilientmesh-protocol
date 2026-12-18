@@ -86,6 +86,26 @@ MAX_PACKET_BYTES = 1_000_000
 # not a value), checked before json.loads ever sees the text.
 MAX_JSON_DEPTH = 64
 
+# Most container entries one JSON packet may carry in total (SPEC
+# section 2.2) -- the same 1,024 the CBOR frame cap declares
+# (MAX_FRAME_ENTRIES in rmp/cborframe.py), counted the same way:
+# the sum over every object and array in the packet of that
+# container's entries, an object member counting once (its key and
+# value are not two), nested containers adding their own, strings
+# and scalars not entries however long. JSON keys are strings, so
+# no container can hide in a key. The largest JSON packet any
+# encoder here produces carries 21 (a payment-intent packet: the
+# eleven v1 fields, the one-key payload, the intent's 9 fields),
+# but payload extra fields from a newer sender are tolerated, so
+# this is generous headroom, not a fit. Without it the
+# 1,000,000-byte packet cap still admitted ~450,000 array items or
+# 100,000 small objects whose parse cost tens to over a hundred
+# milliseconds of CPU before any signature was checked (measured
+# Dec/2026). This caps the wire packet only: the store-and-forward
+# file and the payment queue legitimately hold hundreds of packets
+# and thousands of entries, and their loads never call the check.
+MAX_JSON_PACKET_ENTRIES = 1_024
+
 # One JSON token: a whole string (brackets inside a message text are
 # not structure), one structural character, or a scalar run.
 _JSON_STRING = r'"[^"\\]*(?:\\.[^"\\]*)*"'
@@ -152,6 +172,66 @@ def json_nesting_too_deep(text: str) -> bool:
             value_next = False
     return False
 
+
+
+def json_packet_entries_too_many(text: str) -> bool:
+    """True when `text` carries more than `MAX_JSON_PACKET_ENTRIES`
+    container entries in total, counted exactly as the other three
+    implementations' strict parsers count while parsing (an object
+    member once, an array item once, nested containers adding
+    their own, a repeated key still an entry in the text -- it is
+    malformed either way). Brackets, commas and colons inside a
+    string are not structure, escapes included. Best effort on
+    malformed text -- `json.loads` is still the judge of validity
+    -- but never a false verdict on well-formed JSON.
+
+    Two phases, like the depth check above: entries never outnumber
+    the commas plus the containers (each non-empty container holds
+    its commas plus one), so three C-speed counts clear an honest
+    packet without a scan, and only a text that could pass the cap
+    pays the exact token scan, which stops at the entry that
+    crosses it instead of counting a hostile frame whole."""
+    if (
+        text.count(",") + text.count("{") + text.count("[")
+        <= MAX_JSON_PACKET_ENTRIES
+    ):
+        return False
+    entries = 0
+    stack: list[str] = []
+    value_next = True  # the next token starts a value, not a key
+    key_next = False  # the next string is an object key
+    for match in _JSON_TOKEN.finditer(text):
+        token = match.group()
+        if token == "{" or token == "[":
+            if value_next and stack and stack[-1] == "[":
+                entries += 1  # this container is an array item
+                if entries > MAX_JSON_PACKET_ENTRIES:
+                    return True
+            stack.append(token)
+            value_next = token == "["
+            key_next = token == "{"
+        elif token == "}" or token == "]":
+            if stack:
+                stack.pop()
+            value_next = key_next = False
+        elif token == ",":
+            value_next = bool(stack) and stack[-1] == "["
+            key_next = bool(stack) and stack[-1] == "{"
+        elif token == ":":
+            value_next = True
+            key_next = False
+        elif key_next and token.startswith('"'):
+            entries += 1  # one object member, key and value together
+            if entries > MAX_JSON_PACKET_ENTRIES:
+                return True
+            key_next = False
+        else:  # a string value or a scalar
+            if value_next and stack and stack[-1] == "[":
+                entries += 1
+                if entries > MAX_JSON_PACKET_ENTRIES:
+                    return True
+            value_next = False
+    return False
 
 
 class PacketType(str, Enum):
@@ -523,6 +603,20 @@ class Packet:
 
         try:
             text = raw.decode("utf-8")
+            if json_packet_entries_too_many(text):
+                # The JSON twin of the CBOR entry cap (SPEC 2.2):
+                # refused before the entries are materialized, in
+                # all four implementations. Wire packet only --
+                # the store and payment-queue files hold many
+                # packets and are never capped here. Checked
+                # before the depth scan, which walks every
+                # bracket: nesting that deep carries that many
+                # entries too, so this refuses it at entry 1,025
+                # instead of after a whole-frame walk.
+                raise ValueError(
+                    f"JSON packet carries more than "
+                    f"{MAX_JSON_PACKET_ENTRIES} container entries"
+                )
             if json_nesting_too_deep(text):
                 # The other three parsers reject a value deeper
                 # than 64 levels; accepting it here relayed what

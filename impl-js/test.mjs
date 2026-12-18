@@ -37,6 +37,7 @@ import {
   isoToMicros,
   microsToIso,
   nodeIdFromPublicKey,
+  parseJsonStrict,
 } from "./rmp.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -364,6 +365,51 @@ expectMalformed("nesting deeper than 64 is malformed", () => {
     header[0] = 0xba;
     header.writeUInt32BE(200000, 1);
     assert.throws(() => decodeCbor(header), /1024 container entries/);
+  });
+}
+
+// The JSON packet entry cap (SPEC 2.2), exact boundary: the same
+// 1,024 and counting as the CBOR cap above -- an object member once,
+// nested containers adding their own, strings not entries however
+// structural-looking. The largest real JSON packet carries 21;
+// without the cap a ~1 MB packet of ~450,000 items was parsed whole
+// before any signature was checked. Wire packet only: the store
+// file parses uncapped. The same constructed cases run in Python
+// (tests/test_json_entry_cap.py), Rust and Kotlin.
+{
+  const CAP = 1024; // SPEC 2.2, spelled out: the test is the oracle
+  const zeros = (n) => "[" + Array(n).fill("0").join(",") + "]";
+  const object = (n) =>
+    "{" + Array.from({ length: n }, (_, i) => `"k${i}":0`).join(",") + "}";
+  const junk = JSON.stringify(',[{"\\,:}]'.repeat(10000));
+  const atCap = [
+    zeros(CAP),
+    object(CAP),
+    `[${zeros(511)},${zeros(511)}]`, // 2 + 511 + 511
+    `{"a":${zeros(CAP - 1)}}`,
+    "[" + Array(CAP).fill("[]").join(",") + "]",
+    `[${junk},"${"a".repeat(100000)}"]`,
+  ];
+  const pastCap = [
+    zeros(CAP + 1),
+    object(CAP + 1),
+    `[${zeros(511)},${zeros(512)}]`,
+    `{"a":${zeros(CAP)}}`,
+    "[" + Array(CAP + 1).fill("[]").join(",") + "]",
+    "[" + Array(100).fill(zeros(100)).join(",") + "]", // 10,100 total
+  ];
+  check("JSON packet at the 1,024-entry cap parses", () => {
+    for (const text of atCap) assert.notEqual(parseJsonStrict(text, CAP), null);
+  });
+  check("JSON packet past the 1,024-entry cap is malformed", () => {
+    for (const text of pastCap)
+      assert.throws(() => parseJsonStrict(text, CAP), /1024 container entries/);
+    // The wire door itself, and the store shape uncapped.
+    assert.throws(
+      () => Packet.fromJsonBytes(Buffer.from(object(CAP + 1))),
+      /1024 container entries/,
+    );
+    assert.equal(Object.keys(parseJsonStrict(object(5000))).length, 5000);
   });
 }
 

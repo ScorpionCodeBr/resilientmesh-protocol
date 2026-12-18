@@ -406,10 +406,24 @@ export function canonicalJson(value, spaced = false) {
 // Strict JSON parsing for the packet encoding: repeated keys (at any
 // level) and the NaN/Infinity literals are malformed (SPEC 2.2), and
 // a float spelling (5.0, 5e0) stays a float so exact-type checks can
-// reject it where an integer is required.
-export function parseJsonStrict(text) {
+// reject it where an integer is required. `maxEntries`, when given,
+// caps the container entries in total -- an object member once (key
+// and value together), an array item once, nested containers adding
+// their own, strings and scalars not entries -- charged as each
+// entry starts, so the entry that crosses the cap is refused before
+// it is materialized. Only the wire packet passes it (the same
+// 1,024 as the CBOR frame cap, SPEC 2.2; the largest JSON packet
+// any encoder here produces carries 21): the store-and-forward file
+// legitimately holds hundreds of packets and parses uncapped.
+export function parseJsonStrict(text, maxEntries = null) {
   let pos = 0;
+  let entries = 0;
   const err = (m) => fail(`malformed JSON: ${m} at ${pos}`);
+  function chargeEntry() {
+    entries++;
+    if (maxEntries !== null && entries > maxEntries)
+      fail(`JSON packet carries more than ${maxEntries} container entries`);
+  }
   function skipWs() {
     while (pos < text.length && " \t\n\r".includes(text[pos])) pos++;
   }
@@ -432,6 +446,7 @@ export function parseJsonStrict(text) {
     skipWs();
     if (text[pos] === "}") { pos++; return obj; }
     for (;;) {
+      chargeEntry();
       skipWs();
       if (text[pos] !== '"') err("object key is not a string");
       const key = parseString();
@@ -453,6 +468,7 @@ export function parseJsonStrict(text) {
     skipWs();
     if (text[pos] === "]") { pos++; return items; }
     for (;;) {
+      chargeEntry();
       items.push(parseValue(depth + 1));
       skipWs();
       if (text[pos] === ",") { pos++; continue; }
@@ -883,7 +899,7 @@ export class Packet {
     } catch {
       fail("JSON packet is not valid UTF-8");
     }
-    return Packet.fromDict(parseJsonStrict(text));
+    return Packet.fromDict(parseJsonStrict(text, MAX_FRAME_ENTRIES));
   }
 
   // Rebuild a packet from its JSON dict form (toDict), with the

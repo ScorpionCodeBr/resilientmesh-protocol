@@ -1,7 +1,9 @@
 package br.dev.scorpioncode.rmp
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class CanonicalJsonTest {
@@ -150,6 +152,60 @@ class CanonicalJsonTest {
         assertThrows(IllegalArgumentException::class.java) {
             JsonParser.parse("""{"payload": {"text": "evil", "text": "hi"}}""")
         }
+    }
+
+    @Test
+    fun `json packet entry cap exact boundary`() {
+        // SPEC 2.2: the same 1,024 and counting as the CBOR frame
+        // cap -- an object member once, nested containers adding
+        // their own, strings not entries however structural-looking.
+        // The largest real JSON packet carries 21; without the cap a
+        // ~1 MB packet of ~450,000 items was built whole before any
+        // signature was checked. Wire packet only: the store file
+        // parses uncapped. The same constructed cases run in Python
+        // (tests/test_json_entry_cap.py), JavaScript and Rust.
+        val cap = 1_024 // SPEC 2.2, spelled out: the test is the oracle
+        fun zeros(n: Int) = "[" + List(n) { "0" }.joinToString(",") + "]"
+        fun obj(n: Int) =
+            "{" + (0 until n).joinToString(",") { "\"k$it\":0" } + "}"
+        val junk = "\"" + ",[{\\\"\\\\,:}]".repeat(10_000) + "\""
+        val atCap = listOf(
+            zeros(cap),
+            obj(cap),
+            "[${zeros(511)},${zeros(511)}]", // 2 + 511 + 511
+            "{\"a\":${zeros(cap - 1)}}",
+            "[" + List(cap) { "[]" }.joinToString(",") + "]",
+            "[$junk,\"${"a".repeat(100_000)}\"]",
+        )
+        for (text in atCap) {
+            assertNotNull(JsonParser.parse(text, cap))
+        }
+        val pastCap = listOf(
+            zeros(cap + 1),
+            obj(cap + 1),
+            "[${zeros(511)},${zeros(512)}]",
+            "{\"a\":${zeros(cap)}}",
+            "[" + List(cap + 1) { "[]" }.joinToString(",") + "]",
+            "[" + List(100) { zeros(100) }.joinToString(",") + "]", // 10,100
+        )
+        for (text in pastCap) {
+            val error = assertThrows(IllegalArgumentException::class.java) {
+                JsonParser.parse(text, cap)
+            }
+            assertTrue(
+                error.message!!.contains("1024 container entries"), error.message
+            )
+        }
+        // The wire door itself, and the store shape uncapped.
+        val wire = assertThrows(IllegalArgumentException::class.java) {
+            RmpPacket.fromJsonBytes(obj(cap + 1).toByteArray(Charsets.UTF_8))
+        }
+        assertTrue(
+            wire.message!!.contains("1024 container entries"), wire.message
+        )
+        assertEquals(
+            5_000, (JsonParser.parse(obj(5_000)) as Map<*, *>).size
+        )
     }
 
     @Test

@@ -79,7 +79,7 @@ All four implementations consume the same file in their test suites:
 The JavaScript implementation (`impl-js/`, Dec/2026) is the third,
 independent one: written from the SPEC and these vectors rather than
 by transliterating the Python or Kotlin code, it decodes, verifies
-and re-encodes every vector byte-identically — 79 checks, including
+and re-encodes every vector byte-identically — 81 checks, including
 the SPEC 2.2 negative cases (repeated keys, trailing bytes,
 indefinite lengths, tags, `undefined`, invalid UTF-8, coerced field
 types, non-canonical base64, missing/mismatched `ttl_proof`,

@@ -695,12 +695,33 @@ pub fn canonical_json(value: &Value, spaced: bool) -> Result<String> {
 struct JsonParser<'a> {
     chars: Vec<char>,
     pos: usize,
+    /// Container entries seen so far, and the cap on them when the
+    /// caller is the wire packet (SPEC 2.2). `None` parses uncapped:
+    /// the store-and-forward file legitimately holds hundreds of
+    /// packets and thousands of entries.
+    entries: usize,
+    max_entries: Option<usize>,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
 impl JsonParser<'_> {
     fn err<T>(&self, message: &str) -> Result<T> {
         fail(format!("malformed JSON: {message} at {}", self.pos))
+    }
+
+    /// One container entry starting: an object member (key and value
+    /// together) or an array item, charged before it is built, so
+    /// the entry that crosses the cap is refused unmaterialized.
+    fn charge_entry(&mut self) -> Result<()> {
+        self.entries += 1;
+        if let Some(cap) = self.max_entries {
+            if self.entries > cap {
+                return fail(format!(
+                    "JSON packet carries more than {cap} container entries"
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn peek(&self) -> Option<char> {
@@ -755,6 +776,7 @@ impl JsonParser<'_> {
             return Ok(Value::Map(entries));
         }
         loop {
+            self.charge_entry()?;
             self.skip_ws();
             if self.peek() != Some('"') {
                 return self.err("object key is not a string");
@@ -791,6 +813,7 @@ impl JsonParser<'_> {
             return Ok(Value::Array(items));
         }
         loop {
+            self.charge_entry()?;
             items.push(self.parse_value(depth + 1)?);
             self.skip_ws();
             match self.peek() {
@@ -945,9 +968,25 @@ impl JsonParser<'_> {
 /// characters and bad escapes are malformed. Float spellings stay
 /// [`Value::Float`]; integers stay [`Value::Int`].
 pub fn parse_json_strict(text: &str) -> Result<Value> {
+    parse_json_strict_capped(text, None)
+}
+
+/// [`parse_json_strict`] with a cap on container entries in total
+/// (SPEC 2.2): an object member counts once, an array item once,
+/// nested containers add their own, strings and scalars are not
+/// entries however long. Only the wire packet passes a cap -- the
+/// same 1,024 as the CBOR frame cap, against 21 for the largest
+/// JSON packet any encoder here produces -- because a ~1 MB packet
+/// of hundreds of thousands of entries was materialized whole
+/// before any signature was checked (measured Dec/2026). The text
+/// is still collected into chars first, so work proportional to the
+/// bytes themselves is not bounded by this, only the entries.
+pub fn parse_json_strict_capped(text: &str, max_entries: Option<usize>) -> Result<Value> {
     let mut parser = JsonParser {
         chars: text.chars().collect(),
         pos: 0,
+        entries: 0,
+        max_entries,
         _marker: std::marker::PhantomData,
     };
     let value = parser.parse_value(0)?;
@@ -1690,7 +1729,7 @@ impl Packet {
             Ok(t) => t,
             Err(_) => return fail("JSON packet is not valid UTF-8"),
         };
-        Packet::from_dict(&parse_json_strict(text)?)
+        Packet::from_dict(&parse_json_strict_capped(text, Some(MAX_FRAME_ENTRIES))?)
     }
 
     /// Rebuild a packet from its JSON dict form ([`Packet::to_dict`]),

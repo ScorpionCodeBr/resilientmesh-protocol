@@ -362,7 +362,9 @@ class RmpPacket(
         /** Rebuild a packet from its JSON encoding (version 1). */
         fun fromJsonBytes(raw: ByteArray): RmpPacket {
             val parsed = try {
-                JsonParser.parse(raw.toString(Charsets.UTF_8))
+                JsonParser.parse(
+                    raw.toString(Charsets.UTF_8), JsonParser.MAX_PACKET_ENTRIES
+                )
             } catch (e: Exception) {
                 throw IllegalArgumentException("packet is not valid JSON: ${e.message}", e)
             }
