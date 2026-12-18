@@ -24,7 +24,7 @@
 > custo medido igual ao caminho mais curto). Desde a v0.6 há também um **app Android** (Kotlin)
 > com transportes reais de BLE e Wi-Fi Direct e uma tela única — o APK
 > agora **compila aqui**, mas **nunca foi instalado nem rodado num
-> celular**: o núcleo Kotlin está verificado (411 testes,
+> celular**: o núcleo Kotlin está verificado (416 testes,
 > formato de fio idêntico ao Python). Ver
 > [`android/BUILD.md`](android/BUILD.md) e
 > [`docs/FIELD_TEST.md`](docs/FIELD_TEST.md). Os transportes de rádio
@@ -127,7 +127,14 @@ store-and-forward até o destino ser provado alcançável. "Queued
 for retry" sem "sent to" significa que nenhum vizinho conhecido
 foi alcançado e o pacote está só guardado, retentado quando um
 vizinho aparecer. `/msg` também aceita prefixo único do
-`node_id`. `keygen` recusa sobrescrever identidade existente
+`node_id`. A fila é limitada por quantidade e por
+bytes (500 pacotes e 8.000.000 de bytes de pacotes JSON codificados,
+os mais antigos descartados primeiro, sem cota por origem — SPEC,
+seção 4.3), e um arquivo de fila que não pode ser escrito (disco
+cheio, por exemplo) nunca derruba um envio ou um recebimento: o
+pacote fica na fila em memória, a CLI avisa "queued in memory only"
+na hora, e reiniciar antes do próximo salvamento bem-sucedido o
+perderia. `keygen` recusa sobrescrever identidade existente
 (`--force` só para substituir de verdade).
 
 As outras implementações têm quickstarts próprios:
@@ -162,7 +169,7 @@ android/        app Android (1.0.0) — Kotlin, rádios reais; o APK
                 compila aqui (ver android/BUILD.md), mas nunca foi
                 instalado nem rodado num celular
   core/          porte em Kotlin puro de rmp/ (formato de fio idêntico,
-                 411 testes) — MeshNode, Packet, Cbor, Crypto, Fragment,
+                 416 testes) — MeshNode, Packet, Cbor, Crypto, Fragment,
                  Ack, Presence, Rotation, Routing, Transport (interface)
   app/           transportes BLE + Wi-Fi Direct, MeshService em primeiro
                  plano, tela única (vizinhos, inbox, envio, SOS)

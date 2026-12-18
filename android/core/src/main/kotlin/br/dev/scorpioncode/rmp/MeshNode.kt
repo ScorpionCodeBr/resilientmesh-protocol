@@ -5039,16 +5039,22 @@ class Router(
 //
 // Semantics, as in the reference: entries expire after
 // [PacketStore.maxAgeSeconds] (24 h default) and the queue holds at
-// most [PacketStore.maxPackets] (500 default), oldest evicted
-// first; expiry is lazy (pruned on add/pendingFor/allPending/
+// most [PacketStore.maxPackets] (500 default) and
+// [PacketStore.maxBytes] of encoded JSON packets (8,000,000
+// default -- the count cap alone allowed 500 maximum-size packets,
+// ~500 MB rewritten whole on every change), oldest evicted first
+// past either cap and the just-stored packet always kept, even
+// alone past the byte cap; expiry is lazy (pruned on add/pendingFor/allPending/
 // destinations/size, not on contains) and also applied on load,
 // where already-expired entries are dropped (not counted as
 // evictions), a future stored_at is clamped to now so it cannot
 // evade expiry (a surviving clamp is written back during load,
 // so a shutdown with no mutating call cannot leave the future
-// value on disk for the next restart to re-clamp), and the cap
-// is enforced keeping the newest
-// entries (cap evictions on load count in `evicted`). Saved
+// value on disk for the next restart to re-clamp), and both caps
+// are enforced keeping the newest
+// entries (cap evictions on load count in `evicted`; a valid
+// pre-upgrade queue past the byte cap loads and trims once, it is
+// never quarantined for its size). Saved
 // files are owner-only where POSIX modes exist. A copy of a stored
 // packet with more TTL left replaces the stored one, keeping the
 // original stored_at and attempt count; a copy with as much or less
@@ -5080,6 +5086,14 @@ class Router(
 const val DEFAULT_MAX_AGE_SECONDS = 24 * 3600
 const val DEFAULT_MAX_PACKETS = 500
 
+/** How many encoded JSON packet bytes the store-and-forward queue
+ * holds in total: the same memorable bound as [MAX_INBOX_BYTES].
+ * Eight maximum-size packets or 500 ordinary ones, whichever cap
+ * lands first, so the whole-file rewrite on every change is
+ * bounded near 8 MB instead of ~500 MB. A store option only, not
+ * a node option, in all four implementations. */
+const val DEFAULT_MAX_STORE_BYTES = 8_000_000
+
 class PacketStore(
     val maxAgeSeconds: Int = DEFAULT_MAX_AGE_SECONDS,
     val maxPackets: Int = DEFAULT_MAX_PACKETS,
@@ -5088,11 +5102,24 @@ class PacketStore(
     // only (the default). Last, so existing positional callers keep
     // their meaning; new callers pass it by name.
     val path: Path? = null,
+    // The byte budget (see [DEFAULT_MAX_STORE_BYTES]). Last, like
+    // `path`, so existing positional callers keep their meaning.
+    // No constructor refusal, exactly as `maxPackets` has none
+    // here (the node refuses a maxPending below 1; a directly
+    // built store does not): a cap below 1 is coerced to 0 where
+    // it is enforced, and the newest packet is still kept alone,
+    // so a zero or negative budget means "the newest only", never
+    // a crash and never an unbounded queue.
+    val maxBytes: Int = DEFAULT_MAX_STORE_BYTES,
 ) {
     private data class Entry(
         val destination: String,
         val packet: RmpPacket,
         val storedAtMs: Long,
+        // The packet's encoded JSON size, cached in memory only:
+        // the file format is unchanged, so old files load and the
+        // size is re-measured from the packet itself.
+        val bytes: Int,
         var attempts: Int = 0,
     )
 
@@ -5102,6 +5129,88 @@ class PacketStore(
     // one — the retry then sent the wrong packet, or never sent the
     // genuine one.
     private val entries = LinkedHashMap<Pair<String, String>, Entry>()
+
+    // Sum of the entries' cached sizes. Long, not Int: the cap is
+    // 8 MB, but a pre-upgrade file can sum ~500 MB (or more, hand
+    // grown) before load trims it, and the accounting must not
+    // wrap on the way there.
+    private var totalBytes: Long = 0
+
+    /**
+     * Encoded JSON bytes currently queued (the sum charged
+     * against [maxBytes]). Reading prunes expired entries first,
+     * as [size] does, so the total never counts a packet the
+     * queue no longer holds.
+     */
+    val storedBytes: Long
+        @Synchronized get() {
+            prune()
+            return totalBytes
+        }
+
+    /**
+     * The size a packet charges against the byte budget: its
+     * encoded JSON length, in all four implementations, because
+     * the store file is JSON -- deliberately not the inbox's
+     * CBOR-preferred measure. `dumpsSpaced` spells what Python's
+     * `json.dumps(sort_keys=True)` spells (sorted keys, ", " and
+     * ": " separators, ASCII escapes, Python float repr), so the
+     * same packet charges the same bytes here as in the reference.
+     *
+     * Throws [IllegalArgumentException] for a packet JSON cannot
+     * spell (a wrong-length ttl_proof, raw bytes in the payload):
+     * nothing unmeasurable is ever stored, and no stored entry
+     * silently charges 0. A packet the node stores always
+     * measures -- a relay copy verified first, which needs the
+     * same JSON spelling for its signature, and an originated
+     * packet was signed over it -- so this refuses only direct
+     * misuse, before any mutation, instead of the old behavior
+     * (kept in memory, then poisoning every later save, whose
+     * `toDict` threw the same way and was recorded).
+     */
+    private fun encodedStoreBytes(packet: RmpPacket): Int =
+        packet.toJsonBytes().size
+
+    /** Insert or replace an entry, keeping [totalBytes] exact. */
+    private fun putEntry(key: Pair<String, String>, entry: Entry) {
+        entries.put(key, entry)?.let { totalBytes -= it.bytes }
+        totalBytes += entry.bytes
+    }
+
+    /** Remove an entry if present, keeping [totalBytes] exact. */
+    private fun removeEntry(key: Pair<String, String>) {
+        entries.remove(key)?.let { totalBytes -= it.bytes }
+    }
+
+    /**
+     * Evict oldest first until both caps hold -- a loop, not one
+     * eviction, because one large packet can put the queue many
+     * packets past the byte cap. Oldest is by stored_at, ties in
+     * insertion order, as the count cap always read it. The
+     * [protected] entry (the one just added or replaced, or the
+     * newest on load) is never the one dropped, and the loop
+     * stops at one entry: the newest packet is kept even when it
+     * alone exceeds the cap, exactly as the inbox keeps the
+     * just-delivered message. Evictions count in [evicted].
+     * There is no per-origin quota: a flood of large packets
+     * evicts honest queued mail faster than the count cap did,
+     * the same trust model as before, declared rather than
+     * smuggled into a new rule here.
+     */
+    private fun evictPastCaps(protected: Pair<String, String>?) {
+        val countCap = maxPackets.coerceAtLeast(0)
+        val byteCap = maxBytes.coerceAtLeast(0).toLong()
+        while (entries.size > 1 &&
+            (entries.size > countCap || totalBytes > byteCap)
+        ) {
+            val oldest = entries.entries
+                .filter { it.key != protected }
+                .minByOrNull { it.value.storedAtMs }
+                ?.key ?: break
+            removeEntry(oldest)
+            evicted += 1
+        }
+    }
 
     /**
      * Queued packets evicted to make room (oldest first) since this
@@ -5116,14 +5225,18 @@ class PacketStore(
     /**
      * The last save failure, if the file could not be written (the
      * in-memory queue still holds the packets; only a restart would
-     * lose them). The reference raises a save failure from the
-     * mutating call, but the node's receive/send paths return
-     * statuses, not errors, and run on radio callback threads — an
-     * exception escaping `add` there would kill the callback that
-     * was delivering a packet. So the failure is recorded here for
-     * the caller to surface instead of vanishing (the Rust store's
-     * `last_save_error` approach), and cleared by the next
-     * successful save.
+     * lose them). A store mutation never throws for I/O, in any
+     * implementation: the packet was already relayed or queued by
+     * the caller, the node's receive/send paths return statuses,
+     * not errors, and run on radio callback threads — an exception
+     * escaping `add` there would kill the callback that was
+     * delivering a packet and protect nothing. So the failure is
+     * recorded here for the caller to surface instead of vanishing
+     * (the Rust store's `last_save_error` approach), the in-memory
+     * queue stays authoritative, and the next successful save
+     * persists everything and clears it. Nothing retries the save
+     * until that next mutation, and a restart before it loses the
+     * in-memory queue: this error is the only signal.
      */
     @Volatile
     var lastSaveError: String? = null
@@ -5238,13 +5351,27 @@ class PacketStore(
             } catch (e: Exception) {
                 continue
             }
+            // Measured from the packet itself (the file carries no
+            // size); an entry JSON cannot re-spell is dropped like
+            // any other malformed entry, never stored unmeasured
+            // and never a crash out of construction.
+            val bytes = try {
+                encodedStoreBytes(packet)
+            } catch (e: Exception) {
+                continue
+            }
             // A repeated rekeyed entry overwrites in place, keeping
-            // the first insertion position (the reference's dict).
-            entries[packet.origin to packet.packetId] = Entry(
-                destination = packet.destination,
-                packet = packet,
-                storedAtMs = Math.round(storedAtSeconds * 1000.0),
-                attempts = attempts,
+            // the first insertion position (the reference's dict),
+            // and putEntry un-accounts the entry it replaced.
+            putEntry(
+                packet.origin to packet.packetId,
+                Entry(
+                    destination = packet.destination,
+                    packet = packet,
+                    storedAtMs = Math.round(storedAtSeconds * 1000.0),
+                    bytes = bytes,
+                    attempts = attempts,
+                ),
             )
         }
         // The file is not trusted to respect this store's limits: it
@@ -5265,7 +5392,10 @@ class PacketStore(
                 // a stored_at far in the past (even one that
                 // saturated to Long.MIN_VALUE above) cannot wrap
                 // the age negative and survive.
-                entry.storedAtMs < expiryCutoffMs -> iterator.remove()
+                entry.storedAtMs < expiryCutoffMs -> {
+                    totalBytes -= entry.bytes
+                    iterator.remove()
+                }
                 // A future stored_at would evade expiry until that
                 // future time plus the full max age; clamp it to
                 // now, so the entry ages from load like any other.
@@ -5275,24 +5405,25 @@ class PacketStore(
                 }
             }
         }
-        val cap = maxPackets.coerceAtLeast(0)
-        if (entries.size > cap) {
-            // Keep the newest by stored_at; on a tie the
-            // later-inserted entry wins (it is the more recent
-            // arrival when the timestamps cannot tell them apart).
-            // Survivors keep their original insertion order.
-            val survivors = entries.entries.withIndex()
-                .sortedWith(
-                    compareByDescending<IndexedValue<Map.Entry<Pair<String, String>, Entry>>> {
-                        it.value.value.storedAtMs
-                    }.thenByDescending { it.index },
-                )
-                .take(cap)
-                .map { it.value.key }
-                .toSet()
-            evicted += entries.size - cap
-            entries.keys.retainAll(survivors)
-        }
+        // Both caps, keeping the newest: the same eviction loop
+        // add runs, protecting the newest entry by stored_at (on
+        // a tie the later-inserted one, the more recent arrival
+        // when the timestamps cannot tell them apart), so a single
+        // newest packet larger than the whole byte cap loads alone
+        // instead of being dropped. Survivors keep their original
+        // insertion order, and cap evictions count in `evicted`.
+        // No file-size pre-check quarantines an oversized queue: a
+        // legitimate pre-upgrade file parses whole once -- that
+        // one-time parse cost is the declared residual -- and
+        // trims here.
+        val newest = entries.entries.withIndex()
+            .maxWithOrNull(
+                compareBy<IndexedValue<Map.Entry<Pair<String, String>, Entry>>> {
+                    it.value.value.storedAtMs
+                }.thenBy { it.index },
+            )
+            ?.value?.key
+        evictPastCaps(newest)
         if (clampedKeys.any { it in entries }) {
             // A surviving clamp must reach the file during load,
             // before construction returns: clamping only in
@@ -5458,19 +5589,30 @@ class PacketStore(
         val existing = entries[key]
         if (existing != null) {
             if (packet.ttl <= existing.packet.ttl) return false
-            entries[key] = existing.copy(
-                destination = packet.destination,
-                packet = packet,
+            // Measured before any mutation (see encodedStoreBytes),
+            // then re-accounted: the key is only (origin,
+            // packet_id), so an id-reusing better copy can swap a
+            // small packet for a maximum-size one, and the loop
+            // evicts the oldest OTHER entries -- the replaced entry
+            // keeps its original stored_at and may itself be the
+            // oldest, so it is the protected one.
+            putEntry(
+                key,
+                existing.copy(
+                    destination = packet.destination,
+                    packet = packet,
+                    bytes = encodedStoreBytes(packet),
+                ),
             )
+            evictPastCaps(key)
             save()
             return true
         }
-        if (entries.size >= maxPackets) {
-            val oldest = entries.minByOrNull { it.value.storedAtMs }?.key ?: return false
-            entries.remove(oldest)
-            evicted += 1
-        }
-        entries[key] = Entry(packet.destination, packet, clockMs())
+        putEntry(
+            key,
+            Entry(packet.destination, packet, clockMs(), encodedStoreBytes(packet)),
+        )
+        evictPastCaps(key)
         save()
         return true
     }
@@ -5521,7 +5663,7 @@ class PacketStore(
     @Synchronized
     fun remove(packetId: String, origin: String? = null): Boolean {
         val keys = keysFor(packetId, origin)
-        for (key in keys) entries.remove(key)
+        for (key in keys) removeEntry(key)
         if (keys.isNotEmpty()) {
             save()
             return true
@@ -5555,7 +5697,7 @@ class PacketStore(
     private fun prune() {
         val now = clockMs()
         val expired = entries.filter { now - it.value.storedAtMs > maxAgeSeconds * 1000L }.keys.toList()
-        for (key in expired) entries.remove(key)
+        for (key in expired) removeEntry(key)
         if (expired.isNotEmpty()) save()
     }
 }

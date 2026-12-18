@@ -38,7 +38,9 @@ pub use node::{
     DeliveryResult, KeyRegistry, MeshNode, ReliableOptions, RevocationOutcome, RotationOutcome,
     MAX_PACKET_BYTES, MAX_PAYMENT_AMOUNT_CENTS, MAX_PAYMENT_MEMO_BYTES,
 };
-pub use store::{PacketStore, DEFAULT_MAX_AGE_SECONDS, DEFAULT_MAX_PACKETS};
+pub use store::{
+    PacketStore, DEFAULT_MAX_AGE_SECONDS, DEFAULT_MAX_PACKETS, DEFAULT_MAX_STORE_BYTES,
+};
 pub use transport::{
     profile_by_name, Delivery, DeliveryRecord, LoopbackTcpTransport, SimulatedMedium, TcpNodeLink,
     Transmission, TransportProfile, BLE, LOOPBACK, LORA, MAX_TCP_CONNECTIONS, MAX_TCP_FRAME_BYTES,

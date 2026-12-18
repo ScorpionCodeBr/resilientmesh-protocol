@@ -15,15 +15,21 @@
 //!
 //! Semantics, as in the reference: entries expire after
 //! `max_age_seconds` (24 h default) and the queue holds at most
-//! `max_packets` (500 default), oldest evicted first; expiry is
-//! lazy (pruned on add/pending_for/all_pending/destinations/len,
+//! `max_packets` (500 default) and `max_bytes` of encoded JSON
+//! packets (8,000,000 default, the inbox's bound), oldest
+//! evicted first past either cap and the packet just added or
+//! replaced always kept, even when it alone exceeds a tiny byte
+//! cap; expiry is lazy (pruned on
+//! add/pending_for/all_pending/destinations/len,
 //! not on contains). Load enforces the same bounds up front, so a
 //! hand-edited or hostile file cannot resurrect expired packets,
 //! evade expiry with a future `stored_at` (clamped to load time
 //! and, when a clamped entry survives, written back during load
-//! so a restart cannot re-clamp it forever), or exceed the cap
-//! (oldest evicted, counted in `evicted`; expired and malformed
-//! entries dropped on load are not evictions). Saved files are
+//! so a restart cannot re-clamp it forever), or exceed either
+//! cap (oldest evicted, newest kept, counted in `evicted`;
+//! expired and malformed entries dropped on load are not
+//! evictions, and an oversized pre-upgrade queue loads and
+//! trims once, never quarantined for its size). Saved files are
 //! owner-only (0600) on Unix. A copy of a stored packet with more
 //! TTL left replaces the stored one, keeping the original
 //! `stored_at` and attempt count; a copy with as much or less
@@ -46,7 +52,13 @@
 //! keeps the entry's original field. Saves are atomic (fresh
 //! unique temp file + rename), rewritten on
 //! every change: simple and robust at this scale, no locking —
-//! one writer at a time, as in Python.
+//! one writer at a time, as in Python. A save that fails (a
+//! full disk, say) never errors the mutation, in any of the
+//! four implementations: the failure is recorded in
+//! `last_save_error`, the in-memory queue stays authoritative,
+//! and the next successful save persists it whole and clears
+//! the error — the packet was already relayed or queued, and
+//! crashing the receive path would protect nothing.
 //!
 //! This is NOT a guaranteed mailbox: stored packets expire and
 //! the oldest are discarded when full. "Try again later" beats
@@ -68,12 +80,43 @@ use crate::{canonical_json, parse_json_strict, Packet, Value};
 
 pub const DEFAULT_MAX_AGE_SECONDS: f64 = 24.0 * 3600.0;
 pub const DEFAULT_MAX_PACKETS: usize = 500;
+/// Default byte budget for the queue: the total encoded JSON
+/// size of the stored packets, the same bound as the node's
+/// inbox (`MAX_INBOX_BYTES`). The count cap alone kept 500
+/// packets of up to `MAX_PACKET_BYTES` each — some 500 MB,
+/// rewritten whole on every change; ordinary text traffic
+/// never comes near this, it only prices large payloads.
+pub const DEFAULT_MAX_STORE_BYTES: usize = 8_000_000;
+
+// The size a stored packet charges against `max_bytes`: its
+// encoded JSON packet bytes ([`Packet::to_json`], the spaced
+// canonical form: the same separators, key order, ASCII
+// escaping and float spelling as the reference's
+// `json.dumps(sort_keys=True)`). The inbox charges
+// the CBOR-preferred frame instead (the node's
+// `encoded_packet_len`); the store is deliberately JSON in all
+// four implementations, because the store file is JSON. A
+// packet that cannot be spelled as JSON at all — only a
+// hand-built one can, with a byte string, a non-text key or a
+// repeated key in its payload; every wire-decoded packet can —
+// is refused here rather than stored at a silent zero charge.
+fn stored_packet_len(packet: &Packet) -> io::Result<usize> {
+    packet.to_json().map(|json| json.len()).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("packet cannot be stored as JSON: {error}"),
+        )
+    })
+}
 
 struct Entry {
     destination: String,
     packet: Packet,
     stored_at: f64, // epoch seconds, as the reference writes it
     attempts: u64,
+    // The packet's encoded JSON size, cached in memory only
+    // (the file format carries no size; load measures again).
+    bytes: usize,
 }
 
 /// Queue of packets awaiting retransmission, with optional JSON
@@ -83,6 +126,7 @@ pub struct PacketStore {
     path: Option<PathBuf>,
     max_age_seconds: f64,
     max_packets: usize,
+    max_bytes: usize,
     // Millisecond wall clock, like the node's; `stored_at` is
     // written in epoch seconds, as Python writes it.
     now_ms: Box<dyn FnMut() -> i64>,
@@ -92,12 +136,13 @@ pub struct PacketStore {
     /// (the node's `pending_dropped` reads this). Expiry is not an
     /// eviction and does not count here.
     pub evicted: usize,
-    // The last save failure, if any. The reference raises it from
-    // the mutating call (and so do this store's methods), but the
-    // node's receive/send paths return statuses, not errors, so
-    // the failure is also recorded here for the node to surface
-    // (`MeshNode::store_error`) instead of vanishing. Cleared by
-    // the next successful save.
+    // The last save failure, if any. No mutation errors for I/O
+    // in any of the four implementations — the node's
+    // receive/send paths return statuses, not errors — so the
+    // failure is recorded here for the node to surface
+    // (`MeshNode::store_error`) instead of vanishing, and the
+    // in-memory queue stays authoritative. Cleared by the next
+    // successful save.
     last_save_error: Option<String>,
     // Where a corrupt store file found on load was quarantined
     // (`<path>.corrupt`, `.corrupt.1`, ...), so the next save
@@ -120,6 +165,7 @@ impl fmt::Debug for PacketStore {
             .field("entries", &self.entries.len())
             .field("max_age_seconds", &self.max_age_seconds)
             .field("max_packets", &self.max_packets)
+            .field("max_bytes", &self.max_bytes)
             .finish()
     }
 }
@@ -132,7 +178,7 @@ impl Default for PacketStore {
 
 impl PacketStore {
     /// An in-memory-only queue with the reference defaults
-    /// (24 h expiry, 500 packets).
+    /// (24 h expiry, 500 packets, 8,000,000 JSON bytes).
     pub fn in_memory() -> PacketStore {
         PacketStore::with_limits(None, DEFAULT_MAX_AGE_SECONDS, DEFAULT_MAX_PACKETS)
             .expect("the defaults are valid")
@@ -151,7 +197,8 @@ impl PacketStore {
         .expect("the defaults are valid")
     }
 
-    /// A queue with explicit limits. `path` is the JSON file, or
+    /// A queue with explicit limits and the default byte budget
+    /// ([`DEFAULT_MAX_STORE_BYTES`]). `path` is the JSON file, or
     /// `None` for in memory only. Errors when `max_age_seconds` is
     /// not positive or `max_packets` is zero (the JavaScript
     /// store's validation; the reference accepts any values).
@@ -159,6 +206,29 @@ impl PacketStore {
         path: Option<PathBuf>,
         max_age_seconds: f64,
         max_packets: usize,
+    ) -> io::Result<PacketStore> {
+        PacketStore::with_limits_and_bytes(
+            path,
+            max_age_seconds,
+            max_packets,
+            DEFAULT_MAX_STORE_BYTES,
+        )
+    }
+
+    /// A queue with explicit limits, byte budget included:
+    /// `max_bytes` bounds the total encoded JSON size of the
+    /// stored packets (see [`DEFAULT_MAX_STORE_BYTES`]), oldest
+    /// evicted first past either cap, the packet just added or
+    /// replaced always kept even when it alone exceeds the cap.
+    /// Store-level only, as in the other implementations: a node
+    /// that needs another budget is handed a store built here.
+    /// Errors when `max_age_seconds` is not positive or
+    /// `max_packets` or `max_bytes` is zero.
+    pub fn with_limits_and_bytes(
+        path: Option<PathBuf>,
+        max_age_seconds: f64,
+        max_packets: usize,
+        max_bytes: usize,
     ) -> io::Result<PacketStore> {
         if !(max_age_seconds > 0.0) {
             return Err(io::Error::new(
@@ -172,10 +242,17 @@ impl PacketStore {
                 "max_packets must be a positive integer",
             ));
         }
+        if max_bytes < 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_bytes must be a positive integer",
+            ));
+        }
         let mut store = PacketStore {
             path,
             max_age_seconds,
             max_packets,
+            max_bytes,
             now_ms: Box::new(|| {
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -213,6 +290,22 @@ impl PacketStore {
 
     pub fn max_packets(&self) -> usize {
         self.max_packets
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// The total encoded JSON size of the packets currently
+    /// held, summed from the per-entry sizes cached when each
+    /// packet was stored, replaced or loaded, so the total can
+    /// never drift from the queue. Like `contains`, this does
+    /// not prune expired entries first; expiry is lazy. It
+    /// exceeds `max_bytes` only while a single kept packet does.
+    pub fn stored_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .fold(0usize, |total, (_, entry)| total.saturating_add(entry.bytes))
     }
 
     /// The last save failure, if the file could not be written
@@ -361,12 +454,19 @@ impl PacketStore {
             let Ok(packet) = Packet::from_dict(packet_value) else {
                 continue;
             };
+            // A packet just parsed from JSON always spells as
+            // JSON again; an entry that somehow does not is
+            // dropped rather than held at a silent zero charge.
+            let Ok(bytes) = stored_packet_len(&packet) else {
+                continue;
+            };
             let key = format!("{}:{}", packet.origin, packet.packet_id);
             let loaded = Entry {
                 destination: packet.destination.clone(),
                 packet,
                 stored_at,
                 attempts,
+                bytes,
             };
             // A repeated rekeyed entry overwrites in place, keeping
             // the first insertion position (the reference's dict).
@@ -379,10 +479,15 @@ impl PacketStore {
         // later adds: a future `stored_at` is clamped to now so it
         // cannot evade expiry forever, entries already expired at
         // load are dropped (not counted as evicted), and the
-        // `max_packets` cap keeps the newest by `stored_at` (ties
-        // keep the later-inserted, as `evict_oldest` removes the
-        // earliest-inserted among the oldest), counting each cap
-        // eviction in `evicted`.
+        // `max_packets` and `max_bytes` caps keep the newest by
+        // `stored_at` (ties keep the later-inserted, as the
+        // eviction removes the earliest-inserted among the
+        // oldest; a single newest packet over the whole byte cap
+        // survives alone), counting each cap eviction in
+        // `evicted`. No file-size pre-check quarantines anything:
+        // a legitimate pre-upgrade queue far over the byte cap
+        // loads and trims here, at the one-time cost of parsing
+        // it whole.
         let now = self.now_seconds();
         let max_age = self.max_age_seconds;
         let mut clamped_keys: Vec<String> = Vec::new();
@@ -394,9 +499,7 @@ impl PacketStore {
         }
         self.entries
             .retain(|(_, entry)| now - entry.stored_at <= max_age);
-        while self.entries.len() > self.max_packets {
-            self.evict_oldest();
-        }
+        self.enforce_caps(None);
         // A clamp that survives expiry and the cap must reach the
         // file now, before construction returns: left in memory
         // only, a run with no mutating call before shutdown would
@@ -412,25 +515,33 @@ impl PacketStore {
             .iter()
             .any(|key| self.entries.iter().any(|(k, _)| k == key))
         {
-            let _ = self.save();
+            self.save();
         }
     }
 
-    fn save(&mut self) -> io::Result<()> {
+    // Persist the queue, recording a failure instead of
+    // returning it: no mutation errors for I/O (see the module
+    // docs), the in-memory queue stays authoritative, and the
+    // next successful save clears `last_save_error`. The
+    // foreign-PEM refusal is recorded the same way. Nothing
+    // retries until the next mutation, so a queue held only in
+    // memory on a full disk is still lost on restart —
+    // `last_save_error` is the signal.
+    fn save(&mut self) {
         let Some(path) = self.path.clone() else {
-            return Ok(());
+            return;
         };
         if self.foreign_file {
-            let message = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file";
-            self.last_save_error = Some(message.to_string());
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+            self.last_save_error = Some(
+                "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
+                    .to_string(),
+            );
+            return;
         }
-        let result = self.write_file(&path);
-        match &result {
+        match self.write_file(&path) {
             Ok(()) => self.last_save_error = None,
             Err(error) => self.last_save_error = Some(error.to_string()),
         }
-        result
     }
 
     fn write_file(&self, path: &Path) -> io::Result<()> {
@@ -538,38 +649,55 @@ impl PacketStore {
     /// changed (already stored with as much or more TTL left). A
     /// packet from a different origin reusing the same
     /// `packet_id` is a different packet: its own entry, neither
-    /// replacing nor blocked by this one. A save failure errors
-    /// after the in-memory change, as in the reference.
+    /// replacing nor blocked by this one. Past either cap the
+    /// oldest other entries are evicted; the packet just added
+    /// or replaced is always kept, even alone over the byte cap.
+    /// A save failure never errors here: it is recorded in
+    /// `last_save_error` and the in-memory queue stands. The one
+    /// error left is a packet that cannot be spelled as JSON at
+    /// all (only a hand-built one; see `stored_packet_len`),
+    /// refused before anything changes.
     pub fn add(&mut self, packet: Packet) -> io::Result<bool> {
         let now = self.now_seconds();
         self.add_at(packet, now)
     }
 
     pub(crate) fn add_at(&mut self, packet: Packet, now_seconds: f64) -> io::Result<bool> {
-        self.prune_at(now_seconds)?;
+        // Measured before anything changes, so an unencodable
+        // packet is refused whole and a stored one never carries
+        // a silent zero charge.
+        let bytes = stored_packet_len(&packet)?;
+        self.prune_at(now_seconds);
         let key = format!("{}:{}", packet.origin, packet.packet_id);
-        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
-            if packet.ttl <= existing.packet.ttl {
+        if let Some(index) = self.entries.iter().position(|(k, _)| *k == key) {
+            if packet.ttl <= self.entries[index].1.packet.ttl {
                 return Ok(false);
             }
+            // The key is only (origin, packet_id), so this copy
+            // may be far larger than the packet it replaces:
+            // re-account it and evict others, never itself — it
+            // keeps the original stored_at and may well be the
+            // oldest entry in the queue.
+            let existing = &mut self.entries[index].1;
             existing.destination = packet.destination.clone();
             existing.packet = packet;
-            self.save()?;
+            existing.bytes = bytes;
+            self.enforce_caps(Some(&key));
+            self.save();
             return Ok(true);
         }
-        if self.entries.len() >= self.max_packets {
-            self.evict_oldest();
-        }
         self.entries.push((
-            key,
+            key.clone(),
             Entry {
                 destination: packet.destination.clone(),
                 packet,
                 stored_at: now_seconds,
                 attempts: 0,
+                bytes,
             },
         ));
-        self.save()?;
+        self.enforce_caps(Some(&key));
+        self.save();
         Ok(true)
     }
 
@@ -585,7 +713,7 @@ impl PacketStore {
         destination: &str,
         now_seconds: f64,
     ) -> io::Result<Vec<Packet>> {
-        self.prune_at(now_seconds)?;
+        self.prune_at(now_seconds);
         Ok(self
             .entries
             .iter()
@@ -601,7 +729,7 @@ impl PacketStore {
     }
 
     pub(crate) fn all_pending_at(&mut self, now_seconds: f64) -> io::Result<Vec<Packet>> {
-        self.prune_at(now_seconds)?;
+        self.prune_at(now_seconds);
         Ok(self
             .entries
             .iter()
@@ -614,7 +742,7 @@ impl PacketStore {
     // the node's snapshot API returns packets, not errors) and
     // clone what remains, oldest first.
     pub(crate) fn snapshot_at(&mut self, now_seconds: f64) -> Vec<Packet> {
-        let _ = self.prune_at(now_seconds);
+        self.prune_at(now_seconds);
         self.entries
             .iter()
             .map(|(_, entry)| entry.packet.clone())
@@ -652,7 +780,7 @@ impl PacketStore {
             }
         }
         if !keys.is_empty() {
-            self.save()?;
+            self.save();
         }
         Ok(())
     }
@@ -668,7 +796,7 @@ impl PacketStore {
             return Ok(false);
         }
         self.entries.retain(|(k, _)| !keys.contains(k));
-        self.save()?;
+        self.save();
         Ok(true)
     }
 
@@ -680,7 +808,7 @@ impl PacketStore {
     }
 
     pub(crate) fn len_at(&mut self, now_seconds: f64) -> io::Result<usize> {
-        self.prune_at(now_seconds)?;
+        self.prune_at(now_seconds);
         Ok(self.entries.len())
     }
 
@@ -700,7 +828,7 @@ impl PacketStore {
     /// Destinations with packets awaiting delivery.
     pub fn destinations(&mut self) -> io::Result<Vec<String>> {
         let now = self.now_seconds();
-        self.prune_at(now)?;
+        self.prune_at(now);
         let mut destinations: Vec<String> = Vec::new();
         for (_, entry) in &self.entries {
             if !destinations.contains(&entry.destination) {
@@ -712,31 +840,51 @@ impl PacketStore {
 
     // -- cleanup --------------------------------------------------------
 
-    fn prune_at(&mut self, now_seconds: f64) -> io::Result<()> {
+    fn prune_at(&mut self, now_seconds: f64) {
         let before = self.entries.len();
         let max_age = self.max_age_seconds;
         self.entries
             .retain(|(_, entry)| now_seconds - entry.stored_at <= max_age);
         if self.entries.len() != before {
-            self.save()?;
+            self.save();
         }
-        Ok(())
     }
 
-    fn evict_oldest(&mut self) {
-        if self.entries.is_empty() {
-            return;
-        }
-        // Oldest by stored_at; ties keep the earliest inserted
-        // (the reference's min over insertion order).
-        let mut oldest = 0;
-        for (index, (_, entry)) in self.entries.iter().enumerate() {
-            if entry.stored_at < self.entries[oldest].1.stored_at {
-                oldest = index;
+    // Evict oldest first while either cap is exceeded and more
+    // than one entry remains, never the protected entry (the
+    // one just added or replaced; on load nothing is protected,
+    // so the newest is what survives). A loop, not one eviction:
+    // one large packet can put the queue several entries over
+    // the byte cap. The last entry standing is kept even when
+    // it alone exceeds `max_bytes`, as the inbox keeps its
+    // newest. FIFO here means a flood of large packets evicts
+    // honest queued mail faster than the count cap did; that is
+    // today's trust model, with no per-origin quota.
+    fn enforce_caps(&mut self, protected: Option<&str>) {
+        while self.entries.len() > 1
+            && (self.entries.len() > self.max_packets || self.stored_bytes() > self.max_bytes)
+        {
+            // Oldest by stored_at; ties keep the earliest
+            // inserted (the reference's min over insertion order).
+            let mut oldest: Option<usize> = None;
+            for (index, (key, entry)) in self.entries.iter().enumerate() {
+                if Some(key.as_str()) == protected {
+                    continue;
+                }
+                let older = match oldest {
+                    None => true,
+                    Some(current) => entry.stored_at < self.entries[current].1.stored_at,
+                };
+                if older {
+                    oldest = Some(index);
+                }
             }
+            let Some(oldest) = oldest else {
+                break;
+            };
+            self.entries.remove(oldest);
+            self.evicted += 1;
         }
-        self.entries.remove(oldest);
-        self.evicted += 1;
     }
 }
 
@@ -775,6 +923,21 @@ mod tests {
             )]),
             signature: Some(vec![2; 64]),
         }
+    }
+
+    // The same packet carrying a text of a chosen length, so its
+    // encoded JSON size is whatever the test measures it to be.
+    fn sized_packet(origin: &str, label: &str, ttl: i32, text_len: usize) -> Packet {
+        let mut packet = packet(origin, label, ttl);
+        packet.payload = Value::Map(vec![(
+            Value::Text("text".to_string()),
+            Value::Text("x".repeat(text_len)),
+        )]);
+        packet
+    }
+
+    fn json_len(packet: &Packet) -> usize {
+        packet.to_json().unwrap().len()
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1294,6 +1457,300 @@ mod tests {
         );
         let mut reloaded = PacketStore::with_limits(Some(path), 3600.0, 500).unwrap();
         assert_eq!(reloaded.len().unwrap(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn store_byte_budget_evicts_oldest_newest_always_kept() {
+        // The count cap alone kept 500 packets of up to
+        // MAX_PACKET_BYTES each (~500 MB, rewritten whole on every
+        // change). The byte budget bounds the total encoded JSON
+        // size held instead, oldest evicted first, the just-added
+        // packet always kept. The cap here is sized from the
+        // packets' measured JSON lengths with half a packet of
+        // margin each way: two fit comfortably, three never do.
+        assert_eq!(DEFAULT_MAX_STORE_BYTES, 8_000_000);
+        assert_eq!(PacketStore::in_memory().max_bytes(), DEFAULT_MAX_STORE_BYTES);
+        let packets: Vec<Packet> = (0..4)
+            .map(|i| sized_packet("origin-a", &format!("id-{i}"), 5, 600))
+            .collect();
+        let sizes: Vec<usize> = packets.iter().map(json_len).collect();
+        assert!(sizes.iter().all(|size| *size == sizes[0]));
+        let cap = 2 * sizes[0] + sizes[0] / 2;
+        // Count cap far away, so bytes alone do the evicting.
+        let mut store = PacketStore::with_limits_and_bytes(None, 3600.0, 500, cap).unwrap();
+        assert_eq!(store.max_bytes(), cap);
+        let now_ms = Rc::new(Cell::new(1_700_000_000_000i64));
+        let clock = {
+            let now_ms = now_ms.clone();
+            move || now_ms.get()
+        };
+        store.set_clock(clock);
+        for (index, packet) in packets.iter().enumerate() {
+            assert!(store.add(packet.clone()).unwrap());
+            now_ms.set(now_ms.get() + 1_000);
+            if index == 1 {
+                assert_eq!(store.stored_bytes(), sizes[0] + sizes[1]);
+                assert_eq!(store.evicted, 0);
+            }
+        }
+        let pending: Vec<String> = store
+            .all_pending()
+            .unwrap()
+            .iter()
+            .map(|packet| packet.packet_id.clone())
+            .collect();
+        assert_eq!(pending, vec![id_for("id-2"), id_for("id-3")]);
+        assert_eq!(store.evicted, 2);
+        assert_eq!(store.stored_bytes(), sizes[2] + sizes[3]);
+        assert!(store.stored_bytes() <= cap);
+        // Removal and expiry re-account too, and expiry is still
+        // not an eviction.
+        assert!(store.remove(&id_for("id-2"), Some("origin-a")).unwrap());
+        assert_eq!(store.stored_bytes(), sizes[3]);
+        now_ms.set(now_ms.get() + 3_601_000);
+        assert_eq!(store.len().unwrap(), 0);
+        assert_eq!(store.stored_bytes(), 0);
+        assert_eq!(store.evicted, 2);
+
+        // A packet larger than the whole cap is still stored
+        // alone (the inbox rule): first by itself, then displacing
+        // what was there instead of being refused or evicting
+        // itself.
+        let mut tiny = PacketStore::with_limits_and_bytes(None, 3600.0, 500, 100).unwrap();
+        let small = sized_packet("origin-a", "id-small", 5, 10);
+        assert!(json_len(&small) > 100);
+        assert!(tiny.add(small).unwrap());
+        assert_eq!(tiny.len().unwrap(), 1);
+        assert_eq!(tiny.evicted, 0);
+        let huge = sized_packet("origin-a", "id-huge", 5, 5_000);
+        assert!(tiny.add(huge.clone()).unwrap());
+        assert_eq!(tiny.len().unwrap(), 1);
+        assert!(tiny.contains(&id_for("id-huge"), Some("origin-a")));
+        assert!(!tiny.contains(&id_for("id-small"), Some("origin-a")));
+        assert_eq!(tiny.evicted, 1);
+        assert_eq!(tiny.stored_bytes(), json_len(&huge));
+        assert!(tiny.stored_bytes() > tiny.max_bytes());
+
+        // A packet that cannot be spelled as JSON — only a
+        // hand-built one can; every wire-decoded packet can — is
+        // refused whole, never stored at a silent zero charge.
+        let mut unencodable = packet("origin-a", "id-bytes", 5);
+        unencodable.payload = Value::Map(vec![(
+            Value::Text("blob".to_string()),
+            Value::Bytes(vec![1, 2, 3]),
+        )]);
+        assert!(tiny.add(unencodable).is_err());
+        assert_eq!(tiny.len().unwrap(), 1);
+        assert_eq!(tiny.stored_bytes(), json_len(&huge));
+
+        // Validated like max_packets.
+        assert!(PacketStore::with_limits_and_bytes(None, 3600.0, 500, 0).is_err());
+    }
+
+    #[test]
+    fn store_better_copy_cannot_grow_queue_past_byte_cap() {
+        // The queue key is only (origin, packet_id), so a
+        // higher-TTL copy reusing the id can swap a small stored
+        // packet for a large one. The replacement is re-accounted
+        // and other entries are evicted oldest first — never the
+        // replaced entry itself, even though it keeps its original
+        // (here oldest) stored_at.
+        let small = sized_packet("origin-a", "id-0", 3, 10);
+        let middle = sized_packet("origin-a", "id-1", 5, 600);
+        let newest = sized_packet("origin-a", "id-2", 5, 600);
+        let large = sized_packet("origin-a", "id-0", 5, 1_200);
+        // Cap from the measured sizes, with margin each way: the
+        // three originals fit, the large copy plus both others
+        // does not, the large copy plus the newest does.
+        let cap = json_len(&large) + json_len(&newest) + 200;
+        assert!(json_len(&small) + json_len(&middle) + json_len(&newest) + 100 <= cap);
+        assert!(json_len(&large) + json_len(&middle) + json_len(&newest) >= cap + 100);
+        let mut store = PacketStore::with_limits_and_bytes(None, 3600.0, 500, cap).unwrap();
+        let now_ms = Rc::new(Cell::new(1_700_000_000_000i64));
+        let clock = {
+            let now_ms = now_ms.clone();
+            move || now_ms.get()
+        };
+        store.set_clock(clock);
+        for packet in [&small, &middle, &newest] {
+            assert!(store.add(packet.clone()).unwrap());
+            now_ms.set(now_ms.get() + 1_000);
+        }
+        assert_eq!(store.evicted, 0);
+        assert!(store.add(large.clone()).unwrap());
+        let pending: Vec<String> = store
+            .all_pending()
+            .unwrap()
+            .iter()
+            .map(|packet| packet.packet_id.clone())
+            .collect();
+        assert_eq!(pending, vec![id_for("id-0"), id_for("id-2")]);
+        assert_eq!(store.evicted, 1);
+        assert_eq!(store.stored_bytes(), json_len(&large) + json_len(&newest));
+        assert!(store.stored_bytes() <= cap);
+        // First stored, kept: the replaced entry is still the
+        // oldest, it was simply never its own eviction victim.
+        assert_eq!(store.entries[0].1.stored_at, 1_700_000_000.0);
+        // A worse copy, however large, changes nothing.
+        assert!(!store.add(sized_packet("origin-a", "id-0", 3, 50_000)).unwrap());
+        assert_eq!(store.stored_bytes(), json_len(&large) + json_len(&newest));
+        assert_eq!(store.evicted, 1);
+    }
+
+    #[test]
+    fn store_load_trims_past_byte_cap_without_quarantine() {
+        // A legitimate pre-upgrade queue over the byte cap loads
+        // and trims once — newest kept, evictions counted — rather
+        // than being quarantined or lost to a file-size pre-check.
+        let dir = temp_dir("load-byte-cap");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let file_with = |entries: &[(&Packet, f64)]| {
+            Value::Map(
+                entries
+                    .iter()
+                    .map(|(packet, stored_at)| {
+                        (
+                            Value::Text(format!("{}:{}", packet.origin, packet.packet_id)),
+                            Value::Map(vec![
+                                (
+                                    Value::Text("destination".to_string()),
+                                    Value::Text("dest".to_string()),
+                                ),
+                                (Value::Text("packet".to_string()), packet.to_dict()),
+                                (Value::Text("stored_at".to_string()), Value::Float(*stored_at)),
+                                (Value::Text("attempts".to_string()), Value::Int(0)),
+                            ]),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let packets: Vec<Packet> = (0..3)
+            .map(|i| sized_packet("origin-a", &format!("id-{i}"), 5, 600))
+            .collect();
+        let size = json_len(&packets[0]);
+        let cap = 2 * size + size / 2;
+        let path = dir.join("store.json");
+        std::fs::write(
+            &path,
+            canonical_json(
+                &file_with(&[
+                    (&packets[0], now - 300.0),
+                    (&packets[1], now - 200.0),
+                    (&packets[2], now - 100.0),
+                ]),
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut store =
+            PacketStore::with_limits_and_bytes(Some(path.clone()), 3600.0, 500, cap).unwrap();
+        assert_eq!(store.len().unwrap(), 2);
+        assert!(!store.contains(&id_for("id-0"), Some("origin-a")));
+        assert!(store.contains(&id_for("id-1"), Some("origin-a")));
+        assert!(store.contains(&id_for("id-2"), Some("origin-a")));
+        assert_eq!(store.evicted, 1);
+        assert_eq!(store.stored_bytes(), json_len(&packets[1]) + json_len(&packets[2]));
+        assert_eq!(store.quarantined_path(), None);
+        assert_eq!(store.last_load_error(), None);
+        assert!(path.exists());
+        assert!(!dir.join("store.json.corrupt").exists());
+
+        // A single newest packet over the whole cap survives
+        // alone on load too, the older small one evicted.
+        let small = sized_packet("origin-a", "id-small", 5, 10);
+        let huge = sized_packet("origin-a", "id-huge", 5, 5_000);
+        let alone_path = dir.join("alone.json");
+        std::fs::write(
+            &alone_path,
+            canonical_json(
+                &file_with(&[(&small, now - 200.0), (&huge, now - 100.0)]),
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut alone =
+            PacketStore::with_limits_and_bytes(Some(alone_path), 3600.0, 500, 1_000).unwrap();
+        assert_eq!(alone.len().unwrap(), 1);
+        assert!(alone.contains(&id_for("id-huge"), Some("origin-a")));
+        assert_eq!(alone.evicted, 1);
+        assert_eq!(alone.stored_bytes(), json_len(&huge));
+        assert_eq!(alone.quarantined_path(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn store_save_failure_recorded_queue_survives_next_save_clears() {
+        // A full disk must not crash a mutation or lose the
+        // in-memory queue: the failure is recorded in
+        // last_save_error, the queue stays authoritative, and the
+        // next successful save persists everything and clears it.
+        // The unwritable directory is a regular file where the
+        // store's parent should be, so the save fails for any
+        // user, root included.
+        let dir = temp_dir("save-failure");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "a file, not a directory").unwrap();
+        let path = blocker.join("store.json");
+        let mut store = PacketStore::with_limits(Some(path.clone()), 60.0, 500).unwrap();
+        let now_ms = Rc::new(Cell::new(1_700_000_000_000i64));
+        let clock = {
+            let now_ms = now_ms.clone();
+            move || now_ms.get()
+        };
+        store.set_clock(clock);
+        let first = sized_packet("origin-a", "id-0", 5, 10);
+        assert!(store.add(first.clone()).unwrap());
+        assert!(store.last_save_error().is_some());
+        assert!(store.contains(&id_for("id-0"), Some("origin-a")));
+        assert_eq!(store.stored_bytes(), json_len(&first));
+        // Past max_age the next add prunes the expired entry and
+        // that prune's save fails too — the new packet is still
+        // stored, not aborted by the disk.
+        now_ms.set(now_ms.get() + 61_000);
+        let second = sized_packet("origin-a", "id-1", 5, 10);
+        assert!(store.add(second.clone()).unwrap());
+        assert!(!store.contains(&id_for("id-0"), Some("origin-a")));
+        assert!(store.contains(&id_for("id-1"), Some("origin-a")));
+        assert!(store.last_save_error().is_some());
+        now_ms.set(now_ms.get() + 1_000);
+        let third = sized_packet("origin-a", "id-2", 5, 10);
+        assert!(store.add(third.clone()).unwrap());
+        assert_eq!(store.len().unwrap(), 2);
+        assert_eq!(store.stored_bytes(), json_len(&second) + json_len(&third));
+
+        // The disk comes back: the next mutation saves the whole
+        // in-memory queue and clears the recorded error.
+        std::fs::remove_file(&blocker).unwrap();
+        store.mark_attempt(&id_for("id-1"), Some("origin-a")).unwrap();
+        assert_eq!(store.last_save_error(), None);
+        let on_disk: Value = parse_json_strict(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let Value::Map(on_disk_entries) = &on_disk else {
+            panic!("saved store is not a JSON object");
+        };
+        assert_eq!(on_disk_entries.len(), 2);
+        let entry = on_disk.get_text_key(&format!("origin-a:{}", id_for("id-1"))).unwrap();
+        assert_eq!(entry.get_text_key("attempts"), Some(&Value::Int(1)));
+        assert!(on_disk.get_text_key(&format!("origin-a:{}", id_for("id-2"))).is_some());
+
+        // The foreign-PEM refusal is recorded the same way: the
+        // packet is held in memory, the identity file untouched.
+        let pem_path = dir.join("identity.pem");
+        let pem = "-----BEGIN PRIVATE KEY-----\nnot a queue\n-----END PRIVATE KEY-----\n";
+        std::fs::write(&pem_path, pem).unwrap();
+        let mut foreign = PacketStore::open(pem_path.clone());
+        assert!(foreign.add(packet("origin-a", "id-0", 5)).unwrap());
+        assert!(foreign.contains(&id_for("id-0"), Some("origin-a")));
+        assert!(foreign
+            .last_save_error()
+            .is_some_and(|error| error.contains("PEM")));
+        assert_eq!(std::fs::read_to_string(&pem_path).unwrap(), pem);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

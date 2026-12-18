@@ -315,6 +315,30 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "a throwing onMessage cannot kill the relay, which is emitted first"),
         "Rust": (f"{RS}/node.rs", "panicking_message_callback_loses_neither_inbox_relay_nor_itself"),
     },
+    "store byte budget evicts oldest, newest always kept": {
+        "Python": (f"{PY}/test_store.py", "test_store_byte_budget_evicts_oldest_newest_always_kept"),
+        "Kotlin": (f"{KT}/PacketStoreTest.kt", "store byte budget evicts oldest, newest always kept"),
+        "JavaScript": (f"{JS}/test-node.mjs", "store byte budget evicts oldest, newest always kept"),
+        "Rust": (f"{RS}/store.rs", "store_byte_budget_evicts_oldest_newest_always_kept"),
+    },
+    "better copy cannot grow the store past the byte cap": {
+        "Python": (f"{PY}/test_store.py", "test_store_better_copy_cannot_grow_queue_past_byte_cap"),
+        "Kotlin": (f"{KT}/PacketStoreTest.kt", "better copy cannot grow the store past the byte cap"),
+        "JavaScript": (f"{JS}/test-node.mjs", "better copy cannot grow the store past the byte cap"),
+        "Rust": (f"{RS}/store.rs", "store_better_copy_cannot_grow_queue_past_byte_cap"),
+    },
+    "store load trims past the byte cap without quarantine": {
+        "Python": (f"{PY}/test_store.py", "test_store_load_trims_past_byte_cap_without_quarantine"),
+        "Kotlin": (f"{KT}/PacketStoreTest.kt", "store load trims past the byte cap without quarantine"),
+        "JavaScript": (f"{JS}/test-node.mjs", "store load trims past the byte cap without quarantine"),
+        "Rust": (f"{RS}/store.rs", "store_load_trims_past_byte_cap_without_quarantine"),
+    },
+    "full disk does not crash receive, queue kept in memory": {
+        "Python": (f"{PY}/test_store.py", "test_full_disk_does_not_crash_receive"),
+        "Kotlin": (f"{KT}/PacketStoreTest.kt", "full disk does not crash receive"),
+        "JavaScript": (f"{JS}/test-node.mjs", "full disk does not crash receive"),
+        "Rust": (f"{RS}/node.rs", "full_disk_does_not_crash_receive"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

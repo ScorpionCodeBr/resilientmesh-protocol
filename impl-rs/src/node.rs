@@ -2892,11 +2892,11 @@ impl MeshNode {
 
     /// The last store-file save failure, if any. Queue changes
     /// still apply in memory when the file cannot be written —
-    /// the node's send/receive paths return packets and statuses,
-    /// not errors, where the Python reference raises — so the
-    /// failure is surfaced here instead of vanishing; only a
-    /// restart would lose the un-saved queue. Cleared by the next
-    /// successful save.
+    /// no store mutation errors for I/O in any implementation,
+    /// and the node's send/receive paths return packets and
+    /// statuses, not errors — so the failure is surfaced here
+    /// instead of vanishing; only a restart would lose the
+    /// un-saved queue. Cleared by the next successful save.
     pub fn store_error(&self) -> Option<&str> {
         self.store.last_save_error()
     }
@@ -6509,7 +6509,7 @@ impl MeshNode {
     // path was given). Returns whether the packet is queued
     // afterwards (already queued counts: it is stored either
     // way). A save failure keeps the in-memory entry and is
-    // recorded for `store_error()`, where the reference raises.
+    // recorded for `store_error()`; it never errors the receive.
     fn queue_pending(&mut self, packet: Packet) -> bool {
         let packet_id = packet.packet_id.clone();
         let origin = packet.origin.clone();
@@ -13050,6 +13050,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn full_disk_does_not_crash_receive() {
+        // The relay transmits first and queues afterwards, so a
+        // store file that cannot be written must not turn a
+        // handled packet into a crash or a loss: the receive
+        // reports stored, the packet stays pending in memory, the
+        // failure is surfaced by store_error(), and the next
+        // successful save persists everything and clears it. The
+        // unwritable directory is a regular file where the store's
+        // parent should be, so the save fails for any user, root
+        // included.
+        let dir = persistence_temp_dir("full-disk");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "a file, not a directory").unwrap();
+        let store_path = blocker.join("store.json");
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let elsewhere = plain_node("D", 4);
+        a.send_text(&elsewhere.node_id, "for D, one", Encryption::Auto)
+            .unwrap();
+        a.send_text(&elsewhere.node_id, "for D, two", Encryption::Auto)
+            .unwrap();
+        let frames: Vec<Vec<u8>> = a_frames.borrow().clone();
+        let options = NodeOptions {
+            store_path: Some(store_path.clone()),
+            ..NodeOptions::named("B")
+        };
+        let (mut b, _, _) = capturing_node_with(options, 2);
+        b.transmit = Some(Box::new(|_| 0)); // nobody in range
+        assert_eq!(b.receive(&frames[0]), ReceiveStatus::Stored);
+        assert_eq!(b.pending().len(), 1);
+        assert!(b.store_error().is_some());
+
+        // The disk comes back: the next stored packet saves the
+        // whole in-memory queue and clears the error.
+        std::fs::remove_file(&blocker).unwrap();
+        assert_eq!(b.receive(&frames[1]), ReceiveStatus::Stored);
+        assert_eq!(b.pending().len(), 2);
+        assert_eq!(b.store_error(), None);
+        let on_disk = std::fs::read_to_string(&store_path).unwrap();
+        for frame in &frames[..2] {
+            let packet_id = Packet::from_bytes(frame).unwrap().packet_id;
+            assert!(on_disk.contains(&packet_id), "queue file lost {packet_id}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

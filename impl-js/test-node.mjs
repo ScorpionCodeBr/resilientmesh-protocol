@@ -51,7 +51,7 @@ import {
   linkNodes,
   unlinkNodes,
 } from "./node.mjs";
-import { PacketStore } from "./store.mjs";
+import { DEFAULT_MAX_STORE_BYTES, PacketStore } from "./store.mjs";
 import {
   INFINITY_METRIC,
   LINK_COST,
@@ -3773,6 +3773,252 @@ check("future stored_at clamp persisted at load, expiry survives restart", () =>
   });
 });
 
+// The store charges the encoded JSON packet bytes (the store
+// file is JSON), so the byte-budget checks measure that spelling
+// directly and size every cap from the measurement, with margin
+// — never from a replicated size formula or an exact boundary.
+function jsonPacketBytes(packet) {
+  return Buffer.byteLength(packet.toJson(), "utf8");
+}
+
+function storeTestPackets(texts) {
+  const { node: a } = capturingNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  return { a, b, packets: texts.map((text) => a.sendText(b.nodeId, text)) };
+}
+
+check("store byte budget evicts oldest, newest always kept", () => {
+  assert.equal(DEFAULT_MAX_STORE_BYTES, 8_000_000);
+  assert.equal(new PacketStore().maxBytes, DEFAULT_MAX_STORE_BYTES);
+  let nowMs = 1_700_000_000_000;
+  const now = () => nowMs;
+  const { packets } = storeTestPackets(
+    ["a", "b", "c", "d"].map((ch) => ch.repeat(1_000)),
+  );
+  const sizes = packets.map(jsonPacketBytes);
+  // Fits two such packets (with slack), never three.
+  const cap = sizes[1] + sizes[2] + 100;
+  const store = new PacketStore({ maxBytes: cap, maxAgeSeconds: 3600, now });
+  for (const packet of packets.slice(0, 3)) {
+    assert.equal(store.add(packet), true);
+    nowMs += 1_000;
+  }
+  assert.deepEqual(
+    store.allPending().map((pending) => pending.packet_id),
+    [packets[1].packet_id, packets[2].packet_id],
+  );
+  assert.equal(store.evicted, 1);
+  assert.equal(store.storedBytes, sizes[1] + sizes[2]);
+  assert.ok(store.storedBytes <= cap);
+  assert.equal(store.add(packets[3]), true);
+  assert.deepEqual(
+    store.allPending().map((pending) => pending.packet_id),
+    [packets[2].packet_id, packets[3].packet_id],
+  );
+  assert.equal(store.evicted, 2);
+  assert.equal(store.storedBytes, sizes[2] + sizes[3]);
+  // Removal and expiry give the bytes back.
+  assert.equal(store.remove(packets[2].packet_id, packets[2].origin), true);
+  assert.equal(store.storedBytes, sizes[3]);
+  nowMs += 3_601_000;
+  assert.equal(store.storedBytes, 0);
+  assert.equal(store.size, 0);
+
+  // Eviction is a loop, not one oldest per add: one large packet
+  // landing in a queue of small ones evicts as many of the
+  // oldest as the cap requires, and no more.
+  let loopNowMs = 1_700_000_000_000;
+  const { packets: smalls } = storeTestPackets(
+    [0, 1, 2, 3, 4].map((i) => `s${i}-` + "x".repeat(50)),
+  );
+  const { packets: bigOnes } = storeTestPackets(["y".repeat(4_000)]);
+  const big = bigOnes[0];
+  const smallSizes = smalls.map(jsonPacketBytes);
+  const loop = new PacketStore({
+    // The large packet plus one small one, with slack.
+    maxBytes: jsonPacketBytes(big) + smallSizes.at(-1) + 100,
+    now: () => loopNowMs,
+  });
+  for (const packet of smalls) {
+    assert.equal(loop.add(packet), true);
+    loopNowMs += 1_000;
+  }
+  assert.equal(loop.evicted, 0);
+  assert.equal(loop.add(big), true);
+  assert.deepEqual(
+    loop.allPending().map((pending) => pending.packet_id),
+    [smalls.at(-1).packet_id, big.packet_id],
+  );
+  assert.equal(loop.evicted, 4);
+  assert.equal(loop.storedBytes, smallSizes.at(-1) + jsonPacketBytes(big));
+
+  // A packet larger than the whole cap is still stored, alone:
+  // the just-added newest is never the eviction victim.
+  const tiny = new PacketStore({ maxBytes: 100, now: () => loopNowMs });
+  assert.equal(tiny.add(packets[0]), true);
+  loopNowMs += 1_000;
+  assert.equal(tiny.add(packets[1]), true);
+  assert.deepEqual(
+    tiny.allPending().map((pending) => pending.packet_id),
+    [packets[1].packet_id],
+  );
+  assert.equal(tiny.evicted, 1);
+  assert.equal(tiny.storedBytes, sizes[1]);
+  assert.ok(tiny.storedBytes > tiny.maxBytes);
+  for (const bad of [0, -1, 1.5, "8000000"])
+    assert.throws(
+      () => new PacketStore({ maxBytes: bad }),
+      /maxBytes must be a positive integer/,
+    );
+  // A packet with no JSON spelling is refused by the measurement
+  // before anything mutates: never stored, never charged zero,
+  // and the full queue it would have displaced is untouched.
+  const unencodable = new Packet({
+    ...packets[2],
+    payload: { ...packets[2].payload, text: Number.NaN },
+  });
+  assert.throws(() => tiny.add(unencodable));
+  assert.deepEqual(
+    tiny.allPending().map((pending) => pending.packet_id),
+    [packets[1].packet_id],
+  );
+  assert.equal(tiny.evicted, 1);
+  assert.equal(tiny.storedBytes, sizes[1]);
+});
+
+check("better copy cannot grow the store past the byte cap", () => {
+  withTempDir((dir) => {
+    let nowMs = 1_700_000_000_000;
+    const { a, packets } = storeTestPackets(
+      [0, 1, 2, 3].map((i) => `s${i}-` + "x".repeat(50)),
+    );
+    // An id-reusing copy of the first packet with more TTL left
+    // and a far larger payload: the key is only
+    // (origin, packet_id), so without re-accounting this swap
+    // grows the queue straight past the cap.
+    const bigCopy = new Packet({
+      ...packets[0],
+      payload: { ...packets[0].payload, text: "x".repeat(4_000) },
+    });
+    const sizes = packets.map(jsonPacketBytes);
+    const path = join(dir, "store.json");
+    const store = new PacketStore({
+      path,
+      // The large copy plus one small packet, with slack.
+      maxBytes: jsonPacketBytes(bigCopy) + sizes[3] + 100,
+      now: () => nowMs,
+    });
+    // The oldest entry is the small detour copy (TTL 3).
+    assert.equal(store.add(packets[0].forwarded().forwarded()), true);
+    for (const packet of packets.slice(1)) {
+      nowMs += 1_000;
+      assert.equal(store.add(packet), true);
+    }
+    assert.equal(store.evicted, 0);
+    nowMs += 1_000;
+    assert.equal(store.add(bigCopy), true); // TTL 5 beats TTL 3
+    // The replaced entry survives even though its kept stored_at
+    // makes it the oldest in the queue; the other oldest entries
+    // are evicted instead, and the total respects the cap.
+    assert.deepEqual(
+      store.allPending().map((pending) => pending.packet_id),
+      [packets[0].packet_id, packets[3].packet_id],
+    );
+    assert.equal(store.evicted, 2);
+    assert.equal(store.storedBytes, jsonPacketBytes(bigCopy) + sizes[3]);
+    assert.ok(store.storedBytes <= store.maxBytes);
+    const kept = store.allPending()[0];
+    assert.equal(kept.ttl, 5);
+    assert.equal(kept.payload.text.length, 4_000);
+    // The file format is unchanged: the per-entry byte cache is
+    // memory only, and the replacement kept the first stored_at.
+    const entry = JSON.parse(readFileSync(path, "utf8"))[
+      `${a.nodeId}:${packets[0].packet_id}`
+    ];
+    assert.deepEqual(Object.keys(entry).sort(), [
+      "attempts",
+      "destination",
+      "packet",
+      "stored_at",
+    ]);
+    assert.equal(entry.stored_at, 1_700_000_000);
+  });
+});
+
+check("store load trims past the byte cap without quarantine", () => {
+  withTempDir((dir) => {
+    const nowMs = 1_700_000_000_000;
+    const nowSeconds = nowMs / 1000;
+    const { b, packets } = storeTestPackets(
+      ["a", "b", "c", "d"].map((ch) => ch.repeat(1_000)),
+    );
+    const sizes = packets.map(jsonPacketBytes);
+    const writeQueue = (path, entries) =>
+      writeFileSync(
+        path,
+        JSON.stringify(
+          Object.fromEntries(
+            entries.map(([packet, storedAt]) => [
+              `${packet.origin}:${packet.packet_id}`,
+              {
+                destination: b.nodeId,
+                packet: packet.toDict(),
+                stored_at: storedAt,
+                attempts: 0,
+              },
+            ]),
+          ),
+        ),
+        "utf8",
+      );
+    // A legitimate pre-upgrade queue over the byte cap must
+    // load-and-trim once, never be quarantined for its size.
+    const path = join(dir, "store.json");
+    writeQueue(
+      path,
+      packets.map((packet, i) => [packet, nowSeconds - 400 + i * 100]),
+    );
+    const store = new PacketStore({
+      path,
+      maxPackets: 3, // the byte cap below is the stricter one
+      maxBytes: sizes[2] + sizes[3] + 100,
+      now: () => nowMs,
+    });
+    assert.equal(store.quarantinedPath, null);
+    assert.equal(store.lastLoadError, null);
+    assert.deepEqual(
+      store.allPending().map((pending) => pending.packet_id),
+      [packets[2].packet_id, packets[3].packet_id],
+    );
+    assert.equal(store.evicted, 2);
+    assert.equal(store.storedBytes, sizes[2] + sizes[3]);
+
+    // A single newest packet larger than the whole cap is kept
+    // alone on load, the older entries counted as evicted.
+    const { packets: bigOnes } = storeTestPackets(["y".repeat(4_000)]);
+    const big = bigOnes[0];
+    const tinyPath = join(dir, "tiny.json");
+    writeQueue(tinyPath, [
+      [packets[0], nowSeconds - 300],
+      [packets[1], nowSeconds - 200],
+      [big, nowSeconds - 100],
+    ]);
+    const tiny = new PacketStore({
+      path: tinyPath,
+      maxBytes: Math.floor(jsonPacketBytes(big) / 2),
+      now: () => nowMs,
+    });
+    assert.equal(tiny.quarantinedPath, null);
+    assert.deepEqual(
+      tiny.allPending().map((pending) => pending.packet_id),
+      [big.packet_id],
+    );
+    assert.equal(tiny.evicted, 2);
+    assert.equal(tiny.storedBytes, jsonPacketBytes(big));
+    assert.ok(tiny.storedBytes > tiny.maxBytes);
+  });
+});
+
 check("persistence: rotation saves the new identity over the file", () => {
   withTempDir((dir) => {
     const identityPath = join(dir, "identity.pem");
@@ -3989,32 +4235,96 @@ check("packet-heard neighbors: expiry, cap, retry, beacon takeover", () => {
   );
 });
 
-check("storeError: save failure recorded, still thrown, clears", () => {
+check("store save failure recorded, queue survives, next save clears", () => {
   withTempDir((dir) => {
     const blocker = join(dir, "blocker");
     writeFileSync(blocker, "not a directory");
     const path = join(blocker, "store.json");
     const store = new PacketStore({ path });
     const node = new MeshNode({ name: "queued", store });
-    const b = new MeshNode({ name: "B" });
-    const { node: a, frames } = capturingNode({ name: "A" });
-    a.sendText(b.nodeId, "stored");
-    const packet = Packet.fromBytes(frames[0]);
+    const { packets } = storeTestPackets(["stored", "also stored"]);
+    const [packet, other] = packets;
     assert.equal(store.lastSaveError, null);
     assert.equal(node.storeError, null);
-    assert.throws(() => store.add(packet));
+    // A store mutation never throws for I/O: the failure is
+    // recorded, the in-memory queue stays authoritative, and
+    // the caller sees the ordinary result.
+    assert.equal(store.add(packet), true);
     assert.ok(store.lastSaveError);
     assert.equal(node.storeError, store.lastSaveError);
-    // Still queued in memory.
     assert.deepEqual(
       node.pending.map((e) => e.packet.packet_id),
       [packet.packet_id],
     );
+    assert.equal(store.add(other), true);
+    store.markAttempt(packet.packet_id, packet.origin);
+    assert.equal(store.remove(other.packet_id, other.origin), true);
+    assert.ok(store.lastSaveError);
+    assert.deepEqual(
+      node.pending.map((e) => e.packet.packet_id),
+      [packet.packet_id],
+    );
+    // The next successful save persists the surviving queue and
+    // clears the recorded error.
     rmSync(blocker);
     store.markAttempt(packet.packet_id, packet.origin);
     assert.equal(store.lastSaveError, null);
     assert.equal(node.storeError, null);
     assert.equal(new PacketStore({ path }).size, 1);
+
+    // The foreign-PEM refusal is recorded the same way, never
+    // thrown: the packet queues in memory and the identity file
+    // is left byte-for-byte alone.
+    const pemPath = join(dir, "identity.pem");
+    const pem =
+      "-----BEGIN PRIVATE KEY-----\nnot a queue\n" +
+      "-----END PRIVATE KEY-----\n";
+    writeFileSync(pemPath, pem);
+    const foreign = new PacketStore({ path: pemPath });
+    assert.match(foreign.lastLoadError, /PEM identity file/);
+    assert.equal(foreign.add(packet), true);
+    assert.match(foreign.lastSaveError, /PEM identity file/);
+    assert.deepEqual(
+      foreign.allPending().map((pending) => pending.packet_id),
+      [packet.packet_id],
+    );
+    assert.equal(readFileSync(pemPath, "utf8"), pem);
+  });
+});
+
+check("full disk does not crash receive", () => {
+  withTempDir((dir) => {
+    // The store path sits under a regular file, so every save
+    // fails the way a full or unwritable disk fails it. The
+    // relayed packet was already handled; crashing the receive
+    // path over the queue file would protect nothing.
+    const blocker = join(dir, "blocker");
+    writeFileSync(blocker, "not a directory");
+    const path = join(blocker, "store.json");
+    const { node: a, frames } = capturingNode({ name: "A" });
+    const b = new MeshNode({ name: "B", store: new PacketStore({ path }) });
+    const elsewhere = new MeshNode({ name: "D" });
+    b.transmit = () => 0; // nobody in range: the unicast is stored
+    const first = a.sendText(elsewhere.nodeId, "for D");
+    assert.equal(b.receive(frames[0]), "stored");
+    assert.deepEqual(
+      b.pending.map((e) => e.packet.packet_id),
+      [first.packet_id],
+    );
+    assert.ok(b.storeError);
+    // The disk comes back: the next stored packet persists the
+    // whole in-memory queue and clears the error.
+    rmSync(blocker);
+    const second = a.sendText(elsewhere.nodeId, "also for D");
+    assert.equal(b.receive(frames[1]), "stored");
+    assert.equal(b.storeError, null);
+    assert.deepEqual(
+      new PacketStore({ path })
+        .allPending()
+        .map((pending) => pending.packet_id)
+        .sort(),
+      [first.packet_id, second.packet_id].sort(),
+    );
   });
 });
 

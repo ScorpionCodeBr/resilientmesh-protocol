@@ -28,7 +28,7 @@
 > Since v0.6 there is also an **Android app** (Kotlin) with real BLE
 > and Wi-Fi Direct transports and a one-screen UI — the APK now
 > **builds here**, but it has **never been installed or run on a
-> phone**: the Kotlin core is verified (411 tests, byte-identical
+> phone**: the Kotlin core is verified (416 tests, byte-identical
 > wire format with Python). See
 > [`android/BUILD.md`](android/BUILD.md) and
 > [`docs/FIELD_TEST.md`](docs/FIELD_TEST.md). The radio transports in
@@ -174,7 +174,13 @@ packet is transmitted **and** kept in store-and-forward until the
 destination is proven reachable. "Queued for retry" with no
 "sent to" means nobody known was reached and the packet is only
 stored, retried when a neighbor appears. `/msg` also accepts a
-unique `node_id` prefix. `keygen` refuses to overwrite an existing
+unique `node_id` prefix. The queue is bounded by count and by
+bytes (500 packets and 8,000,000 encoded JSON packet bytes, oldest
+discarded first, no per-origin quota — SPEC section 4.3), and a
+queue file that cannot be written (a full disk, say) never crashes
+a send or a receive: the packet stays queued in memory, the CLI
+warns "queued in memory only" at once, and a restart before the
+next successful save would lose it. `keygen` refuses to overwrite an existing
 identity file (use `--force` only to really replace it).
 
 Other implementations have their own quickstarts:
@@ -210,7 +216,7 @@ android/        Android app (1.0.0) — Kotlin, real radios; the APK
                 builds here (see android/BUILD.md), but it was never
                 installed or run on a phone
   core/          pure-Kotlin port of rmp/ (byte-identical wire format,
-                 411 tests) — MeshNode, Packet, Cbor, Crypto, Fragment,
+                 416 tests) — MeshNode, Packet, Cbor, Crypto, Fragment,
                  Ack, Presence, Rotation, Routing, Transport (interface)
   app/           BLE + Wi-Fi Direct transports, foreground MeshService,
                  one-screen UI (neighbors, inbox, send, SOS)

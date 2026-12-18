@@ -13,13 +13,20 @@
 //
 // Semantics, as in the reference: entries expire after
 // maxAgeSeconds (24 h default) and the queue holds at most
-// maxPackets (500 default), oldest evicted first; expiry is lazy
+// maxPackets (500 default) and maxBytes of encoded JSON packet
+// bytes (8,000,000 default, the inbox's bound), oldest evicted
+// first past either cap — except that the entry just added or
+// replaced is never the victim, so a single packet larger than
+// the whole byte cap is still kept, alone. There is no
+// per-origin quota. Expiry is lazy
 // (pruned on add/pendingFor/allPending/destinations/size, not on
 // contains) and also applied on load, where already-expired
 // entries are dropped (not counted as evictions), a future
-// stored_at is clamped to now, and the cap is enforced keeping
+// stored_at is clamped to now, and both caps are enforced keeping
 // the newest entries (cap evictions on load do count in
-// `evicted`); when a clamped entry survives, the normalized
+// `evicted`, and an oversized pre-upgrade queue load-and-trims
+// once, never quarantined for its size); when a clamped entry
+// survives, the normalized
 // queue is written back during load, so the clamp cannot be
 // undone by a restart and evade expiry (a write-back failure
 // lands in `lastSaveError`, never crashing the load, and a
@@ -43,7 +50,12 @@
 // owner-only (mode 0600 where the platform
 // supports it, even when a wider-mode file was already there),
 // rewritten on every change: simple and robust at this scale,
-// no locking — one writer at a time, as in Python.
+// no locking — one writer at a time, as in Python. A store
+// mutation never throws for I/O: a failed save (full disk, the
+// foreign-PEM refusal) is recorded in `lastSaveError`, the
+// in-memory queue stays authoritative, and the next successful
+// save clears it — the packet was already relayed or queued,
+// so crashing the caller would protect nothing.
 //
 // This is NOT a guaranteed mailbox: stored packets expire and the
 // oldest are discarded when full. "Try again later" beats "lose
@@ -69,6 +81,26 @@ import { CborFloat, Packet, canonicalJson, parseJsonStrict } from "./rmp.mjs";
 
 export const DEFAULT_MAX_AGE_SECONDS = 24 * 3600;
 export const DEFAULT_MAX_PACKETS = 500;
+// The inbox's bound (MAX_INBOX_BYTES in node.mjs): one memorable
+// number — 8 max-size packets or 500 ordinary ones, whichever
+// cap lands first.
+export const DEFAULT_MAX_STORE_BYTES = 8_000_000;
+
+// A packet's stored dict and the size charged for it: the UTF-8
+// length of its spaced canonical JSON spelling (Packet.toJson).
+// The inbox charges the CBOR-preferred wire encoding; the store
+// deliberately charges JSON in every implementation, because
+// the store file is JSON. This throws for a packet with no JSON
+// spelling (a NaN/Infinity or non-JSON payload value, say), so
+// callers measure before mutating anything: an unencodable
+// packet is never stored, and never silently charged zero.
+function measurePacket(packet) {
+  const dict = packet.toDict();
+  return {
+    dict,
+    bytes: Buffer.byteLength(canonicalJson(dict, true), "utf8"),
+  };
+}
 
 function isPlainObject(value) {
   return (
@@ -92,7 +124,9 @@ function asSeconds(value) {
 
 export class PacketStore {
   // options: path (JSON file; null/omitted = in memory only, the
-  // default), maxAgeSeconds, maxPackets, and now — a millisecond
+  // default), maxAgeSeconds, maxPackets, maxBytes (encoded JSON
+  // packet bytes; store-level only, no node option), and now — a
+  // millisecond
   // clock like MeshNode's, so tests and the node share one notion
   // of time; stored_at is written in epoch seconds, as Python
   // writes it.
@@ -101,6 +135,7 @@ export class PacketStore {
       path = null,
       maxAgeSeconds = DEFAULT_MAX_AGE_SECONDS,
       maxPackets = DEFAULT_MAX_PACKETS,
+      maxBytes = DEFAULT_MAX_STORE_BYTES,
       now = () => Date.now(),
     } = options;
     if (path !== null && (typeof path !== "string" || path.length === 0))
@@ -109,21 +144,27 @@ export class PacketStore {
       throw new TypeError("maxAgeSeconds must be a positive number");
     if (!Number.isInteger(maxPackets) || maxPackets < 1)
       throw new TypeError("maxPackets must be a positive integer");
+    if (!Number.isInteger(maxBytes) || maxBytes < 1)
+      throw new TypeError("maxBytes must be a positive integer");
     this.path = path;
     this.maxAgeSeconds = maxAgeSeconds;
     this.maxPackets = maxPackets;
+    this.maxBytes = maxBytes;
     this._now = now;
     this._entries = new Map(); // "origin:packet_id" -> entry
+    // Per-entry charged bytes, in a side map so the file format
+    // stays exactly {destination, packet, stored_at, attempts}:
+    // memory only, re-measured on load.
+    this._entryBytes = new Map(); // "origin:packet_id" -> bytes
+    this._storedBytes = 0;
     // Packets evicted to make room since this store was created
     // (the node's pendingDropped reads this). Expiry is not an
     // eviction and does not count here.
     this.evicted = 0;
     // The last save failure, if the file could not be written
     // (the in-memory queue still holds the packets; only a
-    // restart would lose them). A failure is still thrown from
-    // the mutating call, as before (the load-time clamp
-    // write-back is the exception: never thrown out of the
-    // constructor) — but it is also recorded here for the node
+    // restart would lose them). A store mutation never throws
+    // for I/O — the failure is recorded here for the node
     // to surface (`storeError`), as in the
     // Rust store's `last_save_error` / the Kotlin store's
     // `lastSaveError`. Cleared by the next successful save.
@@ -203,18 +244,24 @@ export class PacketStore {
       if (storedAt === null) continue;
       if (!Number.isInteger(entry.attempts) || entry.attempts < 0) continue;
       let packet;
+      let measured;
       try {
         packet = Packet.fromDict(entry.packet);
+        // Anything stored must be measurable: an entry whose
+        // packet has no JSON spelling is dropped here, never
+        // kept at a silent zero bytes.
+        measured = measurePacket(packet);
       } catch {
         continue;
       }
       collected.set(`${packet.origin}:${packet.packet_id}`, {
         entry: {
           destination: packet.destination,
-          packet: packet.toDict(),
+          packet: measured.dict,
           stored_at: storedAt,
           attempts: entry.attempts,
         },
+        bytes: measured.bytes,
         seq: seq++,
       });
     }
@@ -222,12 +269,16 @@ export class PacketStore {
     // an unbounded, immortal queue: drop entries already expired
     // at load (expiry, not eviction — `evicted` does not count
     // them), clamp a future stored_at to now so it cannot evade
-    // expiry forever, then enforce the cap keeping the newest by
-    // stored_at (ties keep the later-inserted entry), counting
+    // expiry forever, then enforce both caps keeping the newest by
+    // stored_at (ties keep the later-inserted entry; a single
+    // newest packet over the byte cap is kept alone), counting
     // cap evictions in `evicted` as add-time evictions are counted.
+    // No file-size pre-check quarantines anything: a legitimate
+    // pre-upgrade queue over the byte cap loads and trims once
+    // (parsing it whole that one time), it is not lost.
     const nowSeconds = this._now() / 1000;
     const clampedKeys = new Set();
-    let survivors = [...collected.entries()]
+    const live = [...collected.entries()]
       .sort((a, b) => a[1].seq - b[1].seq)
       .filter(([key, { entry }]) => {
         if (nowSeconds - entry.stored_at > this.maxAgeSeconds)
@@ -238,40 +289,32 @@ export class PacketStore {
         }
         return true;
       });
-    if (survivors.length > this.maxPackets) {
-      const excess = survivors.length - this.maxPackets;
-      const evictKeys = new Set(
-        [...survivors]
-          .sort(
-            (a, b) =>
-              a[1].entry.stored_at - b[1].entry.stored_at ||
-              a[1].seq - b[1].seq,
-          )
-          .slice(0, excess)
-          .map(([key]) => key),
-      );
-      survivors = survivors.filter(([key]) => !evictKeys.has(key));
-      this.evicted += excess;
-    }
-    for (const [key, { entry }] of survivors)
+    for (const [key, { entry, bytes }] of live) {
       this._entries.set(key, entry);
+      this._entryBytes.set(key, bytes);
+      this._storedBytes += bytes;
+    }
+    // Entries iterate in file order, so the shared cap loop
+    // evicts stored_at ties earliest-inserted first; the newest
+    // entry by (stored_at, file order) is the protected one.
+    const newestKey = [...live].sort(
+      (a, b) =>
+        a[1].entry.stored_at - b[1].entry.stored_at || a[1].seq - b[1].seq,
+    ).at(-1)?.[0];
+    this._enforceCaps(newestKey);
+    const survivors = [...this._entries.keys()];
     // A clamp kept only in memory would not hold: with no
     // mutating call before shutdown the file would still hold
     // the future stored_at, so every restart would re-clamp it
     // to that restart's now and the entry would never expire.
     // Write the normalized queue back now, before the
     // constructor returns — but only when a clamped entry
-    // actually survived the cap, so a clean load never rewrites
+    // actually survived the caps, so a clean load never rewrites
     // the file. A write-back failure must not crash the load:
-    // _save has already recorded it in `lastSaveError` before
-    // throwing, and the in-memory queue still holds the packets.
-    if (survivors.some(([key]) => clampedKeys.has(key))) {
-      try {
-        this._save();
-      } catch {
-        // Recorded in lastSaveError by _save; load goes on.
-      }
-    }
+    // _save never throws for I/O, it records the failure in
+    // `lastSaveError`, and the in-memory queue still holds the
+    // packets.
+    if (survivors.some((key) => clampedKeys.has(key))) this._save();
   }
 
   // A corrupt store file is renamed aside to the first free
@@ -298,19 +341,27 @@ export class PacketStore {
       ? `corrupt store file quarantined to ${quarantinedPath}: ${reason}`
       : `corrupt store file could not be quarantined: ${reason}`;
     this._entries = new Map();
+    this._entryBytes = new Map();
+    this._storedBytes = 0;
   }
 
+  // Never throws: a failed save (full disk, unwritable path, the
+  // foreign-PEM refusal) is recorded in `lastSaveError` and the
+  // in-memory queue stays authoritative; the next successful
+  // save clears it. The mutation already happened in memory, and
+  // the packet was already relayed or queued by the caller —
+  // crashing that caller over the queue file protects nothing.
   _save() {
     if (!this.path) return;
     if (this._foreignFile) {
       this.lastSaveError = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file";
-      throw new Error(this.lastSaveError);
+      return;
     }
     try {
       this._saveToFile();
     } catch (error) {
       this.lastSaveError = error?.message ?? String(error);
-      throw error;
+      return;
     }
     this.lastSaveError = null;
   }
@@ -370,25 +421,43 @@ export class PacketStore {
   // first stored and retries already made still count. Returns
   // false when nothing changed. A packet from a different origin
   // reusing the same packet_id is a different packet: its own
-  // entry, neither replacing nor blocked by this one.
+  // entry, neither replacing nor blocked by this one. Past
+  // either cap the oldest other entries are evicted; the entry
+  // just added or replaced is never the victim, even when a
+  // replacement's kept stored_at makes it the oldest, and even
+  // when it alone exceeds the byte cap. A packet with no JSON
+  // spelling throws from the measurement, before anything is
+  // mutated or evicted — that is not an I/O failure, and it is
+  // never stored at a silent zero bytes. Save failures never
+  // throw (see _save).
   add(packet) {
     this._prune();
     const key = `${packet.origin}:${packet.packet_id}`;
     const existing = this._entries.get(key);
     if (existing !== undefined) {
       if (packet.ttl <= existing.packet.ttl) return false;
-      existing.packet = packet.toDict();
+      // The key is only (origin, packet_id), so an id-reusing
+      // better copy can swap a small packet for a large one:
+      // re-account its bytes and evict others, never itself.
+      const measured = measurePacket(packet);
+      existing.packet = measured.dict;
       existing.destination = packet.destination;
+      this._storedBytes += measured.bytes - this._entryBytes.get(key);
+      this._entryBytes.set(key, measured.bytes);
+      this._enforceCaps(key);
       this._save();
       return true;
     }
-    if (this._entries.size >= this.maxPackets) this._evictOldest();
+    const measured = measurePacket(packet);
     this._entries.set(key, {
       destination: packet.destination,
-      packet: packet.toDict(),
+      packet: measured.dict,
       stored_at: this._now() / 1000,
       attempts: 0,
     });
+    this._entryBytes.set(key, measured.bytes);
+    this._storedBytes += measured.bytes;
+    this._enforceCaps(key);
     this._save();
     return true;
   }
@@ -436,7 +505,7 @@ export class PacketStore {
   // without, every stored packet carrying this id.
   remove(packetId, origin = null) {
     const keys = this._keysFor(packetId, origin);
-    for (const key of keys) this._entries.delete(key);
+    for (const key of keys) this._deleteEntry(key);
     if (keys.length > 0) {
       this._save();
       return true;
@@ -449,6 +518,14 @@ export class PacketStore {
   get size() {
     this._prune();
     return this._entries.size;
+  }
+
+  // Encoded JSON packet bytes currently charged against maxBytes
+  // (expired ones pruned first, as size does). It can exceed
+  // maxBytes only for a single kept packet larger than the cap.
+  get storedBytes() {
+    this._prune();
+    return this._storedBytes;
   }
 
   // True when the packet from origin with this id is stored
@@ -474,24 +551,45 @@ export class PacketStore {
     let expired = false;
     for (const [key, entry] of this._entries) {
       if (nowSeconds - entry.stored_at > this.maxAgeSeconds) {
-        this._entries.delete(key);
+        this._deleteEntry(key);
         expired = true;
       }
     }
     if (expired) this._save();
   }
 
-  _evictOldest() {
-    let oldestKey = null;
-    let oldestAt = Infinity;
-    for (const [key, entry] of this._entries) {
-      if (entry.stored_at < oldestAt) {
-        oldestAt = entry.stored_at;
-        oldestKey = key;
+  // The one place an entry leaves the queue, so the byte
+  // accounting cannot drift from the entries.
+  _deleteEntry(key) {
+    if (!this._entries.delete(key)) return false;
+    this._storedBytes -= this._entryBytes.get(key) ?? 0;
+    this._entryBytes.delete(key);
+    return true;
+  }
+
+  // Evict the oldest entries (by stored_at; ties go to the
+  // earliest-inserted, the queue's iteration order) while either
+  // cap is exceeded and more than one entry remains — never the
+  // protected entry, the one just added or replaced (on load,
+  // the newest), so that packet is kept even alone over the
+  // byte cap. Evictions count in `evicted`, as they always have.
+  _enforceCaps(protectedKey) {
+    while (
+      this._entries.size > 1 &&
+      (this._entries.size > this.maxPackets ||
+        this._storedBytes > this.maxBytes)
+    ) {
+      let oldestKey = null;
+      let oldestAt = Infinity;
+      for (const [key, entry] of this._entries) {
+        if (key === protectedKey) continue;
+        if (entry.stored_at < oldestAt) {
+          oldestAt = entry.stored_at;
+          oldestKey = key;
+        }
       }
-    }
-    if (oldestKey !== null) {
-      this._entries.delete(oldestKey);
+      if (oldestKey === null) break;
+      this._deleteEntry(oldestKey);
       this.evicted += 1;
     }
   }

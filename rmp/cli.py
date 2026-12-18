@@ -353,6 +353,17 @@ def _known_neighbor_count(node: Node) -> int:
     return len(ids)
 
 
+def _queue_save_warning(error: str) -> str:
+    # The packet is in the in-memory queue when the save fails
+    # (disk full, permission lost mid-session): it can still be
+    # delivered by this node, it just will not survive a restart.
+    # Say that at once -- a queued SOS the operator believes is on
+    # disk is worse than one they know lives only in this process.
+    return (f"(queued in memory only — the queue file could not be "
+            f"written: {_clean(error)}; queued packets survive only "
+            f"until this node restarts)")
+
+
 def _send_feedback(node: Node, packet: Packet, *, subject: str,
                    peer_count: int = 0, extra: str = "") -> str:
     """Honest send outcome from the public Node API.
@@ -376,24 +387,43 @@ def _send_feedback(node: Node, packet: Packet, *, subject: str,
     only "queued" for a packet that did go out. With no known
     neighbor (or no configured peer) it reports only the queue.
     Delivery is never claimed: these sends have no ACK.
+
+    A queued packet whose queue file could not be written gets
+    the in-memory-only warning on the next line, here rather than
+    at each of the six send commands, so no send can forget it.
+    Store mutations never raise for I/O -- the failure is recorded
+    in `node.store_error` and the in-memory queue stays
+    authoritative -- so this check is the only immediate signal;
+    without it a full disk stayed invisible until /pending. Only
+    a queued packet warns: the origin stores exactly when the send
+    proved no neighbor reached (and the entry just added is
+    protected from its own eviction pass), so `queued` is what
+    says this send stored, while a send that reached a neighbor
+    must not borrow an earlier failure's warning and claim it
+    queued. /pending still shows that earlier failure, and the
+    next successful save clears it.
     """
     queued = node.is_queued(packet.packet_id)
     neighbors = _known_neighbor_count(node) if peer_count else 0
     if neighbors:
         queue_note = "; also queued for retry" if queued else ""
-        return (
+        feedback = (
             f"({subject} sent to {neighbors} known neighbor(s) — "
             f"delivery not confirmed yet{extra}{queue_note})"
         )
-    if queued:
-        return (
+    elif queued:
+        feedback = (
             f"({subject} queued for retry — delivery not "
             f"confirmed yet{extra})"
         )
-    return (
-        f"({subject} sent to at least 1 neighbor — delivery not "
-        f"confirmed yet{extra})"
-    )
+    else:
+        feedback = (
+            f"({subject} sent to at least 1 neighbor — delivery not "
+            f"confirmed yet{extra})"
+        )
+    if queued and node.store_error:
+        feedback += f"\n{_queue_save_warning(node.store_error)}"
+    return feedback
 
 
 def _print_incoming(packet: Packet, node: Node | None = None) -> None:
@@ -615,15 +645,20 @@ def cmd_demo(_args) -> int:
     return 0 if summary["ok"] else 1
 
 
-def _queue_save_failed(exc: OSError) -> None:
-    # The packet is already in the in-memory queue when the save
-    # fails (disk full, permission lost mid-session): it can still
-    # be delivered by this node, it just will not survive a
-    # restart. Say that and keep the session alive — dying here
-    # would lose the queued SOS with the process.
-    print(f"(queued in memory only — the queue file could not be "
-          f"written: {_clean(exc)}; queued packets survive only "
-          f"until this node restarts)")
+def _send_io_failed(subject: str, exc: OSError) -> None:
+    # Not the queue file: store mutations never raise for I/O any
+    # more (the failure is recorded in `node.store_error` and
+    # _send_feedback warns about it), the TCP transport already
+    # swallows its own socket errors, and no send command touches
+    # the identity file -- only /rotate saves it, with its own
+    # catch. The realistic remainder is the randomness a packet
+    # is minted from, drawn before anything is queued. Keep the
+    # session alive all the same, but claim neither outcome:
+    # "queued in memory only" for an SOS that was
+    # never queued would be false assurance in an emergency.
+    print(f"({subject} failed with an I/O error: {_clean(exc)} — "
+          f"the session is still alive; /pending shows whether "
+          f"anything is queued)")
 
 
 def _store_path_problem(store: str) -> str | None:
@@ -889,7 +924,7 @@ def cmd_node(args) -> int:
                 try:
                     packet = node.send_sos(line[5:].strip())
                 except OSError as exc:
-                    _queue_save_failed(exc)
+                    _send_io_failed("SOS", exc)
                 except RuntimeError as exc:
                     print(f"(SOS refused: {_clean(exc)})")
                 else:
@@ -900,7 +935,7 @@ def cmd_node(args) -> int:
                 try:
                     packet = node.send_broadcast(line[11:].strip())
                 except OSError as exc:
-                    _queue_save_failed(exc)
+                    _send_io_failed("broadcast", exc)
                 except RuntimeError as exc:
                     print(f"(broadcast refused: {_clean(exc)})")
                 else:
@@ -911,7 +946,7 @@ def cmd_node(args) -> int:
                 try:
                     packet = node.send_official_announcement(line[10:].strip())
                 except OSError as exc:
-                    _queue_save_failed(exc)
+                    _send_io_failed("official announcement", exc)
                 except RuntimeError as exc:
                     print(f"(official announcement refused: {_clean(exc)})")
                 else:
@@ -962,7 +997,7 @@ def cmd_node(args) -> int:
                         packet = node.send_payment_intent(
                             dest, cents, currency=currency, memo=memo)
                     except OSError as exc:
-                        _queue_save_failed(exc)
+                        _send_io_failed("payment intent", exc)
                     except (ValueError, RuntimeError) as exc:
                         print(f"(payment intent refused: {_clean(exc)})")
                     else:
@@ -1077,7 +1112,7 @@ def cmd_node(args) -> int:
                     try:
                         packet = node.send_location(dest, lat, lon, note)
                     except OSError as exc:
-                        _queue_save_failed(exc)
+                        _send_io_failed("location", exc)
                     except (RuntimeError, ValueError) as exc:
                         print(f"(location refused: {_clean(exc)})")
                     else:
@@ -1111,7 +1146,7 @@ def cmd_node(args) -> int:
                     try:
                         packet = node.send_text(dest, text)
                     except OSError as exc:
-                        _queue_save_failed(exc)
+                        _send_io_failed("message", exc)
                     except (RuntimeError, ValueError) as exc:
                         print(f"(message refused: {_clean(exc)})")
                     else:

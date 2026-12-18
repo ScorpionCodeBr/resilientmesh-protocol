@@ -458,9 +458,10 @@ def test_cli_send_feedback_distinguishes_reached_from_queued():
 
     packet = _packet(PacketType.TEXT, {"encrypted": False, "text": "hi"})
 
-    def fake_node(queued, neighbors):
+    def fake_node(queued, neighbors, store_error=None):
         return SimpleNamespace(
             is_queued=lambda packet_id: queued,
+            store_error=store_error,
             neighbor_infos=lambda: [
                 SimpleNamespace(node_id=f"{i:064d}")
                 for i in range(neighbors)
@@ -490,6 +491,29 @@ def test_cli_send_feedback_distinguishes_reached_from_queued():
     out = _send_feedback(fake_node(True, 1), packet,
                          subject="message", peer_count=0)
     assert "queued for retry" in out and "sent to" not in out
+    assert "in memory only" not in out  # the save landed
+    # Queued, but the queue file could not be written: store
+    # mutations record that in `store_error` instead of raising, so
+    # the feedback itself must warn, once, in both queued shapes --
+    # nobody in range, and transmitted yet still queued for retry.
+    for neighbors, peers in ((0, 1), (1, 1)):
+        out = _send_feedback(
+            fake_node(True, neighbors,
+                      store_error="[Errno 28] No space left on device"),
+            packet, subject="message", peer_count=peers)
+        assert "queued for retry" in out
+        assert out.count("(queued in memory only") == 1
+        assert "No space left on device" in out
+        assert "survive only until this node restarts" in out
+    # A send that reached a neighbor stored nothing, so an earlier
+    # save failure must not make it claim it queued in memory;
+    # /pending is where that failure still shows.
+    out = _send_feedback(
+        fake_node(False, 2,
+                  store_error="[Errno 28] No space left on device"),
+        packet, subject="message", peer_count=2)
+    assert "sent to 2 known neighbor(s)" in out
+    assert "queued" not in out
 
 def test_cli_two_node_encrypted_text_readable_in_recipient_output(
     tmp_path, monkeypatch, capsys
@@ -1058,22 +1082,78 @@ def test_cli_store_that_can_never_persist_refused_at_startup(
 def test_cli_queue_save_failure_keeps_session_alive(
     tmp_path, monkeypatch, capsys
 ):
-    # Disk full / permission lost after startup: the first queued
-    # send must warn "in memory only" and keep the REPL alive, not
-    # die with a raw errno and lose the SOS.
+    # Disk full / permission lost after startup: every queued send
+    # must warn "in memory only" at once and keep the REPL alive,
+    # not die with a raw errno and lose the SOS. Store mutations no
+    # longer raise for I/O -- the failure is recorded in
+    # `node.store_error` and the in-memory queue stays authoritative
+    # -- so the CLI has to check that signal after a send instead of
+    # waiting for an exception that never comes; /pending alone
+    # showing it later is not an immediate warning.
+    #
+    # A real failure, no monkeypatched store: startup refuses a
+    # --store that can never persist (see the test above) and a
+    # read-only directory would not stop root, so the queue
+    # directory is replaced by a regular file after startup. The
+    # failure arrives mid-session, as a full disk would, and every
+    # real save then fails.
     identity_path = tmp_path / "ana.pem"
     Identity.generate("Ana").save(identity_path)
-    store_path = tmp_path / "queue.json"
-    real_save = PacketStore._save
+    dest = Identity.generate("Bia").node_id
+    store_dir = tmp_path / "queue"
+    store_dir.mkdir()
+    store_path = store_dir / "queue.json"
+    # All six send commands, nobody in range, so every one queues.
+    commands = iter([
+        "/sos help",
+        "/broadcast water here",
+        "/official shelter open",
+        f"/pay {dest} 100 BRL lunch",
+        f"/location {dest} -15.79 -47.88 shelter",
+        f"/msg {dest} hello",
+        "/pending",
+        "/whoami",
+        "/quit",
+    ])
+    state = {"sabotaged": False}
 
-    def failing_save(self):
-        raise OSError(28, "No space left on device")
+    def fake_input():
+        if not state["sabotaged"]:
+            state["sabotaged"] = True
+            store_dir.rmdir()
+            store_dir.write_text("not a directory", encoding="utf-8")
+        return next(commands)
 
-    monkeypatch.setattr(PacketStore, "_save", failing_save)
-    try:
-        out = _run_cli(monkeypatch, capsys, identity_path,
-                       ["/sos help", "/pending"], store=store_path)
-    finally:
-        monkeypatch.setattr(PacketStore, "_save", real_save)
-    assert "queued in memory only" in out
-    assert "No space left" in out
+    monkeypatch.setattr("builtins.input", fake_input)
+    args = argparse.Namespace(
+        identity=str(identity_path), port=_free_port(), peer=[],
+        official_key=[], store=str(store_path), name="Ana",
+    )
+    assert cmd_node(args) == 0
+    out = capsys.readouterr().out
+    # Each send queued, and each warned immediately, exactly once:
+    # /pending's own warning is worded differently, so six of these
+    # can only be the six send replies.
+    for queued in (
+        "(SOS queued for retry",
+        "(broadcast queued for retry",
+        "(official announcement queued for retry",
+        "(payment intent queued for retry",
+        f"(location to {dest[:8]}... queued for retry",
+        f"(message to {dest[:8]}... queued for retry",
+    ):
+        assert queued in out
+    assert out.count("(queued in memory only") == 6
+    assert "the queue file could not be written:" in out
+    assert "queued packets survive only until this node restarts" in out
+    # The queue is real in memory, /pending still names the unsaved
+    # file, and the session answered /whoami afterwards.
+    for kind in ("[SOS] own", "[PAYMENT_INTENT] own",
+                 "[LOCATION] own", "[TEXT] own"):
+        assert kind in out
+    assert out.count("[BROADCAST] own") == 2  # plain + official
+    assert "(nothing queued)" not in out
+    assert "warning: the queue could not be saved to disk" in out
+    assert "signing_pubkey:" in out
+    # And nothing ever landed on disk.
+    assert not store_path.exists()

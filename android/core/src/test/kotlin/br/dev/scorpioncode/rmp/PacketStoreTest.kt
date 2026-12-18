@@ -35,12 +35,18 @@ class PacketStoreTest {
         ttl = ttl,
     ).sign { alice.sign(it) }
 
-    private fun storeAt(path: Path, maxAgeSeconds: Int = DEFAULT_MAX_AGE_SECONDS, maxPackets: Int = DEFAULT_MAX_PACKETS) =
+    private fun storeAt(
+        path: Path,
+        maxAgeSeconds: Int = DEFAULT_MAX_AGE_SECONDS,
+        maxPackets: Int = DEFAULT_MAX_PACKETS,
+        maxBytes: Int = DEFAULT_MAX_STORE_BYTES,
+    ) =
         PacketStore(
             maxAgeSeconds = maxAgeSeconds,
             maxPackets = maxPackets,
             clockMs = { nowMs },
             path = path,
+            maxBytes = maxBytes,
         )
 
     /** The store file parsed back: "origin:packet_id" -> entry fields. */
@@ -635,5 +641,243 @@ class PacketStoreTest {
         store.markAttempt(packet.packetId, packet.origin)
         assertNull(store.lastSaveError)
         assertEquals(listOf(packet), storeAt(path).allPending())
+    }
+    @Test
+    fun `store byte budget evicts oldest, newest always kept`() {
+        // The count cap alone allowed 500 maximum-size packets
+        // (~500 MB, rewritten whole on every change). The byte
+        // budget charges each packet its encoded JSON size -- the
+        // spelling the store file holds -- measured here from the
+        // packets themselves, with margin, never an exact-byte
+        // boundary replicated from a size formula.
+        assertEquals(8_000_000, DEFAULT_MAX_STORE_BYTES)
+        val first = packet("a" + "x".repeat(2000))
+        val second = packet("b" + "x".repeat(2000))
+        val third = packet("c" + "x".repeat(2000))
+        fun bytes(packet: RmpPacket) = packet.toJsonBytes().size
+        // Any two of these fit with 200 bytes to spare; all three
+        // are a whole packet past that, so no spelling wobble of
+        // a few bytes can flip the verdict.
+        val cap = maxOf(bytes(first) + bytes(second), bytes(second) + bytes(third)) + 200
+        val store = PacketStore(clockMs = { nowMs }, maxBytes = cap)
+        assertTrue(store.add(first))
+        nowMs += 1_000
+        assertTrue(store.add(second))
+        assertEquals(0, store.evicted)
+        assertEquals((bytes(first) + bytes(second)).toLong(), store.storedBytes)
+        nowMs += 1_000
+        assertTrue(store.add(third))
+        // Past the byte cap the oldest goes, counted like a count
+        // eviction; the queue and its byte total agree.
+        assertEquals(listOf(second.packetId, third.packetId), store.allPending().map { it.packetId })
+        assertEquals(1, store.evicted)
+        assertEquals((bytes(second) + bytes(third)).toLong(), store.storedBytes)
+
+        // One packet larger than the whole cap is still stored,
+        // alone: the loop evicts every older entry and then stops,
+        // because dropping the newest packet to satisfy a byte
+        // cap would defeat store-and-forward.
+        val oversized = packet("d" + "x".repeat(20_000))
+        assertTrue(bytes(oversized) > cap)
+        nowMs += 1_000
+        assertTrue(store.add(oversized))
+        assertEquals(listOf(oversized.packetId), store.allPending().map { it.packetId })
+        assertEquals(3, store.evicted)
+        assertEquals(bytes(oversized).toLong(), store.storedBytes)
+
+        // Expiry un-accounts too: past the storage TTL the total
+        // is zero again, not a stale sum no entry backs.
+        nowMs += (DEFAULT_MAX_AGE_SECONDS + 1) * 1000L
+        assertEquals(0L, store.storedBytes)
+        assertEquals(0, store.size())
+        assertEquals(3, store.evicted)
+    }
+
+    @Test
+    fun `better copy cannot grow the store past the byte cap`() {
+        // The key is only (origin, packet_id), so the origin that
+        // knows the chain seed can re-sign the same id with a far
+        // larger payload and more TTL left. That replacement used
+        // to swap the entry with no size check at all; now it
+        // re-accounts and evicts the oldest OTHER entries -- the
+        // replaced entry keeps its original stored_at, so it is
+        // itself the oldest here and must still survive.
+        val dir = Files.createTempDirectory("rmp-store-byte-replace")
+        val path = dir.resolve("store.json")
+        val seed = ByteArray(TTL_PROOF_BYTES) { 7 }
+        fun seeded(text: String, ttl: Int, proof: ByteArray) = RmpPacket(
+            PacketType.TEXT, alice.nodeId, alice.publicKeyBytes, bob.nodeId,
+            linkedMapOf<String, JsonValue>("text" to text),
+            ttl = ttl,
+            ttlProof = proof,
+        ).sign { alice.sign(it) }
+        val small = seeded("small", ttl = 2, proof = ttlChainSteps(seed, 3))
+        val big = seeded("b" + "x".repeat(4000), ttl = 5, proof = seed)
+        assertEquals(small.packetId, big.packetId)
+        val middle = packet("m" + "x".repeat(2000))
+        val newest = packet("n" + "x".repeat(2000))
+        fun bytes(packet: RmpPacket) = packet.toJsonBytes().size
+        // The opening queue fits, and big+newest fits, each with
+        // 200 bytes to spare; big+middle+newest is a whole packet
+        // past either, so exactly the middle must go.
+        val cap = maxOf(
+            bytes(small) + bytes(middle) + bytes(newest),
+            bytes(big) + bytes(newest),
+        ) + 200
+        val store = storeAt(path, maxBytes = cap)
+        val storedAt = nowMs / 1000.0
+        assertTrue(store.add(small))
+        nowMs += 1_000
+        assertTrue(store.add(middle))
+        nowMs += 1_000
+        assertTrue(store.add(newest))
+        assertEquals(0, store.evicted)
+
+        nowMs += 1_000
+        assertTrue(store.add(big))
+        assertEquals(listOf(big.packetId, newest.packetId), store.allPending().map { it.packetId })
+        assertEquals(1, store.evicted)
+        assertEquals((bytes(big) + bytes(newest)).toLong(), store.storedBytes)
+        assertTrue(store.storedBytes <= cap)
+        // The replacement kept the first store time: expiry still
+        // runs from when the packet was first stored.
+        assertEquals(
+            storedAt,
+            fileEntries(path).getValue("${big.origin}:${big.packetId}")["stored_at"],
+        )
+        // Removal un-accounts exactly the entry that left.
+        assertTrue(store.remove(newest.packetId, newest.origin))
+        assertEquals(bytes(big).toLong(), store.storedBytes)
+    }
+
+    @Test
+    fun `store load trims past the byte cap without quarantine`() {
+        // A legitimate pre-upgrade queue can be far past the byte
+        // cap: load trims it newest-first and counts the
+        // evictions, never quarantines it for its size -- the
+        // queue is valid, only too large, and losing all of it to
+        // a file-size pre-check would be the worse failure.
+        val dir = Files.createTempDirectory("rmp-store-byte-load")
+        val nowSeconds = nowMs / 1000.0
+        fun bytes(packet: RmpPacket) = packet.toJsonBytes().size
+        fun writeQueue(path: Path, vararg entries: Pair<RmpPacket, Double>) {
+            Files.writeString(
+                path,
+                CanonicalJson.dumps(
+                    entries.associate { (packet, storedAt) ->
+                        "${packet.origin}:${packet.packetId}" to
+                            linkedMapOf<String, JsonValue>(
+                                "destination" to bob.nodeId,
+                                "packet" to packet.toDict(),
+                                "stored_at" to storedAt,
+                                "attempts" to 0L,
+                            )
+                    },
+                ),
+            )
+        }
+        val oldest = packet("a" + "x".repeat(2000))
+        val middle = packet("b" + "x".repeat(2000))
+        val newest = packet("c" + "x".repeat(2000))
+        val path = dir.resolve("store.json")
+        writeQueue(
+            path,
+            oldest to nowSeconds - 30,
+            middle to nowSeconds - 20,
+            newest to nowSeconds - 10,
+        )
+        // The two newest fit with 200 bytes to spare; the oldest
+        // is a whole packet past that.
+        val cap = bytes(middle) + bytes(newest) + 200
+        val store = storeAt(path, maxBytes = cap)
+        assertEquals(listOf(middle.packetId, newest.packetId), store.allPending().map { it.packetId })
+        assertEquals(1, store.evicted)
+        assertEquals((bytes(middle) + bytes(newest)).toLong(), store.storedBytes)
+        assertNull(store.lastLoadError)
+        assertNull(store.quarantinedPath)
+        assertFalse(Files.exists(dir.resolve("store.json.corrupt")))
+
+        // A single newest packet larger than the whole cap loads
+        // alone, exactly as add keeps it: the older entry is the
+        // counted eviction, the newest is never the one dropped.
+        val oversized = packet("d" + "x".repeat(20_000))
+        val alonePath = dir.resolve("alone.json")
+        writeQueue(alonePath, oldest to nowSeconds - 20, oversized to nowSeconds - 10)
+        val alone = storeAt(alonePath, maxBytes = cap)
+        assertEquals(listOf(oversized.packetId), alone.allPending().map { it.packetId })
+        assertEquals(1, alone.evicted)
+        assertEquals(bytes(oversized).toLong(), alone.storedBytes)
+        assertNull(alone.lastLoadError)
+        assertNull(alone.quarantinedPath)
+    }
+
+    @Test
+    fun `store save failure recorded, queue survives, next save clears`() {
+        // The four-language contract: a store mutation never
+        // throws for I/O. The packet was already relayed or
+        // queued by the caller, so crashing the receive path over
+        // a full disk protects nothing -- the failure is recorded,
+        // the in-memory queue stays authoritative, and the next
+        // successful save persists everything and clears it.
+        val dir = Files.createTempDirectory("rmp-store-save-contract")
+        val blocker = dir.resolve("blocker")
+        Files.writeString(blocker, "not a directory")
+        val path = blocker.resolve("store.json")
+        val store = storeAt(path)
+        val first = packet("first")
+        val second = packet("second")
+        assertTrue(store.add(first))
+        assertNotNull(store.lastSaveError)
+        nowMs += 1_000
+        assertTrue(store.add(second)) // still no throw, disk still bad
+        assertEquals(listOf(first, second), store.allPending())
+        assertNotNull(store.lastSaveError)
+
+        Files.delete(blocker)
+        store.markAttempt(first.packetId, first.origin)
+        assertNull(store.lastSaveError)
+        assertEquals(listOf(first, second), storeAt(path).allPending())
+
+        // The foreign-PEM refusal is the same contract, not an
+        // exception: recorded, the identity file untouched, the
+        // queue alive in memory.
+        val pemPath = dir.resolve("identity.pem")
+        val pem = "-----BEGIN PRIVATE KEY-----\nnot a queue\n-----END PRIVATE KEY-----\n"
+        Files.writeString(pemPath, pem)
+        val foreign = storeAt(pemPath)
+        assertTrue(foreign.add(packet("queued anyway")))
+        assertEquals(1, foreign.size())
+        assertNotNull(foreign.lastSaveError)
+        assertEquals(pem, Files.readString(pemPath))
+    }
+
+    @Test
+    fun `full disk does not crash receive`() {
+        // Node level: an unreachable unicast is relayed nowhere
+        // and stored, and the store's file cannot be written.
+        // Receive must still report "stored" -- the packet was
+        // handled -- with the failure surfaced as storeError, and
+        // the next mutation after the disk recovers must persist
+        // the queue and clear it.
+        val dir = Files.createTempDirectory("rmp-node-full-disk")
+        val blocker = dir.resolve("blocker")
+        Files.writeString(blocker, "not a directory")
+        val path = blocker.resolve("store.json")
+        val store = PacketStore(path = path)
+        val relay = MeshNode(identity = Identity.generate("relay"), store = store)
+        val unicast = RmpPacket(
+            PacketType.TEXT, alice.nodeId, alice.publicKeyBytes, bob.nodeId,
+            linkedMapOf<String, JsonValue>("encrypted" to false, "text" to "for bob"),
+        ).sign { alice.sign(it) }
+        assertEquals("stored", relay.receive(unicast.toJsonBytes()))
+        assertTrue(store.contains(unicast.packetId, unicast.origin))
+        assertEquals(listOf(unicast.packetId), relay.pending.map { it.packet.packetId })
+        assertNotNull(relay.storeError)
+
+        Files.delete(blocker)
+        store.markAttempt(unicast.packetId, unicast.origin)
+        assertNull(relay.storeError)
+        assertTrue(PacketStore(path = path).contains(unicast.packetId, unicast.origin))
+        relay.stop()
     }
 }

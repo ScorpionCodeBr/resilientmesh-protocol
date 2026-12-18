@@ -456,8 +456,14 @@ the packet and tries again when the destination reappears — whether because a
 neighbor sent something (discovery) or via an explicit attempt
 (`node.retry_pending()`).
 
-* Time to live: 24 h (configurable). Capacity: 500 packets; when full, it
-  discards the oldest (FIFO).
+* Time to live: 24 h (configurable). Capacity: 500 packets **and**
+  8,000,000 encoded JSON packet bytes (`DEFAULT_MAX_STORE_BYTES` in
+  all four implementations, the inbox's bound; a store option only —
+  `max_bytes` / `maxBytes` — not a node option); past either cap it
+  discards the oldest first (FIFO by `stored_at`, ties in insertion
+  order), never the entry just added or replaced. See the fixed
+  entry below for the accounting, the save-error contract and the
+  residuals.
 * Optional persistence in a JSON file (survives restarting the node):
   one JSON object keyed by `origin:packet_id`, each entry
   `{destination, packet, stored_at, attempts}` with `stored_at` in
@@ -468,9 +474,10 @@ neighbor sent something (discovery) or via an explicit attempt
   (unparseable packet, non-numeric `stored_at`, negative
   `attempts`) are dropped at load in all four implementations —
   never left to crash a retry; the destination is derived from
-  the packet, not trusted from the entry. Expiry and the
-  capacity cap apply on load too (newest kept, cap evictions
-  counted), and a future `stored_at` is clamped to now so it
+  the packet, not trusted from the entry. Expiry and both
+  capacity caps apply on load too (newest kept, cap evictions
+  counted; an oversized queue is trimmed, never quarantined for
+  its size), and a future `stored_at` is clamped to now so it
   cannot evade expiry — and that clamp is written back during
   load itself, not left for a later mutation: a node that loads,
   mutates nothing and stops otherwise left the future value on
@@ -566,6 +573,82 @@ neighbor sent something (discovery) or via an explicit attempt
   reach is unchanged (the TTL-0 copy never delivered); what changed
   is the dead traffic and the false success. Proven by the mirrored
   TTL-1 case in the behavioral matrix (`scripts/behavioral_matrix.py`).
+
+* Fixed (Dec/2026, all four implementations): the queue is bounded
+  by bytes as well as by count, and a failed save never crashes a
+  node. No wire format, acceptance rule or store-file format
+  changed (section 14.3): this is local queue accounting, the file
+  carries no sizes, and old files load. The count cap alone allowed
+  500 packets of up to the 1,000,000-byte receiver cap (section
+  2.2) — roughly 500 MB of queue, and because the JSON file is
+  rewritten whole on every change, roughly that much written again
+  per stored packet at full size. Frames that large are a Wi-Fi/BLE
+  or TCP shape, not a LoRa one, and ordinary text never comes near
+  either bound; the byte cap only prices large payloads. A packet
+  charges its encoded JSON length in every implementation — the
+  spaced, sorted-key spelling the reference writes
+  (`json.dumps(sort_keys=True)`; the JavaScript, Kotlin and Rust
+  encoders spell the same separators, key order, ASCII escaping and
+  float form, so the same packet charges the same bytes) —
+  deliberately JSON even where that implementation's inbox charges
+  the CBOR-preferred length, because the store file is JSON. Entry
+  bookkeeping (`destination`, `stored_at`, `attempts`) is not
+  charged, so the file on disk is somewhat larger than the charged
+  total; occupancy is exposed (`stored_bytes` / `storedBytes` /
+  `stored_bytes()`, with one recorded divergence: the Rust reader
+  does not prune expired entries first, the other three do). Sizes
+  are cached per entry in memory and re-measured on load. Eviction
+  is a loop, not one discard, because one large packet can put the
+  queue many packets past the cap: oldest first until both caps
+  hold, evictions counted (`evicted`), never the entry just added
+  or replaced and never the last entry — a packet larger than a
+  (configured) whole byte cap is kept alone rather than the queue
+  refusing the newest mail, exactly as the inbox keeps its newest.
+  The replacement path is re-accounted too: the key is only
+  (`origin`, `packet_id`), so an id-reusing better-TTL copy can swap
+  a small packet for a large one, and it keeps its original
+  `stored_at`, so the caps evict others, never the copy just
+  accepted. A packet JSON cannot spell at all is refused before
+  anything is mutated or evicted, never stored at a silent zero
+  charge (only direct misuse can build one; a relay copy verified
+  first and an originated packet was signed over that spelling).
+  Validation has one recorded divergence, matching each store's
+  existing `max_packets` rule: Python, JavaScript and Rust refuse a
+  byte cap below 1, while a directly built Kotlin store coerces it
+  to 0 — "the newest only", never a crash and never unbounded.
+  Load applies both caps, newest kept and evictions counted, with
+  deliberately no file-size pre-check: a legitimate pre-upgrade
+  queue far over the byte cap loads and trims once instead of being
+  quarantined and lost. The save-error contract is now the same in
+  all four — it used to diverge, Python and JavaScript raising from
+  the mutating call while Kotlin recorded the failure and the Rust
+  node discarded the store's error, so a full disk crashed the
+  Python/JavaScript receive path for a packet that had already been
+  relayed and remembered, and crashed it again for every later
+  stored packet. Now no store mutation raises or errors for I/O,
+  the foreign-PEM refusal included: the failure is recorded
+  (`last_save_error` / `lastSaveError`, surfaced as the node's
+  `store_error` / `storeError` / `store_error()`), the in-memory
+  queue stays authoritative, and the next successful save persists
+  it whole and clears the error. The Python CLI says so at once when
+  it matters: a send that queued a packet whose queue file could not
+  be written adds a "queued in memory only" warning (only a queued
+  packet warns, so a send that reached a neighbor never borrows an
+  earlier failure's warning; `/pending` still shows that failure),
+  and an I/O error before anything was queued is reported as a
+  failed send, never as queued. Honest residuals: the whole-file
+  rewrite per change remains — bounded near 8 MB plus bookkeeping
+  at the default cap (a single kept oversize packet excepted), not
+  cheap; a journal or database is post-v1.0. There is no per-origin
+  store quota, so a Sybil flood of large packets evicts honest
+  queued mail faster than the count cap did — the same trust model
+  as before (section 10), declared rather than fixed here. A queue
+  held only in memory on a full disk is lost on restart, the
+  recorded save error is the only signal, and nothing retries the
+  save until the next mutation. And the one-time load of a
+  pre-upgrade oversized file parses it whole before trimming it.
+  Pinned by the behavioral conformance matrix (byte budget, better
+  copy, load trim and full-disk cases).
 
 Implementation: `rmp/router.py`, `rmp/store.py`.
 
@@ -775,8 +858,9 @@ Rules:
   each under its own budget), and a flood of invalid packets (see
   above). Those remain open — section 10.
 
-The store-and-forward queue was already bounded before this (500
-packets, oldest evicted first — section 4.3), and the fragment
+The store-and-forward queue is bounded by count and by bytes (500
+packets and 8,000,000 encoded JSON packet bytes, oldest evicted
+first, no per-origin quota — section 4.3), and the fragment
 reassembler already caps simultaneous reassemblies and total bytes
 (section 6.5), so the rate limiter bounds packets accepted for
 relay. It does not by itself bound what a node can be made to
@@ -836,8 +920,10 @@ bytes as well as by count: at most **1,000 messages** and at most
 `NodeOptions.max_inbox`/`max_inbox_bytes`; each >= 1). The count cap
 alone allowed 1,000 packets of up to the 1,000,000-byte receiver cap
 (section 2.2) — about a gigabyte held for the whole run. A packet
-charges its encoded length (CBOR, JSON fallback; a packet that
-encodes in neither charges 0 and is bounded by the count cap).
+charges its encoded length (JSON in the Python reference; CBOR with
+JSON fallback in the other three, where a packet that encodes in
+neither charges 0 and is bounded by the count cap) — so the same
+packet can charge the Python inbox more bytes than the others.
 Past either cap the oldest message is evicted and counted
 (`inbox_dropped`/`inboxDropped`); the just-delivered newest is
 always kept, even alone over a tiny configured byte cap, and the
@@ -2090,7 +2176,7 @@ section should be repeated as fact on the basis of a field result.
   here, on the JVM, with cross-language test vectors
   (`android/scripts/gen_vectors.py` generates them from the real
   Python implementation; `VectorsTest` decodes and re-encodes every
-  one): **411 Kotlin `:core` tests**, plus the Python suite
+  one): **416 Kotlin `:core` tests**, plus the Python suite
   (section 11). The debug APK builds here (`android/BUILD.md`); it
   has never been installed or run on a phone.
 * **Transports.** `BleTransport` (advertising + GATT server/client,
@@ -2867,9 +2953,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 411 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 119 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 191 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 416 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 124 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 197 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

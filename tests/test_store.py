@@ -437,10 +437,10 @@ def test_pending_expiry_is_not_counted_as_dropped():
 
 def test_store_save_failure_is_recorded_and_clears(tmp_path):
     """store_error/last_save_error parity (Rust/Kotlin already had
-    them): a save failure is still raised from the mutating call,
-    but it is also recorded for the operator — the in-memory queue
-    holds the packet, only a restart would lose it — and the next
-    successful save clears it."""
+    them): a save failure is recorded for the operator, never
+    raised from the mutating call — the in-memory queue holds the
+    packet, only a restart would lose it — and the next successful
+    save clears it."""
     blocker = tmp_path / "blocker"
     blocker.write_text("not a directory", encoding="utf-8")
     path = blocker / "store.json"
@@ -450,12 +450,7 @@ def test_store_save_failure_is_recorded_and_clears(tmp_path):
     pkt = _packet(node.identity, b.node_id)
     assert store.last_save_error is None
     assert node.store_error is None
-    try:
-        store.add(pkt)
-    except OSError:
-        pass
-    else:
-        raise AssertionError("save failure must still raise")
+    assert store.add(pkt) is True  # recorded below, never raised
     assert store.last_save_error
     assert node.store_error == store.last_save_error
     # Still queued in memory.
@@ -917,3 +912,217 @@ def test_giant_integer_stored_at_dropped_not_a_crash(tmp_path, monkeypatch):
     assert [p.packet_id for p in store.all_pending()] == [good.packet_id]
     assert store.quarantined_path is None
     assert store.last_load_error is None
+
+
+# ---------------------------------------------------------------------------
+# Store byte budget + save-error contract (same spec in all four
+# implementations). The count cap alone allowed 500 maximum-size
+# packets -- roughly 500 MB of queue, rewritten whole on every
+# change -- and a failed save raised out of the receive path after
+# the packet had already been relayed and remembered.
+# ---------------------------------------------------------------------------
+
+def _sized_packet(ident, dest, text_len, ttl=5):
+    pkt = Packet(
+        type=PacketType.TEXT,
+        origin=ident.node_id,
+        origin_pubkey=ident.public_key_bytes,
+        destination=dest,
+        payload={"text": "x" * text_len},
+        ttl=ttl,
+    )
+    pkt.sign(ident.sign)
+    return pkt
+
+
+def test_store_byte_budget_evicts_oldest_newest_always_kept():
+    """Past the byte cap the oldest packets leave, never the one
+    just added -- even a packet larger than the whole cap is kept
+    alone. The cap is set from measured encoded sizes with half a
+    packet of margin, so no exact-byte boundary is being pinned;
+    the oracle is the observable queue."""
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    packets = [_sized_packet(a, b.node_id, 1000) for _ in range(4)]
+    size = len(packets[0].to_bytes())
+    cap = 2 * size + size // 2  # two fit comfortably, three never do
+    store = PacketStore(max_bytes=cap)
+    for pkt in packets:
+        assert store.add(pkt) is True
+    assert [p.packet_id for p in store.all_pending()] == [
+        packets[2].packet_id, packets[3].packet_id,
+    ]
+    assert store.evicted == 2
+    assert store.stored_bytes <= cap
+    # Accounting follows removals too, not only inserts.
+    before = store.stored_bytes
+    assert store.remove(packets[2].packet_id, a.node_id) is True
+    assert 0 < store.stored_bytes < before
+    # One packet larger than the whole cap: the other entry is
+    # evicted and the new packet is kept alone, over the cap,
+    # rather than the queue refusing the newest mail.
+    big = _sized_packet(a, b.node_id, 2 * cap)
+    assert len(big.to_bytes()) > cap
+    assert store.add(big) is True
+    assert [p.packet_id for p in store.all_pending()] == [big.packet_id]
+    assert store.stored_bytes > cap
+    assert store.evicted == 3
+
+
+def test_store_better_copy_cannot_grow_queue_past_byte_cap():
+    """The replacement path is where a byte cap is easiest to
+    forget: the key is only (origin, packet_id), so an id-reusing
+    better-TTL copy can swap the oldest small packet for a large
+    one. The bytes must be re-accounted and other entries evicted
+    oldest first -- never the replaced entry itself, even though
+    it keeps its original (oldest) storage time."""
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    first = _sized_packet(a, b.node_id, 10)
+    middle = [_sized_packet(a, b.node_id, 2000) for _ in range(2)]
+    last = _sized_packet(a, b.node_id, 10)
+    replacement = Packet(
+        type=PacketType.TEXT,
+        origin=a.node_id,
+        origin_pubkey=a.public_key_bytes,
+        destination=b.node_id,
+        payload={"text": "x" * 5000},
+        ttl=5,
+        packet_id=first.packet_id,
+        ttl_proof=first.ttl_proof,
+    )
+    replacement.sign(a.sign)
+    # Room for the whole starting queue, and afterwards for the
+    # large replacement plus the small last packet -- but never
+    # for either middle packet beside it. Hundreds of bytes of
+    # margin on every side; no exact boundary.
+    cap = len(replacement.to_bytes()) + len(last.to_bytes()) + 300
+    store = PacketStore(max_bytes=cap)
+    assert store.add(_copy_at_ttl(first, 1)) is True  # oldest, small
+    for pkt in middle:
+        assert store.add(pkt) is True
+    assert store.add(last) is True
+    assert store.evicted == 0  # the starting queue fits
+    assert store.add(replacement) is True
+    pending = store.all_pending()
+    assert [p.packet_id for p in pending] == [
+        replacement.packet_id, last.packet_id,
+    ]
+    assert pending[0].ttl == 5  # the better copy, not the stale one
+    assert store.evicted == 2
+    assert store.stored_bytes <= cap
+
+
+def test_store_load_trims_past_byte_cap_without_quarantine(tmp_path):
+    """A queue file over the byte cap -- a legitimate pre-upgrade
+    file, for instance -- loads and trims once, newest kept and
+    evictions counted. There is no file-size pre-check that
+    quarantines it: oversized is not corrupt."""
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    now = time.time()
+    packets = [_sized_packet(a, b.node_id, 1000) for _ in range(4)]
+    size = len(packets[0].to_bytes())
+    cap = 2 * size + size // 2
+
+    def write(path, entries):
+        path.write_text(
+            json.dumps({
+                f"e{i}": {
+                    "destination": b.node_id,
+                    "packet": pkt.to_dict(),
+                    "stored_at": stored_at,
+                    "attempts": 0,
+                }
+                for i, (pkt, stored_at) in enumerate(entries)
+            }),
+            encoding="utf-8",
+        )
+
+    path = tmp_path / "store.json"
+    write(path, [(pkt, now - 400 + 100 * i)
+                 for i, pkt in enumerate(packets)])
+    store = PacketStore(path, max_bytes=cap)
+    assert {p.packet_id for p in store.all_pending()} == {
+        packets[2].packet_id, packets[3].packet_id,
+    }
+    assert store.evicted == 2
+    assert store.stored_bytes <= cap
+    assert store.quarantined_path is None
+    assert not (tmp_path / "store.json.corrupt").exists()
+
+    # A single newest packet larger than the whole cap is kept
+    # alone on load too, not trimmed away to an empty queue.
+    big = _sized_packet(a, b.node_id, 2 * cap)
+    write(path, [(packets[0], now - 200), (big, now - 100)])
+    store = PacketStore(path, max_bytes=cap)
+    assert [p.packet_id for p in store.all_pending()] == [big.packet_id]
+    assert store.evicted == 1
+    assert store.quarantined_path is None
+
+
+def test_store_save_failure_recorded_queue_survives_next_save_clears(tmp_path):
+    """Store mutations never raise for I/O: the failure is recorded
+    in `last_save_error`, the in-memory queue stays authoritative,
+    and the next successful save persists everything and clears
+    the error. The foreign-PEM refusal is recorded the same way."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    path = blocker / "store.json"
+    store = PacketStore(path)
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    first, second = _packet(a, b.node_id), _packet(a, b.node_id)
+    assert store.add(first) is True  # no raise, despite the full disk
+    assert store.last_save_error
+    assert store.add(second) is True  # and the next one does not raise either
+    assert [p.packet_id for p in store.all_pending()] == [
+        first.packet_id, second.packet_id,
+    ]
+    # Writable again: the next mutation persists the whole queue,
+    # including what was queued while the disk was full.
+    blocker.unlink()
+    store.mark_attempt(first.packet_id, a.node_id)
+    assert store.last_save_error is None
+    assert {p.packet_id for p in PacketStore(path).all_pending()} == {
+        first.packet_id, second.packet_id,
+    }
+
+    # A PEM identity file pointed at by mistake: refused and
+    # recorded, never raised, never touched.
+    pem = tmp_path / "identity.pem"
+    pem.write_text("-----BEGIN PRIVATE KEY-----\nnot a queue\n",
+                   encoding="utf-8")
+    before = pem.read_bytes()
+    foreign = PacketStore(pem)
+    assert foreign.add(first) is True
+    assert "PEM" in foreign.last_save_error
+    assert [p.packet_id for p in foreign.all_pending()] == [first.packet_id]
+    assert pem.read_bytes() == before
+
+
+def test_full_disk_does_not_crash_receive(tmp_path):
+    """End to end: a relay whose queue file cannot be written still
+    handles an unreachable unicast. The packet was already relayed
+    and remembered before the save, so raising there crashed the
+    receive loop for a packet that was in fact handled -- and
+    every later stored packet raised again while the disk stayed
+    full. Now the result is "stored", the packet is pending in
+    memory, and `store_error` is the signal."""
+    from rmp.transports import SimulatedMedium
+
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    medium = SimulatedMedium(seed=1)
+    a = make_node("A", medium=medium)
+    b = make_node("B", medium=medium,
+                  store=PacketStore(blocker / "store.json"))
+    c = make_node("C", medium=medium)
+    medium.set_position(a.node_id, 0, 0)
+    medium.set_position(b.node_id, 60, 0)
+    medium.set_position(c.node_id, 500, 0)  # unreachable
+    pkt = _packet_with_ttl(a.identity, c.node_id, ttl=5)
+    assert b.receive(pkt.to_bytes()) == "stored"
+    assert [p.packet_id for p in b.store.all_pending()] == [pkt.packet_id]
+    assert b.store_error
+    assert b.store_error == b.store.last_save_error

@@ -24,10 +24,18 @@ from typing import Iterable
 
 from rmp.packet import Packet
 
-# How long a stored packet stays valid (24h) and how many packets fit
-# in storage (a limit against packet floods / local DoS).
+# How long a stored packet stays valid (24h), how many packets fit
+# in storage, and how many encoded bytes they may add up to (limits
+# against packet floods / local DoS). The count cap alone allowed
+# 500 maximum-size packets -- roughly 500 MB of queue, and the JSON
+# file is rewritten whole on every change, so that was also a
+# ~500 MB write per stored packet. The byte cap is the inbox's
+# number (MAX_INBOX_BYTES): one memorable bound, far above honest
+# text traffic (500 ordinary messages are well under 1 MB), so it
+# only prices large payloads.
 DEFAULT_MAX_AGE_SECONDS = 24 * 3600
 DEFAULT_MAX_PACKETS = 500
+DEFAULT_MAX_STORE_BYTES = 8_000_000
 
 
 def same_file_path(a, b) -> bool:
@@ -68,11 +76,29 @@ class PacketStore:
         path: str | Path | None = None,
         max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
         max_packets: int = DEFAULT_MAX_PACKETS,
+        max_bytes: int = DEFAULT_MAX_STORE_BYTES,
     ):
+        if max_bytes < 1:
+            raise ValueError(f"max_bytes must be >= 1, got {max_bytes}")
         self.path = Path(path) if path else None
         self.max_age_seconds = max_age_seconds
         self.max_packets = max_packets
+        self.max_bytes = max_bytes
         self._entries: dict[str, dict] = {}
+        # Encoded size per entry, and their sum, cached in memory
+        # only: the file format is unchanged and old files load.
+        # The size charged is the encoded JSON packet --
+        # len(packet.to_bytes()) -- in all four implementations,
+        # because the store file is JSON; the Python inbox happens
+        # to charge the same bytes, while the JavaScript/Rust/
+        # Kotlin inboxes charge the CBOR-preferred length, and the
+        # store deliberately does not follow them there. Entry
+        # bookkeeping (destination, stored_at, attempts) is not
+        # charged, so the file on disk is somewhat larger than
+        # `stored_bytes`. Every mutation goes through `_set_entry`
+        # / `_drop_entry` so the sum cannot drift from the entries.
+        self._sizes: dict[str, int] = {}
+        self._stored_bytes = 0
         # Queued packets evicted to make room (oldest first) since
         # this store was created. Expiry does not count here; the
         # node's `pending_dropped` reads this (mirrors the
@@ -80,11 +106,15 @@ class PacketStore:
         self.evicted = 0
         # The last save failure, if the file could not be written
         # (the in-memory queue still holds the packets; only a
-        # restart would lose them). A failure is still raised from
-        # the mutating call, as before — but it is also recorded
-        # here for the node to surface (`Node.store_error`), as in
-        # the Rust store's `last_save_error` / the Kotlin store's
-        # `lastSaveError`. Cleared by the next successful save.
+        # restart would lose them). Store mutations never raise
+        # for I/O: by the time a packet is stored it was already
+        # relayed and remembered, so crashing the receive loop
+        # over a full disk protects nothing. The failure is
+        # recorded here for the node to surface
+        # (`Node.store_error`), as in the Rust store's
+        # `last_save_error` / the Kotlin store's `lastSaveError`.
+        # Cleared by the next successful save; nothing retries a
+        # failed save until the next mutation.
         self.last_save_error: str | None = None
         # Corrupt-store quarantine (same spec in all four
         # implementations): when the file on disk cannot be parsed
@@ -160,6 +190,8 @@ class PacketStore:
         # not corruption of the file: no quarantine.
         now = time.time()
         self._entries = {}
+        self._sizes = {}
+        self._stored_bytes = 0
         clamped: set[str] = set()
         for entry in data.values():
             if not isinstance(entry, dict):
@@ -199,26 +231,33 @@ class PacketStore:
                 clamped.add(key)
             else:
                 clamped.discard(key)
-            self._entries[key] = {
+            # A key repeated in the file overwrites, re-accounted
+            # by `_set_entry` like any other replacement.
+            self._set_entry(key, {
                 "destination": packet.destination,
                 "packet": packet.to_dict(),
                 "stored_at": stored_at,
                 "attempts": attempts,
-            }
-        # The entry cap applies on load too: a hand-grown or
+            }, len(packet.to_bytes()))
+        # Both caps apply on load too: a hand-grown or
         # flood-written file must not resurrect an unbounded
-        # queue. Keep the newest by `stored_at` (ties keep the
-        # later-inserted entry); cap evictions count in
-        # `evicted`, like evictions to make room in `add`.
-        excess = len(self._entries) - self.max_packets
-        if excess > 0:
-            by_age = sorted(
-                self._entries,
-                key=lambda k: self._entries[k]["stored_at"],
-            )
-            for key in by_age[:excess]:
-                del self._entries[key]
-            self.evicted += excess
+        # queue. Oldest first by `stored_at` (ties evict the
+        # earlier-inserted entry), the newest entry always kept
+        # -- alone over the byte cap if it must be; cap evictions
+        # count in `evicted`, like evictions to make room in
+        # `add`. Deliberately no file-size pre-check that
+        # quarantines: a legitimate pre-upgrade queue far over
+        # the byte cap must load and trim once, not be lost. The
+        # honest cost is that one load parses the whole file
+        # before trimming it.
+        if self._entries:
+            newest = max(
+                enumerate(self._entries),
+                key=lambda ik: (
+                    self._entries[ik[1]]["stored_at"], ik[0],
+                ),
+            )[1]
+            self._enforce_caps(protected=newest)
         if clamped & self._entries.keys():
             # The clamp must reach the file now, not on some later
             # mutation: a node that loads, mutates nothing and
@@ -232,10 +271,7 @@ class PacketStore:
             # recorded in `last_save_error` by `_save`, never
             # raised out of construction: the in-memory queue is
             # already correct, only a restart could re-clamp.
-            try:
-                self._save()
-            except OSError:
-                pass
+            self._save()
 
     def _quarantine_corrupt(self, reason: str) -> None:
         """Move a corrupt store file aside and start empty.
@@ -248,6 +284,8 @@ class PacketStore:
         both the corruption and the failed rename.
         """
         self._entries = {}
+        self._sizes = {}
+        self._stored_bytes = 0
         self.last_load_error = reason
         candidate = Path(f"{self.path}.corrupt")
         suffix = 0
@@ -264,11 +302,16 @@ class PacketStore:
         self.quarantined_path = candidate
 
     def _save(self) -> None:
+        """Persist the queue, recording any I/O failure in
+        `last_save_error` instead of raising it: the in-memory
+        queue is authoritative, and a full disk must not crash a
+        receive loop for a packet that was already handled. The
+        next successful save clears the error."""
         if not self.path:
             return
         if self._foreign_file:
             self.last_save_error = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
-            raise OSError(self.last_save_error)
+            return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             # Fresh temp file in the same directory, created 0600
@@ -301,7 +344,7 @@ class PacketStore:
                 raise
         except OSError as exc:
             self.last_save_error = str(exc)
-            raise
+            return
         self.last_save_error = None
 
     # -- operations -------------------------------------------------------
@@ -337,22 +380,37 @@ class PacketStore:
         self._prune()
         key = f"{packet.origin}:{packet.packet_id}"
         existing = self._entries.get(key)
+        if existing is not None and packet.ttl <= Packet.from_dict(
+            existing["packet"]
+        ).ttl:
+            return False
+        # Measure before mutating anything: a packet that cannot
+        # be JSON-encoded at all (no ttl_proof, an unserializable
+        # payload) raises here with the queue untouched, so
+        # nothing stored is ever unmeasurable -- and no oldest
+        # entry is evicted to make room for a packet that then
+        # fails to encode, as the old evict-first order did.
+        size = len(packet.to_bytes())
         if existing is not None:
-            stored_ttl = Packet.from_dict(existing["packet"]).ttl
-            if packet.ttl <= stored_ttl:
-                return False
-            existing["packet"] = packet.to_dict()
-            existing["destination"] = packet.destination
-            self._save()
-            return True
-        if len(self._entries) >= self.max_packets:
-            self._evict_oldest()
-        self._entries[key] = {
-            "destination": packet.destination,
-            "packet": packet.to_dict(),
-            "stored_at": time.time(),
-            "attempts": 0,
-        }
+            # The original stored_at and attempts stay (see the
+            # docstring), which makes this entry possibly the
+            # oldest in the queue: the caps below must evict
+            # others, never the copy just accepted. An id-reusing
+            # better copy can swap a small packet for a large
+            # one, so the bytes are re-accounted here.
+            self._set_entry(key, {
+                **existing,
+                "packet": packet.to_dict(),
+                "destination": packet.destination,
+            }, size)
+        else:
+            self._set_entry(key, {
+                "destination": packet.destination,
+                "packet": packet.to_dict(),
+                "stored_at": time.time(),
+                "attempts": 0,
+            }, size)
+        self._enforce_caps(protected=key)
         self._save()
         return True
 
@@ -398,11 +456,19 @@ class PacketStore:
         id; without, every stored packet carrying this id."""
         keys = self._keys_for(packet_id, origin)
         for key in keys:
-            del self._entries[key]
+            self._drop_entry(key)
         if keys:
             self._save()
             return True
         return False
+
+    @property
+    def stored_bytes(self) -> int:
+        """Encoded JSON bytes of the packets currently queued
+        (see `_sizes`); may exceed `max_bytes` only when the one
+        remaining packet alone does."""
+        self._prune()
+        return self._stored_bytes
 
     def __len__(self) -> int:
         self._prune()
@@ -427,17 +493,41 @@ class PacketStore:
             if now - entry["stored_at"] > self.max_age_seconds
         ]
         for pid in expired:
-            del self._entries[pid]
+            self._drop_entry(pid)
         if expired:
             self._save()
 
-    def _evict_oldest(self) -> None:
-        """Discard the oldest packet to make room (FIFO policy)."""
-        if not self._entries:
-            return
-        oldest = min(self._entries, key=lambda pid: self._entries[pid]["stored_at"])
-        del self._entries[oldest]
-        self.evicted += 1
+    def _set_entry(self, key: str, entry: dict, size: int) -> None:
+        self._stored_bytes += size - self._sizes.get(key, 0)
+        self._entries[key] = entry
+        self._sizes[key] = size
+
+    def _drop_entry(self, key: str) -> None:
+        self._stored_bytes -= self._sizes.pop(key)
+        del self._entries[key]
+
+    def _enforce_caps(self, protected: str) -> None:
+        """Evict oldest first (FIFO by `stored_at`, ties in
+        insertion order) until both the count and the byte cap
+        hold -- never `protected`, the entry just added or
+        replaced (or, on load, the newest), and never the last
+        entry: a packet larger than the whole byte cap is kept
+        alone rather than the queue refusing the newest mail.
+        No per-origin quota: a flood of large packets evicts
+        honest queued mail faster than the count cap did, the
+        same trust model as before."""
+        # Sorted once, stable, so trimming a hand-grown file on
+        # load is not quadratic in its entry count.
+        candidates = iter(sorted(
+            (k for k in self._entries if k != protected),
+            key=lambda k: self._entries[k]["stored_at"],
+        ))
+        while len(self._entries) > 1 and (
+            len(self._entries) > self.max_packets
+            or self._stored_bytes > self.max_bytes
+        ):
+            self._drop_entry(next(candidates))
+            self.evicted += 1
 
     def destinations(self) -> Iterable[str]:
         """Destinations with packets awaiting delivery."""
