@@ -97,9 +97,12 @@
 // schedule (startBeaconing) and via advertiseRoutes(); an update
 // counts only from a presence-table neighbor with a valid
 // signature; triggered updates carry only NEW routes and
-// retractions (damped); a lost neighbor drops its routes and
-// retracts them once; a unicast packet (or fragment) with a known
-// route goes directed to the next hop through transmitTo, and a
+// retractions (damped), under a separate triggered-route budget
+// with a per-destination cap (see TRIGGERED_ROUTE_BUDGET; the own
+// periodic advertisement stays exempt); a lost neighbor drops its
+// routes and retracts them once, through that same triggered path;
+// a unicast packet (or fragment) with a known route goes
+// directed to the next hop through transmitTo, and a
 // failed directed send falls back to flooding with the packet's
 // remaining TTL and ttl_proof unchanged — the hash chain makes
 // the TTL unforgeable, so hops already spent stay spent. Link
@@ -277,8 +280,11 @@ export const MAX_TRACKED_ORIGINS = 1_024;
 // reset), forwarded ACKs, forwarded rotation/revocation
 // announcements, and relay repair fragments (one charge per
 // logical repair, however it is transmitted). Own originated
-// rotation/revocation, beacons, route updates and other
-// packets/fragments are not covered. One max-size fragmented
+// rotation/revocation, beacons and other packets/fragments
+// are not covered; triggered route updates have their own
+// separate budget below (a neighbor can make this node emit
+// them, so they are not exempt — only the own periodic route
+// advertisement is). One max-size fragmented
 // packet (128 fragments) legitimately draws
 // up to 128 partial ACKs, so the default 256 is two max packets
 // per minute; attacker-triggered control emissions are capped
@@ -286,6 +292,34 @@ export const MAX_TRACKED_ORIGINS = 1_024;
 // constructor options tune it.
 export const CONTROL_FRAME_BUDGET = 256;
 export const CONTROL_FRAME_WINDOW_MS = 60_000;
+// Separate triggered-route emission budget (SPEC sections 4.5
+// and 4.7): a current neighbor alternating a destination
+// between finite and infinite with rising sequence numbers
+// qualifies as new/retracted every time, so triggered route
+// updates — and neighbor-expiry retractions, which share the
+// path — are capped at 256 frames per control window, counted
+// per transmitted frame in a sliding window over the node's
+// clock, exactly like the control budget but never sharing it:
+// a route flood must not suppress ACKs or rotation/revocation
+// forwarding, and a control flood must not suppress routes.
+// The triggeredRouteBudget constructor option tunes the frame
+// count; the window is controlFrameWindowMs. On top of the
+// aggregate, one destination may appear in at most
+// TRIGGERED_ROUTE_PER_DESTINATION_CAP triggered frames per
+// window (a fixed constant, not an option): that preserves a
+// legitimate new -> retract -> new -> retract, even on a frozen
+// clock, while one flip-flopping destination can neither flood
+// the mesh nor starve legitimate updates about other
+// destinations. Only emitted frames count, for either cap: a
+// suppressed frame leaves no state behind. The local route
+// table is always applied — only emission is suppressed — and
+// the own periodic advertisement stays exempt, the declared
+// safety net that re-advertises live routes (a suppressed
+// retraction is not repaired by it: the stale downstream copy
+// lives at most the route expiry). This limits volume, not
+// truth: a malicious neighbor can still lie within budget.
+export const TRIGGERED_ROUTE_BUDGET = 256;
+export const TRIGGERED_ROUTE_PER_DESTINATION_CAP = 4;
 const MAX_BEACON_NAME_LEN = 32;
 // Key registry bounds (SPEC section 4.6, rmp/rotation.py + rmp/node.py).
 export const MAX_ROTATIONS = 1_024;
@@ -782,6 +816,7 @@ export class MeshNode {
       rateLimitMaxTrackedOrigins = MAX_TRACKED_ORIGINS,
       controlFrameBudget = CONTROL_FRAME_BUDGET,
       controlFrameWindowMs = CONTROL_FRAME_WINDOW_MS,
+      triggeredRouteBudget = TRIGGERED_ROUTE_BUDGET,
       reassemblyMaxConcurrent = REASSEMBLY_MAX_CONCURRENT,
       reassemblyMaxTotalBytes = REASSEMBLY_MAX_TOTAL_BYTES,
       reassemblyTimeoutMs = REASSEMBLY_TIMEOUT_MS,
@@ -816,6 +851,7 @@ export class MeshNode {
       ["rateLimitPackets", rateLimitPackets],
       ["rateLimitMaxTrackedOrigins", rateLimitMaxTrackedOrigins],
       ["controlFrameBudget", controlFrameBudget],
+      ["triggeredRouteBudget", triggeredRouteBudget],
       ["reassemblyMaxConcurrent", reassemblyMaxConcurrent],
       ["reassemblyMaxTotalBytes", reassemblyMaxTotalBytes],
       ["reassemblyTimeoutMs", reassemblyTimeoutMs],
@@ -952,6 +988,10 @@ export class MeshNode {
     // CONTROL_FRAME_BUDGET), readable like the caps above.
     this.controlFrameBudget = controlFrameBudget;
     this.controlFrameWindowMs = controlFrameWindowMs;
+    // Separate triggered-route budget (see TRIGGERED_ROUTE_BUDGET),
+    // readable like the control budget above; its window is
+    // controlFrameWindowMs.
+    this.triggeredRouteBudget = triggeredRouteBudget;
     // Fragment-reassembly DoS limits (SPEC section 6.5),
     // readable like the caps above: simultaneous incomplete
     // reassemblies, total bytes held across them, and the
@@ -1077,6 +1117,14 @@ export class MeshNode {
     // Emission times (node clock) of covered control frames in
     // the current sliding window; only actual emissions count.
     this._controlFrameEmissions = [];
+    // Emission times of triggered route frames in the current
+    // sliding window, and the same times grouped by destination
+    // for the per-destination cap. Only emitted frames are
+    // recorded, so the map is bounded by construction (at most
+    // two destinations per emitted frame in the window) and
+    // expired entries are pruned on each triggered attempt.
+    this._triggeredRouteEmissions = [];
+    this._triggeredRouteDestinationEmissions = new Map();
     this._reassembler = new FragmentReassembler({
       maxConcurrent: reassemblyMaxConcurrent,
       maxTotalBytes: reassemblyMaxTotalBytes,
@@ -1551,13 +1599,30 @@ export class MeshNode {
   // no last-ACK-sent update), so a duplicate copy arriving
   // after the window advances can still draw/forward the frame.
   _spendControlFrameBudget() {
-    const nowMs = this._now();
-    this._controlFrameEmissions = this._controlFrameEmissions.filter(
-      (t) => t > nowMs - this.controlFrameWindowMs,
+    return this._spendWindowBudget(
+      this._controlFrameEmissions,
+      this.controlFrameBudget,
+      this._now(),
     );
-    if (this._controlFrameEmissions.length >= this.controlFrameBudget)
-      return false;
-    this._controlFrameEmissions.push(nowMs);
+  }
+
+  // Drop emission times at or before the sliding window's edge
+  // (the control window, shared plumbing for both budgets), in
+  // place, so callers keep the same list.
+  _pruneEmissionWindow(emissions, nowMs) {
+    const cutoff = nowMs - this.controlFrameWindowMs;
+    for (let i = emissions.length - 1; i >= 0; i--)
+      if (emissions[i] <= cutoff) emissions.splice(i, 1);
+    return emissions;
+  }
+
+  // Spend one unit of a sliding-window emission budget: true
+  // (and the emission recorded at nowMs) when the window has
+  // room, false — counting nothing — when it is already full.
+  _spendWindowBudget(emissions, budget, nowMs) {
+    this._pruneEmissionWindow(emissions, nowMs);
+    if (emissions.length >= budget) return false;
+    emissions.push(nowMs);
     return true;
   }
 
@@ -2030,7 +2095,8 @@ export class MeshNode {
           metric: INFINITY_METRIC,
           seqno: route.seqno,
         });
-    if (retracted.length > 0) this._advertiseEntries(retracted);
+    if (retracted.length > 0)
+      this._advertiseEntries(retracted, true, nowMs);
     return removed;
   }
 
@@ -2307,11 +2373,73 @@ export class MeshNode {
   // by encoded size (signing bytes plus the signature entry:
   // key + two-byte header + 64 bytes). Returns the number of
   // frames sent. An empty list sends nothing.
-  _advertiseEntries(entries) {
+  //
+  // With triggered set (a neighbor's update changed the table,
+  // or a neighbor expired), the separate triggered-route budget
+  // applies (see TRIGGERED_ROUTE_BUDGET), in this order: entries
+  // whose destination already reached the per-destination cap
+  // in the window are filtered out, the rest are chunked exactly
+  // as the periodic path chunks them, one aggregate unit is
+  // reserved per frame before it goes out, and only an emitted
+  // frame's destinations are recorded — a suppressed frame
+  // counts for nobody, so it cannot block a later retry once
+  // the window advances. Callers have already applied the local
+  // table state; suppression here never undoes it. The own
+  // periodic advertisement passes triggered unset and stays
+  // exempt.
+  _advertiseEntries(entries, triggered = false, nowMs = this._now()) {
+    if (triggered) {
+      for (const [destination, emissions] of this
+        ._triggeredRouteDestinationEmissions) {
+        this._pruneEmissionWindow(emissions, nowMs);
+        if (emissions.length === 0)
+          this._triggeredRouteDestinationEmissions.delete(destination);
+      }
+      entries = entries.filter(
+        (entry) =>
+          (this._triggeredRouteDestinationEmissions.get(entry.destination)
+            ?.length ?? 0) < TRIGGERED_ROUTE_PER_DESTINATION_CAP,
+      );
+    }
     let frames = 0;
     let chunk = [];
     const flush = () => {
+      if (triggered)
+        // Re-checked per frame, not only at the filter above:
+        // delivery on a simulated medium can be synchronous, so
+        // a cascade re-entering this node between chunks must
+        // not push a later chunk's destination past the cap.
+        chunk = chunk.filter(
+          (entry) =>
+            (this._triggeredRouteDestinationEmissions.get(entry.destination)
+              ?.length ?? 0) < TRIGGERED_ROUTE_PER_DESTINATION_CAP,
+        );
       if (chunk.length === 0) return;
+      if (
+        triggered &&
+        !this._spendWindowBudget(
+          this._triggeredRouteEmissions,
+          this.triggeredRouteBudget,
+          nowMs,
+        )
+      ) {
+        chunk = []; // suppressed: counts for nobody
+        return;
+      }
+      if (triggered)
+        // Recorded on the granted slot, before transmission, so
+        // a synchronous cascade re-entering this node already
+        // sees this frame counted in both windows.
+        for (const entry of chunk) {
+          const emissions =
+            this._triggeredRouteDestinationEmissions.get(entry.destination) ??
+            [];
+          emissions.push(nowMs);
+          this._triggeredRouteDestinationEmissions.set(
+            entry.destination,
+            emissions,
+          );
+        }
       const update = signRouteUpdate(chunk, this.signingPubkey, (bytes) =>
         cryptoSign(null, bytes, this._signingPrivateKey),
       );
@@ -2409,7 +2537,7 @@ export class MeshNode {
         });
       }
     }
-    if (changed.length > 0) this._advertiseEntries(changed);
+    if (changed.length > 0) this._advertiseEntries(changed, true, nowMs);
     return "route-update";
   }
 

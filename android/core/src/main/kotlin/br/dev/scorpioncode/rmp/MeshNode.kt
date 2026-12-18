@@ -138,14 +138,57 @@ const val MAX_SEEN_REVOCATIONS = 256
  * above honest traffic, while an attacker who can trigger
  * control emissions at will is capped at about 4.3 frames per
  * second instead of flooding every radio in range. Own
- * originated rotation/revocation frames, beacons, route updates
- * and packets/fragments are not covered: they are this node's
- * own scheduled or originated traffic, not emissions a stranger
- * can trigger. */
+ * originated rotation/revocation frames, beacons, periodic route
+ * updates and packets/fragments are not covered: they are this
+ * node's own scheduled or originated traffic. Triggered route
+ * updates are NOT in that class — a current neighbor alternating
+ * a destination between finite and infinite metric with a rising
+ * sequence number qualifies as new/retracted every time, so a
+ * neighbor can make this node emit them at will — but they get
+ * their own budget below instead of sharing this one, so a route
+ * flood can never suppress ACKs or rotation/revocation
+ * forwarding. */
 const val DEFAULT_CONTROL_FRAME_BUDGET = 256
 
-/** Default window for the control-frame emission budget (millis). */
+/** Default window for the control-frame emission budget (millis).
+ * The triggered-route budget below slides over this same window
+ * (the node's `controlFrameWindowMs`): one window length to tune,
+ * two separate counts. */
 const val DEFAULT_CONTROL_FRAME_WINDOW_MS = 60_000L
+
+/** Default triggered-route emission budget: how many triggered
+ * route-update frames (a new or retracted route advertised onward
+ * because a neighbor's update changed the table, plus
+ * neighbor-expiry retractions) a node emits per
+ * [DEFAULT_CONTROL_FRAME_WINDOW_MS] window before suppressing
+ * further ones (see `advertiseEntries`). Separate from
+ * [DEFAULT_CONTROL_FRAME_BUDGET] on purpose: sharing one budget
+ * let a flip-flopping neighbor burn it in milliseconds and then
+ * suppress ACKs and rotation/revocation forwarding for the rest
+ * of the window, and legitimate convergence on joining a large
+ * mesh (roughly 100-165 triggered frames in the first minute at
+ * 200 nodes, inference from the SPEC simulation) would eat a
+ * budget sized for two maximum-size fragmented packets. The own
+ * periodic advertisement stays exempt and is the declared safety
+ * net for live routes. Honest residuals: a suppressed retraction
+ * is not repaired by the periodic (live routes only), so a stale
+ * downstream copy lives until route expiry (90 s by default); a
+ * full-table triggered convergence is throttled to this many
+ * frames per window and finishes via the periodic — delay, not
+ * loss, for live routes; inbound cost is still one signature
+ * verification per neighbor route frame; and a malicious neighbor
+ * can still lie within budget — this limits volume, not truth. */
+const val DEFAULT_TRIGGERED_ROUTE_BUDGET = 256
+
+/** How many triggered route-update emissions one destination may
+ * draw per window, fixed (not a node option). This is the cap that
+ * matches the attack's exact shape: one neighbor flip-flopping one
+ * destination 1000 times drew 1000 victim emissions before, and
+ * draws 4 now, while a legitimate new -> retract -> new -> retract
+ * still passes whole, frozen clock included. Without it the
+ * aggregate budget alone let that one destination starve every
+ * legitimate update in the route domain for the window. */
+const val MAX_TRIGGERED_ROUTE_EMISSIONS_PER_DESTINATION = 4
 
 /** How many fragment return paths a node remembers for routed ACKs
  * (see `rememberBreadcrumb`): (packet_id, destination) -> the
@@ -739,6 +782,20 @@ class MeshNode(
     // (see `tryConsumeControlFrameBudget` and its callers).
     val controlFrameBudget: Int = DEFAULT_CONTROL_FRAME_BUDGET,
     val controlFrameWindowMs: Long = DEFAULT_CONTROL_FRAME_WINDOW_MS,
+    // The separate triggered-route emission budget (see
+    // DEFAULT_TRIGGERED_ROUTE_BUDGET; mirrors
+    // `triggered_route_budget` in the Python node,
+    // `triggeredRouteBudget` in the JavaScript node and
+    // `NodeOptions.triggered_route_budget` in the Rust node):
+    // how many triggered route-update frames this node emits
+    // inside one `controlFrameWindowMs` sliding window before
+    // suppressing further ones. Only the budget is an option:
+    // the window is the control window above, and the
+    // per-destination cap is the fixed
+    // MAX_TRIGGERED_ROUTE_EMISSIONS_PER_DESTINATION. The local
+    // route table is always applied; only emission is
+    // suppressed, and the periodic advertisement stays exempt.
+    val triggeredRouteBudget: Int = DEFAULT_TRIGGERED_ROUTE_BUDGET,
 ) {
     init {
         require(maxInboxMessages >= 1) {
@@ -914,6 +971,9 @@ class MeshNode(
         }
         require(controlFrameWindowMs > 0) {
             "controlFrameWindowMs must be > 0, got $controlFrameWindowMs"
+        }
+        require(triggeredRouteBudget >= 1) {
+            "triggeredRouteBudget must be >= 1, got $triggeredRouteBudget"
         }
     }
 
@@ -1495,6 +1555,34 @@ class MeshNode(
     // than the window are pruned on every attempt.
     private val controlFrameEmissions = ArrayDeque<Long>()
 
+    // Emission times of the triggered route-update frames counted
+    // against `triggeredRouteBudget`, oldest first, and the same
+    // times split per destination for
+    // MAX_TRIGGERED_ROUTE_EMISSIONS_PER_DESTINATION. Only frames
+    // actually emitted are recorded, in either: a suppressed frame
+    // counts for nobody, so suppression never extends its own
+    // window and a destination whose frame lost the aggregate race
+    // keeps its full per-destination allowance. The map is bounded
+    // by construction — only emitted entries are recorded, at most
+    // MAX_ROUTES_PER_UPDATE destinations per budgeted frame — and
+    // expired times (and emptied destinations) are pruned on every
+    // triggered attempt.
+    private val triggeredRouteEmissions = ArrayDeque<Long>()
+    private val triggeredRouteEmissionsByDestination =
+        HashMap<String, ArrayDeque<Long>>()
+
+    /** Drop emission times the sliding window has moved past.
+     * Shared by the control and triggered-route budgets, which
+     * slide over the same `controlFrameWindowMs`. Caller holds
+     * the lock. */
+    private fun pruneEmissionWindow(emissions: ArrayDeque<Long>, now: Long) {
+        while (emissions.isNotEmpty() &&
+            now - emissions.first() >= controlFrameWindowMs
+        ) {
+            emissions.removeFirst()
+        }
+    }
+
     /**
      * Charge one attacker-triggerable control-frame emission
      * against the global budget (see
@@ -1514,11 +1602,7 @@ class MeshNode(
     private fun tryConsumeControlFrameBudget(): Boolean =
         lock.withLock {
             val now = presence.now()
-            while (controlFrameEmissions.isNotEmpty() &&
-                now - controlFrameEmissions.first() >= controlFrameWindowMs
-            ) {
-                controlFrameEmissions.removeFirst()
-            }
+            pruneEmissionWindow(controlFrameEmissions, now)
             if (controlFrameEmissions.size >= controlFrameBudget) {
                 false
             } else {
@@ -2526,7 +2610,7 @@ class MeshNode(
         // Triggered updates are advertised AFTER releasing the lock
         // (see the locking note above): advertising broadcasts, and
         // the neighbor's reply to it would need this lock back.
-        if (routeChanged.isNotEmpty()) advertiseEntries(routeChanged)
+        if (routeChanged.isNotEmpty()) advertiseEntries(routeChanged, triggered = true)
         return result
     }
 
@@ -2753,7 +2837,7 @@ class MeshNode(
                 }
             }
         }
-        if (retracted.isNotEmpty()) advertiseEntries(retracted)
+        if (retracted.isNotEmpty()) advertiseEntries(retracted, triggered = true)
         return removed
     }
 
@@ -2872,10 +2956,78 @@ class MeshNode(
     /**
      * Broadcast route-update frames for `entries` (chunked to
      * MAX_ROUTES_PER_UPDATE per frame). Must be called WITHOUT
-     * holding the node's lock (see `advertiseRoutes`).
+     * holding the node's lock (see `advertiseRoutes`) — the
+     * triggered planning below takes it briefly, and the
+     * broadcast itself runs after it is released either way.
+     *
+     * With [triggered] (a neighbor's update changed the table, or
+     * neighbor-expiry retractions) the emission is budgeted, in
+     * this order: entries whose destination already drew
+     * [MAX_TRIGGERED_ROUTE_EMISSIONS_PER_DESTINATION] triggered
+     * emissions inside the window are filtered out; the rest are
+     * chunked exactly as the periodic chunks them (the
+     * wide-encoding split included); one [triggeredRouteBudget]
+     * slot is reserved per frame; and only then are that frame's
+     * destinations recorded. A suppressed frame therefore counts
+     * for nobody — no aggregate slot, no per-destination time — so
+     * the same change can go out once the window slides. The local
+     * table was already applied by the caller and is never gated
+     * here: only emission is suppressed. The periodic
+     * advertisement ([advertiseRoutes]) stays exempt, the declared
+     * safety net that carries live routes a spent budget delayed.
+     * Returns the number of frames actually broadcast.
      */
-    private fun advertiseEntries(entries: List<RouteEntry>): Int {
-        var frames = 0
+    private fun advertiseEntries(
+        entries: List<RouteEntry>,
+        triggered: Boolean = false,
+    ): Int {
+        val raws = if (triggered) {
+            // Planned whole under the lock — filter, chunk, reserve
+            // and record are one decision, so two threads triggered
+            // at once cannot both spend the last slot or both pass
+            // a destination at its cap. Signing under the lock calls
+            // no transport and no callback; the broadcast below runs
+            // after the lock is released.
+            lock.withLock {
+                val now = presence.now()
+                pruneEmissionWindow(triggeredRouteEmissions, now)
+                val byDestination = triggeredRouteEmissionsByDestination
+                for (times in byDestination.values) {
+                    pruneEmissionWindow(times, now)
+                }
+                byDestination.entries.removeAll { it.value.isEmpty() }
+                val allowed = entries.filter { entry ->
+                    (byDestination[entry.destination]?.size ?: 0) <
+                        MAX_TRIGGERED_ROUTE_EMISSIONS_PER_DESTINATION
+                }
+                val planned = ArrayList<ByteArray>()
+                for ((chunk, raw) in chunkRouteEntries(allowed)) {
+                    if (triggeredRouteEmissions.size >= triggeredRouteBudget) {
+                        continue // suppressed: counts for nobody
+                    }
+                    triggeredRouteEmissions.addLast(now)
+                    for (destination in chunk.map { it.destination }.distinct()) {
+                        byDestination.getOrPut(destination) { ArrayDeque() }
+                            .addLast(now)
+                    }
+                    planned.add(raw)
+                }
+                planned
+            }
+        } else {
+            chunkRouteEntries(entries).map { it.second }
+        }
+        for (raw in raws) broadcastRaw(raw)
+        return raws.size
+    }
+
+    /** [entries] as signed route-update frames, at most
+     * MAX_ROUTES_PER_UPDATE entries each, each frame paired with
+     * the entries it carries. */
+    private fun chunkRouteEntries(
+        entries: List<RouteEntry>,
+    ): List<Pair<List<RouteEntry>, ByteArray>> {
+        val frames = ArrayList<Pair<List<RouteEntry>, ByteArray>>()
         var i = 0
         while (i < entries.size) {
             var chunk = entries.subList(i, minOf(i + MAX_ROUTES_PER_UPDATE, entries.size))
@@ -2900,8 +3052,7 @@ class MeshNode(
                     ).sign(identity.signingKeyPair.private, identity.publicKeyBytes),
                 )
             }
-            broadcastRaw(raw)
-            frames += 1
+            frames.add(chunk to raw)
             i += chunk.size
         }
         return frames

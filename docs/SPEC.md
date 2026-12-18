@@ -895,8 +895,11 @@ fragments, section 6.5) legitimately draws up to 128 partial
 ACKs, so 256 is two maximum packets per minute, while an
 attacker's amplification through this node is capped at about
 4.3 emissions per second. Frames a node originates on its own
-behalf (its own rotation or revocation, beacons, route updates)
-and ordinary packets/fragments are not charged. When the budget
+behalf (its own rotation or revocation, beacons, its periodic
+route advertisement) and ordinary packets/fragments are not
+charged to this budget. A *triggered* route update is not
+self-originated in that sense and carries a budget of its own,
+next paragraph. When the budget
 is spent the emission is suppressed, but nothing else changes:
 a rotation or revocation still applies locally, and suppression
 leaves no state that blocks a later retry — a suppressed
@@ -923,6 +926,66 @@ and verifying the flood itself (one signature verification per
 forged frame, as above), and a Sybil flood's aggregate across
 many victim nodes — each node's own emissions are bounded,
 the attacker's transmissions are not.
+
+**Triggered route-update budget.** A triggered route update
+(section 4.7) only looks self-originated: a current neighbor
+alternating one destination between a finite metric and a
+retraction, sequence number rising, qualifies as new or retracted
+on every frame, and measured before this rule 1,000 such frames
+drew 1,000 emissions from the victim and 1,000 more downstream,
+none charged to any budget. Triggered emissions — new/retracted
+updates a neighbor's frame drew, and the one-shot retractions a
+neighbor expiry draws — therefore carry a **separate** budget:
+**256 frames per control window** by default (the node's
+`control_frame_window_s`/`controlFrameWindowMs`/
+`NodeOptions.control_frame_window_ms`, 60 seconds unless tuned;
+sliding, one count per frame however many entries it carries, an
+emission stops counting exactly one window after it went out),
+plus a **fixed cap of 4 triggered emissions per destination per
+window**, not an option. Separate, because sharing the
+control-frame budget would let a route flip-flop suppress ACKs and
+rotation/revocation forwarding for the whole window, and
+legitimate large-mesh convergence (roughly 100-165 triggered
+frames in a joining node's first minute at 200 nodes, simulation
+inference) does not fit a budget sized for two maximum fragmented
+packets per minute. Four per destination preserves an honest
+new, retract, new, retract sequence, a frozen clock included,
+while the 1,000-frame flood above draws exactly 4 emissions here
+and at most 4 downstream, leaving the aggregate to the legitimate
+destinations behind it. The order is part of the contract:
+entries whose destination spent its cap are filtered first, so a
+flipping destination never takes a frame slot from the entry
+beside it; the rest are chunked exactly as the periodic round
+chunks them (the wide-encoding split included, never charged for
+the split itself); one aggregate slot is reserved per frame about
+to go out; and only then are that frame's destinations recorded.
+A suppressed frame counts for nobody — neither the aggregate nor
+any destination — and leaves nothing blocking a later attempt
+once the window slides. The local route table is **always**
+applied; only the emission is ever suppressed. The contract is
+that neither cap is ever exceeded, re-entrant synchronous delivery
+included; how an implementation guarantees that (planning a round
+whole under its lock, re-checking per frame, recording before
+transmission) is its own detail. The own periodic advertisement
+stays exempt, the declared safety net: nobody else can make this
+node run its own schedule, and it carries every live route a
+suppressed triggered update left behind. The aggregate is a node
+option in all four implementations (`triggered_route_budget`,
+`triggeredRouteBudget`, `NodeOptions.triggered_route_budget`;
+>= 1), pinned by the behavioral conformance matrix. Honest
+residuals: the inbound cost is uncapped (one signature
+verification per neighbor route frame, no beacon-style pre-verify
+gap; Sybil neighbors multiply destinations up to the per-victim
+aggregate); a suppressed retraction is **not** repaired by the
+periodic round, which carries live routes only, so a stale
+downstream copy can live until route expiry (90 seconds by
+default); a full-table (1,024-route) triggered convergence is
+throttled to 256 frames per window with the rest riding the
+periodic round — delay, not loss, for live routes; a malicious
+neighbor can still lie inside the budget, since this limits
+volume, not truth (sections 4.7, 10); and the own periodic round
+is uncapped by design, about 513 frames every 30 seconds at a
+full table — a separate question if an air budget ever exists.
 
 **Inbox byte budget.** The delivered-message inbox is bounded by
 bytes as well as by count: at most **1,000 messages** and at most
@@ -1282,7 +1345,12 @@ section 10.
 **Triggered updates are damped.** A node advertises changed entries
 at once **only when a route is NEW or was RETRACTED**. A better path
 to a destination it already knows rides the next periodic
-advertisement. Advertising every improvement costs 41,508 control
+advertisement. Damping alone does not bound volume — a neighbor
+alternating one destination qualifies on every frame — so these
+emissions, and the neighbor-expiry retractions below, are budgeted
+in aggregate and per destination (section 4.5); the table is always
+applied, only the emission can be suppressed, and the periodic
+round stays exempt as the safety net for live routes. Advertising every improvement costs 41,508 control
 frames to converge at 50 nodes (seed 11); triggering on next-hop
 changes too costs 23,544; triggering only on new routes and
 retractions costs **5,600** — and reachability still converges in
@@ -2253,7 +2321,7 @@ section should be repeated as fact on the basis of a field result.
   here, on the JVM, with cross-language test vectors
   (`android/scripts/gen_vectors.py` generates them from the real
   Python implementation; `VectorsTest` decodes and re-encodes every
-  one): **426 Kotlin `:core` tests**, plus the Python suite
+  one): **433 Kotlin `:core` tests**, plus the Python suite
   (section 11). The debug APK builds here (`android/BUILD.md`); it
   has never been installed or run on a phone.
 * **Transports.** `BleTransport` (advertising + GATT server/client,
@@ -2552,7 +2620,12 @@ Honest list — each item is a real limitation, not a detail:
    chunk planted before the genuine one for the same slot makes that
    reassembly complete invalid — recovery is the destination's reset
    ACK / sender retransmission, and a relay that only forwarded
-   fragments has no recovery of its own.
+   fragments has no recovery of its own. Triggered route updates
+   are budgeted (section 4.5), but receiving the flood still costs
+   one verification per neighbor route frame, a suppressed
+   retraction leaves a stale downstream route until expiry, and a
+   neighbor can still lie inside its budget — volume is limited,
+   truth is not.
 4. **No delivery guarantee for small packets and broadcasts.** Without
    mandatory ACK, the sender does not know if they arrived.
    Fragmented unicast packets sent with `send_text_reliable` are the
@@ -3030,9 +3103,9 @@ rate limiting (section 4.5), key rotation and revocation (section
 | Implementation | Scope | Evidence |
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
-| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 426 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 130 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 207 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 433 `:core` tests, `VectorsTest`, debug APK build |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 133 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 211 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

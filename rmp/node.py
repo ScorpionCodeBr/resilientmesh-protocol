@@ -256,13 +256,58 @@ MAX_CONTACT_KEYS = 1_024
 #: two such packets per minute while capping attacker-triggered
 #: control emissions at about 4.3 per second. Frames this node
 #: originates on its own decision (its own rotation/revocation,
-#: beacons, route updates, packets and fragments) are not charged:
-#: nobody else can make this node emit them.
+#: beacons, the periodic full-table route advertisement, packets
+#: and fragments) are not charged here. Triggered route updates
+#: are NOT in that class -- a current neighbor alternating a
+#: destination between a finite metric and a retraction qualifies
+#: for one every time -- so they carry their own separate budget
+#: below, never this one: sharing it would let a route flip-flop
+#: burn the window and then suppress ACKs and rotation/revocation
+#: forwarding, a worse failure than the flood itself.
 DEFAULT_CONTROL_FRAME_BUDGET = 256
 
 #: Default sliding window, in seconds, for the control-frame
-#: budget above.
+#: budget above. The triggered-route budget below runs on the
+#: same window (the `control_frame_window_s` node option): one
+#: emission-window duration to tune, two isolated budgets.
 DEFAULT_CONTROL_FRAME_WINDOW_S = 60.0
+
+#: Default budget for triggered route-update frames per sliding
+#: window (see `_advertise_entries` with `triggered=True`): the
+#: updates a table change draws at once -- a new route, a
+#: retraction learned from a neighbor, the retractions for a
+#: neighbor that expired -- as opposed to the periodic full-table
+#: advertisement, which stays exempt as this node's own decision
+#: and the safety net for anything suppression held back. A
+#: current neighbor can draw triggered updates at whatever rate
+#: it can transmit (measured in simulation: 1000 signed frames
+#: alternating one destination finite/infinite drew 1000 triggered
+#: emissions here and 1000 more downstream, none charged), and the
+#: per-origin packet rate limiter never sees them: a route update
+#: is a link frame, not a packet. 256 frames a minute covers
+#: legitimate convergence (joining a 200-node mesh is roughly
+#: 100-165 triggered frames in the first minute, by simulation
+#: inference) while capping the aggregate; a full 1024-route table
+#: converging at once is throttled to this rate and the rest rides
+#: the 30 s periodic -- delay, not loss, for live routes. The
+#: local table is ALWAYS applied; only the emission is suppressed,
+#: and a suppressed retraction is not repaired by the periodic
+#: (it carries live routes only), so a stale downstream copy can
+#: live until its own expiry (90 s by default).
+DEFAULT_TRIGGERED_ROUTE_BUDGET = 256
+
+#: Triggered route emissions one destination may draw per sliding
+#: window (fixed, not a node option). This is what stops the
+#: flip-flop shape itself: an aggregate budget alone lets one
+#: alternating destination spend the whole window and starve every
+#: legitimate update behind it. Four preserves a genuine
+#: new -> retract -> new -> retract inside one window, frozen clock
+#: included, and turns the measured 1000-frame alternation into 4
+#: emissions here and at most 4 downstream, leaving the aggregate
+#: budget for everyone else. Only destinations actually emitted
+#: are recorded, so the map is bounded by construction (at most
+#: MAX_ROUTES_PER_UPDATE destinations per budgeted frame).
+MAX_TRIGGERED_ROUTE_EMISSIONS_PER_DESTINATION = 4
 
 #: How many node_ids a node remembers having heard from directly
 #: over TCP (see `_on_tcp_receive`): the set the store-and-forward
@@ -646,6 +691,7 @@ class Node:
         reassembly_timeout_s: float | None = None,
         control_frame_budget: int = DEFAULT_CONTROL_FRAME_BUDGET,
         control_frame_window_s: float = DEFAULT_CONTROL_FRAME_WINDOW_S,
+        triggered_route_budget: int = DEFAULT_TRIGGERED_ROUTE_BUDGET,
     ):
         if max_inbox_messages < 1:
             raise ValueError(
@@ -938,6 +984,19 @@ class Node:
                 "control_frame_window_s must be > 0, "
                 f"got {control_frame_window_s!r}"
             )
+        # The separate triggered-route emission budget (see
+        # DEFAULT_TRIGGERED_ROUTE_BUDGET), on the same sliding
+        # window: at least 1, like the other budgets. The
+        # per-destination cap is a fixed constant, not an option.
+        if (
+            isinstance(triggered_route_budget, bool)
+            or not isinstance(triggered_route_budget, int)
+            or triggered_route_budget < 1
+        ):
+            raise ValueError(
+                "triggered_route_budget must be >= 1, "
+                f"got {triggered_route_budget!r}"
+            )
         self.identity = identity
         # Where the current identity persists (the PEM file the
         # caller loaded it from), so `rotate_identity` can re-save
@@ -1018,6 +1077,15 @@ class Node:
         self.control_frame_budget = control_frame_budget
         self.control_frame_window_s = float(control_frame_window_s)
         self._control_frame_times: list[float] = []
+        # The triggered-route budget, the monotonic emission times
+        # still inside its sliding window, and the same times per
+        # destination actually emitted (see
+        # MAX_TRIGGERED_ROUTE_EMISSIONS_PER_DESTINATION). Both are
+        # bounded by the budget itself: a suppressed frame records
+        # nothing, for the aggregate or for any destination.
+        self.triggered_route_budget = triggered_route_budget
+        self._triggered_route_frame_times: list[float] = []
+        self._triggered_route_destination_times: dict[str, list[float]] = {}
         # Delivered messages dropped because the inbox was full
         # (oldest first — see MAX_INBOX_MESSAGES).
         self.inbox_dropped = 0
@@ -2564,8 +2632,9 @@ class Node:
         `NeighborTable`) — and drop their learned encryption keys with
         them, so automatic encryption stops for a node that is gone.
         Routes via a removed neighbor are dropped too, and a
-        retraction is advertised for each of them, so downstream
-        nodes drop their copy at once instead of waiting for expiry.
+        retraction is advertised for each of them (through the
+        triggered-route budget), so downstream nodes drop their
+        copy at once instead of waiting for expiry.
         Returns the removed node_ids. Also keeps the plain `neighbors`
         set in sync with the presence table. Neighbors learned from
         packets alone expire on the same silence horizon (see
@@ -2593,7 +2662,13 @@ class Node:
                     (route.destination, INFINITY_METRIC, route.seqno)
                 )
         if retracted:
-            self._advertise_entries(retracted)
+            # Neighbor-expiry retractions are triggered updates too
+            # (time-bounded by the expiry, but a neighbor that
+            # keeps expiring and returning still draws them), so
+            # they share the triggered-route budget and the
+            # per-destination cap. The routes are already dropped
+            # locally above, whatever the budget says.
+            self._advertise_entries(retracted, triggered=True)
         return removed
 
     def neighbor_infos(self):
@@ -2713,6 +2788,11 @@ class Node:
         retraction: expiry is lazy and symmetric, so a retraction
         would add traffic for no new information).
 
+        Exempt from the triggered-route budget (see
+        DEFAULT_TRIGGERED_ROUTE_BUDGET): this is the node's own
+        periodic decision, and the safety net that carries live
+        routes whose triggered update suppression held back.
+
         A revoked node cannot advertise (see `revoke_self`)."""
         with self._lock:
             if self._revoked_self:
@@ -2725,12 +2805,39 @@ class Node:
             ]
             return self._advertise_entries(entries)
 
-    def _advertise_entries(self, entries: list[tuple[str, int, int]]) -> int:
+    def _advertise_entries(
+        self, entries: list[tuple[str, int, int]], triggered: bool = False
+    ) -> int:
         """Send `entries` — (destination, metric, seqno) triples — to
         direct neighbors as signed route-update frames, at most
         MAX_ROUTES_PER_UPDATE entries per frame (a frame must fit a
         LoRa frame). Returns the number of frames sent. An empty
-        list sends nothing."""
+        list sends nothing.
+
+        `triggered=True` is the budgeted path (see
+        DEFAULT_TRIGGERED_ROUTE_BUDGET), for the updates a table
+        change draws at once: entries whose destination already
+        drew MAX_TRIGGERED_ROUTE_EMISSIONS_PER_DESTINATION
+        triggered emissions inside the sliding window are filtered
+        out first, the rest are chunked exactly as the periodic
+        path chunks them (the wide-encoding split included), one
+        aggregate budget slot is reserved per frame about to go
+        out, and only then are that frame's destinations recorded.
+        A suppressed frame therefore counts for nobody — neither
+        the aggregate nor any destination — and leaves no state
+        blocking a later attempt once the window slides. The local
+        table was already applied by the caller either way; only
+        the emission is ever suppressed. The per-destination cap
+        is re-checked per frame, not only at the filter: delivery
+        on the simulated medium is synchronous, so a cascade
+        re-entering this node between chunks must not be able to
+        push a later chunk's destination past the cap.
+        """
+        if triggered:
+            entries = [
+                entry for entry in entries
+                if self._triggered_route_destination_allowed(entry[0])
+            ]
         frames = 0
         chunks = [
             entries[i:i + MAX_ROUTES_PER_UPDATE]
@@ -2738,6 +2845,13 @@ class Node:
         ]
         while chunks:
             chunk = chunks.pop(0)
+            if triggered:
+                chunk = [
+                    entry for entry in chunk
+                    if self._triggered_route_destination_allowed(entry[0])
+                ]
+                if not chunk:
+                    continue
             update = RouteUpdate(
                 signer_pubkey=self.identity.public_key_bytes,
                 entries=tuple(chunk),
@@ -2750,6 +2864,19 @@ class Node:
                 # frame instead of emitting a frame peers reject.
                 chunks = [[entry] for entry in chunk] + chunks
                 continue
+            if triggered:
+                # Reserve before transmission, record the frame's
+                # destinations only on a granted slot, and both
+                # before the broadcast: a cascade re-entering this
+                # node on the same thread must already see this
+                # frame counted, or neither cap would hold.
+                reserved_at = self._reserve_triggered_route_frame()
+                if reserved_at is None:
+                    continue  # suppressed: counts for nobody
+                for destination, _metric, _seqno in chunk:
+                    self._triggered_route_destination_times.setdefault(
+                        destination, []
+                    ).append(reserved_at)
             self._broadcast_raw(
                 raw, f"route:{self.node_id}:{self._route_frame_seq}"
             )
@@ -2757,13 +2884,51 @@ class Node:
             frames += 1
         return frames
 
+    def _triggered_route_destination_allowed(self, destination: str) -> bool:
+        """True when `destination` drew fewer than
+        MAX_TRIGGERED_ROUTE_EMISSIONS_PER_DESTINATION triggered
+        route emissions inside the sliding window. Expired times
+        are pruned on the way (an emptied destination leaves the
+        map), so the map only ever holds destinations emitted
+        inside the current window."""
+        cutoff = self.presence.now() - self.control_frame_window_s
+        self._triggered_route_destination_times = {
+            dest: kept
+            for dest, times in self._triggered_route_destination_times.items()
+            if (kept := [t for t in times if t > cutoff])
+        }
+        return (
+            len(self._triggered_route_destination_times.get(destination, ()))
+            < MAX_TRIGGERED_ROUTE_EMISSIONS_PER_DESTINATION
+        )
+
+    def _reserve_triggered_route_frame(self) -> float | None:
+        """Charge one triggered route-update frame against the
+        triggered-route budget (see DEFAULT_TRIGGERED_ROUTE_BUDGET),
+        with the control budget's semantics: same sliding window,
+        same injectable presence clock, one logical frame is one
+        count across every profile and TCP peer, charged before
+        transmission. Returns the emission time when the frame may
+        go out — the caller records that frame's destinations at
+        it — or None when the window is full, recording nothing."""
+        now = self.presence.now()
+        cutoff = now - self.control_frame_window_s
+        self._triggered_route_frame_times = [
+            t for t in self._triggered_route_frame_times if t > cutoff
+        ]
+        if len(self._triggered_route_frame_times) >= self.triggered_route_budget:
+            return None
+        self._triggered_route_frame_times.append(now)
+        return now
+
     def _handle_route_update(self, raw: bytes) -> None:
         """A route-update frame arrived: verify it (signature, sender
         is a current neighbor — see ``rmp/routing.py``), apply each
         entry to the route table, and — when the table changed —
         advertise just the changed entries onward (a triggered
-        update, like Babel's): neighbors learn the better route at
-        once instead of waiting for the next periodic advertisement.
+        update, like Babel's, through the triggered-route budget):
+        neighbors learn the better route at once instead of waiting
+        for the next periodic advertisement.
         A malformed, forged, or out-of-neighborhood update is ignored
         silently. Route updates are never relayed as frames: each
         node advertises its *own* table, so an update only ever
@@ -2823,7 +2988,16 @@ class Node:
                 # gone here too, so neighbors must drop their copy.
                 changed.append((destination, INFINITY_METRIC, seqno))
         if changed:
-            self._advertise_entries(changed)
+            # The table above is already applied, whatever happens
+            # here: the triggered emission is budgeted in aggregate
+            # and per destination (see DEFAULT_TRIGGERED_ROUTE_BUDGET),
+            # because a current neighbor alternating one destination
+            # finite/infinite qualifies for a triggered update every
+            # time. What suppression holds back, the periodic
+            # advertisement carries for live routes; a suppressed
+            # retraction leaves a stale downstream copy until its
+            # own expiry.
+            self._advertise_entries(changed, triggered=True)
 
     # -- key rotation and revocation (v0.7, SPEC section 4.6) -------------
 

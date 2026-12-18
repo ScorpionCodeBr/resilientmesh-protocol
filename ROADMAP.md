@@ -2576,6 +2576,26 @@ limiting against DoS; no PKI/automatic key exchange.
   frames neither crash nor forge delivery), package versions aligned
   on 1.0.0, wire behavior of SPEC sections 2–6 frozen under
   section 14.3. Full record: `docs/ACCEPTANCE.md`.
+* **Triggered route updates budgeted (Dec/2026):** a triggered
+  update only looked self-originated — a current neighbor
+  alternating one destination between a finite metric and a
+  retraction qualified on every frame (1,000 frames drew 1,000
+  victim emissions and 1,000 downstream, none charged). All four
+  implementations now carry a separate triggered-route budget
+  (256 frames per control window by default, neighbor-expiry
+  retractions included) plus a fixed 4 emissions per destination
+  per window: filter capped destinations, chunk, reserve, then
+  record; a suppressed frame counts for nobody, the local table
+  is always applied, and the periodic round stays exempt as the
+  safety net for live routes (SPEC sections 4.5, 4.7, 10, with
+  the residuals: inbound verification uncapped, a suppressed
+  retraction stale until expiry, volume limited and not truth).
+  Three new behavioral-matrix cases, 228/228 cells. Simulation
+  only — no radio claim (610 Python tests outside the interop
+  suites plus 23 Python/JavaScript/Rust interop tests, 77 JS wire
+  checks + 133 node checks + 13 transport checks, 433 Kotlin
+  `:core` tests, 211 Rust tests, demo ALL SCENARIOS PASSED;
+  Kotlin live interop not re-run this round).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

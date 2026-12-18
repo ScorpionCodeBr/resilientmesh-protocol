@@ -195,6 +195,24 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "control-frame budget caps ack generation and rotation forwarding"),
         "Rust": (f"{RS}/node.rs", "control_frame_budget_caps_ack_generation_and_rotation_forwarding"),
     },
+    "triggered route flood capped per destination, nobody starved": {
+        "Python": (f"{PY}/test_triggered_route_budget.py", "test_triggered_route_updates_are_budgeted_per_destination_and_in_aggregate"),
+        "Kotlin": (f"{KT}/TriggeredRouteBudgetTest.kt", "flip-flopping one destination draws four triggered frames, not hundreds"),
+        "JavaScript": (f"{JS}/test-node.mjs", "triggered route flood caps at 4 per destination, starves nobody"),
+        "Rust": (f"{RS}/node.rs", "triggered_route_flood_capped_per_destination_without_starving_others"),
+    },
+    "triggered route aggregate budget slides, periodic exempt": {
+        "Python": (f"{PY}/test_triggered_route_budget.py", "test_triggered_route_aggregate_cap_periodic_exempt_and_window_slides"),
+        "Kotlin": (f"{KT}/TriggeredRouteBudgetTest.kt", "aggregate budget caps distinct destinations and the window frees it"),
+        "JavaScript": (f"{JS}/test-node.mjs", "triggered route aggregate budget slides; periodic and ACKs exempt"),
+        "Rust": (f"{RS}/node.rs", "triggered_route_budget_aggregate_periodic_exempt_and_window_frees"),
+    },
+    "neighbor-expiry retractions share the triggered route budget": {
+        "Python": (f"{PY}/test_triggered_route_budget.py", "test_neighbor_expiry_retractions_share_the_triggered_budget"),
+        "Kotlin": (f"{KT}/TriggeredRouteBudgetTest.kt", "neighbor-expiry retractions ride the same triggered budget"),
+        "JavaScript": (f"{JS}/test-node.mjs", "neighbor-expiry retractions share the triggered route budget"),
+        "Rust": (f"{RS}/node.rs", "neighbor_expiry_retractions_share_the_triggered_budget"),
+    },
     "reassembly slot eviction under first-fragment flood": {
         "Python": (f"{PY}/test_fragment.py", "test_reassembly_slot_eviction_under_first_fragment_flood"),
         "Kotlin": (f"{KT}/FragmentTest.kt", "reassembly slot eviction under first-fragment flood"),

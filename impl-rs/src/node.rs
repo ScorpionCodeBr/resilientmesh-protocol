@@ -104,9 +104,30 @@
 //! no dedup or last-ACK state behind, so a later retry can
 //! still go out once the window allows; local application of a
 //! rotation/revocation is never suppressed. Own originated
-//! rotation/revocation frames, beacons, route updates and
-//! packets/fragments are not charged to the budget; a relay
+//! rotation/revocation frames, beacons, periodic route updates
+//! and packets/fragments are not charged to that budget; a relay
 //! repair emission is, since a replayed fragment can trigger it.
+//! Triggered route updates are NOT self-originated in that sense
+//! -- a current neighbor alternating a destination between a
+//! finite metric and a retraction qualifies on every frame -- so
+//! they carry their own separate sliding-window budget
+//! (`NodeOptions::triggered_route_budget` frames per
+//! `control_frame_window_ms`, neighbor-expiry retractions
+//! included) plus a fixed per-destination cap
+//! (`TRIGGERED_ROUTE_PER_DESTINATION_CAP` emissions per window).
+//! Separate, so a route flip-flop can never spend the budget
+//! ACKs and rotation/revocation forwarding live on, and capped
+//! per destination, so one flipping destination cannot starve
+//! the legitimate updates behind it. The local route table is
+//! always applied; only the emission is ever suppressed, a
+//! suppressed frame counts against nobody, and the own periodic
+//! advertisement stays exempt as the declared safety net for
+//! live routes. Honest limits: a suppressed retraction is not
+//! repaired by the periodic round (live routes only), so a stale
+//! downstream copy can live until route expiry; the inbound cost
+//! of one signature verification per neighbor route frame is not
+//! capped here; and a malicious neighbor can still lie inside
+//! the budget -- this limits volume, not truth.
 //!
 //! Persistence mirrors the Python reference's file formats
 //! ([`crate::identity`], [`crate::store`]): pass
@@ -314,6 +335,39 @@ pub const MAX_SEEN_DESTINATIONS: usize = 1_024;
 /// Routes one update frame carries at most: 2 entries are 192
 /// bytes and fit a 200-byte LoRa frame; 3 are 231 and do not.
 pub const MAX_ROUTES_PER_UPDATE: usize = 2;
+/// Triggered route-update frames this node emits per
+/// `control_frame_window_ms` sliding window at most, by
+/// default (the `NodeOptions::triggered_route_budget` option):
+/// new/retracted-route updates a neighbor's frame triggered,
+/// plus neighbor-expiry retractions. Deliberately a budget of
+/// its own, never the control-frame budget: a neighbor
+/// alternating one destination between finite and infinity
+/// qualifies for a triggered update on every frame, and sharing
+/// would let that flip-flop suppress ACKs and
+/// rotation/revocation forwarding for the whole window, while
+/// legitimate large-mesh convergence (roughly 100-165 triggered
+/// frames in a joining node's first minute at 200 nodes, by
+/// simulation inference) needs room a budget sized for two
+/// maximum fragmented packets per minute does not have. 256
+/// frames a minute covers that convergence; a full-table
+/// (1,024-route) triggered convergence past it is throttled,
+/// with the rest riding the exempt periodic advertisement --
+/// delay, not loss, for live routes.
+pub const TRIGGERED_ROUTE_BUDGET: usize = 256;
+// The triggered-route budget slides over the node's
+// `control_frame_window_ms` (60 s by default): one window length
+// to tune, the same plumbing as the control budget, as in every
+// other implementation. Only the aggregate count is its own
+// option; an emission stops counting exactly one window after
+// it went out.
+/// Triggered emissions naming one destination per
+/// `control_frame_window_ms` window at most. Fixed, not a node
+/// option. Four preserves an honest new -> retract -> new ->
+/// retract sequence, a frozen clock included, while turning a
+/// 1,000-frame alternating flood for one destination into 4
+/// emissions here and at most 4 downstream, and leaving the
+/// aggregate budget to the legitimate destinations behind it.
+pub const TRIGGERED_ROUTE_PER_DESTINATION_CAP: usize = 4;
 // Fragment ACKs and retransmission (SPEC section 6.6, rmp/ack.py
 // and rmp/node.py): every table below is bounded, oldest entries
 // evicted first, so a flood of fragments or ACKs cannot grow
@@ -1076,13 +1130,29 @@ pub struct NodeOptions {
     /// per minute while capping attacker-triggered control
     /// emissions at about 4.3 per second. Own originated
     /// rotation/revocation frames, beacons, route updates and
-    /// packets/fragments are not charged; a relay repair
-    /// emission is (a replayed fragment can trigger it).
+    /// packets/fragments are not charged to this budget (a
+    /// triggered route update has a budget of its own, below;
+    /// the periodic one is exempt); a relay repair emission is
+    /// (a replayed fragment can trigger it).
     /// Must be >= 1.
     pub control_frame_budget: usize,
     /// Control-frame budget window in milliseconds.
     /// Must be > 0.
     pub control_frame_window_ms: i64,
+    /// Triggered route-update emission budget: frames a
+    /// neighbor's route update (a route new or retracted here)
+    /// or a neighbor expiry (its one-shot retractions) can make
+    /// this node emit per `control_frame_window_ms` sliding
+    /// window at most, one count per frame however many entries
+    /// it carries. Separate from `control_frame_budget`, so a
+    /// route flood can never suppress ACKs or
+    /// rotation/revocation forwarding, and paired with the fixed
+    /// `TRIGGERED_ROUTE_PER_DESTINATION_CAP`, so one flipping
+    /// destination cannot starve the rest. The local route table
+    /// is always applied; a suppressed frame counts against
+    /// nobody. The own periodic `advertise_routes` is exempt.
+    /// Must be >= 1.
+    pub triggered_route_budget: usize,
     /// A caller-owned identity object, as the Python Node takes
     /// (the caller owns saving it; rotation then replaces the
     /// node's identity and nothing is written). Mutually exclusive
@@ -1155,6 +1225,7 @@ impl Default for NodeOptions {
             reassembly_timeout_ms: REASSEMBLY_TIMEOUT_MS,
             control_frame_budget: CONTROL_FRAME_BUDGET,
             control_frame_window_ms: CONTROL_FRAME_WINDOW_MS,
+            triggered_route_budget: TRIGGERED_ROUTE_BUDGET,
             identity: None,
             identity_path: None,
             store: None,
@@ -2398,6 +2469,7 @@ pub struct MeshNode {
     reassembly_timeout_ms: i64,
     control_frame_budget: usize,
     control_frame_window_ms: i64,
+    triggered_route_budget: usize,
     route_expiry_ms: i64,
     now_ms: Box<dyn FnMut() -> i64>,
 
@@ -2579,6 +2651,39 @@ pub struct MeshNode {
     // control_frame_budget, since an emission past the budget
     // is suppressed and records nothing.
     control_frame_emissions: VecDeque<i64>,
+    // Timestamps (node clock, ms) of the triggered route-update
+    // frames actually emitted inside the current
+    // control_frame_window_ms sliding window, oldest first,
+    // and the same record broken down by the destinations those
+    // frames named. Written only for a frame that really went
+    // out -- a frame suppressed by either bound counts against
+    // nobody -- so the first is bounded by
+    // triggered_route_budget and the second by construction
+    // (at most MAX_ROUTES_PER_UPDATE destinations per emitted
+    // frame, each at most TRIGGERED_ROUTE_PER_DESTINATION_CAP
+    // times), with expired entries pruned on every triggered
+    // round. The periodic advertisement never touches either.
+    triggered_route_emissions: VecDeque<i64>,
+    triggered_route_destination_emissions: Vec<(String, VecDeque<i64>)>,
+}
+
+// Drop every emission timestamp at or before the sliding
+// window's cutoff, oldest first: the one window rule the
+// control-frame budget and the triggered-route budget (in
+// aggregate and per destination) all share, so an emission
+// stops counting exactly one window after it went out in every
+// one of them. Timestamps are appended in clock order; a clock
+// set backwards can leave a newer stamp ahead of an older one,
+// which only ever keeps an emission counting longer, never
+// lets one out early.
+fn prune_emission_window(emissions: &mut VecDeque<i64>, now_ms: i64, window_ms: i64) {
+    let cutoff_ms = now_ms.saturating_sub(window_ms);
+    while emissions
+        .front()
+        .is_some_and(|emitted_ms| *emitted_ms <= cutoff_ms)
+    {
+        emissions.pop_front();
+    }
 }
 
 impl MeshNode {
@@ -2661,6 +2766,7 @@ impl MeshNode {
                 options.reassembly_max_total_bytes,
             ),
             ("control_frame_budget", options.control_frame_budget),
+            ("triggered_route_budget", options.triggered_route_budget),
         ] {
             if cap < 1 {
                 return fail(format!("{what} must be a positive integer"));
@@ -2808,6 +2914,7 @@ impl MeshNode {
             reassembly_timeout_ms: options.reassembly_timeout_ms,
             control_frame_budget: options.control_frame_budget,
             control_frame_window_ms: options.control_frame_window_ms,
+            triggered_route_budget: options.triggered_route_budget,
             route_expiry_ms: options.route_expiry_ms,
             now_ms: Box::new(|| {
                 SystemTime::now()
@@ -2864,6 +2971,8 @@ impl MeshNode {
             seen_rotations: VecDeque::new(),
             seen_revocations: VecDeque::new(),
             control_frame_emissions: VecDeque::new(),
+            triggered_route_emissions: VecDeque::new(),
+            triggered_route_destination_emissions: Vec::new(),
         })
     }
 
@@ -2975,6 +3084,16 @@ impl MeshNode {
     /// constructor option), readable as in the other nodes.
     pub fn control_frame_window_ms(&self) -> i64 {
         self.control_frame_window_ms
+    }
+
+    /// The effective triggered route-update emission budget
+    /// (the `NodeOptions.triggered_route_budget` constructor
+    /// option), readable as in the other nodes. It slides over
+    /// the node's `control_frame_window_ms`; its per-destination
+    /// cap (`TRIGGERED_ROUTE_PER_DESTINATION_CAP`) is a fixed
+    /// constant, not an option.
+    pub fn triggered_route_budget(&self) -> usize {
+        self.triggered_route_budget
     }
 
     /// The effective route expiry, in milliseconds: how long a
@@ -3133,18 +3252,17 @@ impl MeshNode {
     // (unicast with a flood fallback is still one). Own
     // originated rotation/revocation frames, beacons, route
     // updates and ordinary packets/fragments never come through
-    // here; a relay repair emission does, since a replayed
-    // fragment can trigger it.
+    // here (a triggered route update is charged to its own
+    // budget instead -- see advertise_triggered_entries -- and
+    // the periodic advertisement to none); a relay repair
+    // emission does, since a replayed fragment can trigger it.
     fn consume_control_frame_budget(&mut self) -> bool {
         let now_ms = self.now_ms();
-        let cutoff_ms = now_ms.saturating_sub(self.control_frame_window_ms);
-        while self
-            .control_frame_emissions
-            .front()
-            .is_some_and(|emitted_ms| *emitted_ms <= cutoff_ms)
-        {
-            self.control_frame_emissions.pop_front();
-        }
+        prune_emission_window(
+            &mut self.control_frame_emissions,
+            now_ms,
+            self.control_frame_window_ms,
+        );
         if self.control_frame_emissions.len() >= self.control_frame_budget {
             return false;
         }
@@ -3902,8 +4020,14 @@ impl MeshNode {
         }
         if !retracted.is_empty() {
             // Best effort: a retraction that cannot be encoded or
-            // reaches nobody still leaves expiry to clean up.
-            let _ = self.advertise_entries(retracted);
+            // reaches nobody still leaves expiry to clean up. The
+            // same triggered budget as a neighbor-triggered
+            // update charges it -- expiry is time-bounded, but a
+            // neighbor can still arrange to vanish with a full
+            // table behind it -- and a suppressed retraction
+            // leaves the stale downstream copy to route expiry,
+            // since the periodic round carries live routes only.
+            let _ = self.advertise_triggered_entries(retracted, now_ms);
         }
         removed
     }
@@ -4159,7 +4283,12 @@ impl MeshNode {
     /// is lazy and symmetric, so a retraction would add traffic
     /// for no new information). The caller drives the schedule,
     /// on the same cadence as beacons, so neighbors and routes
-    /// expire together.
+    /// expire together. Exempt from the triggered-route budget
+    /// by design: nobody else can make this node run its own
+    /// schedule, and this round is the safety net that carries
+    /// every live route a suppressed triggered update left
+    /// behind (a suppressed retraction it cannot repair -- live
+    /// routes only -- so that stale copy lives until expiry).
     pub fn advertise_routes(&mut self) -> NodeResult<usize> {
         if self.revoked_self {
             return fail("cannot advertise routes: this identity was revoked");
@@ -4176,6 +4305,55 @@ impl MeshNode {
         self.advertise_entries(entries)
     }
 
+    // The triggered path: entries a neighbor's frame (a route
+    // new or retracted here) or a neighbor expiry made this node
+    // want to advertise, charged to the triggered-route budget
+    // in aggregate and per destination. The local table was
+    // applied by the caller before this is reached and is never
+    // rolled back: only the emission is suppressed. The order
+    // matters and is the same in every implementation: entries
+    // whose destination already spent its per-destination cap
+    // this window are filtered out first, so one flipping
+    // destination never takes a frame slot -- or a whole frame
+    // -- from the legitimate entries beside it; what remains is
+    // chunked exactly as the periodic round chunks it; one
+    // aggregate count is reserved per frame that is known to be
+    // emittable; and a frame's destinations are recorded only
+    // once that frame really went out. A suppressed frame
+    // therefore counts against nobody, in either record, and
+    // nothing here can block a later round the window allows.
+    // Callers name each destination at most once per round (a
+    // route frame carries no destination twice, and the table
+    // holds one route per destination to retract).
+    fn advertise_triggered_entries(
+        &mut self,
+        entries: Vec<(String, i64, i64)>,
+        now_ms: i64,
+    ) -> NodeResult<usize> {
+        prune_emission_window(
+            &mut self.triggered_route_emissions,
+            now_ms,
+            self.control_frame_window_ms,
+        );
+        for (_, emissions) in &mut self.triggered_route_destination_emissions {
+            prune_emission_window(emissions, now_ms, self.control_frame_window_ms);
+        }
+        self.triggered_route_destination_emissions
+            .retain(|(_, emissions)| !emissions.is_empty());
+        let entries: Vec<(String, i64, i64)> = entries
+            .into_iter()
+            .filter(|(destination, _, _)| {
+                self.triggered_route_destination_emissions
+                    .iter()
+                    .find(|(recorded, _)| recorded == destination)
+                    .is_none_or(|(_, emissions)| {
+                        emissions.len() < TRIGGERED_ROUTE_PER_DESTINATION_CAP
+                    })
+            })
+            .collect();
+        self.emit_route_entries(entries, Some(now_ms))
+    }
+
     // Send (destination, metric, seqno) entries to direct
     // neighbors as signed route-update frames, at most
     // MAX_ROUTES_PER_UPDATE entries per frame (a frame must fit a
@@ -4183,8 +4361,29 @@ impl MeshNode {
     // frame, as the Python reference signs and encodes them, so
     // the signature covers the same bytes in both implementations.
     // Returns the number of frames sent; an empty list sends
-    // nothing.
+    // nothing. This is the periodic path: exempt from every
+    // emission budget, as advertise_routes declares.
     fn advertise_entries(&mut self, entries: Vec<(String, i64, i64)>) -> NodeResult<usize> {
+        self.emit_route_entries(entries, None)
+    }
+
+    // The one chunk/sign/transmit path both rounds share, so a
+    // triggered frame and a periodic frame can never drift apart
+    // on the wire. `triggered_at_ms` is the round's clock reading
+    // for a triggered round (already per-destination filtered by
+    // advertise_triggered_entries) and None for the exempt
+    // periodic one. A triggered frame reserves one aggregate
+    // count -- one per frame, however many entries it carries --
+    // only once it is encoded and known not to need the
+    // wide-encoding split, so a split or an encoding failure is
+    // never charged; past the budget the rest of the round is
+    // suppressed unrecorded. The destinations of a frame that
+    // went out are recorded after the transmit, never before.
+    fn emit_route_entries(
+        &mut self,
+        entries: Vec<(String, i64, i64)>,
+        triggered_at_ms: Option<i64>,
+    ) -> NodeResult<usize> {
         let mut frames = 0;
         // Two entries fit the 200-byte cap at ordinary metric /
         // sequence-number widths; a chunk whose entries encode
@@ -4221,8 +4420,32 @@ impl MeshNode {
                 }
                 continue;
             }
+            if let Some(now_ms) = triggered_at_ms {
+                if self.triggered_route_emissions.len() >= self.triggered_route_budget {
+                    // Spent: every frame still queued this round
+                    // would be suppressed the same way, and a
+                    // suppressed frame records nothing, so stop
+                    // rather than sign frames nobody will hear.
+                    break;
+                }
+                self.triggered_route_emissions.push_back(now_ms);
+            }
             self.transmit_frame(&frame);
             frames += 1;
+            if let Some(now_ms) = triggered_at_ms {
+                for (destination, _, _) in &chunk {
+                    match self
+                        .triggered_route_destination_emissions
+                        .iter_mut()
+                        .find(|(recorded, _)| recorded == destination)
+                    {
+                        Some((_, emissions)) => emissions.push_back(now_ms),
+                        None => self
+                            .triggered_route_destination_emissions
+                            .push((destination.clone(), VecDeque::from([now_ms]))),
+                    }
+                }
+            }
         }
         Ok(frames)
     }
@@ -4236,7 +4459,15 @@ impl MeshNode {
     // every improvement). A malformed, forged or
     // out-of-neighborhood update is ignored silently. Route
     // updates are never relayed as frames: each node advertises
-    // its own table, so an update only ever travels one hop.
+    // its own table, so an update only ever travels one hop. A
+    // current neighbor can still make this node emit on every
+    // frame it sends -- alternating one destination between a
+    // finite metric and a retraction qualifies each time -- so
+    // the triggered emission is budgeted in aggregate and per
+    // destination (advertise_triggered_entries), while the table
+    // itself is always applied. The inbound verification cost,
+    // one signature check per neighbor route frame, is not
+    // capped: a declared limit, not a silent one.
     fn handle_route_update(&mut self, frame: &[u8]) -> ReceiveStatus {
         let update = match decode_route_update(frame) {
             Ok(update) => update,
@@ -4335,7 +4566,10 @@ impl MeshNode {
             }
         }
         if !changed.is_empty() {
-            let _ = self.advertise_entries(changed);
+            // The table above is already applied, whatever the
+            // budget decides: only the emission is ever
+            // suppressed (see advertise_triggered_entries).
+            let _ = self.advertise_triggered_entries(changed, now_ms);
         }
         ReceiveStatus::RouteUpdate
     }
@@ -11370,6 +11604,325 @@ mod tests {
         assert_eq!(
             frame_entries(&triggered[0]),
             vec![(e.node_id.clone(), INFINITY_METRIC as i128, 1)]
+        );
+    }
+
+    #[test]
+    fn triggered_route_flood_capped_per_destination_without_starving_others() {
+        // A current neighbor alternating one destination between
+        // a finite metric and a retraction, sequence number
+        // rising, qualifies for a triggered update on every
+        // signed frame -- 1,000 frames used to draw 1,000 victim
+        // emissions and 1,000 downstream, nothing charged. This
+        // sends 120 of them, thirty times the cap: every frame
+        // is really signed and verified, and an unoptimized
+        // Ed25519 verification is slow enough that 1,000 would
+        // tax every suite run for no more proof. The
+        // oracle is the real frames captured at transmission,
+        // never a replicated formula. Simulation only: frames
+        // are captured and handed over by the test; no radio.
+        // B's control budget is 1 on purpose, so the ACK at the
+        // end also proves the two budgets are separate.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let options = NodeOptions {
+            control_frame_budget: 1,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, b_frames, b_clock) = capturing_node_with(options, 2);
+        let (mut c, c_frames, _) = capturing_node("C", 3);
+        let (mut x, x_frames, _) = capturing_node("X", 8);
+        let d = plain_node("D", 4);
+        let e = plain_node("E", 5);
+        let f = plain_node("F", 6);
+        beacon_to(&mut a, &a_frames, &mut b);
+        beacon_to(&mut x, &x_frames, &mut b);
+        beacon_to(&mut b, &b_frames, &mut c);
+
+        let mut b_emitted: Vec<Vec<u8>> = Vec::new();
+        for seqno in 1..=120i64 {
+            let metric = if seqno % 2 == 1 { 0 } else { INFINITY_METRIC };
+            assert_eq!(
+                b.receive(&signed_route_frame(&a, vec![(&d.node_id, metric, seqno)])),
+                ReceiveStatus::RouteUpdate
+            );
+            for frame in drain(&b_frames) {
+                // Everything B really emits travels downstream.
+                assert_eq!(c.receive(&frame), ReceiveStatus::RouteUpdate);
+                b_emitted.push(frame);
+            }
+        }
+        // Exactly the per-destination cap, in order: the honest
+        // new -> retract -> new -> retract opening went out, the
+        // other 116 qualifying frames drew nothing, and C
+        // re-emitted no more than it was given.
+        assert_eq!(b_emitted.len(), TRIGGERED_ROUTE_PER_DESTINATION_CAP);
+        assert_eq!(b_emitted.len(), 4);
+        let entries: Vec<(String, i128, i128)> =
+            b_emitted.iter().flat_map(|frame| frame_entries(frame)).collect();
+        assert_eq!(
+            entries,
+            vec![
+                (d.node_id.clone(), 256, 1),
+                (d.node_id.clone(), INFINITY_METRIC as i128, 2),
+                (d.node_id.clone(), 256, 3),
+                (d.node_id.clone(), INFINITY_METRIC as i128, 4),
+            ]
+        );
+        assert_eq!(drain(&c_frames).len(), 4);
+
+        // The local table was applied all along: it holds the
+        // flood's last word (a retraction), and one more finite
+        // frame is stored in full even though its emission is
+        // suppressed.
+        assert_eq!(b.route_to(&d.node_id), None);
+        b.receive(&signed_route_frame(&a, vec![(&d.node_id, 0, 121)]));
+        assert!(drain(&b_frames).is_empty());
+        let route = b.route_to(&d.node_id).unwrap();
+        assert_eq!((route.metric, route.seqno), (256, 121));
+
+        // Filtered before chunking: the capped destination
+        // beside a legitimate new one in a single frame takes no
+        // slot from it -- F goes out alone, D's retraction is
+        // still applied locally.
+        b.receive(&signed_route_frame(
+            &a,
+            vec![(&d.node_id, INFINITY_METRIC, 122), (&f.node_id, 0, 1)],
+        ));
+        let triggered = drain(&b_frames);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(
+            frame_entries(&triggered[0]),
+            vec![(f.node_id.clone(), 256, 1)]
+        );
+        assert_eq!(b.route_to(&d.node_id), None);
+
+        // Anti-starvation: right after the flood, another
+        // neighbor's legitimate new route is triggered at once
+        // and C learns it.
+        b.receive(&signed_route_frame(&x, vec![(&e.node_id, 0, 1)]));
+        let triggered = drain(&b_frames);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(
+            frame_entries(&triggered[0]),
+            vec![(e.node_id.clone(), 256, 1)]
+        );
+        assert_eq!(c.receive(&triggered[0]), ReceiveStatus::RouteUpdate);
+        assert_eq!(c.route_to(&e.node_id).unwrap().metric, 512);
+        drain(&c_frames);
+
+        // Isolation: six triggered frames went out above and
+        // B's control budget of 1 is untouched, so a fragment
+        // addressed to B still draws its ACK.
+        let fragments = fragment_bytes(
+            &vec![b'x'; 500],
+            &format!("{:032x}", 77u64),
+            MAX_FRAGMENT_BYTES,
+            Some(&b.node_id),
+            Some(DEFAULT_TTL),
+        )
+        .unwrap();
+        assert!(fragments.len() > 1);
+        assert_eq!(b.receive(&fragments[0]), ReceiveStatus::Fragment);
+        let acks = drain(&b_frames);
+        assert_eq!(acks.len(), 1);
+        assert_eq!(decode_ack(&acks[0]).unwrap().received, vec![0]);
+
+        // The cap is a window, not a ban: past it, the same
+        // destination triggers again (the neighbor, heard at
+        // T0, is still inside its 90 s expiry).
+        b_clock.set(T0 + CONTROL_FRAME_WINDOW_MS + 1);
+        b.receive(&signed_route_frame(&a, vec![(&d.node_id, 0, 123)]));
+        let triggered = drain(&b_frames);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(
+            frame_entries(&triggered[0]),
+            vec![(d.node_id.clone(), 256, 123)]
+        );
+    }
+
+    #[test]
+    fn triggered_route_budget_aggregate_periodic_exempt_and_window_frees() {
+        // Defaults and validation, readable as the control
+        // budget's are: only the aggregate is an option of its
+        // own; the window is the node's control-frame window
+        // and the per-destination cap is fixed.
+        let defaults = plain_node("defaults", 9);
+        assert_eq!(defaults.triggered_route_budget(), TRIGGERED_ROUTE_BUDGET);
+        assert_eq!(defaults.triggered_route_budget(), 256);
+        assert_eq!(defaults.control_frame_window_ms(), 60_000);
+        assert_eq!(TRIGGERED_ROUTE_PER_DESTINATION_CAP, 4);
+        let error = MeshNode::from_seeds(
+            NodeOptions {
+                triggered_route_budget: 0,
+                ..NodeOptions::named("bad")
+            },
+            seed(9),
+            seed(109),
+        )
+        .err()
+        .expect("a zero triggered-route budget must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "triggered_route_budget must be a positive integer"
+        );
+
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let options = NodeOptions {
+            triggered_route_budget: 2,
+            // A non-default control window, so the freeing
+            // below proves the triggered budget slides over
+            // control_frame_window_ms, not a window of its own.
+            control_frame_window_ms: 10_000,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, b_frames, b_clock) = capturing_node_with(options, 2);
+        assert_eq!(b.triggered_route_budget(), 2);
+        beacon_to(&mut a, &a_frames, &mut b);
+        let dests: Vec<String> = (0..7u8)
+            .map(|i| format!("{:02x}", 0x10 + i).repeat(32))
+            .collect();
+
+        // The periodic round charges nothing: three of them
+        // first, and the full triggered budget is still there.
+        for _ in 0..3 {
+            assert_eq!(b.advertise_routes().unwrap(), 1);
+        }
+        drain(&b_frames);
+
+        // Distinct destinations, two entries a frame: one
+        // aggregate count per frame, not per entry, and the
+        // third frame is past the budget of 2.
+        let mut counts = Vec::new();
+        for pair in dests[..6].chunks(2) {
+            let entries: Vec<(&str, i64, i64)> =
+                pair.iter().map(|dest| (dest.as_str(), 0, 1)).collect();
+            b.receive(&signed_route_frame(&a, entries));
+            counts.push(drain(&b_frames).len());
+        }
+        assert_eq!(counts, vec![1, 1, 0]);
+        // Suppression is emission-only: all six routes are held.
+        assert_eq!(b.routes().len(), 6);
+        assert!(b.route_to(&dests[4]).is_some());
+        assert!(b.route_to(&dests[5]).is_some());
+
+        // Periodic exempt even with the budget spent: the whole
+        // table goes out, suppressed destinations included --
+        // own route plus six, four frames.
+        assert_eq!(b.advertise_routes().unwrap(), 4);
+        let frames = drain(&b_frames);
+        assert_eq!(frames.len(), 4);
+        let advertised: Vec<(String, i128, i128)> =
+            frames.iter().flat_map(|frame| frame_entries(frame)).collect();
+        assert_eq!(advertised.len(), 7);
+        assert!(advertised.contains(&(b.node_id.clone(), 0, 1)));
+        for dest in &dests[..6] {
+            assert!(advertised.contains(&(dest.clone(), 256, 1)));
+        }
+
+        // Advancing the injected clock by exactly the node's
+        // control window frees the budget (an emission stops
+        // counting exactly one window after it went out, the
+        // boundary every implementation shares): the next new
+        // destination triggers at once.
+        b_clock.set(T0 + 10_000);
+        b.receive(&signed_route_frame(&a, vec![(dests[6].as_str(), 0, 1)]));
+        let triggered = drain(&b_frames);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(
+            frame_entries(&triggered[0]),
+            vec![(dests[6].clone(), 256, 1)]
+        );
+    }
+
+    #[test]
+    fn suppressed_triggered_frames_count_against_nobody() {
+        // A frame suppressed by the aggregate budget leaves no
+        // record in either window. Proof by a partial slide: the
+        // one real emission is at T0, ten suppressed flips at
+        // T0 + 30 s, and the retry just past T0's window -- where
+        // anything recorded at T0 + 30 s would still count, in
+        // aggregate (budget 1) and per destination (ten flips
+        // against a cap of 4) alike.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let options = NodeOptions {
+            triggered_route_budget: 1,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, b_frames, b_clock) = capturing_node_with(options, 2);
+        beacon_to(&mut a, &a_frames, &mut b);
+        let spent = "11".repeat(32);
+        let dest = "22".repeat(32);
+        b.receive(&signed_route_frame(&a, vec![(spent.as_str(), 0, 1)]));
+        assert_eq!(drain(&b_frames).len(), 1); // budget spent
+
+        b_clock.set(T0 + 30_000);
+        for seqno in 1..=10i64 {
+            let metric = if seqno % 2 == 1 { 0 } else { INFINITY_METRIC };
+            b.receive(&signed_route_frame(&a, vec![(dest.as_str(), metric, seqno)]));
+            assert!(drain(&b_frames).is_empty());
+        }
+        assert_eq!(b.route_to(&dest), None); // last word applied
+
+        b_clock.set(T0 + CONTROL_FRAME_WINDOW_MS + 1);
+        b.receive(&signed_route_frame(&a, vec![(dest.as_str(), 0, 11)]));
+        let triggered = drain(&b_frames);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(frame_entries(&triggered[0]), vec![(dest, 256, 11)]);
+    }
+
+    #[test]
+    fn neighbor_expiry_retractions_share_the_triggered_budget() {
+        // Expiry retractions are the second triggered site: with
+        // the budget spent inside the window, the neighbor and
+        // its route still go locally and no retraction is
+        // emitted (the stale downstream copy then lives until
+        // route expiry, the declared limit). The unspent case is
+        // neighbor_expiry_retracts_routes_route_expiry_is_silent.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let options = NodeOptions {
+            triggered_route_budget: 1,
+            ..NodeOptions::named("B")
+        };
+        let (mut b, b_frames, b_clock) = capturing_node_with(options, 2);
+        let dest = "33".repeat(32);
+        beacon_to(&mut a, &a_frames, &mut b);
+        b_clock.set(T0 + 80_000);
+        b.receive(&signed_route_frame(&a, vec![(dest.as_str(), 0, 7)]));
+        assert_eq!(drain(&b_frames).len(), 1); // budget spent
+        b_clock.set(T0 + NEIGHBOR_EXPIRY_MS + 1_000);
+        assert_eq!(b.prune_neighbors(), vec![a.node_id.clone()]);
+        assert_eq!(b.route_to(&dest), None);
+        assert!(drain(&b_frames).is_empty());
+
+        // And a round that splits is charged per real frame: two
+        // retractions whose sequence numbers encode too wide for
+        // one 200-byte frame become two frames, of which a budget
+        // of 1 lets exactly one out -- the split itself is never
+        // charged, and the suppressed half records nothing.
+        let (mut a2, a2_frames, _) = capturing_node("A2", 5);
+        let options = NodeOptions {
+            triggered_route_budget: 1,
+            ..NodeOptions::named("B2")
+        };
+        let (mut b2, b2_frames, b2_clock) = capturing_node_with(options, 6);
+        let wide: Vec<String> = vec!["44".repeat(32), "55".repeat(32)];
+        beacon_to(&mut a2, &a2_frames, &mut b2);
+        for dest in &wide {
+            b2.receive(&signed_route_frame(&a2, vec![(dest.as_str(), 0, i64::MAX)]));
+        }
+        assert_eq!(drain(&b2_frames).len(), 1); // second suppressed
+        assert_eq!(b2.routes().len(), 2);
+        b2_clock.set(T0 + NEIGHBOR_EXPIRY_MS + 1_000);
+        assert_eq!(b2.prune_neighbors(), vec![a2.node_id.clone()]);
+        assert!(b2.routes().is_empty());
+        let frames = drain(&b2_frames);
+        assert_eq!(frames.len(), 1);
+        let entries = frame_entries(&frames[0]);
+        assert_eq!(entries.len(), 1);
+        assert!(wide.contains(&entries[0].0));
+        assert_eq!(
+            (entries[0].1, entries[0].2),
+            (INFINITY_METRIC as i128, i64::MAX as i128)
         );
     }
 

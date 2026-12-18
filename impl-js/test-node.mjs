@@ -3009,6 +3009,201 @@ check("triggered updates are damped: better path rides the next round", () => {
   assert.equal(aOut.length, 0);
 });
 
+// One genuinely signed single-entry route-update frame from
+// signer, built with the wire helpers the way a neighbor — honest
+// or flooding — would build it. The budget checks below count
+// only real frames captured at transmission, never a formula.
+function signedRouteFrame(signer, destination, metric, seqno) {
+  return encodeRouteUpdate(
+    signRouteUpdate(
+      [{ destination, metric, seqno }],
+      signer.signingPubkey,
+      (bytes) => cryptoSign(null, bytes, signer._signingPrivateKey),
+    ),
+  );
+}
+
+// Beacon from one capturing node to another, so the receiver
+// counts the sender as a current neighbor (the route trust
+// boundary), leaving both capture lists empty.
+function beaconTo(from, fromOut, to) {
+  from.sendBeacon();
+  to.receive(fromOut.shift());
+  fromOut.length = 0;
+}
+
+check("triggered route flood caps at 4 per destination, starves nobody", () => {
+  // A current neighbor alternating one ghost destination between
+  // finite and infinite with rising sequence numbers qualifies
+  // as new/retracted every time: without a budget, 1,000 signed
+  // frames drew 1,000 victim emissions. Frozen clock, so the
+  // whole flood lands in one window.
+  const nowMs = 1_700_000_000_000;
+  const now = () => nowMs;
+  const { node: a, frames: aOut } = capturingNode({ name: "A", now });
+  const { node: b, frames: bOut } = capturingNode({ name: "B", now });
+  const { node: c, frames: cOut } = capturingNode({ name: "C", now });
+  const { node: f, frames: fOut } = capturingNode({ name: "F", now });
+  beaconTo(a, aOut, b);
+  beaconTo(b, bOut, c); // C is downstream of B only, unlinked to A
+  const ghost = "d1".repeat(32);
+  for (let i = 0; i < 1000; i++)
+    assert.equal(
+      b.receive(
+        signedRouteFrame(a, ghost, i % 2 ? INFINITY_METRIC : 256, i + 1),
+      ),
+      "route-update",
+    );
+  // Exactly 4 real triggered frames left B, all about the ghost,
+  // new/retract/new/retract — the legitimate shape the cap keeps.
+  assert.equal(bOut.length, 4);
+  assert.deepEqual(
+    bOut.map((frame) => decodeRouteUpdate(frame).entries),
+    [
+      [{ destination: ghost, metric: 512, seqno: 1 }],
+      [{ destination: ghost, metric: INFINITY_METRIC, seqno: 2 }],
+      [{ destination: ghost, metric: 512, seqno: 3 }],
+      [{ destination: ghost, metric: INFINITY_METRIC, seqno: 4 }],
+    ],
+  );
+  // The local table was always applied despite suppression: the
+  // flood ended on a retraction, and one more (suppressed) finite
+  // advertisement installs the route locally again.
+  assert.equal(b.routes.lookup(ghost), null);
+  b.receive(signedRouteFrame(a, ghost, 256, 1001));
+  assert.equal(bOut.length, 4);
+  assert.equal(b.routes.lookup(ghost).nextHop, a.nodeId);
+  // Downstream sees no more than the cap either.
+  for (const frame of bOut) c.receive(frame);
+  assert.equal(cOut.length, 4);
+  // Anti-starvation: right after the flood, another neighbor
+  // presents a legitimate new route — B triggers it at once and
+  // C learns it, because the ghost only spent its own cap.
+  bOut.length = 0;
+  cOut.length = 0;
+  beaconTo(f, fOut, b);
+  const legit = "e1".repeat(32);
+  b.receive(signedRouteFrame(f, legit, 0, 1));
+  assert.equal(bOut.length, 1);
+  assert.equal(decodeRouteUpdate(bOut[0]).entries[0].destination, legit);
+  c.receive(bOut[0]);
+  assert.equal(c.routes.lookup(legit).nextHop, b.nodeId);
+});
+
+check("triggered route aggregate budget slides; periodic and ACKs exempt", () => {
+  assert.throws(
+    () => new MeshNode({ triggeredRouteBudget: 0 }),
+    /triggeredRouteBudget must be a positive integer/,
+  );
+  let nowMs = 1_700_000_000_000;
+  const now = () => nowMs;
+  const { node: a, frames: aOut } = capturingNode({
+    name: "A",
+    now,
+    maxFrameBytes: 200,
+  });
+  const { node: b, frames: bOut } = capturingNode({
+    name: "B",
+    now,
+    triggeredRouteBudget: 2,
+    controlFrameBudget: 1,
+  });
+  beaconTo(a, aOut, b);
+  const dest = (n) => `d${n}`.repeat(32);
+  // Distinct destinations, so only the aggregate can bite: one
+  // frame at t, one at t+30 s, then the 60 s window is full.
+  b.receive(signedRouteFrame(a, dest(1), 0, 1));
+  assert.equal(bOut.length, 1);
+  nowMs += 30_000;
+  b.receive(signedRouteFrame(a, dest(2), 0, 1));
+  assert.equal(bOut.length, 2);
+  // A third destination flip-flops ten times and two more arrive:
+  // nothing is emitted, but every local table state is applied.
+  for (let seqno = 1; seqno <= 10; seqno++)
+    b.receive(
+      signedRouteFrame(a, dest(3), seqno % 2 ? 0 : INFINITY_METRIC, seqno),
+    );
+  b.receive(signedRouteFrame(a, dest(4), 0, 1));
+  b.receive(signedRouteFrame(a, dest(5), 0, 1));
+  assert.equal(bOut.length, 2);
+  assert.equal(b.routes.lookup(dest(3)), null); // ended retracted
+  assert.ok(b.routes.lookup(dest(4)));
+  assert.ok(b.routes.lookup(dest(5)));
+  // Isolation: the route budget is not the control budget, so a
+  // fragment addressed to B still draws its one budgeted ACK.
+  a.sendText(b.nodeId, LONG_TEXT);
+  assert.ok(aOut.length > 1);
+  assert.equal(b.receive(aOut[0]), "fragment");
+  assert.equal(bOut.length, 3);
+  assert.deepEqual(decodeAck(bOut[2]).received, [0]);
+  // The own periodic advertisement stays exempt with the
+  // triggered budget spent: own route + 4 live routes, 3 frames.
+  bOut.length = 0;
+  assert.equal(b.advertiseRoutes(), 3);
+  assert.equal(bOut.length, 3);
+  assert.ok(bOut.every((frame) => isRouteUpdate(frame)));
+  // Advancing past the first emission's window (t+61 s) frees
+  // exactly one slot. The flip-flopped destination takes it: its
+  // ten suppressed attempts at t+30 s are still inside the
+  // window, so they plainly counted for nobody — had they been
+  // recorded, the per-destination cap would refuse it here.
+  nowMs += 31_000;
+  bOut.length = 0;
+  b.receive(signedRouteFrame(a, dest(3), 0, 11));
+  assert.equal(bOut.length, 1);
+  assert.equal(decodeRouteUpdate(bOut[0]).entries[0].destination, dest(3));
+  // And the window is full again (t+30 s and t+61 s emissions).
+  b.receive(signedRouteFrame(a, dest(6), 0, 1));
+  assert.equal(bOut.length, 1);
+  assert.ok(b.routes.lookup(dest(6))); // local state still applied
+});
+
+check("neighbor-expiry retractions share the triggered route budget", () => {
+  let nowMs = 1_700_000_000_000;
+  const now = () => nowMs;
+  const { node: a, frames: aOut } = capturingNode({ name: "A", now });
+  const { node: b, frames: bOut } = capturingNode({
+    name: "B",
+    now,
+    triggeredRouteBudget: 1,
+    neighborExpiryMs: 10_000,
+  });
+  beaconTo(a, aOut, b);
+  const d1 = "d1".repeat(32);
+  const d2 = "d2".repeat(32);
+  b.receive(signedRouteFrame(a, d1, 0, 1)); // spends the one unit
+  b.receive(signedRouteFrame(a, d2, 0, 1)); // suppressed, applied
+  assert.equal(bOut.length, 1);
+  assert.ok(b.routes.lookup(d2));
+  // The neighbor expires well inside the budget window: routes
+  // are dropped locally, but the retraction frame is suppressed
+  // like any other triggered frame (the stale downstream copy
+  // then lives at most the route expiry — a declared residual).
+  bOut.length = 0;
+  nowMs += 11_000;
+  assert.deepEqual(b.pruneNeighbors(), [a.nodeId]);
+  assert.equal(bOut.length, 0);
+  assert.equal(b.routes.lookup(d1), null);
+  assert.equal(b.routes.lookup(d2), null);
+  // With budget available the same expiry path does emit its
+  // retraction — the budget caps it, it does not disable it.
+  const { node: x, frames: xOut } = capturingNode({ name: "X", now });
+  const { node: y, frames: yOut } = capturingNode({
+    name: "Y",
+    now,
+    neighborExpiryMs: 10_000,
+  });
+  beaconTo(x, xOut, y);
+  y.receive(signedRouteFrame(x, d1, 0, 1));
+  yOut.length = 0;
+  nowMs += 11_000;
+  assert.deepEqual(y.pruneNeighbors(), [x.nodeId]);
+  assert.equal(yOut.length, 1);
+  assert.deepEqual(decodeRouteUpdate(yOut[0]).entries, [
+    { destination: d1, metric: INFINITY_METRIC, seqno: 1 },
+  ]);
+});
+
 check("stranger, forged and revoked advertisers are ignored", () => {
   const a = new MeshNode({ name: "A" });
   const b = new MeshNode({ name: "B" });
