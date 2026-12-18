@@ -111,6 +111,66 @@ class CborTest {
     }
 
     @Test
+    fun `decode enforces the container-entry cap at the exact boundary`() {
+        // SPEC section 2.2: at most 1,024 container entries in total
+        // over every map and array in the frame, a map entry counting
+        // once, containers in keys or values adding their own,
+        // strings not entries. The largest real frame carries 20 (a
+        // payment-intent packet); without the cap a ~1 MB map of
+        // ~200,000 entries was materialized whole before any
+        // signature was checked. The same constructed cases run in
+        // Python (tests/test_cbor_entry_cap.py), JavaScript and Rust;
+        // decoder level, because a packet-level case would be
+        // rejected for its shape with or without the cap.
+        val cap = 1_024 // SPEC 2.2, spelled out: the test is the oracle
+        fun zeros(n: Int) = CborValue.Array(List(n) { CborValue.IntVal(0) })
+        fun intMap(n: Int) = CborValue.Map(
+            (0 until n).map { CborValue.IntVal(it.toLong()) to CborValue.IntVal(0) }
+        )
+        fun keyContainer(n: Int) =
+            byteArrayOf(0xA1.toByte()) + Cbor.encode(zeros(n)) + byteArrayOf(0)
+        val atCap = listOf(
+            Cbor.encode(zeros(cap)),
+            Cbor.encode(intMap(cap)),
+            // 2 outer + 511 + 511: the frame total, not one container.
+            Cbor.encode(CborValue.Array(listOf(zeros(511), zeros(511)))),
+            Cbor.encode(CborValue.Map(listOf(CborValue.IntVal(1) to zeros(cap - 1)))),
+            keyContainer(cap - 1),
+            // Strings are not entries, however long: two items here.
+            Cbor.encode(
+                CborValue.Array(
+                    listOf(
+                        CborValue.Bytes(ByteArray(100_000) { 'x'.code.toByte() }),
+                        CborValue.Text("a".repeat(100_000)),
+                    )
+                )
+            ),
+        )
+        for (raw in atCap) Cbor.decode(raw)
+        val pastCap = listOf(
+            Cbor.encode(zeros(cap + 1)),
+            Cbor.encode(intMap(cap + 1)),
+            Cbor.encode(CborValue.Array(listOf(zeros(511), zeros(512)))),
+            Cbor.encode(CborValue.Map(listOf(CborValue.IntVal(1) to zeros(cap)))),
+            keyContainer(cap),
+            // No container over 100, 10,100 in total.
+            Cbor.encode(CborValue.Array(List(100) { zeros(100) })),
+        )
+        for (raw in pastCap) {
+            val error = assertThrows(IllegalArgumentException::class.java) {
+                Cbor.decode(raw)
+            }
+            assertTrue(error.message!!.contains("1024 container entries"), error.message ?: "")
+        }
+        // A five-byte header declaring 200,000 entries with no body is
+        // malformed whole too (here the remaining-bytes check speaks
+        // first; the other decoders name the cap).
+        assertThrows(IllegalArgumentException::class.java) {
+            Cbor.decode(byteArrayOf(0xBA.toByte(), 0, 3, 0x0D, 0x40))
+        }
+    }
+
+    @Test
     fun `decode rejects lengths the remaining bytes cannot hold`() {
         // A 5-byte header declaring a two-billion-element array (or
         // map): trusting it pre-allocated the list and died with

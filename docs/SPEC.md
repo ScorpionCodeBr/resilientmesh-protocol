@@ -293,6 +293,41 @@ deep that the others rejected, and a store file nested tens of
 thousands deep crashed its node construction instead of being
 quarantined as corrupt like everywhere else.
 
+Entries have a cap too, in the CBOR encoding: one frame carries at
+most **1,024 container entries in total** (`MAX_FRAME_ENTRIES`) —
+the sum, over every map and array in the frame, of that container's
+entries. A map entry counts once (its key and value are not two),
+containers nested in keys or values add their own entries, and
+strings, byte strings and scalars are not entries, however long.
+Past the cap the frame is malformed whole, in packets and in every
+other CBOR frame, refused at the container header that crosses it,
+before its contents are materialized — many small containers are
+the same attack as one large one, so the cap is the frame total,
+never one container. The bound is headroom, not a fit, like the
+64-level depth bound: the largest frame any encoder in this
+repository produces carries 20 entries (a payment-intent packet:
+10 packet keys, the one-key payload, the intent's 9 fields; a
+two-route update carries 12, a fragment at most 8, every other
+control frame 7, and control frames are byte-capped at 200
+besides), but payload extra fields from a newer sender are
+tolerated, so no tight bound exists to declare; 1,024 is over fifty
+times the largest real frame. It exists because the
+1,000,000-byte packet cap bounded the radio, not the work: measured
+(Dec/2026, simulation on the reference machine), a ~1 MB CBOR map
+of ~200,000 entries cost hundreds of milliseconds of CPU to decode
+in the slowest implementation, before any signature was checked,
+and every node it was sent to paid it
+again, signature or no signature. At the cap the same decode costs
+about a millisecond, and a frame past it is refused at its header.
+What the cap does not bound is stated plainly: work proportional to
+the bytes themselves (a near-cap packet of long strings still costs
+its 1,000,000 bytes to read, hash and verify), and the JSON
+encoding, which has the depth cap above but no entry cap yet — a
+1 MB JSON object of many keys is the same shape of cost, recorded
+here rather than hidden. The exact boundary (1,024 decodes, 1,025
+is malformed, nested, in keys, and as many small containers) is
+pinned by the same constructed cases in all four implementations.
+
 ### 2.1 Message types and `payload`
 
 | Type | `payload` | Use |

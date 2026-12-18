@@ -175,6 +175,23 @@ object Cbor {
      */
     private const val MAX_DECODE_DEPTH = 64
 
+    /**
+     * Most container entries one frame may carry in total (SPEC
+     * section 2.2): the sum over every map and array in the frame,
+     * a map entry counting once, containers nested in keys or
+     * values adding their own, strings and scalars not entries.
+     * The largest frame any encoder here produces carries 20 (a
+     * payment-intent packet), but payload extra fields from a
+     * newer sender are tolerated, so this is generous headroom
+     * like the depth bound, not a fit. Without it a ~1 MB map of
+     * ~200,000 entries was materialized whole before any signature
+     * was checked (measured Dec/2026, on the reference machine, not
+     * a phone). Each container is charged its declared count at
+     * its header, so the frame is refused before the contents that
+     * cross the cap are built.
+     */
+    private const val MAX_FRAME_ENTRIES = 1_024
+
     fun encode(value: CborValue, canonical: Boolean = false): ByteArray {
         val out = ByteArrayOutputStream()
         writeValue(out, value, canonical)
@@ -328,6 +345,7 @@ object Cbor {
 
     private class Reader(val bytes: ByteArray) {
         var pos = 0
+        var entries = 0
 
         private fun readByte(): Int {
             if (pos >= bytes.size) throw IllegalArgumentException("unexpected end of CBOR data")
@@ -385,6 +403,25 @@ object Cbor {
             return count.toInt()
         }
 
+        /**
+         * A map/array count, charged against [MAX_FRAME_ENTRIES]
+         * at the header, before any of its contents decode. The
+         * remaining-bytes check in [readCount] runs first, so a
+         * declaration the frame cannot even hold is malformed for
+         * that reason; either way it is malformed whole, as in the
+         * other three decoders.
+         */
+        private fun readContainerCount(additional: Int, bytesPerItem: Int): Int {
+            val count = readCount(additional, bytesPerItem)
+            if (count > MAX_FRAME_ENTRIES - entries) {
+                throw IllegalArgumentException(
+                    "CBOR frame carries more than $MAX_FRAME_ENTRIES container entries"
+                )
+            }
+            entries += count
+            return count
+        }
+
         private fun readLength(additional: Int): Long {
             return when {
                 additional < 24 -> additional.toLong()
@@ -428,7 +465,7 @@ object Cbor {
                 2 -> CborValue.Bytes(readBytes(readCount(additional, 1)))
                 3 -> CborValue.Text(decodeTextStrict(readBytes(readCount(additional, 1))))
                 4 -> {
-                    val n = readCount(additional, 1)
+                    val n = readContainerCount(additional, 1)
                     // Grow as elements actually decode, never
                     // pre-allocate the declared count: nested arrays
                     // each declaring ~the whole frame would otherwise
@@ -438,7 +475,7 @@ object Cbor {
                     CborValue.Array(items)
                 }
                 5 -> {
-                    val n = readCount(additional, 2)
+                    val n = readContainerCount(additional, 2)
                     val entries = ArrayList<Pair<CborValue, CborValue>>()
                     val seenKeys = HashSet<CborValue>()
                     repeat(n) {

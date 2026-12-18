@@ -352,16 +352,32 @@ pub fn encode_cbor_entries_unsorted(entries: &[(Value, Value)]) -> Result<Vec<u8
 // ---------------------------------------------------------------------------
 // Strict CBOR decoding. SPEC section 2.2: a frame is exactly one
 // definite-length value; repeated map keys, trailing bytes,
-// indefinite lengths, tags, `undefined`, invalid UTF-8 and nesting
-// deeper than 64 are malformed. Non-canonical map order and
+// indefinite lengths, tags, `undefined`, invalid UTF-8, nesting
+// deeper than 64 and more than 1,024 container entries in total
+// are malformed. Non-canonical map order and
 // non-shortest float/int forms are accepted on decode (older frames
 // still verify and relay, and come out canonical).
 
 const MAX_DEPTH: usize = 64;
 
+/// Most container entries one frame may carry in total (SPEC 2.2):
+/// the sum over every map and array in the frame, a map entry
+/// counting once, containers nested in keys or values adding their
+/// own, strings and scalars not entries. The largest frame any
+/// encoder here produces carries 20 (a payment-intent packet), but
+/// payload extra fields from a newer sender are tolerated, so this
+/// is generous headroom like the depth bound, not a fit. Without
+/// it a ~1 MB map of ~200,000 entries was materialized whole before
+/// any signature was checked (measured Dec/2026). Each container
+/// is charged its declared count at its header, so the frame is
+/// refused before the contents that cross the cap are built — and
+/// the declared count never sizes an allocation past the cap.
+const MAX_FRAME_ENTRIES: usize = 1_024;
+
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
+    entries: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -399,6 +415,20 @@ impl<'a> Reader<'a> {
         if len > self.buf.len() as u64 {
             return fail("CBOR length overruns frame");
         }
+        Ok(len as usize)
+    }
+
+    /// A map/array count, charged against `MAX_FRAME_ENTRIES` at
+    /// the header. The comparison runs on the u64 declaration, so
+    /// a count past the cap is refused before it can size anything.
+    fn container_length(&mut self, info: u8) -> Result<usize> {
+        let len = self.argument(info)?;
+        if len > (MAX_FRAME_ENTRIES - self.entries) as u64 {
+            return fail(format!(
+                "CBOR frame carries more than {MAX_FRAME_ENTRIES} container entries"
+            ));
+        }
+        self.entries += len as usize;
         Ok(len as usize)
     }
 }
@@ -443,7 +473,7 @@ fn decode_value(reader: &mut Reader, depth: usize) -> Result<Value> {
             }
         }
         4 => {
-            let len = reader.length(info)?;
+            let len = reader.container_length(info)?;
             let mut items = Vec::with_capacity(len);
             for _ in 0..len {
                 items.push(decode_value(reader, depth + 1)?);
@@ -451,7 +481,7 @@ fn decode_value(reader: &mut Reader, depth: usize) -> Result<Value> {
             Ok(Value::Array(items))
         }
         5 => {
-            let len = reader.length(info)?;
+            let len = reader.container_length(info)?;
             let mut entries = Vec::with_capacity(len);
             let mut seen: HashSet<Vec<u8>> = HashSet::new();
             for _ in 0..len {
@@ -490,7 +520,11 @@ fn decode_value(reader: &mut Reader, depth: usize) -> Result<Value> {
 
 /// Decode exactly one CBOR value; trailing bytes are malformed.
 pub fn decode_cbor(buf: &[u8]) -> Result<Value> {
-    let mut reader = Reader { buf, pos: 0 };
+    let mut reader = Reader {
+        buf,
+        pos: 0,
+        entries: 0,
+    };
     let value = decode_value(&mut reader, 0)?;
     if reader.pos != reader.buf.len() {
         return fail("trailing bytes after CBOR frame");

@@ -185,18 +185,38 @@ export function encodeCborEntriesUnsorted(entries) {
 // ---------------------------------------------------------------------------
 // Strict CBOR decoding. SPEC section 2.2: a frame is exactly one
 // definite-length value; repeated map keys, trailing bytes,
-// indefinite lengths, tags, `undefined`, invalid UTF-8 and nesting
-// deeper than 64 are malformed. Non-canonical map order and
+// indefinite lengths, tags, `undefined`, invalid UTF-8, nesting
+// deeper than 64 and more than 1,024 container entries in total
+// are malformed. Non-canonical map order and
 // non-shortest float/int forms are accepted on decode (older frames
 // still verify and relay, and come out canonical).
 
 const MAX_DEPTH = 64;
+// Most container entries one frame may carry in total (SPEC 2.2):
+// the sum over every map and array in the frame, a map entry
+// counting once, containers nested in keys or values adding their
+// own, strings and scalars not entries. The largest frame any
+// encoder here produces carries 20 (a payment-intent packet), but
+// payload extra fields from a newer sender are tolerated, so this
+// is generous headroom like the depth bound, not a fit. Without
+// it a ~1 MB map of ~200,000 entries cost hundreds of milliseconds
+// of CPU here before any signature was checked (measured
+// Dec/2026). Each container is charged its declared count at its
+// header, so the frame is refused before the contents that cross
+// the cap are materialized.
+const MAX_FRAME_ENTRIES = 1024;
 const utf8Strict = new TextDecoder("utf-8", { fatal: true });
 
 class Reader {
   constructor(buf) {
     this.buf = buf;
     this.pos = 0;
+    this.entries = 0;
+  }
+  chargeEntries(count) {
+    if (count > BigInt(MAX_FRAME_ENTRIES - this.entries))
+      fail(`CBOR frame carries more than ${MAX_FRAME_ENTRIES} container entries`);
+    this.entries += Number(count);
   }
   byte() {
     if (this.pos >= this.buf.length) fail("unexpected end of CBOR frame");
@@ -260,6 +280,7 @@ function decodeValue(reader, depth) {
     }
     case 4: {
       const len = reader.argument(info);
+      reader.chargeEntries(len);
       if (len > BigInt(reader.buf.length)) fail("array overruns frame");
       const items = [];
       for (let i = 0n; i < len; i++) items.push(decodeValue(reader, depth + 1));
@@ -267,6 +288,7 @@ function decodeValue(reader, depth) {
     }
     case 5: {
       const len = reader.argument(info);
+      reader.chargeEntries(len);
       if (len > BigInt(reader.buf.length)) fail("map overruns frame");
       const map = new Map();
       const seen = new Set();

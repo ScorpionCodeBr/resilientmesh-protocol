@@ -320,6 +320,53 @@ expectMalformed("nesting deeper than 64 is malformed", () => {
   decodeCbor(Buffer.concat([Buffer.alloc(70, 0x81), Buffer.from([0x01])]));
 });
 
+// The container-entry cap (SPEC 2.2), exact boundary: at most 1,024
+// entries in total over every map and array in the frame, a map
+// entry counting once, containers in keys or values adding their
+// own, strings not entries. The largest real frame carries 20 (a
+// payment-intent packet); without the cap a ~1 MB map of ~200,000
+// entries cost hundreds of milliseconds of CPU here before any
+// signature was checked. The same constructed cases run in Python
+// (tests/test_cbor_entry_cap.py), Rust and Kotlin; decoder level,
+// because a packet-level case would be rejected for its shape with
+// or without the cap.
+{
+  const CAP = 1024; // SPEC 2.2, spelled out: the test is the oracle
+  const zeros = (n) => Array(n).fill(0);
+  const intMap = (n) => new Map(Array.from({ length: n }, (_, i) => [i, 0]));
+  const keyContainer = (n) =>
+    Buffer.concat([Buffer.from([0xa1]), encodeCbor(zeros(n)), Buffer.from([0x00])]);
+  const atCap = [
+    encodeCbor(zeros(CAP)),
+    encodeCbor(intMap(CAP)),
+    encodeCbor([zeros(511), zeros(511)]), // 2 + 511 + 511
+    encodeCbor(new Map([[1, zeros(CAP - 1)]])),
+    keyContainer(CAP - 1),
+    encodeCbor([Buffer.alloc(100000, 120), "a".repeat(100000)]),
+  ];
+  const pastCap = [
+    encodeCbor(zeros(CAP + 1)),
+    encodeCbor(intMap(CAP + 1)),
+    encodeCbor([zeros(511), zeros(512)]),
+    encodeCbor(new Map([[1, zeros(CAP)]])),
+    keyContainer(CAP),
+    encodeCbor(Array.from({ length: 100 }, () => zeros(100))), // 10,100 total
+  ];
+  check("frame at the 1,024-entry cap decodes", () => {
+    for (const raw of atCap) assert.notEqual(decodeCbor(raw), null);
+  });
+  check("frame past the 1,024-entry cap is malformed", () => {
+    for (const raw of pastCap)
+      assert.throws(() => decodeCbor(raw), /1024 container entries/);
+    // A five-byte header declaring 200,000 entries, no body at all:
+    // refused for the cap at the header, not entry by entry.
+    const header = Buffer.alloc(5);
+    header[0] = 0xba;
+    header.writeUInt32BE(200000, 1);
+    assert.throws(() => decodeCbor(header), /1024 container entries/);
+  });
+}
+
 expectMalformed("coerced ttl (text) in CBOR packet is malformed", () => {
   const map = decodeCbor(goodPacket);
   map.set(6, "5");

@@ -531,6 +531,72 @@ fn nesting_deeper_than_64_is_malformed() {
     assert!(parse_json_strict(&json).is_err());
 }
 
+/// The container-entry cap (SPEC 2.2), exact boundary: at most
+/// 1,024 entries in total over every map and array in the frame, a
+/// map entry counting once, containers in keys or values adding
+/// their own, strings not entries. The largest real frame carries
+/// 20 (a payment-intent packet); without the cap a ~1 MB map of
+/// ~200,000 entries was materialized whole before any signature was
+/// checked. The same constructed cases run in Python
+/// (tests/test_cbor_entry_cap.py), JavaScript and Kotlin; decoder
+/// level, because a packet-level case would be rejected for its
+/// shape with or without the cap.
+#[test]
+fn cbor_container_entry_cap_exact_boundary() {
+    const CAP: usize = 1_024; // SPEC 2.2, spelled out: the test is the oracle
+    let zeros = |n: usize| Value::Array(vec![Value::Int(0); n]);
+    let int_map = |n: usize| {
+        Value::Map(
+            (0..n)
+                .map(|i| (Value::Int(i as i128), Value::Int(0)))
+                .collect(),
+        )
+    };
+    let key_container = |n: usize| {
+        let mut raw = vec![0xa1u8];
+        raw.extend(encode_cbor(&zeros(n)).unwrap());
+        raw.push(0x00);
+        raw
+    };
+    let at_cap = [
+        encode_cbor(&zeros(CAP)).unwrap(),
+        encode_cbor(&int_map(CAP)).unwrap(),
+        // 2 outer + 511 + 511: the frame total, not one container.
+        encode_cbor(&Value::Array(vec![zeros(511), zeros(511)])).unwrap(),
+        encode_cbor(&Value::Map(vec![(Value::Int(1), zeros(CAP - 1))])).unwrap(),
+        key_container(CAP - 1),
+        // Strings are not entries, however long: two items here.
+        encode_cbor(&Value::Array(vec![
+            Value::Bytes(vec![b'x'; 100_000]),
+            Value::Text("a".repeat(100_000)),
+        ]))
+        .unwrap(),
+    ];
+    for raw in &at_cap {
+        assert!(decode_cbor(raw).is_ok(), "{} bytes at the cap", raw.len());
+    }
+    let past_cap = [
+        encode_cbor(&zeros(CAP + 1)).unwrap(),
+        encode_cbor(&int_map(CAP + 1)).unwrap(),
+        encode_cbor(&Value::Array(vec![zeros(511), zeros(512)])).unwrap(),
+        encode_cbor(&Value::Map(vec![(Value::Int(1), zeros(CAP))])).unwrap(),
+        key_container(CAP),
+        // No container over 100, 10,100 in total.
+        encode_cbor(&Value::Array(vec![zeros(100); 100])).unwrap(),
+        // A five-byte header declaring 200,000 entries, no body at
+        // all: refused for the cap at the header, not entry by entry.
+        {
+            let mut raw = vec![0xbau8];
+            raw.extend(200_000u32.to_be_bytes());
+            raw
+        },
+    ];
+    for raw in &past_cap {
+        let error = decode_cbor(raw).unwrap_err().to_string();
+        assert!(error.contains("1024 container entries"), "{error}");
+    }
+}
+
 #[test]
 fn coerced_ttl_text_in_cbor_packet_is_malformed() {
     let buf = mutated_packet(|entries| set_key(entries, 6, Value::text("5")));
