@@ -65,9 +65,10 @@
 // would otherwise rewrite the whole file twice per stored
 // packet): simple and robust at this scale,
 // no locking — one writer at a time, as in Python. Each
-// entry's packet JSON text is cached in memory from the
-// measurement that charged its bytes, so a save joins cached
-// texts instead of re-serializing every packet; the file is
+// entry's packet JSON bytes are cached in memory from the
+// measurement that charged them, so a save concatenates cached
+// bytes instead of re-serializing (or even re-joining and
+// re-encoding the text of) every packet; the file is
 // byte-identical to the uncached serializer's. A store
 // mutation never throws for I/O: a failed save (full disk, the
 // foreign-PEM or over-load-cap refusal) is recorded in
@@ -138,13 +139,21 @@ export function storeLoadCapBytes(maxBytes) {
 // packet is never stored, and never silently charged zero.
 function measurePacket(packet) {
   const dict = packet.toDict();
-  // The text itself is kept, not just its length: it is exactly
-  // the packet's spelling inside the store file, so caching it
-  // (see _packetText) means a save never re-serializes a packet
-  // that has not changed, and the charged bytes are by
-  // construction the bytes of the text that will be written.
-  const text = canonicalJson(dict, true);
-  return { dict, text, bytes: Buffer.byteLength(text, "utf8") };
+  // The encoded bytes themselves are kept, not just their count:
+  // they are exactly the packet's spelling inside the store file,
+  // so caching them (see _packetBuffer) means a save never
+  // re-serializes a packet that has not changed, and the charged
+  // bytes are by construction the bytes that will be written.
+  // Encoding here, once per measurement, is also what makes the
+  // save cheap: joining the whole queue into one string and
+  // UTF-8-encoding it again was most of a save's CPU at the byte
+  // cap (measured in simulation, Dec/2026: a save of a roughly
+  // 7.9 MB queue fell by roughly two-thirds to three-quarters,
+  // from roughly 22-28 ms of CPU to roughly 6-10 ms depending on
+  // machine load, write included, shared machine; the 8 MB write
+  // itself, and any flash wear it causes, remain).
+  const buffer = Buffer.from(canonicalJson(dict, true), "utf8");
+  return { dict, buffer, bytes: buffer.length };
 }
 
 // Whether two packet dicts are the same packet at a different
@@ -213,21 +222,25 @@ export class PacketStore {
     // stays exactly {destination, packet, stored_at, attempts}:
     // memory only, re-measured on load.
     this._entryBytes = new Map(); // "origin:packet_id" -> bytes
-    // Each entry's packet JSON text (the spaced canonical
-    // spelling measurePacket charged), in the same kind of side
-    // map: a save joins these texts with each entry's cheap
-    // bookkeeping fields instead of re-serializing every packet,
-    // which at the byte cap was most of a save's cost. The packet
+    // Each entry's packet JSON bytes (the spaced canonical
+    // spelling measurePacket charged, already UTF-8-encoded), in
+    // the same kind of side map: a save concatenates these buffers
+    // with each entry's cheap bookkeeping fields instead of
+    // re-serializing every packet — or re-joining and re-encoding
+    // the whole queue's text — which at the byte cap was most of a
+    // save's cost. The packet
     // dict is store-owned (Packet.toDict deep-copies the payload)
     // and, through the store's own operations, only ever replaced
-    // whole, by add(); the cached text is
+    // whole, by add(); the cached buffer is
     // replaced with it there and dropped in _deleteEntry, so no
     // other mutation can stale it — attempts, destination and
     // stored_at are spelled fresh on every save, which is also
     // why marking an attempt on a large packet stays cheap.
+    // Nothing ever mutates a cached buffer in place (a save only
+    // copies out of it), so sharing it across saves is safe.
     // Memory only, roughly the file's size again; filled by the
     // measurement on add and on load.
-    this._packetText = new Map(); // "origin:packet_id" -> JSON text
+    this._packetBuffer = new Map(); // "origin:packet_id" -> JSON bytes
     this._storedBytes = 0;
     // batch() nesting depth, and whether anything mutated inside
     // the outermost batch and so is owed a save at its exit.
@@ -379,7 +392,7 @@ export class PacketStore {
           attempts: entry.attempts,
         },
         bytes: measured.bytes,
-        text: measured.text,
+        buffer: measured.buffer,
         seq: seq++,
       });
     }
@@ -409,10 +422,10 @@ export class PacketStore {
         }
         return true;
       });
-    for (const [key, { entry, bytes, text }] of live) {
+    for (const [key, { entry, bytes, buffer }] of live) {
       this._entries.set(key, entry);
       this._entryBytes.set(key, bytes);
-      this._packetText.set(key, text);
+      this._packetBuffer.set(key, buffer);
       this._storedBytes += bytes;
     }
     // Entries iterate in file order, so the shared cap loop
@@ -463,7 +476,7 @@ export class PacketStore {
       : `corrupt store file could not be quarantined: ${reason}`;
     this._entries = new Map();
     this._entryBytes = new Map();
-    this._packetText = new Map();
+    this._packetBuffer = new Map();
     this._storedBytes = 0;
   }
 
@@ -548,44 +561,60 @@ export class PacketStore {
     this.lastSaveError = null;
   }
 
-  // The store file's text: byte-identical to the uncached
-  // canonicalJson(Object.fromEntries(this._entries), true) this
-  // replaced — keys sorted the same way (the default string
-  // sort), the same ", " / ": " spacing, each entry's four
+  // The store file's bytes: byte-identical to the UTF-8 encoding
+  // of the uncached canonicalJson(Object.fromEntries(this._entries),
+  // true) this replaced — keys sorted the same way (the default
+  // string sort), the same ", " / ": " spacing, each entry's four
   // fields in sorted order (attempts, destination, packet,
-  // stored_at) — except that each packet's text comes from the
-  // _packetText cache instead of being re-serialized, and only
+  // stored_at) — except that each packet's bytes come from the
+  // _packetBuffer cache instead of being re-serialized, and only
   // the cheap bookkeeping fields are spelled fresh (through
   // canonicalJson, so a stored_at float and a destination
-  // string keep their exact canonical spellings). Proved
-  // byte-identical against that uncached expression in
-  // test-node.mjs; if an entry ever gains a field, this spelling
-  // and that proof must gain it too.
-  _storeText() {
-    const members = [...this._entries.keys()].sort().map((key) => {
+  // string keep their exact canonical spellings). The parts are
+  // concatenated, never joined into a queue-sized string and
+  // re-encoded: that join plus encode was most of a save's CPU at
+  // the byte cap, while the concatenation is one copy of bytes
+  // already in their final form. (A scatter write of the parts
+  // measured no better in simulation and would owe partial-write
+  // bookkeeping across hundreds of buffers, so the one contiguous
+  // write the save always did stays.) Proved byte-identical
+  // against that uncached expression in test-node.mjs; if an entry
+  // ever gains a field, this spelling and that proof must gain it
+  // too.
+  _storeBytes() {
+    const parts = [Buffer.from("{")];
+    let first = true;
+    for (const key of [...this._entries.keys()].sort()) {
       const entry = this._entries.get(key);
-      let packetText = this._packetText.get(key);
-      if (packetText === undefined) {
+      let packetBuffer = this._packetBuffer.get(key);
+      if (packetBuffer === undefined) {
         // No path should leave an entry uncached (add and load
         // both measure); filling lazily keeps a future path
         // correct instead of writing "undefined".
-        packetText = canonicalJson(entry.packet, true);
-        this._packetText.set(key, packetText);
+        packetBuffer = Buffer.from(canonicalJson(entry.packet, true), "utf8");
+        this._packetBuffer.set(key, packetBuffer);
       }
-      return (
-        canonicalJson(key) +
-        ': {"attempts": ' +
-        canonicalJson(entry.attempts) +
-        ', "destination": ' +
-        canonicalJson(entry.destination) +
-        ', "packet": ' +
-        packetText +
-        ', "stored_at": ' +
-        canonicalJson(entry.stored_at) +
-        "}"
+      parts.push(
+        Buffer.from(
+          (first ? "" : ", ") +
+            canonicalJson(key) +
+            ': {"attempts": ' +
+            canonicalJson(entry.attempts) +
+            ', "destination": ' +
+            canonicalJson(entry.destination) +
+            ', "packet": ',
+          "utf8",
+        ),
+        packetBuffer,
+        Buffer.from(
+          ', "stored_at": ' + canonicalJson(entry.stored_at) + "}",
+          "utf8",
+        ),
       );
-    });
-    return "{" + members.join(", ") + "}";
+      first = false;
+    }
+    parts.push(Buffer.from("}"));
+    return Buffer.concat(parts);
   }
 
   _saveToFile() {
@@ -595,20 +624,19 @@ export class PacketStore {
     // name must never be the deterministic stem + ".tmp": for a
     // store at queue.json that is queue.tmp, a file the user may
     // already own, and truncating + renaming it destroyed that
-    // file on the first save. _storeText spells the same JSON
+    // file on the first save. _storeBytes spells the same JSON
     // object Python's json.dumps writes (sorted keys here; Python
     // preserves insertion order — both load either). Owner-only:
     // stored packets are private queue contents, created 0600
     // with "wx" so an existing file is never truncated into
     // service as the temp.
-    const text = this._storeText();
+    const blob = this._storeBytes();
     const tmp =
       `${this.path}.${process.pid}.` +
       `${randomBytes(6).toString("hex")}.tmp`;
     let fd = -1;
     try {
       fd = openSync(tmp, "wx", 0o600);
-      const blob = Buffer.from(text, "utf8");
       let offset = 0;
       while (offset < blob.length)
         offset += writeSync(fd, blob, offset, blob.length - offset);
@@ -657,7 +685,7 @@ export class PacketStore {
   // mesh delivers better copies naturally), so rewriting the
   // whole queue file for one let replayed copies buy a full-file
   // save each, at the byte cap the most expensive thing the store
-  // does. The improvement lands in memory, cached text included,
+  // does. The improvement lands in memory, cached bytes included,
   // and piggybacks on the next real save; a crash before that
   // leaves the old-TTL entry durable -- the improvement is lost,
   // never the mail. An expiry pruned by the same add is a real
@@ -701,7 +729,7 @@ export class PacketStore {
       existing.destination = packet.destination;
       this._storedBytes += measured.bytes - this._entryBytes.get(key);
       this._entryBytes.set(key, measured.bytes);
-      this._packetText.set(key, measured.text);
+      this._packetBuffer.set(key, measured.buffer);
       const evictedBefore = this.evicted;
       this._enforceCaps(key);
       // Size and count unchanged, a TTL-only improvement evicts
@@ -718,7 +746,7 @@ export class PacketStore {
       attempts: 0,
     });
     this._entryBytes.set(key, measured.bytes);
-    this._packetText.set(key, measured.text);
+    this._packetBuffer.set(key, measured.buffer);
     this._storedBytes += measured.bytes;
     this._enforceCaps(key);
     this._save();
@@ -846,7 +874,7 @@ export class PacketStore {
     if (!this._entries.delete(key)) return false;
     this._storedBytes -= this._entryBytes.get(key) ?? 0;
     this._entryBytes.delete(key);
-    this._packetText.delete(key);
+    this._packetBuffer.delete(key);
     return true;
   }
 

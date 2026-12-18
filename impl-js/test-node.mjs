@@ -7506,7 +7506,15 @@ function expectedEntry(packet, storedAt, attempts = 0) {
 }
 
 function assertStoreFile(path, expected) {
-  assert.equal(readFileSync(path, "utf8"), uncachedStoreText(expected));
+  const text = uncachedStoreText(expected);
+  // The string comparison first, for a readable diff; then the raw
+  // bytes, since the save now concatenates cached buffers and a
+  // decoded comparison alone could forgive an encoding slip.
+  assert.equal(readFileSync(path, "utf8"), text);
+  assert.ok(
+    readFileSync(path).equals(Buffer.from(text, "utf8")),
+    "store file bytes differ from the uncached serializer's",
+  );
 }
 
 check("store batch: one save, nesting, exception, pre-batch file", () => {
@@ -7685,7 +7693,7 @@ check("cached store file byte-identical to the uncached serializer", () => {
 
     // Packet and destination: an id-reusing better copy aimed
     // elsewhere replaces both, keeping stored_at and attempts —
-    // the cached text must be the new packet's, and the byte
+    // the cached bytes must be the new packet's, and the byte
     // accounting the new packet's exactly.
     const redirected = new Packet({ ...better, destination: c.nodeId });
     assert.equal(store.add(redirected), true);
@@ -7719,7 +7727,7 @@ check("cached store file byte-identical to the uncached serializer", () => {
     assert.equal(new PacketStore({ path, maxAgeSeconds: 60, now }).size, 6);
 
     // Eviction, by count and by bytes: the survivors' cached
-    // texts, the victims gone from file and accounting alike.
+    // bytes, the victims gone from file and accounting alike.
     let evictMs = 1_700_000_000_000;
     const { packets } = storeTestPackets(["e1", "e2", "e3"]);
     const counted = new PacketStore({
@@ -7759,6 +7767,19 @@ check("cached store file byte-identical to the uncached serializer", () => {
     assert.equal(budgeted.evicted, 1);
     assert.equal(budgeted.storedBytes, sizes[1] + sizes[2]);
     assertStoreFile(join(dir, "budgeted.json"), budgetedExpected);
+
+    // The buffer-cache edges: a second save of an unchanged queue
+    // reproduces the file exactly (nothing a save does may mutate
+    // a cached buffer), and an emptied queue is the bare "{}".
+    const edgePath = join(dir, "edge.json");
+    const edge = new PacketStore({ path: edgePath, now: () => evictMs });
+    assert.equal(edge.add(packets[0]), true);
+    const once = readFileSync(edgePath);
+    edge._saveToFile();
+    assert.ok(readFileSync(edgePath).equals(once));
+    assert.equal(edge.remove(packets[0].packet_id, packets[0].origin), true);
+    assert.ok(readFileSync(edgePath).equals(Buffer.from("{}")));
+    assertStoreFile(edgePath, new Map());
   });
 });
 
@@ -7885,7 +7906,7 @@ check("TTL-only better copy: no save, piggybacks on the next real one", () => {
     const bytesBefore = store.storedBytes;
 
     // The genuine TTL-5 copy: changed in memory (packet, proof and
-    // cached text), zero saves, file still the old-TTL queue, byte
+    // cached bytes), zero saves, file still the old-TTL queue, byte
     // accounting unchanged, stored_at/attempts kept.
     assert.equal(store.add(better), true);
     assert.equal(counter.saves, 0);

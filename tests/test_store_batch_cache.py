@@ -13,8 +13,9 @@ Two fixes, two kinds of proof here:
 1. A batch scope coalesces a sweep's mutations into ONE atomic save
    at scope exit. Proven by COUNTING actual saves (the `_save`
    method, which is the write itself), never by timing.
-2. Each entry's serialized JSON text is cached in memory and
-   invalidated only when that entry changes. The file must stay
+2. Each entry's serialized JSON bytes are cached in memory and
+   invalidated only when that entry changes (written in bounded
+   chunks, never as one whole-queue string). The file must stay
    BYTE-IDENTICAL to the uncached serializer this implementation
    always used -- `json.dumps` of the whole entries mapping, with
    its default separators and ASCII escaping. The oracle below
@@ -330,7 +331,7 @@ def test_cached_file_is_byte_identical_through_every_mutation(
     # test_store_ttl_frame_saves.py): the file still holds the
     # stale entry, byte for byte, until the next real mutation --
     # the removal below -- writes the improved one, also byte
-    # for byte (its cached text was dropped with the replacement).
+    # for byte (its cached bytes was dropped with the replacement).
     assert path.read_bytes() == _old_serializer(logical)
     logical[_key(live)] = _entry(live, T0, attempts=1)
 
@@ -353,7 +354,7 @@ def test_cached_file_is_byte_identical_through_every_mutation(
 def test_mark_attempt_without_origin_invalidates_every_match(
         tmp_path, clock):
     """Two origins reusing one packet_id: an origin-less
-    mark_attempt touches both entries, so both cached texts must
+    mark_attempt touches both entries, so both cached bytes must
     go -- a cache that invalidated only the first would write a
     stale attempt count for the second."""
     path = tmp_path / "store.json"
@@ -622,7 +623,7 @@ def test_mutating_a_packet_outside_the_store_cannot_rewrite_the_queue(
     it only shallowly, so without a deep copy at the store's doors
     a caller mutating a packet after add() -- or one handed out by
     pending_for -- would change the queued entry behind the
-    store's back, staling its cached text and its charged size."""
+    store's back, staling its cached bytes and its charged size."""
     path = tmp_path / "store.json"
     store = PacketStore(path)
     a, d = Identity.generate("A"), Identity.generate("D")
@@ -645,3 +646,65 @@ def test_mutating_a_packet_outside_the_store_cannot_rewrite_the_queue(
     assert store.stored_bytes == charged
     assert store.pending_for(d.node_id)[0].payload == {
         "text": "original", "tags": ["sos"]}
+
+
+def test_chunked_bytes_save_is_byte_identical_across_boundaries(
+        tmp_path, clock, monkeypatch):
+    """The save writes cached fragment bytes in bounded chunks
+    instead of joining one whole-queue string (measured in
+    simulation at the byte cap: roughly 16 ms of CPU a save for
+    the whole-queue text join and text-mode write, roughly 4 ms
+    chunked, no slower for an ordinary queue). With the chunk
+    shrunk so this small queue crosses several boundaries -- a
+    fragment larger than the chunk in the middle, non-ASCII on
+    both sides of it -- the bytes written must still be exactly
+    the old uncached serializer's, the oversized fragment must go
+    out as one write of its own, no other write may carry the
+    whole queue, and a mutation after the cache is warm must
+    rewrite only the truth."""
+    monkeypatch.setattr(store_module, "_SAVE_CHUNK_BYTES", 2000)
+    path = tmp_path / "store.json"
+    store = PacketStore(path)
+    a, d = Identity.generate("A"), Identity.generate("D")
+    packets = (
+        [_packet(a, d.node_id, f"olá {i} " + "x" * 300) for i in range(5)]
+        + [_packet(a, d.node_id, "🚨" + "y" * 5000)]
+        + [_packet(a, d.node_id, f"fim {i} " + "z" * 300) for i in range(5)]
+    )
+    logical = {}
+    with store.batch():
+        for pkt in packets:
+            assert store.add(pkt) is True
+            logical[_key(pkt)] = _entry(pkt, T0)
+    assert path.read_bytes() == _old_serializer(logical)
+
+    writes = []
+
+    class _Recording:
+        def write(self, data):
+            writes.append(bytes(data))
+
+    store._write_serialized(_Recording())
+    assert b"".join(writes) == _old_serializer(logical)
+    huge = [w for w in writes if len(w) > 5000]
+    assert len(huge) == 1  # the oversized fragment, written whole
+    assert all(len(w) < 2000 + 1000 for w in writes if w is not huge[0])
+    assert len(writes) > 3  # boundaries were actually crossed
+
+    # Warm cache, then change entries on both sides of the huge
+    # fragment and drop one: still the old serializer's bytes.
+    store.mark_attempt(packets[0].packet_id, packets[0].origin)
+    logical[_key(packets[0])] = _entry(packets[0], T0, attempts=1)
+    assert store.remove(packets[-1].packet_id, packets[-1].origin)
+    del logical[_key(packets[-1])]
+    assert path.read_bytes() == _old_serializer(logical)
+
+    # Load-then-save through the chunked path, and the empty queue.
+    reloaded = PacketStore(path)
+    extra = _packet(a, d.node_id, "extra")
+    reloaded.add(extra)
+    assert reloaded.remove(extra.packet_id, extra.origin) is True
+    assert path.read_bytes() == _old_serializer(logical)
+    for pkt in packets[:-1]:
+        reloaded.remove(pkt.packet_id, pkt.origin)
+    assert path.read_bytes() == b"{}"

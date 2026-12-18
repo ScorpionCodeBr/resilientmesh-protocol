@@ -2619,6 +2619,29 @@ limiting against DoS; no PKI/automatic key exchange.
   tests, 83 JS wire checks + 146 node checks + 13 transport checks,
   463 Kotlin `:core` tests, 230 Rust tests, demo ALL SCENARIOS
   PASSED; Kotlin live interop not re-run this round).
+* **A save stops copying the whole queue through one string
+  (Dec/2026):** Python caches each store entry's fragment as bytes
+  and writes bounded ~256 KiB chunks; JavaScript caches each packet's
+  measured bytes and concatenates buffers into the same one write.
+  Measured in simulation at the 8 MB byte cap (shared machine, CPU
+  medians, indicative): a Python save fell from roughly 15.8 to
+  4.0 ms, a JavaScript save by roughly two-thirds to three-quarters
+  (roughly 22-28 to 6-10 ms, load dependent); files byte-identical
+  against the uncached serializer, no format change. The same idea
+  was measured against a 20%-of-save-CPU gate fixed in advance and
+  rejected in Rust (the copy is roughly 6-12% of a write-bound save)
+  and Kotlin (operation-level JVM simulation, labeled; best shape
+  roughly 5-16%, fsync dominates). Optional future candidate,
+  borderline and not implemented: an allocation-free code-point
+  comparator in Kotlin, needing its own 20% measurement on the
+  compiled core. The whole file is still rewritten per real change --
+  flash wear unchanged, journal still post-v1.0 with the same triggers
+  (SPEC section 4.3). Simulation only -- no radio claim (698 Python
+  tests outside the interop suites plus 23 Python/JavaScript/Rust
+  interop tests, 83 JS wire checks + 146 node checks + 13 transport
+  checks, 230 Rust tests, demo ALL SCENARIOS PASSED; the Kotlin
+  `:core` was untouched this round and not re-run, nor was Kotlin live
+  interop).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

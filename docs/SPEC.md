@@ -781,9 +781,11 @@ neighbor sent something (discovery) or via an explicit attempt
   mark it dirty; the outermost exit writes once, atomically, if
   anything changed, on the exception path too; batches nest; a
   batch that changed nothing writes nothing), every retry sweep
-  runs inside one, and each stored packet's serialized text is
+  runs inside one, and each stored packet's serialized spelling is
   cached in memory and invalidated only when that entry changes,
-  so a save is a join plus the same atomic write. The file is
+  so a save is an assembly of cached fragments plus the same atomic
+  write (text then; Python and JavaScript have since moved the cache
+  to bytes -- the measured item below). The file is
   byte-identical to what the uncached serializer wrote, proven per
   implementation against its own old output across mutations, caps,
   prune, escapes and legacy files; no wire or store-file format
@@ -812,15 +814,16 @@ neighbor sent something (discovery) or via an explicit attempt
   packet removed after; only when those marks reach the file
   moved, from each step to the end of the sweep. Honest limits: a
   single change outside a sweep still rewrites the whole file,
-  bounded near 8 MB plus bookkeeping at the default cap — now
-  write-bound rather than serialization-bound, but not cheap, and
+  bounded near 8 MB plus bookkeeping at the default cap — then
   still above roughly 10 ms of CPU at the cap in three of the four,
-  which is the recorded trigger to re-examine an append-only
-  journal (rejected for now: a format change in four languages
-  with compaction, torn-tail and quarantine semantics). Only the
+  which was the recorded trigger to re-examine an append-only
+  journal and the in-memory copies a save still made; both were
+  re-examined with measurements below (the journal stays rejected:
+  a format change in four languages with compaction, torn-tail and
+  quarantine semantics). Only the
   Kotlin store fsyncs before the rename; the other three rely on
   the rename alone, so power loss can still lose the newest save
-  there, as before. The text cache costs memory about the size of
+  there, as before. The fragment cache costs memory about the size of
   the file again, and the first save after a load may spell entries
   the load did not. Simulation and code measurement only — no
   phone, radio or field measurement is claimed.
@@ -834,7 +837,7 @@ neighbor sent something (discovery) or via an explicit attempt
   free, replayable frame at the most expensive thing the store does.
   Now a replacement equal to the stored packet in every field except
   `ttl` and `ttl_proof`, at the same encoded size, with nothing
-  evicted, lands in memory (cached text included) and requests no
+  evicted, lands in memory (cached spelling included) and requests no
   save: it piggybacks on the next real save, which serializes the
   current queue whole. Durability, plainly: a crash before that save
   leaves the old-TTL entry durable -- the same packet with fewer
@@ -873,10 +876,13 @@ neighbor sent something (discovery) or via an explicit attempt
   received frame). Honest limit, re-examined against these numbers:
   a single real change outside a batch still rewrites the whole store
   file, bounded near 8 MB plus bookkeeping at the default cap.
-  Measured in simulation at that cap (shared reference machine, CPU
-  time, indicative): an isolated add costs roughly 24.1 ms in Python,
-  30.1 ms in JavaScript, 15.4 ms in Kotlin and 8.8 ms in Rust,
-  write-bound. That cap is a large-payload shape -- ordinary text
+  Measured in simulation at that cap at that point (shared reference
+  machine, CPU time, indicative): an isolated add cost roughly
+  24.1 ms in Python, 30.1 ms in JavaScript, 15.4 ms in Kotlin and
+  8.8 ms in Rust. The Python and JavaScript figures have since fallen
+  by roughly two-thirds to three-quarters without any format change
+  (next item); the Kotlin and Rust shapes were measured again there
+  and kept. That cap is a large-payload shape -- ordinary text
   reaches the 500-packet cap near 0.4 MB, where a save costs a few
   milliseconds -- and one origin is rate-limited to 30 packets a
   minute, with the rate-free better-TTL hole above now closed, so the
@@ -895,6 +901,49 @@ neighbor sent something (discovery) or via an explicit attempt
   store-and-forward becomes a primary use, or if a real device
   measurement -- none is claimed here -- shows the save stalling
   honest traffic. Simulation and code measurement only -- no phone,
+  radio or field measurement is claimed.
+
+* Fixed/measured (Dec/2026): a save no longer copies the whole queue
+  through one string in Python or JavaScript, and the same idea was
+  measured and rejected in Rust and Kotlin. Criteria were fixed in
+  advance: at least 20% of save CPU saved at the byte cap, and the
+  file byte-identical. In Python each entry's fragment is now cached
+  as UTF-8 bytes and written in bounded ~256 KiB chunks (a fragment
+  larger than the chunk goes out whole); measured in simulation
+  (shared machine, CPU medians, indicative; 380 entries, a roughly
+  7.9 MB file), a save at the cap fell from roughly 15.8 to 4.0 ms
+  and an isolated add from roughly 18.5 to 5.0 ms in the paired run
+  -- the cost had been allocating one whole-queue string, not the
+  encoding. In JavaScript each packet's bytes are cached from the
+  measurement that charged them and a save concatenates buffers into
+  the same one contiguous write; two paired runs put a save at the
+  cap at roughly 27.8/22.0 ms before and 10.3/6.4 ms after (load
+  dependent), an isolated add at roughly 11-13 ms median under load.
+  Byte identity is proven per implementation against the uncached
+  serializer rebuilt from the logical state, raw bytes included, with
+  chunk-boundary and warm-cache mutation cases; no wire or store-file
+  format changed, and batch, TTL-only, caps, quarantine, permissions
+  and the save-error contract are untouched. Rust was rejected on
+  measurement: the serialization copy is only roughly 6-12% of a
+  write-bound save (below the 20% gate by construction), and the best
+  scatter shape gained 4% on few-large queues while losing 4% on
+  many-packet ones, so the single contiguous write stays. Kotlin was
+  rejected on an operation-level JVM simulation (labeled as such --
+  not the compiled core, not a phone runtime): the best shape saved
+  roughly 5-16% of save CPU, ASCII compact strings are already cheap,
+  and its fsync before the rename dominates the wall time. One named
+  optional candidate is recorded, not implemented: an allocation-free
+  code-point comparator for the canonical key sort, a roughly
+  1.6-2.0 ms slice, borderline, which needs its own 20% measurement
+  on the compiled core before anyone adopts it. Honest limits,
+  unchanged: the whole roughly 8 MB file is still rewritten on every
+  real change, so the write itself and its flash wear remain exactly
+  as before -- only in-memory copies went away; only the Kotlin store
+  fsyncs; and an append-only journal remains rejected for v1.0 with
+  the same revisit triggers as above (the byte cap raised,
+  large-payload store-and-forward as a primary use, or a real device
+  measurement -- none claimed here -- showing the save stalling
+  honest traffic). Simulation and code measurement only -- no phone,
   radio or field measurement is claimed.
 
 Implementation: `rmp/router.py`, `rmp/store.py`.

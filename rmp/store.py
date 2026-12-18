@@ -63,6 +63,12 @@ DEFAULT_MAX_STORE_BYTES = 8_000_000
 # `_load`).
 STORE_FILE_LOAD_SLACK_BYTES = 65_536
 
+# How many cached fragment bytes a save joins before writing
+# (see `PacketStore._write_serialized`): large enough that an
+# ordinary queue is one or two writes, small enough that a
+# byte-cap queue never allocates a whole-queue string.
+_SAVE_CHUNK_BYTES = 262_144
+
 
 def store_file_load_cap_bytes(max_bytes: int) -> int:
     """Largest store file, in bytes, a store with this encoded-
@@ -104,7 +110,7 @@ class PacketStore:
     have been made. The file is rewritten whole, atomically, on every
     change -- or once at the end of a `batch()` scope, which is how a
     retry sweep avoids two whole-file rewrites per stored packet --
-    and each entry's serialized text is cached in memory, so a save
+    and each entry's serialized bytes are cached in memory, so a save
     re-serializes only the entries that changed (simple and robust
     for v0.1; high volumes would call for a database).
     """
@@ -137,20 +143,21 @@ class PacketStore:
         # / `_drop_entry` so the sum cannot drift from the entries.
         self._sizes: dict[str, int] = {}
         self._stored_bytes = 0
-        # Serialized JSON text per entry -- the exact
+        # Serialized JSON bytes per entry -- the exact
         # `"key": {entry}` fragment `json.dumps(self._entries)`
-        # would emit for it -- cached in memory only, filled lazily
-        # by the first save that needs it and dropped the moment
-        # that entry changes (`_set_entry`, `_drop_entry`,
-        # `mark_attempt` are the only doors). Re-serializing every
-        # queued entry on every save was measured at tens of
-        # milliseconds of CPU for one small packet stored at the
-        # byte cap, hundreds of times the receive path; joining
-        # cached texts makes a save write-bound. The file is
-        # byte-identical to the uncached serializer's (same
+        # would emit for it, UTF-8-encoded once -- cached in memory
+        # only, filled lazily by the first save that needs it and
+        # dropped the moment that entry changes (`_set_entry`,
+        # `_drop_entry`, `mark_attempt` are the only doors).
+        # Re-serializing every queued entry on every save was
+        # measured at tens of milliseconds of CPU for one small
+        # packet stored at the byte cap, hundreds of times the
+        # receive path; writing cached fragments in bounded chunks
+        # (see `_write_serialized`) makes a save write-bound. The
+        # file is byte-identical to the uncached serializer's (same
         # `json.dumps` defaults, same insertion order, same ASCII
         # escaping), which tests prove against that serializer
-        # rebuilt from the logical state. A cached text can only
+        # rebuilt from the logical state. Cached bytes can only
         # go stale if an entry changed behind the store's back, so
         # entries are deep-copied on the way in (`_set_entry` --
         # `Packet.to_dict` shares the packet's payload dict) and
@@ -158,7 +165,7 @@ class PacketStore:
         # (`pending_for`/`all_pending` -- `from_dict` copies the
         # payload only shallowly). The copies walk structure only;
         # the large strings inside are immutable and shared.
-        self._entry_texts: dict[str, str] = {}
+        self._entry_bytes: dict[str, bytes] = {}
         # Batch scope state (see `batch`): nesting depth, and
         # whether anything inside the outermost scope changed the
         # queue. No lock of its own -- the store never had one; the
@@ -309,7 +316,7 @@ class PacketStore:
         self._entries = {}
         self._sizes = {}
         self._stored_bytes = 0
-        self._entry_texts = {}
+        self._entry_bytes = {}
         clamped: set[str] = set()
         for entry in data.values():
             if not isinstance(entry, dict):
@@ -406,7 +413,7 @@ class PacketStore:
         self._entries = {}
         self._sizes = {}
         self._stored_bytes = 0
-        self._entry_texts = {}
+        self._entry_bytes = {}
         self.last_load_error = reason
         candidate = Path(f"{self.path}.corrupt")
         suffix = 0
@@ -478,25 +485,65 @@ class PacketStore:
             return
         self._save()
 
-    def _serialized(self) -> str:
-        """The file's text: cached entry fragments, joined.
+    def _write_serialized(self, handle) -> None:
+        """Write the file's bytes: cached entry fragments, in
+        bounded chunks, never as one whole-queue string.
 
-        Byte-identical to `json.dumps(self._entries)` -- that call
-        emits `{`, the `"key": {entry}` fragments in insertion
-        order separated by `, `, and `}`, with `json.dumps`
-        defaults (`, ` / `: ` separators, ASCII escaping) inside
-        each fragment, which is exactly how a fragment is built
-        here when its entry is new or changed. An empty queue is
-        `{}`, as before.
+        Byte-identical to `json.dumps(self._entries).encode()` --
+        that call emits `{`, the `"key": {entry}` fragments in
+        insertion order separated by `, `, and `}`, with
+        `json.dumps` defaults (`, ` / `: ` separators, ASCII
+        escaping) inside each fragment, which is exactly how a
+        fragment is built here when its entry is new or changed.
+        An empty queue is `{}`, as before. Binary mode changes no
+        byte on any platform: ASCII-escaped JSON contains no raw
+        newline for text mode to have translated.
+
+        Why chunks (measured in simulation, shared machine, CPU
+        time, indicative): at the byte cap the old whole-queue
+        text join plus text-mode write cost roughly 16 ms a save,
+        most of it allocating and copying one ~8 MB string (and
+        its encoding), not the write itself; caching each
+        fragment's bytes and joining only ~256 KiB at a time cost
+        roughly 4 ms, and was no slower for an ordinary
+        500-small-packet queue, where writing fragment by
+        fragment paid a call per entry. A single fragment larger
+        than the chunk is written whole -- it is already one
+        cached object, and copying it again would buy nothing.
+        Honest limit: the whole file is still rewritten on every
+        real change, so the ~8 MB write and its flash wear remain;
+        only the in-memory copies went away.
         """
-        texts = []
+        parts = [b"{"]
+        total = 1
+        first = True
         for key, entry in self._entries.items():
-            text = self._entry_texts.get(key)
-            if text is None:
-                text = json.dumps(key) + ": " + json.dumps(entry)
-                self._entry_texts[key] = text
-            texts.append(text)
-        return "{" + ", ".join(texts) + "}"
+            if first:
+                first = False
+            else:
+                parts.append(b", ")
+                total += 2
+            fragment = self._entry_bytes.get(key)
+            if fragment is None:
+                fragment = (
+                    json.dumps(key) + ": " + json.dumps(entry)
+                ).encode("utf-8")
+                self._entry_bytes[key] = fragment
+            if len(fragment) >= _SAVE_CHUNK_BYTES:
+                if parts:
+                    handle.write(b"".join(parts))
+                    parts = []
+                    total = 0
+                handle.write(fragment)
+                continue
+            parts.append(fragment)
+            total += len(fragment)
+            if total >= _SAVE_CHUNK_BYTES:
+                handle.write(b"".join(parts))
+                parts = []
+                total = 0
+        parts.append(b"}")
+        handle.write(b"".join(parts))
 
     def _save(self) -> None:
         """Persist the queue, recording any I/O failure in
@@ -537,8 +584,8 @@ class PacketStore:
                 suffix=".tmp",
             )
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(self._serialized())
+                with os.fdopen(fd, "wb") as handle:
+                    self._write_serialized(handle)
                 os.replace(tmp_name, self.path)
             except BaseException:
                 try:
@@ -620,7 +667,7 @@ class PacketStore:
                 existing, packet_dict, size, old_size):
             # Truly the same packet with more hops left: the entry
             # above is already updated in memory (and its cached
-            # text dropped by `_set_entry`), and NO save is
+            # bytes dropped by `_set_entry`), and NO save is
             # requested. A better copy is not charged to the
             # origin's rate limit -- an honest mesh delivers them
             # naturally, and charging would block honest origins --
@@ -715,10 +762,10 @@ class PacketStore:
         keys = self._keys_for(packet_id, origin)
         for key in keys:
             self._entries[key]["attempts"] += 1
-            # The one in-place entry mutation: its cached text is
+            # The one in-place entry mutation: its cached bytes are
             # stale now (every matched key, not just the first --
             # an origin-less call touches each origin reusing the id).
-            self._entry_texts.pop(key, None)
+            self._entry_bytes.pop(key, None)
         if keys:
             self._request_save()
 
@@ -781,18 +828,18 @@ class PacketStore:
         self._stored_bytes += size - self._sizes.get(key, 0)
         # Deep copy: the caller may still hold the packet whose
         # payload dict `to_dict` shared, and mutating it later
-        # must not rewrite the queue (or stale its cached text and
+        # must not rewrite the queue (or stale its cached bytes and
         # charged size) behind the store's back.
         self._entries[key] = copy.deepcopy(entry)
         self._sizes[key] = size
-        # New or replaced: any cached text describes the old entry.
+        # New or replaced: any cached bytes describe the old entry.
         # The next save serializes this one entry and caches it.
-        self._entry_texts.pop(key, None)
+        self._entry_bytes.pop(key, None)
 
     def _drop_entry(self, key: str) -> None:
         self._stored_bytes -= self._sizes.pop(key)
         del self._entries[key]
-        self._entry_texts.pop(key, None)
+        self._entry_bytes.pop(key, None)
 
     def _enforce_caps(self, protected: str) -> None:
         """Evict oldest first (FIFO by `stored_at`, ties in
