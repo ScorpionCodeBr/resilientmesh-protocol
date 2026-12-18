@@ -537,6 +537,21 @@ pub fn decode_cbor(buf: &[u8]) -> Result<Value> {
 // keys, no spaces, ASCII-escaped strings, Python-style float
 // spelling. The spaced form (", " / ": ") is the JSON wire encoding.
 
+/// `\u` and exactly four lowercase hex digits, written into
+/// `out` directly: the `format!("\\u{code:04x}")` this replaced
+/// allocated a string for every escaped character, so spelling a
+/// non-ASCII text cost an allocation a character on top of the
+/// text itself (measured Dec/2026). Callers pass a code at or
+/// below 0xffff — a BMP character or one surrogate half — so
+/// four digits are the whole spelling, never a truncation.
+fn push_u_escape(out: &mut String, code: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push_str("\\u");
+    for shift in [12, 8, 4, 0] {
+        out.push(HEX[((code >> shift) & 0xf) as usize] as char);
+    }
+}
+
 pub(crate) fn escape_json_string(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
@@ -551,16 +566,13 @@ pub(crate) fn escape_json_string(s: &str, out: &mut String) {
             c if (c as u32) < 0x20 || (c as u32) > 0x7e => {
                 let code = c as u32;
                 if code <= 0xffff {
-                    out.push_str(&format!("\\u{code:04x}"));
+                    push_u_escape(out, code);
                 } else {
                     // Astral characters escape as a UTF-16 surrogate pair,
                     // the way Python's json (ensure_ascii) and JS spell them.
                     let v = code - 0x10000;
-                    out.push_str(&format!(
-                        "\\u{:04x}\\u{:04x}",
-                        0xd800 + (v >> 10),
-                        0xdc00 + (v & 0x3ff)
-                    ));
+                    push_u_escape(out, 0xd800 + (v >> 10));
+                    push_u_escape(out, 0xdc00 + (v & 0x3ff));
                 }
             }
             c => out.push(c),
@@ -717,7 +729,18 @@ pub(crate) enum CappedJsonError {
 }
 
 struct JsonParser<'a> {
-    chars: Vec<char>,
+    /// The caller's text, parsed in place: `pos` is a byte index,
+    /// always on a character boundary. Every structural character
+    /// JSON defines is ASCII, and a UTF-8 multibyte sequence
+    /// contains no byte below 0x80, so scanning bytes for
+    /// punctuation, digits, escapes and raw controls can never
+    /// mistake part of a character for structure; string runs
+    /// between those bytes are copied as slices. This replaced a
+    /// `Vec<char>` collected up front — some four bytes a
+    /// character, the dominant memory cost of a store file at its
+    /// byte cap, paid whole even when an entry cap refused the
+    /// file at its first entries (measured Dec/2026).
+    text: &'a str,
     pos: usize,
     /// Container entries seen so far, and the cap on them when
     /// the caller passes one: the wire packet's 1,024 (SPEC 2.2)
@@ -732,12 +755,18 @@ struct JsonParser<'a> {
     max_top_members: Option<usize>,
     /// The cap the parse stopped at, when it stopped at one.
     crossed: Option<JsonEntryCap>,
-    _marker: std::marker::PhantomData<&'a ()>,
 }
 
 impl JsonParser<'_> {
     fn err<T>(&self, message: &str) -> Result<T> {
-        fail(format!("malformed JSON: {message} at {}", self.pos))
+        // The position reported is a character index, as it was
+        // when the parser held chars; `pos` is a byte index on a
+        // character boundary, and converting it costs one scan of
+        // the text already read, on the error path only.
+        fail(format!(
+            "malformed JSON: {message} at {}",
+            self.text[..self.pos].chars().count()
+        ))
     }
 
     /// One container entry starting: an object member (key and value
@@ -782,21 +811,20 @@ impl JsonParser<'_> {
         Ok(())
     }
 
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+    /// The byte at `pos`. Compared only against ASCII, which no
+    /// byte of a multibyte character can equal (see the struct).
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.pos).copied()
     }
 
     fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.pos += 1;
         }
     }
 
-    fn starts_with(&self, literal: &str) -> bool {
-        literal
-            .chars()
-            .enumerate()
-            .all(|(i, c)| self.chars.get(self.pos + i) == Some(&c))
+    fn starts_with(&self, literal: &[u8]) -> bool {
+        self.text.as_bytes()[self.pos..].starts_with(literal)
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<Value> {
@@ -805,18 +833,18 @@ impl JsonParser<'_> {
         }
         self.skip_ws();
         match self.peek() {
-            Some('{') => self.parse_object(depth),
-            Some('[') => self.parse_array(depth),
-            Some('"') => Ok(Value::Text(self.parse_string()?)),
-            Some(_) if self.starts_with("true") => {
+            Some(b'{') => self.parse_object(depth),
+            Some(b'[') => self.parse_array(depth),
+            Some(b'"') => Ok(Value::Text(self.parse_string()?)),
+            Some(_) if self.starts_with(b"true") => {
                 self.pos += 4;
                 Ok(Value::Bool(true))
             }
-            Some(_) if self.starts_with("false") => {
+            Some(_) if self.starts_with(b"false") => {
                 self.pos += 5;
                 Ok(Value::Bool(false))
             }
-            Some(_) if self.starts_with("null") => {
+            Some(_) if self.starts_with(b"null") => {
                 self.pos += 4;
                 Ok(Value::Null)
             }
@@ -829,14 +857,14 @@ impl JsonParser<'_> {
         let mut entries: Vec<(Value, Value)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         self.skip_ws();
-        if self.peek() == Some('}') {
+        if self.peek() == Some(b'}') {
             self.pos += 1;
             return Ok(Value::Map(entries));
         }
         loop {
             self.charge_entry(depth == 0)?;
             self.skip_ws();
-            if self.peek() != Some('"') {
+            if self.peek() != Some(b'"') {
                 return self.err("object key is not a string");
             }
             let key = self.parse_string()?;
@@ -844,7 +872,7 @@ impl JsonParser<'_> {
                 return self.err("repeated JSON object key");
             }
             self.skip_ws();
-            if self.peek() != Some(':') {
+            if self.peek() != Some(b':') {
                 return self.err("expected ':'");
             }
             self.pos += 1;
@@ -852,8 +880,8 @@ impl JsonParser<'_> {
             entries.push((Value::Text(key), value));
             self.skip_ws();
             match self.peek() {
-                Some(',') => self.pos += 1,
-                Some('}') => {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
                     self.pos += 1;
                     return Ok(Value::Map(entries));
                 }
@@ -866,7 +894,7 @@ impl JsonParser<'_> {
         self.pos += 1; // [
         let mut items = Vec::new();
         self.skip_ws();
-        if self.peek() == Some(']') {
+        if self.peek() == Some(b']') {
             self.pos += 1;
             return Ok(Value::Array(items));
         }
@@ -875,8 +903,8 @@ impl JsonParser<'_> {
             items.push(self.parse_value(depth + 1)?);
             self.skip_ws();
             match self.peek() {
-                Some(',') => self.pos += 1,
-                Some(']') => {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
                     self.pos += 1;
                     return Ok(Value::Array(items));
                 }
@@ -888,7 +916,10 @@ impl JsonParser<'_> {
     fn parse_hex4(&mut self) -> Result<u32> {
         let mut value: u32 = 0;
         for _ in 0..4 {
-            match self.peek().and_then(|c| c.to_digit(16)) {
+            // `char::to_digit` accepts ASCII digits and letters only,
+            // so a byte at or past 0x80 is refused here, as the
+            // character it starts was.
+            match self.peek().and_then(|b| (b as char).to_digit(16)) {
                 Some(d) => {
                     value = value * 16 + d;
                     self.pos += 1;
@@ -903,17 +934,37 @@ impl JsonParser<'_> {
         self.pos += 1; // opening quote
         let mut out = String::new();
         loop {
-            let Some(ch) = self.peek() else {
+            // Copy the run up to the next quote, escape or raw
+            // control whole. All three are bytes below 0x80, so no
+            // byte of a multibyte character ends the run early, and
+            // both ends sit on character boundaries: the slice is
+            // exactly the characters a char-at-a-time scan pushed,
+            // DEL (0x7f) and every multibyte character included.
+            let start = self.pos;
+            let bytes = self.text.as_bytes();
+            while self.pos < bytes.len() {
+                let byte = bytes[self.pos];
+                if byte == b'"' || byte == b'\\' || byte < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            out.push_str(&self.text[start..self.pos]);
+            let Some(byte) = self.peek() else {
                 return self.err("unterminated string");
             };
             self.pos += 1;
-            match ch {
-                '"' => return Ok(out),
-                '\\' => {
-                    let Some(esc) = self.peek() else {
+            match byte {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    // The escaped character whole, not its first
+                    // byte: a bad escape spelled with a multibyte
+                    // character is refused past that character, the
+                    // position the char parser reported.
+                    let Some(esc) = self.text[self.pos..].chars().next() else {
                         return self.err("unterminated string");
                     };
-                    self.pos += 1;
+                    self.pos += esc.len_utf8();
                     match esc {
                         '"' => out.push('"'),
                         '\\' => out.push('\\'),
@@ -930,8 +981,8 @@ impl JsonParser<'_> {
                                 // surrogate makes a character. (A lone
                                 // surrogate has no Rust String spelling,
                                 // so it is malformed here.)
-                                if self.peek() == Some('\\')
-                                    && self.chars.get(self.pos + 1) == Some(&'u')
+                                if self.peek() == Some(b'\\')
+                                    && self.text.as_bytes().get(self.pos + 1) == Some(&b'u')
                                 {
                                     self.pos += 2;
                                     let second = self.parse_hex4()?;
@@ -959,22 +1010,22 @@ impl JsonParser<'_> {
                         _ => return self.err("bad escape"),
                     }
                 }
-                c if (c as u32) < 0x20 => {
-                    return self.err("raw control character in string");
-                }
-                c => out.push(c),
+                // The run above stopped only at a quote, an escape
+                // or a byte below 0x20, and a byte below 0x20 is
+                // the raw control character itself.
+                _ => return self.err("raw control character in string"),
             }
         }
     }
 
     fn parse_number(&mut self) -> Result<Value> {
         let start = self.pos;
-        if self.peek() == Some('-') {
+        if self.peek() == Some(b'-') {
             self.pos += 1;
         }
         // Integer part: 0, or a non-zero digit followed by digits.
         match self.peek() {
-            Some('0') => self.pos += 1,
+            Some(b'0') => self.pos += 1,
             Some(c) if c.is_ascii_digit() => {
                 while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
                     self.pos += 1;
@@ -983,7 +1034,7 @@ impl JsonParser<'_> {
             _ => return self.err("not a JSON value"),
         }
         let mut is_float = false;
-        if self.peek() == Some('.') {
+        if self.peek() == Some(b'.') {
             is_float = true;
             self.pos += 1;
             if !matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
@@ -993,10 +1044,10 @@ impl JsonParser<'_> {
                 self.pos += 1;
             }
         }
-        if matches!(self.peek(), Some('e' | 'E')) {
+        if matches!(self.peek(), Some(b'e' | b'E')) {
             is_float = true;
             self.pos += 1;
-            if matches!(self.peek(), Some('+' | '-')) {
+            if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
             if !matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
@@ -1006,7 +1057,7 @@ impl JsonParser<'_> {
                 self.pos += 1;
             }
         }
-        let text: String = self.chars[start..self.pos].iter().collect();
+        let text = &self.text[start..self.pos];
         if is_float {
             match text.parse::<f64>() {
                 Ok(v) => Ok(Value::Float(v)),
@@ -1037,9 +1088,11 @@ pub fn parse_json_strict(text: &str) -> Result<Value> {
 /// encoder here produces, because a ~1 MB packet of hundreds of
 /// thousands of entries was materialized whole before any
 /// signature was checked (measured Dec/2026); the store load has
-/// its own two caps (`parse_json_store_capped`). The text is still
-/// collected into chars first, so work proportional to the bytes
-/// themselves is not bounded by this, only the entries.
+/// its own two caps (`parse_json_store_capped`). The parser runs
+/// byte-indexed over the caller's text and stops at the crossing
+/// entry, so nothing proportional to the bytes past it is built
+/// or scanned; a single string or scalar is still read whole
+/// however long, which is the caller's byte cap to bound.
 pub fn parse_json_strict_capped(text: &str, max_entries: Option<usize>) -> Result<Value> {
     parse_json_limits(text, max_entries, None).0
 }
@@ -1057,10 +1110,11 @@ pub fn parse_json_strict_capped(text: &str, max_entries: Option<usize>) -> Resul
 /// the parse never reached the damage. Malformed before any
 /// crossing stays malformed. Entries count as encountered,
 /// repeated keys included (see `JsonParser::charge_entry`). The
-/// text is still collected into a `Vec<char>` first — some four
-/// bytes a character, so a file at the byte cap costs that much
-/// memory and a linear scan whatever the caps refuse; what the
-/// caps bound is the entries built on top of it.
+/// parser runs byte-indexed over the file text the store already
+/// read, so a file at the byte cap costs that text and the
+/// entries up to the crossing, and no scan of the bytes past it;
+/// the `Vec<char>` it used to collect first — some four bytes a
+/// character, whole file, whatever the caps refused — is gone.
 pub(crate) fn parse_json_store_capped(
     text: &str,
     max_top_members: usize,
@@ -1080,18 +1134,17 @@ fn parse_json_limits(
     max_top_members: Option<usize>,
 ) -> (Result<Value>, Option<JsonEntryCap>) {
     let mut parser = JsonParser {
-        chars: text.chars().collect(),
+        text,
         pos: 0,
         entries: 0,
         max_entries,
         top_members: 0,
         max_top_members,
         crossed: None,
-        _marker: std::marker::PhantomData,
     };
     let value = parser.parse_value(0).and_then(|value| {
         parser.skip_ws();
-        if parser.pos != parser.chars.len() {
+        if parser.pos != parser.text.len() {
             return parser.err("trailing characters");
         }
         Ok(value)
@@ -3418,6 +3471,165 @@ mod tests {
         ] {
             assert!(parse_json_strict(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn json_parser_byte_indexed_keeps_values_and_char_positions() {
+        // The parser runs over the caller's bytes, not a collected
+        // Vec<char>; every expected value and position below is
+        // written by hand from the JSON grammar and the parser's
+        // long-standing contract (positions are character indexes,
+        // never byte indexes), so a byte/char confusion fails here
+        // rather than agreeing with itself.
+        assert_eq!(
+            parse_json_strict("{\"é🎉\":[\"日本語\",\"e\u{301}\",\"\u{7f}\"]}").unwrap(),
+            Value::Map(vec![(
+                Value::text("é🎉"),
+                Value::Array(vec![
+                    Value::text("日本語"),
+                    Value::text("e\u{301}"),
+                    Value::text("\u{7f}"),
+                ]),
+            )])
+        );
+        // Escapes: the surrogate pair edges, controls by escape,
+        // and every one-character escape.
+        assert_eq!(
+            parse_json_strict("\"\\ud800\\udc00\\udbff\\udfff\"").unwrap(),
+            Value::text("\u{10000}\u{10ffff}")
+        );
+        assert_eq!(
+            parse_json_strict("\"\\u0000\\u001f\\u007f\\uffff\"").unwrap(),
+            Value::text("\u{0}\u{1f}\u{7f}\u{ffff}")
+        );
+        assert_eq!(
+            parse_json_strict("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"").unwrap(),
+            Value::text("\"\\/\u{08}\u{0c}\n\r\t")
+        );
+        // A key repeated through its escape spelling is repeated.
+        assert!(parse_json_strict("{\"é\":1,\"\\u00e9\":2}").is_err());
+        // Numbers at the grammar's edges.
+        assert_eq!(parse_json_strict("-0").unwrap(), Value::Int(0));
+        assert_eq!(
+            parse_json_strict("170141183460469231731687303715884105727").unwrap(),
+            Value::Int(i128::MAX)
+        );
+        assert_eq!(
+            parse_json_strict("-170141183460469231731687303715884105728").unwrap(),
+            Value::Int(i128::MIN)
+        );
+        assert_eq!(
+            parse_json_strict("1e999").unwrap(),
+            Value::Float(f64::INFINITY)
+        );
+        assert_eq!(parse_json_strict("0.5e-2").unwrap(), Value::Float(0.005));
+        for bad in [
+            "170141183460469231731687303715884105728",
+            "-170141183460469231731687303715884105729",
+            "-.5",
+            "1.e5",
+            "1e+",
+            "00",
+            "-",
+            "\"\\udc00\"",
+            "\"\\ud800\\u0041\"",
+            "\"\\ud800x\"",
+            "\"\\ud800é\"",
+            "é",
+            "[é]",
+            "{\"é\" 1}",
+        ] {
+            assert!(parse_json_strict(bad).is_err(), "{bad:?}");
+        }
+        // Error positions count characters: each input below puts
+        // multibyte characters before the damage, so the byte index
+        // would be larger than the position asserted.
+        for (bad, message) in [
+            ("\"é🎉\\x\"", "malformed JSON: bad escape at 5"),
+            // A bad escape spelled with a multibyte character is
+            // refused past that whole character.
+            ("\"é\\🎉\"", "malformed JSON: bad escape at 4"),
+            (
+                "\"é\u{01}\"",
+                "malformed JSON: raw control character in string at 3",
+            ),
+            ("\"é🎉", "malformed JSON: unterminated string at 3"),
+            ("[\"é🎉\",]", "malformed JSON: not a JSON value at 6"),
+            (" \"é\" x", "malformed JSON: trailing characters at 5"),
+            ("\"\\u00é0\"", "malformed JSON: bad \\u escape at 5"),
+            (
+                "\"é\\ud83c\"",
+                "malformed JSON: lone surrogate in string at 8",
+            ),
+        ] {
+            assert_eq!(parse_json_strict(bad).unwrap_err().0, message, "{bad:?}");
+        }
+        // Depth: 64 nested containers parse, 65 are refused, with
+        // a multibyte value at the bottom either way.
+        let at_cap = "[".repeat(64) + "\"é🎉\"" + &"]".repeat(64);
+        assert!(parse_json_strict(&at_cap).is_ok());
+        let past_cap = "[".repeat(65) + "\"é🎉\"" + &"]".repeat(65);
+        assert!(parse_json_strict(&past_cap)
+            .unwrap_err()
+            .0
+            .contains("nesting deeper than 64"));
+    }
+
+    #[test]
+    fn json_entry_caps_exact_and_one_past_byte_indexed() {
+        // Total cap: exactly at it parses, one entry past stops.
+        assert!(parse_json_strict_capped("[\"é\",\"🎉\",0]", Some(3)).is_ok());
+        assert_eq!(
+            parse_json_strict_capped("[\"é\",\"🎉\",0]", Some(2))
+                .unwrap_err()
+                .0,
+            "JSON packet carries more than 2 container entries"
+        );
+        // Store caps, both kinds, exact and one past; a member
+        // crossing both at once is judged by the top level first.
+        let two = "{\"é\":[1],\"b\":2}"; // 2 top members, 3 entries
+        assert!(matches!(parse_json_store_capped(two, 2, 3), Ok(_)));
+        assert!(matches!(
+            parse_json_store_capped(two, 1, 99),
+            Err(CappedJsonError::EntryCap(JsonEntryCap::TopObjectMembers(1)))
+        ));
+        assert!(matches!(
+            parse_json_store_capped(two, 99, 2),
+            Err(CappedJsonError::EntryCap(JsonEntryCap::TotalEntries(2)))
+        ));
+        assert!(matches!(
+            parse_json_store_capped("{\"a\":1,\"b\":2}", 1, 1),
+            Err(CappedJsonError::EntryCap(JsonEntryCap::TopObjectMembers(1)))
+        ));
+        // Damage after the crossing entry is never reached, and a
+        // repeated key one past a cap stops at the cap; malformed
+        // before any crossing stays malformed.
+        assert!(matches!(
+            parse_json_store_capped("{\"a\":1,\"b\":###}", 1, 99),
+            Err(CappedJsonError::EntryCap(_))
+        ));
+        assert!(matches!(
+            parse_json_store_capped("{\"é\":1,\"é\":2}", 1, 99),
+            Err(CappedJsonError::EntryCap(_))
+        ));
+        assert!(matches!(
+            parse_json_store_capped("{\"é\":###,\"b\":2}", 1, 99),
+            Err(CappedJsonError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn canonical_json_escape_spellings_at_the_edges() {
+        // Hand-written spellings: controls, DEL, the BMP top and
+        // both astral ends, four lowercase hex digits each.
+        assert_eq!(
+            canonical_json(
+                &Value::text("\u{0}\u{1f}\u{7f}é\u{ffff}\u{10000}\u{10ffff}"),
+                false
+            )
+            .unwrap(),
+            "\"\\u0000\\u001f\\u007f\\u00e9\\uffff\\ud800\\udc00\\udbff\\udfff\""
+        );
     }
     #[test]
     fn fragment_bytes_splits_like_the_python_reference() {

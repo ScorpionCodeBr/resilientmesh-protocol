@@ -2861,6 +2861,80 @@ limiting against DoS; no PKI/automatic key exchange.
   Kotlin `:core` tests on the JVM, 186 Rust library tests + 48
   vector tests, demo ALL SCENARIOS PASSED; Kotlin live interop and
   the `:app` module not re-run, declared).
+* **The payment queue file gets entry caps, and Rust's JSON parser
+  stops collecting characters (Dec/2026):** response-speed round,
+  simulation only, shared loaded machine, CPU time quoted.
+  (1) The persisted payment queue (Python only; the other three hold
+  no queue file, grep-confirmed) keeps its byte cap, judged first by
+  size, and gains the store's two entry caps in its own arithmetic:
+  top-level list items at `4 * max_intents + 512` (40,512 default)
+  and container entries in total at `40 * max_intents + 65,536`
+  (465,536 -- an honest intent is nine members plus its list item,
+  so a queue at the top cap carries `40 * max_intents + 5,120`, with
+  60,416 entries of slack for extra fields). Exactly at a cap loads;
+  one past is refused intact by the byte cap's mechanism, never
+  trimmed or salvaged, a later save raising `OSError` with the
+  mutation undone; the total error names the cap without inventing
+  a count, the top error names the exact count from the bounded
+  parse. At the 32,065,535-byte cap: some 16.0 million zeros fell
+  from about 2.7 s and 210 MB peak to about 0.6 s and 88 MB refused,
+  some 10.7 million empty objects from about 15.0 s and 827 MB to
+  about 1.1 s and 88 MB, nested zeros about 1.1 s and 213 MB to
+  about 0.7 s and 88 MB; honest full queues unchanged within noise
+  (10,000 intents about 0.33-0.35 s either way). Declared break:
+  shrinking `max_intents` past the multiples refuses the file
+  untouched; raising it back loads the file whole. The whole-file
+  save per mutation was only measured, not changed: about 64-70 ms
+  a save byte-full (5,621 intents, 8.01 MB), about 51-66 ms
+  count-full (10,000, 4.25 MB) -- settling a byte-full queue one by
+  one is, by labelled arithmetic, some 5,621 whole rewrites,
+  roughly 22.5 GB written. A batch API stays an open scope decision,
+  decided neither way here. (2) Rust's hand JSON parser no longer
+  collects a `Vec<char>` first -- the previous entry's dominant
+  remaining cost. It runs byte-indexed over the caller's text,
+  character-boundary safe, entry and depth caps, grammar, surrogates
+  and duplicate keys untouched, and error messages keep the exact
+  character index (converted on the error path only), so nothing
+  visible changed; string escaping also stopped allocating per
+  escaped character. Release, interleaved old/new medians: hostile
+  tiny members at the 33,065,527-byte cap about 163 to 10 ms a load,
+  peak memory about 196 to 35 MB; a huge array at the cap about 229
+  to 46 ms, about 247 to 85 MB; an honest 500-packet load about 14
+  to 10.5 ms; escaping 150,000 characters about 10.2 to 0.8 ms.
+  Equivalence: a differential run against the old parser, 320,029
+  comparisons of values and exact error messages, zero differences;
+  escaping identical over all 1,112,064 scalars; three permanent
+  hand-oracle tests. Residuals: a single string or scalar is still
+  read whole (the caller's byte cap bounds it), entries up to the
+  crossing are still built, and an error position costs one extra
+  linear scan on the error path only. (3) A read-only hostile-cost
+  audit found the wire capped and linear everywhere checked (frame,
+  CBOR, JSON, fragment, table and transport caps, with numbers;
+  fresh main paths in Python: node open on an honest full store
+  about 46.5 ms, send-relay-deliver about 1.02 ms a message, verify
+  about 0.18 ms) and named the next queue, in suggested order: D1,
+  the Python CLI's named-destination split is quadratic in words
+  times neighbors on the message path (64 neighbors, 401 words,
+  about 2.0 s; beacon names are at most 32 characters, so the fix
+  is small, Python only); then D2, the identity/key file has no size
+  cap in any of the four languages (honest 238 bytes; 5,000 copies,
+  1.19 MB, about 482 ms in Python and unbounded -- a 64 KiB size cap
+  plus counting blocks before parsing is proposed), and D4, raw
+  untrusted tokens reach exception messages (a 400,000-character
+  duplicate-key exception measured in Python; Kotlin's store error
+  can retain a token of some 16 MB, read-only inference -- truncate
+  to about 64 characters plus length); then D3, the send APIs have
+  no size cap (an undeliverable packet past 1,000,000 bytes sits in
+  the store; fragmenting copies the whole data before the
+  128-fragment check, 100 MB about 277 ms) -- refusing at the API
+  is a visible behavior change needing a recorded decision, not
+  implemented here. Simulation only -- no radio claim (993 Python
+  tests outside the interop suites plus 23 Python/JavaScript/Rust
+  interop tests, 87 JS wire checks + 149 node checks + 13 transport
+  checks, 189 Rust library tests + 48 vector tests, demo ALL
+  SCENARIOS PASSED; JavaScript and Kotlin code untouched, and the
+  Kotlin `:core` and `:app` suites and Kotlin live interop were not
+  re-run, declared).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

@@ -37,6 +37,8 @@ from rmp.packet import (
     Packet,
     PacketType,
     _b64decode,
+    json_entry_cap_crossed,
+    json_entry_upper_bound,
     json_nesting_too_deep,
 )
 
@@ -386,6 +388,96 @@ def payment_queue_file_load_cap_bytes(max_bytes: int) -> int:
     return 4 * max_bytes + PAYMENT_QUEUE_LOAD_SLACK_BYTES
 
 
+# Declared queue-file entry caps, beside the byte cap above (which
+# is still checked first, by stat, before anything is read), in
+# the packet store's design adapted to this file's actual shape.
+# Bytes alone did not bound startup work: a file at the default
+# byte cap can be ~16.0 million tiny list items or ~10.7 million
+# empty objects, and loading either was measured (Dec/2026,
+# simulation, shared loaded machine, CPU time, indicative) at
+# seconds of CPU -- ~2.7 s and ~210 MB peak for the tiny items,
+# ~15.0 s and ~827 MB for the empty objects -- all to keep at
+# most `max_intents` promises. So two caps on what the file may
+# carry, both scaled to the queue it claims to be:
+#
+# - top-level list items <= 4 * max_intents + 512 (40,512 at the
+#   default), the byte cap's 4x legacy headroom on the count;
+# - container entries in total (every object member and array
+#   item in the file, the top list's included) <=
+#   40 * max_intents + 65,536 (465,536 at the default).
+#
+# The 40 is this file's own arithmetic, not the store's: an intent
+# this software writes is exactly nine object members (the fields
+# of `PaymentIntent.to_dict`, whatever the memo's size -- a
+# maximum-memo intent measured the same nine) plus its one list
+# item, ten entries, so even a queue filled to the top cap with
+# honest intents carries 10 * (4 * max_intents + 512) =
+# 40 * max_intents + 5,120 entries, and the total cap leaves
+# 60,416 entries beyond that for extra fields a hand-edited file
+# may carry (dropped on load, as before). A file this software
+# writes under its own configuration is far inside both (at most
+# `max_intents` items, ten entries each).
+#
+# Exactly at a cap loads normally; one entry past it the file is
+# refused intact, never trimmed to the cap and never salvaged in
+# part -- the same refusal as the byte cap (empty in memory, no
+# quarantine, the file untouched, a later save refused by
+# `_blocked_file_refusal`), because trimming a queue of signed
+# promises in silence is what this queue exists not to do, and
+# trimming it would first pay the parse the caps exist to refuse.
+# Declared break: shrinking `max_intents` past these multiples (a
+# queue written under a far larger configuration, or a
+# pre-budget queue grown past four times the count now
+# configured) refuses the file untouched instead of loading it
+# whole; within the multiples, an over-budget honest queue still
+# loads whole exactly as before, and raising `max_intents` back
+# loads a refused file whole. Python integers do not overflow,
+# so an extreme `max_intents` only makes the caps extreme; the
+# byte cap still bounds the file first.
+#
+# Enforcement is the store's measured hybrid (see rmp/store.py):
+# three C-speed counts bound the total entries
+# (`json_entry_upper_bound`), and only a file whose bound passes
+# the total cap -- the only kind that could be past it, string
+# content included in the bound -- pays the exact token scan,
+# which stops at the crossing entry and builds no parsed
+# structure. An honest full queue's bound is far under the total
+# cap, so it never meets the scan (its load measured unchanged
+# within noise; the hostile files above were refused in ~0.6 s
+# and ~1.1 s of CPU at ~88 MB peak, the file text itself, no
+# parsed structure). One shape difference from the
+# store: this file's top level is a list, and the shared scan's
+# top cap counts a top-level object's members, so the list's cap
+# is judged after the parse instead -- a parse the total cap has
+# already bounded, which makes it one O(1) look at the parsed
+# list. Repeated keys inside an intent object: the scan counts
+# text entries, but a file within the total bound never meets
+# the scan and the platform parser collapses repeats, exactly as
+# this load always behaved; the caps only bound it. Precedence,
+# as in the store: a file both past an entry cap and malformed or
+# too deep can be refused intact rather than quarantined, exactly
+# as a file past the byte cap already was; malformed or deep
+# within the caps is quarantined as it always was. Honest
+# residual: the file is still read whole up to the byte cap, and
+# a file within the entry caps is still parsed whole -- the caps
+# bound that work, they do not stream it.
+def payment_queue_file_top_entry_cap(max_intents: int) -> int:
+    """Most top-level list items a payment queue file for a queue
+    of `max_intents` intents may carry (see the entry-cap comment
+    above). Exactly at the cap loads; one past it is refused
+    intact."""
+    return 4 * max_intents + 512
+
+
+def payment_queue_file_total_entry_cap(max_intents: int) -> int:
+    """Most container entries in total -- every object member and
+    array item, the top list's included -- a payment queue file
+    for a queue of `max_intents` intents may carry (see the
+    entry-cap comment above). Exactly at the cap loads; one past
+    it is refused intact."""
+    return 40 * max_intents + 65_536
+
+
 def _queue_entry_intent(data: object) -> PaymentIntent | None:
     """One queue entry, validated, or None when it is not an intent
     this queue can hold.
@@ -585,6 +677,20 @@ class PaymentQueue:
         return payment_queue_file_load_cap_bytes(self.max_bytes)
 
     @property
+    def file_top_entry_cap(self) -> int:
+        """Declared cap on the queue file's top-level list items:
+        4 * `max_intents` + 512 (see
+        `payment_queue_file_top_entry_cap`)."""
+        return payment_queue_file_top_entry_cap(self.max_intents)
+
+    @property
+    def file_total_entry_cap(self) -> int:
+        """Declared cap on the queue file's container entries in
+        total: 40 * `max_intents` + 65,536 (see
+        `payment_queue_file_total_entry_cap`)."""
+        return payment_queue_file_total_entry_cap(self.max_intents)
+
+    @property
     def queued_bytes(self) -> int:
         """JSON bytes of the intents currently held, expired ones
         pruned first. May exceed `max_bytes` only for a legacy
@@ -647,6 +753,16 @@ class PaymentQueue:
                 pass
             raise
 
+    def _refuse_file(self, message: str) -> None:
+        """Refuse the file at `path` intact: empty in memory, no
+        quarantine, the file untouched, and a later save raises
+        `message` as an OSError instead of writing (see `_save`).
+        One mechanism for the byte cap, both entry caps and the
+        PEM look-alike, so no refusal can drift into trimming or
+        overwriting what another refuses."""
+        self._blocked_file_refusal = message
+        self.last_load_error = message
+
     def _load(self) -> None:
         # The declared load cap, checked by stat before any of the
         # file is read: past it, parsing is unbounded work and
@@ -663,13 +779,12 @@ class PaymentQueue:
         except OSError:
             size = None
         if size is not None and size > self.file_load_cap_bytes:
-            self._blocked_file_refusal = (
+            self._refuse_file(
                 f"payment queue file is {size} bytes, past the "
                 f"{self.file_load_cap_bytes}-byte load cap — refusing "
                 "to read, quarantine, or overwrite it; move or "
                 "shrink it, or raise the queue budget"
             )
-            self.last_load_error = self._blocked_file_refusal
             return
         try:
             text = self.path.read_text(encoding="utf-8")
@@ -686,9 +801,37 @@ class PaymentQueue:
             # A PEM identity file pointed at by mistake: not a
             # corrupt queue, so no quarantine -- and _save must
             # never overwrite it either.
-            self._blocked_file_refusal = "payment queue file looks like a PEM identity file, not a queue — refusing to touch it; point the queue at its own file"
-            self.last_load_error = self._blocked_file_refusal
+            self._refuse_file("payment queue file looks like a PEM identity file, not a queue — refusing to touch it; point the queue at its own file")
             return
+        # The entry caps (see their comment at the top), first
+        # half: only a file whose C-speed entry bound passes the
+        # total cap can be past it, so only that file pays the
+        # exact token scan, which stops at the crossing entry --
+        # no parsed structure, however hostile the file. Before
+        # the depth scan on purpose, as in the packet store: its
+        # bracket walk over millions of shallow empty objects is
+        # the expensive shape, and a depth-first order would let
+        # exactly that shape spend it before the entry caps
+        # refused it. The shared scan's top cap counts a
+        # top-level object's members and this file's top level is
+        # a list, so the list's cap is judged after the parse,
+        # below. The scan stops at the crossing entry, so the
+        # refusal names the cap and never claims a count it did
+        # not finish.
+        if json_entry_upper_bound(text) > self.file_total_entry_cap:
+            if json_entry_cap_crossed(
+                text, self.file_total_entry_cap
+            ) is not None:
+                self._refuse_file(
+                    "payment queue file carries more than "
+                    f"{self.file_total_entry_cap} container entries "
+                    "in total, past the total entry load cap "
+                    "(40 * max_intents + 65,536) — refusing to "
+                    "load, quarantine, or overwrite it; move or "
+                    "shrink it, raise max_intents, or point the "
+                    "queue at its own file"
+                )
+                return
         if json_nesting_too_deep(text):
             # Same cap as the wire and the packet store: a file
             # nested tens of thousands deep crashed construction
@@ -709,6 +852,23 @@ class PaymentQueue:
         except ValueError as exc:
             self._quarantine_corrupt(f"corrupt payment queue file: {exc}")
             return
+        if isinstance(data, list) and len(data) > self.file_top_entry_cap:
+            # The entry caps, second half: this file was within
+            # the total bound (or the exact scan cleared it), so
+            # the parse it just paid was bounded by the total cap,
+            # and the top-level cap is one O(1) look at the parsed
+            # list. The count here is exact, so the refusal may
+            # name it. Refused intact, never trimmed to the cap
+            # and never salvaged in part.
+            self._refuse_file(
+                f"payment queue file carries {len(data)} top-level "
+                f"entries, past the {self.file_top_entry_cap}-entry "
+                "top-level entry load cap (4 * max_intents + 512) "
+                "— refusing to load, quarantine, or overwrite it; "
+                "move or shrink it, raise max_intents, or point "
+                "the queue at its own file"
+            )
+            return
         if not isinstance(data, list):
             self._quarantine_corrupt(
                 "corrupt payment queue file: top level is not a JSON list"
@@ -719,11 +879,12 @@ class PaymentQueue:
         # alone, an expired one with it, and a repeated intent_id
         # keeps the first, as `add` refuses the later duplicate.
         # No budget is enforced here, on purpose: a legacy queue
-        # over the budget but within the load cap loads WHOLE --
-        # trimming it would destroy signed promises in silence --
-        # and `add` simply refuses until settled and expired
-        # intents bring it back under the budget. The honest cost
-        # is that one load within the cap parses the whole file.
+        # over the budget but within the load caps (bytes and
+        # entries) loads WHOLE -- trimming it would destroy
+        # signed promises in silence -- and `add` simply refuses
+        # until settled and expired intents bring it back under
+        # the budget. The honest cost is that one load within the
+        # caps parses the whole file, bounded by them.
         now = time.time()
         for item in data:
             intent = _queue_entry_intent(item)

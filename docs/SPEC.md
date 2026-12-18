@@ -3043,6 +3043,36 @@ then trims its oldest mail, this queue keeps every promise and
 `add` simply refuses until settled and expired intents bring it
 back under the budget.
 
+Bytes alone did not bound startup work, so the file also has two
+declared entry caps (Dec/2026), in the packet store's design
+(section 4.3) adapted to this file's shape: top-level list items
+at `4 * max_intents + 512` (40,512 at the default) and container
+entries in total — every object member and array item, the top
+list's included — at `40 * max_intents + 65,536` (465,536). The 40
+is this file's own arithmetic: an intent this software writes is
+nine object members plus its one list item, ten entries, so even a
+queue filled to the top cap with honest intents carries
+`40 * max_intents + 5,120` entries, and the total cap leaves
+60,416 entries beyond that for extra fields a hand-edited file may
+carry. The byte cap is still judged first, by size, before anything
+is read. Exactly at a cap loads; one entry past either is refused
+intact by the byte cap's own mechanism, never trimmed to the cap
+and never salvaged in part — empty in memory, not quarantined, the
+file untouched, a later save raising `OSError` with the mutation
+undone. The total refusal names the cap without inventing a count
+nobody finished; the top-level one names the exact count, from a
+parse the total cap already bounded. Measured in simulation
+(Dec/2026, shared loaded machine, CPU time, indicative), files at
+the 32,065,535-byte cap: some 16.0 million zeros fell from about
+2.7 s and 210 MB peak to about 0.6 s and 88 MB refused, some 10.7
+million empty objects from about 15.0 s and 827 MB to about 1.1 s
+and 88 MB, nested zeros from about 1.1 s and 213 MB to about 0.7 s
+and 88 MB; honest full queues were unchanged within noise.
+Declared break: shrinking `max_intents` past these multiples
+refuses the file untouched instead of loading it whole; within the
+multiples an over-budget honest queue still loads whole exactly as
+above, and raising `max_intents` back loads a refused file whole.
+
 Corruption is quarantined as in the store. A file that was read but
 is corrupt — not UTF-8, invalid JSON, nesting past 64 levels, or a
 top level that is not a list — is renamed to `<path>.corrupt`
@@ -3087,7 +3117,15 @@ refusal is by `stat` alone, without reading the file, but within
 the cap the file still parses whole once, bounded, not cheap. The
 whole file is rewritten on every mutation, now bounded by the
 budget (a legacy over-budget queue excepted, until it drains); a
-journal or database is post-v1.0. There is no per-payer quota, so
+journal or database is post-v1.0. That whole-file save was measured
+(Dec/2026, simulation, shared loaded machine, CPU time): about
+64–70 ms a save for a byte-full queue (5,621 intents, 8.01 MB) and
+about 51–66 ms for a count-full one (10,000 intents, 4.25 MB), so
+by labelled arithmetic settling a byte-full queue one intent at a
+time is some 5,621 whole rewrites, roughly 22.5 GB written and on
+the order of minutes of CPU. Whether the queue gains a batch API
+for that case is an open scope decision, not yet decided either
+way; no batch API exists today. There is no per-payer quota, so
 one payer can fill the queue with genuine promises and later
 intents are refused — the same trust model as the rest of the
 protocol (section 10), with refusing rather than evicting at least
