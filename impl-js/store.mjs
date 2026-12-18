@@ -24,8 +24,14 @@
 // entries are dropped (not counted as evictions), a future
 // stored_at is clamped to now, and both caps are enforced keeping
 // the newest entries (cap evictions on load do count in
-// `evicted`, and an oversized pre-upgrade queue load-and-trims
-// once, never quarantined for its size); when a clamped entry
+// `evicted`, and an oversized pre-upgrade queue within the
+// declared store-file load cap — 4 * maxBytes + 1,000,000 +
+// 65,536 bytes,
+// checked by stat before any read — load-and-trims once, never
+// quarantined for its size; a file past that cap is refused
+// untouched: not read, parsed, quarantined or overwritten by
+// later saves, the store starts empty, and `lastLoadError`
+// names the actual size and the cap); when a clamped entry
 // survives, the normalized
 // queue is written back during load, so the clamp cannot be
 // undone by a restart and evade expiry (a write-back failure
@@ -52,7 +58,8 @@
 // rewritten on every change: simple and robust at this scale,
 // no locking — one writer at a time, as in Python. A store
 // mutation never throws for I/O: a failed save (full disk, the
-// foreign-PEM refusal) is recorded in `lastSaveError`, the
+// foreign-PEM or over-load-cap refusal) is recorded in
+// `lastSaveError`, the
 // in-memory queue stays authoritative, and the next successful
 // save clears it — the packet was already relayed or queued,
 // so crashing the caller would protect nothing.
@@ -72,6 +79,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -85,6 +93,28 @@ export const DEFAULT_MAX_PACKETS = 500;
 // number — 8 max-size packets or 500 ordinary ones, whichever
 // cap lands first.
 export const DEFAULT_MAX_STORE_BYTES = 8_000_000;
+
+// The declared store-file load cap, the same in all four
+// implementations: 4 * maxBytes + 1,000,000 + 65,536 bytes
+// (33,065,536 at the default budget). An honest current file
+// holds at most maxBytes of encoded packets plus bookkeeping
+// far smaller than that -- except that a single newest packet
+// larger than the whole budget is kept alone, so the 1,000,000
+// term (MAX_PACKET_BYTES, the wire cap in node.mjs; spelled out
+// here to avoid a store/node import cycle) allows one maximum
+// wire packet even under a tiny custom budget, and 64 KiB is
+// bookkeeping slack; without that term the cap could refuse the
+// store's own file. A packet handed to the store API directly,
+// past the wire cap, is not covered (SPEC 4.3). A legacy
+// pre-upgrade queue within the cap still load-and-trims once.
+// Past the cap, reading and parsing the file whole would be
+// unbounded startup work and memory for a queue that cannot
+// be honest, so the size is statted before any read and a
+// file over the cap is refused untouched (see _load). A file
+// of exactly the cap loads.
+export function storeLoadCapBytes(maxBytes) {
+  return 4 * maxBytes + 1_000_000 + 65_536;
+}
 
 // A packet's stored dict and the size charged for it: the UTF-8
 // length of its spaced canonical JSON spelling (Packet.toJson).
@@ -181,12 +211,53 @@ export class PacketStore {
     // The file at `path` is a PEM identity file, not a queue:
     // never quarantine or overwrite it (see _load).
     this._foreignFile = false;
+    // The file at `path` was over the declared load cap at stat
+    // time ({size, cap}), so it was never read: later saves must
+    // not overwrite it either (see _load and _save). Null
+    // otherwise.
+    this._oversizedFile = null;
     if (this.path) this._load();
+  }
+
+  // This store's declared store-file load cap in bytes
+  // (storeLoadCapBytes of its maxBytes).
+  get loadCapBytes() {
+    return storeLoadCapBytes(this.maxBytes);
   }
 
   // -- persistence ----------------------------------------------------
 
   _load() {
+    // Stat before reading: a file past the declared load cap
+    // (storeLoadCapBytes) is never read or parsed — that would
+    // be unbounded startup work and memory — and never
+    // quarantined, renamed or overwritten by later saves
+    // either, since unread contents cannot be judged a corrupt
+    // queue and may be something the user still wants. The
+    // store starts empty and `lastLoadError` names the actual
+    // size and the cap. Exactly the cap loads; within the cap
+    // everything below (PEM refusal, corruption quarantine,
+    // legacy load-and-trim) is unchanged.
+    let size;
+    try {
+      size = statSync(this.path).size;
+    } catch (error) {
+      // As for a read failure below: a missing file is a fresh
+      // store, any other failure starts empty and is recorded.
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR")
+        this.lastLoadError =
+          `could not read store file: ${error?.message ?? String(error)}`;
+      return;
+    }
+    const cap = this.loadCapBytes;
+    if (size > cap) {
+      this._oversizedFile = { size, cap };
+      this.lastLoadError =
+        `store file is ${size} bytes, over the ${cap}-byte load cap — ` +
+        "refusing to read or touch it; move it aside or point the " +
+        "store at its own file";
+      return;
+    }
     let text;
     try {
       text = readFileSync(this.path, "utf8");
@@ -274,8 +345,10 @@ export class PacketStore {
     // newest packet over the byte cap is kept alone), counting
     // cap evictions in `evicted` as add-time evictions are counted.
     // No file-size pre-check quarantines anything: a legitimate
-    // pre-upgrade queue over the byte cap loads and trims once
-    // (parsing it whole that one time), it is not lost.
+    // pre-upgrade queue over the byte cap but within the declared
+    // load cap loads and trims once (parsing it whole that one
+    // time), it is not lost; past the load cap the file was
+    // refused untouched above, never read this far.
     const nowSeconds = this._now() / 1000;
     const clampedKeys = new Set();
     const live = [...collected.entries()]
@@ -346,7 +419,8 @@ export class PacketStore {
   }
 
   // Never throws: a failed save (full disk, unwritable path, the
-  // foreign-PEM refusal) is recorded in `lastSaveError` and the
+  // foreign-PEM or over-load-cap refusal) is recorded in
+  // `lastSaveError` and the
   // in-memory queue stays authoritative; the next successful
   // save clears it. The mutation already happened in memory, and
   // the packet was already relayed or queued by the caller —
@@ -355,6 +429,17 @@ export class PacketStore {
     if (!this.path) return;
     if (this._foreignFile) {
       this.lastSaveError = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file";
+      return;
+    }
+    if (this._oversizedFile) {
+      // Refused unread at load for its size, so its contents are
+      // unknown: a save must not destroy them. The in-memory
+      // queue stays authoritative, as for any failed save.
+      const { size, cap } = this._oversizedFile;
+      this.lastSaveError =
+        `store file is ${size} bytes, over the ${cap}-byte load cap — ` +
+        "refusing to overwrite a file that was never read; move it " +
+        "aside or point the store at its own file";
       return;
     }
     try {

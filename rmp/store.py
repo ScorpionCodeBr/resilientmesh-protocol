@@ -22,7 +22,12 @@ import time
 from pathlib import Path
 from typing import Iterable
 
-from rmp.packet import MAX_JSON_DEPTH, Packet, json_nesting_too_deep
+from rmp.packet import (
+    MAX_JSON_DEPTH,
+    MAX_PACKET_BYTES,
+    Packet,
+    json_nesting_too_deep,
+)
 
 # How long a stored packet stays valid (24h), how many packets fit
 # in storage, and how many encoded bytes they may add up to (limits
@@ -36,6 +41,33 @@ from rmp.packet import MAX_JSON_DEPTH, Packet, json_nesting_too_deep
 DEFAULT_MAX_AGE_SECONDS = 24 * 3600
 DEFAULT_MAX_PACKETS = 500
 DEFAULT_MAX_STORE_BYTES = 8_000_000
+
+# Declared store-file load cap, the same in all four
+# implementations: 4 * max_bytes + 1,000,000 + 64 KiB (33,065,536
+# bytes at the default byte budget). A file this software writes
+# holds at most max_bytes of encoded packets plus per-entry
+# bookkeeping far smaller than the packets -- except that a single
+# newest packet larger than the whole budget is kept alone, so the
+# 1,000,000 term (MAX_PACKET_BYTES, the wire cap) allows one
+# maximum wire packet even under a tiny custom budget, and the
+# 64 KiB is bookkeeping slack; without that term the cap could
+# refuse the store's own file. (A packet handed to the store API
+# directly, past the wire cap, is not covered -- see SPEC 4.3.) A
+# pre-byte-cap legacy queue within the cap still
+# loads and trims once. Past the cap, reading and parsing would be
+# unbounded work and memory at startup -- the caps on the queue
+# only apply after the whole file has been parsed -- so the file
+# is refused by its stat size, before any of it is read (see
+# `_load`).
+STORE_FILE_LOAD_SLACK_BYTES = 65_536
+
+
+def store_file_load_cap_bytes(max_bytes: int) -> int:
+    """Largest store file, in bytes, a store with this encoded-
+    packet byte budget will read at startup (see
+    `STORE_FILE_LOAD_SLACK_BYTES`). A file exactly at the cap
+    loads normally; one byte past it is refused untouched."""
+    return 4 * max_bytes + MAX_PACKET_BYTES + STORE_FILE_LOAD_SLACK_BYTES
 
 
 def same_file_path(a, b) -> bool:
@@ -131,12 +163,43 @@ class PacketStore:
         # The file at `path` is a PEM identity file, not a queue:
         # never quarantine or overwrite it (see _load).
         self._foreign_file = False
+        # The file at `path` is past the declared load cap, so it
+        # was never read: its content is unknown (a runaway queue,
+        # evidence, or a file that was never a queue at all), so
+        # it is never quarantined or overwritten either. Holds the
+        # refusal message, naming the actual size and the cap,
+        # which every later save records in `last_save_error`
+        # instead of writing (see _load and _save).
+        self._oversized_file_refusal: str | None = None
         if self.path and self.path.exists():
             self._load()
 
     # -- persistence ----------------------------------------------------
 
     def _load(self) -> None:
+        # The declared load cap, checked by stat before any of the
+        # file is read: past it, parsing is unbounded work and
+        # memory at startup. A refused file is left exactly as
+        # found -- not read, not quarantined, and never overwritten
+        # by a later save, because unread content may be evidence
+        # or a file that was never a queue (an identity file, for
+        # instance); the operator must move or shrink it. The
+        # store starts empty in memory, with the refusal recorded.
+        # A stat failure falls through to the read below, which
+        # reports unreadable files exactly as it always has.
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            size = None
+        if size is not None and size > self.file_load_cap_bytes:
+            self._oversized_file_refusal = (
+                f"store file is {size} bytes, past the "
+                f"{self.file_load_cap_bytes}-byte load cap — refusing "
+                "to read, quarantine, or overwrite it; move or "
+                "shrink it, or point the store at its own file"
+            )
+            self.last_load_error = self._oversized_file_refusal
+            return
         try:
             text = self.path.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:
@@ -265,11 +328,13 @@ class PacketStore:
         # earlier-inserted entry), the newest entry always kept
         # -- alone over the byte cap if it must be; cap evictions
         # count in `evicted`, like evictions to make room in
-        # `add`. Deliberately no file-size pre-check that
-        # quarantines: a legitimate pre-upgrade queue far over
-        # the byte cap must load and trim once, not be lost. The
-        # honest cost is that one load parses the whole file
-        # before trimming it.
+        # `add`. Oversized is not corrupt, so nothing here is
+        # quarantined for size: a legitimate pre-byte-cap queue
+        # over the byte cap but within the declared file load cap
+        # loads and trims once, not lost -- the honest cost is
+        # that one load parses the whole file before trimming it.
+        # Past the load cap the file was already refused untouched
+        # at the top of `_load`, before any of it was read.
         if self._entries:
             newest = max(
                 enumerate(self._entries),
@@ -331,6 +396,13 @@ class PacketStore:
             return
         if self._foreign_file:
             self.last_save_error = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
+            return
+        if self._oversized_file_refusal is not None:
+            # Never read, so never known to be ours to replace:
+            # the in-memory queue keeps working, the file on disk
+            # stays byte-identical until the operator moves or
+            # shrinks it and the store is created again.
+            self.last_save_error = self._oversized_file_refusal
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -497,6 +569,13 @@ class PacketStore:
             self._save()
             return True
         return False
+
+    @property
+    def file_load_cap_bytes(self) -> int:
+        """Declared cap on the store file this store will read at
+        startup: 4 * `max_bytes` + 1,000,000 + 64 KiB (see
+        `store_file_load_cap_bytes`)."""
+        return store_file_load_cap_bytes(self.max_bytes)
 
     @property
     def stored_bytes(self) -> int:

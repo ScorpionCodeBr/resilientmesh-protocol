@@ -28,8 +28,15 @@
 //! so a restart cannot re-clamp it forever), or exceed either
 //! cap (oldest evicted, newest kept, counted in `evicted`;
 //! expired and malformed entries dropped on load are not
-//! evictions, and an oversized pre-upgrade queue loads and
-//! trims once, never quarantined for its size). Saved files are
+//! evictions, and an oversized pre-upgrade queue within the
+//! load cap ([`store_file_load_cap`]:
+//! `4 * max_bytes + 1_000_000 + 65_536`
+//! bytes, checked from metadata before reading) loads and
+//! trims once, never quarantined for its size; a file past
+//! that cap is refused untouched — not read, quarantined, or
+//! overwritten by a later save — with the size and cap in
+//! `last_load_error`, so startup parse work and memory stay
+//! bounded). Saved files are
 //! owner-only (0600) on Unix. A copy of a stored packet with more
 //! TTL left replaces the stored one, keeping the original
 //! `stored_at` and attempt count; a copy with as much or less
@@ -87,6 +94,35 @@ pub const DEFAULT_MAX_PACKETS: usize = 500;
 /// rewritten whole on every change; ordinary text traffic
 /// never comes near this, it only prices large payloads.
 pub const DEFAULT_MAX_STORE_BYTES: usize = 8_000_000;
+
+/// The largest store file [`PacketStore`] will read at startup
+/// for a given `max_bytes`: `4 * max_bytes + 1_000_000 +
+/// 65_536` bytes (33,065,536 at the default budget), with
+/// saturating arithmetic. An honest file holds at most
+/// `max_bytes` of encoded packets plus much smaller
+/// bookkeeping (keys, destinations, timestamps, attempt
+/// counts) -- except that a single newest packet larger than
+/// the whole budget is kept alone, so the 1,000,000 term
+/// (`MAX_PACKET_BYTES`, the wire cap) allows one maximum wire
+/// packet even under a tiny custom budget, and 64 KiB is
+/// bookkeeping slack; without that term the cap could refuse
+/// the store's own file. A packet handed to the store API
+/// directly, past the wire cap, is not covered (SPEC 4.3). A
+/// legacy queue within the cap still
+/// loads and trims as before; past the cap, reading and
+/// parsing the file whole would be unbounded startup work and
+/// memory priced by whoever planted the file. A file over the
+/// cap is therefore refused from its metadata size alone —
+/// not read, parsed, quarantined, renamed, or overwritten by
+/// a later save — and the refusal is recorded in
+/// `last_load_error`, naming the size and the cap. The same
+/// contract holds in all four implementations.
+pub fn store_file_load_cap(max_bytes: usize) -> u64 {
+    (max_bytes as u64)
+        .saturating_mul(4)
+        .saturating_add(crate::MAX_PACKET_BYTES as u64)
+        .saturating_add(65_536)
+}
 
 // The size a stored packet charges against `max_bytes`: its
 // encoded JSON packet bytes ([`Packet::to_json`], the spaced
@@ -156,6 +192,10 @@ pub struct PacketStore {
     // The file at `path` is a PEM identity file, not a queue:
     // never quarantine or overwrite it (see `load`).
     foreign_file: bool,
+    // `(size, cap)` when the file at `path` was over
+    // `store_file_load_cap` at load: it was not read, and `save`
+    // must never overwrite it either (see `load`).
+    oversized_file: Option<(u64, u64)>,
 }
 
 impl fmt::Debug for PacketStore {
@@ -265,6 +305,7 @@ impl PacketStore {
             quarantined_path: None,
             last_load_error: None,
             foreign_file: false,
+            oversized_file: None,
         };
         if store.path.is_some() {
             store.load();
@@ -325,8 +366,10 @@ impl PacketStore {
     }
 
     /// Why the store file found on load was corrupt, if it was
-    /// (unparseable, empty, or not a JSON object). `None` on a
-    /// clean or missing file.
+    /// (unparseable, empty, or not a JSON object), unreadable,
+    /// a PEM identity file, or over the load cap
+    /// ([`store_file_load_cap`], naming its size and the cap).
+    /// `None` on a clean or missing file.
     pub fn last_load_error(&self) -> Option<&str> {
         self.last_load_error.as_deref()
     }
@@ -379,6 +422,39 @@ impl PacketStore {
         let Some(path) = self.path.clone() else {
             return;
         };
+        // Size first, from metadata, before a single byte is
+        // read: a regular file over the load cap (see
+        // `store_file_load_cap`) is refused untouched — not
+        // read, parsed, quarantined or renamed, and `save`
+        // refuses to overwrite it — because parsing it whole
+        // would be unbounded startup work and memory, and no
+        // honest or within-cap legacy file is that large. A
+        // file exactly at the cap loads. Anything that is not
+        // a regular file (a directory, say) falls through to
+        // the read below and its existing error. One writer at
+        // a time is the store's model, so the size is not
+        // rechecked against a file growing mid-load.
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let cap = store_file_load_cap(self.max_bytes);
+                if meta.len() > cap {
+                    self.oversized_file = Some((meta.len(), cap));
+                    self.last_load_error = Some(format!(
+                        "store file is {} bytes, over the {cap}-byte load cap — refusing to read or touch it; move it aside or point the store at its own file",
+                        meta.len()
+                    ));
+                    return;
+                }
+            }
+            Ok(_) => {}
+            // No file yet is a clean start, not corruption.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.last_load_error =
+                    Some(format!("could not read store file: {error}"));
+                return;
+            }
+        }
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             // No file yet is a clean start, not corruption.
@@ -484,10 +560,10 @@ impl PacketStore {
         // eviction removes the earliest-inserted among the
         // oldest; a single newest packet over the whole byte cap
         // survives alone), counting each cap eviction in
-        // `evicted`. No file-size pre-check quarantines anything:
-        // a legitimate pre-upgrade queue far over the byte cap
-        // loads and trims here, at the one-time cost of parsing
-        // it whole.
+        // `evicted`. The metadata load cap above quarantines
+        // nothing: a legitimate pre-upgrade queue over the byte
+        // cap but within the load cap loads and trims here, at
+        // the one-time cost of parsing it whole.
         let now = self.now_seconds();
         let max_age = self.max_age_seconds;
         let mut clamped_keys: Vec<String> = Vec::new();
@@ -523,7 +599,8 @@ impl PacketStore {
     // returning it: no mutation errors for I/O (see the module
     // docs), the in-memory queue stays authoritative, and the
     // next successful save clears `last_save_error`. The
-    // foreign-PEM refusal is recorded the same way. Nothing
+    // foreign-PEM and oversized-file refusals are recorded the
+    // same way, each with its own message. Nothing
     // retries until the next mutation, so a queue held only in
     // memory on a full disk is still lost on restart —
     // `last_save_error` is the signal.
@@ -536,6 +613,12 @@ impl PacketStore {
                 "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
                     .to_string(),
             );
+            return;
+        }
+        if let Some((size, cap)) = self.oversized_file {
+            self.last_save_error = Some(format!(
+                "store file is {size} bytes, over the {cap}-byte load cap — refusing to overwrite it; move it aside or point the store at its own file"
+            ));
             return;
         }
         match self.write_file(&path) {
@@ -1844,6 +1927,111 @@ mod tests {
             .map(|packet| packet.packet_id.clone())
             .collect();
         assert_eq!(for_dest, expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_cap_exact_loads_one_byte_over_refused_untouched() {
+        // The contract, identical in all four implementations:
+        // 4 * max_bytes + 1_000_000 + 65_536, 33,065,536 default.
+        assert_eq!(store_file_load_cap(DEFAULT_MAX_STORE_BYTES), 33_065_536);
+        assert_eq!(store_file_load_cap(1_000), 1_069_536);
+        let dir = temp_dir("load-cap");
+        let path = dir.join("store.json");
+        let open = |path: &PathBuf| {
+            PacketStore::with_limits_and_bytes(Some(path.clone()), 3600.0, 500, 1_000)
+                .unwrap()
+        };
+        let mut store = open(&path);
+        assert!(store.add(packet("origin-a", "id-1", 5)).unwrap());
+        drop(store);
+        let honest = std::fs::read_to_string(&path).unwrap();
+        let cap = store_file_load_cap(1_000) as usize;
+        // Exactly at the cap loads: the strict parser accepts
+        // trailing whitespace, so padding prices size alone.
+        let exact = format!("{honest}{}", " ".repeat(cap - honest.len()));
+        assert_eq!(exact.len(), cap);
+        std::fs::write(&path, &exact).unwrap();
+        let mut store = open(&path);
+        assert_eq!(store.len().unwrap(), 1);
+        assert_eq!(store.last_load_error(), None);
+        assert_eq!(store.quarantined_path(), None);
+        drop(store);
+        // One byte over: refused from metadata alone — empty in
+        // memory, size and cap named, no quarantine, and a
+        // later save refuses with its own message instead of
+        // overwriting the file.
+        let over = format!("{exact} ");
+        std::fs::write(&path, &over).unwrap();
+        let mut store = open(&path);
+        assert_eq!(store.len().unwrap(), 0);
+        let error = store.last_load_error().unwrap();
+        assert!(error.contains(&(cap + 1).to_string()), "{error}");
+        assert!(error.contains(&cap.to_string()), "{error}");
+        assert!(error.contains("load cap"), "{error}");
+        assert_eq!(store.quarantined_path(), None);
+        assert!(!dir.join("store.json.corrupt").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), over.as_bytes());
+        assert!(store.add(packet("origin-a", "id-2", 5)).unwrap());
+        let save_error = store.last_save_error().unwrap();
+        assert!(save_error.contains("load cap"), "{save_error}");
+        assert!(save_error.contains("refusing to overwrite"), "{save_error}");
+        assert!(!save_error.contains("PEM"), "{save_error}");
+        assert_eq!(std::fs::read(&path).unwrap(), over.as_bytes());
+        assert!(!dir.join("store.json.corrupt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn honest_file_at_full_byte_budget_is_far_under_load_cap() {
+        // A queue filled to exactly max_bytes of encoded packets
+        // writes a file well under the load cap (bookkeeping is
+        // much smaller than the headroom) and reloads whole.
+        let dir = temp_dir("load-cap-honest");
+        let path = dir.join("store.json");
+        let overhead = json_len(&sized_packet("origin-a", "id-a", 5, 0));
+        let budget = 3 * (overhead + 1_000);
+        let open = |path: &PathBuf| {
+            PacketStore::with_limits_and_bytes(Some(path.clone()), 3600.0, 500, budget)
+                .unwrap()
+        };
+        let mut store = open(&path);
+        for label in ["id-a", "id-b", "id-c"] {
+            assert!(store
+                .add(sized_packet("origin-a", label, 5, 1_000))
+                .unwrap());
+        }
+        assert_eq!(store.stored_bytes(), budget);
+        assert!(std::fs::metadata(&path).unwrap().len() < store_file_load_cap(budget));
+        drop(store);
+        let mut reopened = open(&path);
+        assert_eq!(reopened.len().unwrap(), 3);
+        assert_eq!(reopened.stored_bytes(), budget);
+        assert_eq!(reopened.last_load_error(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tiny_budget_store_reloads_its_own_lone_large_packet() {
+        // The 1,000,000 term: one newest packet over the whole
+        // budget is kept alone, so a tiny budget writes a file
+        // far past 4 * max_bytes + 65,536 (here 69,536); one
+        // maximum wire packet plus slack must always fit.
+        let dir = temp_dir("load-cap-lone");
+        let path = dir.join("store.json");
+        let open = |path: &PathBuf| {
+            PacketStore::with_limits_and_bytes(Some(path.clone()), 3600.0, 500, 1_000)
+                .unwrap()
+        };
+        let mut store = open(&path);
+        assert!(store
+            .add(sized_packet("origin-a", "id-big", 5, 300_000))
+            .unwrap());
+        assert!(std::fs::metadata(&path).unwrap().len() > 69_536);
+        drop(store);
+        let mut reopened = open(&path);
+        assert_eq!(reopened.len().unwrap(), 1);
+        assert_eq!(reopened.last_load_error(), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

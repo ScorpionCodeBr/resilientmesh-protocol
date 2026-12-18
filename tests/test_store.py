@@ -5,7 +5,7 @@ import time
 
 from rmp.identity import Identity
 from rmp.packet import Packet, PacketType
-from rmp.store import PacketStore
+from rmp.store import PacketStore, store_file_load_cap_bytes
 from tests.conftest import make_chain, make_node
 
 
@@ -1073,8 +1073,9 @@ def test_store_better_copy_cannot_grow_queue_past_byte_cap():
 def test_store_load_trims_past_byte_cap_without_quarantine(tmp_path):
     """A queue file over the byte cap -- a legitimate pre-upgrade
     file, for instance -- loads and trims once, newest kept and
-    evictions counted. There is no file-size pre-check that
-    quarantines it: oversized is not corrupt."""
+    evictions counted, as long as it is within the declared file
+    load cap (past that it is refused untouched, below). No
+    file-size pre-check quarantines it: oversized is not corrupt."""
     a = Identity.generate("A")
     b = Identity.generate("B")
     now = time.time()
@@ -1220,3 +1221,143 @@ def test_pending_order_is_by_stored_at_not_file_order(tmp_path):
     ]
     assert [p.packet_id for p in store.all_pending()] == expected
     assert [p.packet_id for p in store.pending_for(b.node_id)] == expected
+
+
+# ---------------------------------------------------------------------------
+# Declared store-file load cap (same spec in all four implementations):
+# 4 * max_bytes + 1,000,000 + 64 KiB, checked by stat before any
+# of the file is
+# read. The queue's own caps only apply after the whole file has been
+# parsed, so without this a runaway or hostile file is unbounded work
+# and memory at startup.
+# ---------------------------------------------------------------------------
+
+def _honest_store_bytes(tmp_path, max_bytes):
+    """Bytes of a real one-packet store file, written by the store
+    itself, plus the packet in it."""
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    packet = _packet(a, b.node_id)
+    seed = PacketStore(tmp_path / "seed.json", max_bytes=max_bytes)
+    assert seed.add(packet) is True
+    return (tmp_path / "seed.json").read_bytes(), packet
+
+
+def test_store_file_exactly_at_the_load_cap_loads(tmp_path):
+    """The boundary is inclusive: a valid file padded with trailing
+    whitespace (which the JSON parser accepts) to exactly the cap
+    loads normally, with no error and no quarantine. The fixed
+    numbers are the declared contract, not the code's own formula
+    read back."""
+    assert store_file_load_cap_bytes(8_000_000) == 33_065_536
+    max_bytes = 2_000
+    cap = 1_073_536  # 4 * 2,000 + 1,000,000 + 65,536
+    assert PacketStore(max_bytes=max_bytes).file_load_cap_bytes == cap
+    content, packet = _honest_store_bytes(tmp_path, max_bytes)
+    assert len(content) < cap
+    path = tmp_path / "store.json"
+    path.write_bytes(content + b" " * (cap - len(content)))
+    assert path.stat().st_size == cap
+    store = PacketStore(path, max_bytes=max_bytes)
+    assert [p.packet_id for p in store.all_pending()] == [packet.packet_id]
+    assert store.last_load_error is None
+    assert store.quarantined_path is None
+
+
+def test_store_file_one_byte_past_the_load_cap_is_refused_untouched(tmp_path):
+    """One byte past the cap the file is not read, not quarantined
+    and never overwritten: unread content may be evidence or a file
+    that was never a queue, so the operator must move or shrink it.
+    The store starts empty, both errors name the actual size and
+    the cap, and the in-memory queue keeps working."""
+    max_bytes = 2_000
+    cap = 1_073_536
+    content, _ = _honest_store_bytes(tmp_path, max_bytes)
+    oversized = content + b" " * (cap + 1 - len(content))
+    path = tmp_path / "store.json"
+    path.write_bytes(oversized)
+    store = PacketStore(path, max_bytes=max_bytes)
+    assert store.all_pending() == []
+    assert str(cap + 1) in store.last_load_error
+    assert str(cap) in store.last_load_error
+    assert "load cap" in store.last_load_error
+    assert store.quarantined_path is None
+    assert not (tmp_path / "store.json.corrupt").exists()
+    assert path.read_bytes() == oversized
+
+    # A later mutation works in memory but its save refuses, with
+    # its own clear message -- not the PEM one -- and the file on
+    # disk stays byte-identical.
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    packet = _packet(a, b.node_id)
+    assert store.add(packet) is True
+    assert [p.packet_id for p in store.all_pending()] == [packet.packet_id]
+    assert store.last_save_error == store.last_load_error
+    assert "PEM" not in store.last_save_error
+    assert path.read_bytes() == oversized
+    assert not (tmp_path / "store.json.corrupt").exists()
+
+    # Content is never even looked at: an oversized file that would
+    # be corrupt (and quarantined) within the cap is refused by
+    # size alone and left in place.
+    garbage = tmp_path / "garbage.json"
+    garbage.write_bytes(b"not json " * (cap // 9 + 1))
+    assert garbage.stat().st_size > cap
+    refused = PacketStore(garbage, max_bytes=max_bytes)
+    assert refused.all_pending() == []
+    assert "load cap" in refused.last_load_error
+    assert refused.quarantined_path is None
+    assert not (tmp_path / "garbage.json.corrupt").exists()
+    assert garbage.exists()
+
+
+def test_honest_full_store_file_stays_well_under_the_load_cap(tmp_path):
+    """Why the cap never refuses an honest current file, shown
+    at the worst honest ratio: a queue full of the smallest packets,
+    where per-entry bookkeeping weighs most against the packets.
+    The file is the encoded packets plus a few hundred bytes of
+    bookkeeping per entry -- far under the cap -- and reloads
+    whole."""
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    path = tmp_path / "store.json"
+    store = PacketStore(path, max_packets=100, max_bytes=60_000)
+    for _ in range(120):  # more than fits: the queue ends up full
+        assert store.add(_packet(a, b.node_id)) is True
+    assert len(store) == 100
+    assert store.stored_bytes <= 60_000
+    size = path.stat().st_size
+    assert size <= store.stored_bytes + 100 * 512
+    assert size < store.file_load_cap_bytes // 2
+    reloaded = PacketStore(path, max_packets=100, max_bytes=60_000)
+    assert len(reloaded) == 100
+    assert reloaded.last_load_error is None
+    assert reloaded.quarantined_path is None
+
+
+def test_tiny_budget_store_reloads_its_own_lone_large_packet(tmp_path):
+    """The 1,000,000 term exists for this case: a single newest
+    packet larger than the whole byte budget is kept alone, so a
+    tiny custom budget can write a file far past 4 * max_bytes +
+    64 KiB (here 69,536). One maximum wire packet
+    (MAX_PACKET_BYTES) plus bookkeeping slack must always fit, or
+    the load cap would refuse the store's own file."""
+    a = Identity.generate("A")
+    b = Identity.generate("B")
+    pkt = Packet(
+        type=PacketType.TEXT,
+        origin=a.node_id,
+        origin_pubkey=a.public_key_bytes,
+        destination=b.node_id,
+        payload={"text": "x" * 300_000},
+    )
+    pkt.sign(a.sign)
+    assert len(pkt.to_bytes()) <= 1_000_000  # a legal wire packet
+    path = tmp_path / "store.json"
+    store = PacketStore(path, max_bytes=1_000)
+    assert store.add(pkt) is True
+    assert path.stat().st_size > 69_536  # past the old formula
+    reloaded = PacketStore(path, max_bytes=1_000)
+    assert reloaded.last_load_error is None
+    assert [p.packet_id for p in reloaded.all_pending()] == [pkt.packet_id]

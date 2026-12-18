@@ -5324,8 +5324,10 @@ class Router(
 // value on disk for the next restart to re-clamp), and both caps
 // are enforced keeping the newest
 // entries (cap evictions on load count in `evicted`; a valid
-// pre-upgrade queue past the byte cap loads and trims once, it is
-// never quarantined for its size). Saved
+// pre-upgrade queue past the byte cap but within the store-file
+// load cap loads and trims once, it is never quarantined for its
+// size; a file past that load cap is refused untouched -- see
+// [PacketStore.loadCapBytes]). Saved
 // files are owner-only where POSIX modes exist. A copy of a stored
 // packet with more TTL left replaces the stored one, keeping the
 // original stored_at and attempt count; a copy with as much or less
@@ -5406,6 +5408,37 @@ class PacketStore(
     // grown) before load trims it, and the accounting must not
     // wrap on the way there.
     private var totalBytes: Long = 0
+
+    /**
+     * Most bytes the store file may hold and still be read at
+     * load: `4 * maxBytes + 1,000,000 + 65,536`, so 33,065,536 at
+     * the default budget, the same rule in all four
+     * implementations. It follows the effective budget actually
+     * enforced -- a [maxBytes] below 1 is coerced to 0 where the
+     * caps are applied, so it is coerced the same way here, and a
+     * negative budget still gets the 1,065,536 floor, never a cap
+     * below it. Long, not Int: four times a large Int budget
+     * overflows Int.
+     *
+     * An honest file holds at most [maxBytes] of encoded packets
+     * plus much smaller bookkeeping (a key, destination,
+     * stored_at and attempts per entry) -- except that a single
+     * newest packet larger than the whole budget is kept alone,
+     * so the 1,000,000 term ([MAX_PACKET_BYTES], the wire cap)
+     * allows one maximum wire packet even under a tiny custom
+     * budget, and 64 KiB is bookkeeping slack; without that term
+     * the cap could refuse the store's own file. A packet handed
+     * to the store API directly, past the wire cap, is not
+     * covered (SPEC 4.3). A legacy pre-upgrade queue
+     * within the cap still loads and trims to the caps exactly as
+     * before. Past the cap the file is not read at all -- without
+     * this bound a hand-grown or hostile file was an unbounded
+     * startup parse and memory cost, paid whole before any cap
+     * could trim it. A file of exactly this many bytes loads; one
+     * byte more is refused untouched (see load).
+     */
+    val loadCapBytes: Long =
+        4L * maxBytes.coerceAtLeast(0) + MAX_PACKET_BYTES + 65_536L
 
     /**
      * Encoded JSON bytes currently queued (the sum charged
@@ -5514,13 +5547,15 @@ class PacketStore(
         private set
 
     /**
-     * Why the store file found at load was corrupt, or null when
-     * the file was missing (first run) or loaded cleanly. Set
-     * whenever load found corruption — the file existed but did
-     * not parse as a JSON object (an empty file counts) — whether
-     * or not the quarantine rename below succeeded, so the caller
-     * can surface that queued packets may have been lost instead
-     * of the store silently starting empty.
+     * Why the store file found at load was not loaded, or null
+     * when the file was missing (first run) or loaded cleanly.
+     * Set whenever load found corruption — the file existed but
+     * did not parse as a JSON object (an empty file counts) —
+     * whether or not the quarantine rename below succeeded, and
+     * likewise for an unreadable file, a PEM identity file, or a
+     * file past [loadCapBytes] (naming its size and the cap), so
+     * the caller can surface that queued packets may have been
+     * lost instead of the store silently starting empty.
      */
     @Volatile
     var lastLoadError: String? = null
@@ -5543,6 +5578,13 @@ class PacketStore(
     // never quarantine or overwrite it (see load).
     private var foreignFile: Boolean = false
 
+    // The file at `path` was past loadCapBytes at load, and this
+    // is the size measured then: it was never read, so never
+    // quarantine or overwrite it either (see load). Kept apart
+    // from foreignFile so a refused save names the real reason,
+    // never the PEM one.
+    private var oversizedFileBytes: Long? = null
+
     init {
         if (path != null) load()
     }
@@ -5554,6 +5596,27 @@ class PacketStore(
         // Missing file: first run, a clean empty start — no error,
         // no quarantine.
         if (!Files.exists(file)) return
+        // The length, before a single byte is read: past the load
+        // cap the file is refused untouched -- not read, not
+        // parsed, not quarantined or renamed, and no later save
+        // overwrites it (see save) -- because its content was
+        // never examined, so it is neither known corrupt nor
+        // known ours to replace; it may be a queue written under
+        // a far larger budget, recoverable by raising this one.
+        // Exactly the cap loads. Within it, load is unchanged.
+        val fileBytes = try {
+            Files.size(file)
+        } catch (e: Exception) {
+            // Unmeasurable is unreadable, not corrupt: the same
+            // recorded empty start as a failed read below.
+            lastLoadError = "could not read store file: ${e.message ?: e}"
+            return
+        }
+        if (fileBytes > loadCapBytes) {
+            oversizedFileBytes = fileBytes
+            lastLoadError = "store file is $fileBytes bytes, past the $loadCapBytes-byte load cap — refusing to read or touch it; move or shrink it, or raise the store byte budget"
+            return
+        }
         val text = try {
             // readAllBytes + String, not Files.readString: the same
             // one-code-path rule as Identity.load (readString is a
@@ -5683,10 +5746,11 @@ class PacketStore(
         // newest packet larger than the whole byte cap loads alone
         // instead of being dropped. Survivors keep their original
         // insertion order, and cap evictions count in `evicted`.
-        // No file-size pre-check quarantines an oversized queue: a
-        // legitimate pre-upgrade file parses whole once -- that
-        // one-time parse cost is the declared residual -- and
-        // trims here.
+        // Within the load cap no size check quarantines an
+        // oversized queue: a legitimate pre-upgrade file parses
+        // whole once and trims here. A file past the load cap
+        // never reaches this point (see the check at the top of
+        // load), so that one-time parse is bounded too.
         val newest = entries.entries.withIndex()
             .maxWithOrNull(
                 compareBy<IndexedValue<Map.Entry<Pair<String, String>, Entry>>> {
@@ -5754,6 +5818,15 @@ class PacketStore(
         val file = path ?: return
         if (foreignFile) {
             lastSaveError = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
+            return
+        }
+        oversizedFileBytes?.let { fileBytes ->
+            // Never read at load, so never ours to replace: the
+            // in-memory queue stays authoritative and every save
+            // refuses with this reason of its own, until the
+            // operator moves or shrinks the file (or raises the
+            // budget) and restarts.
+            lastSaveError = "store file is $fileBytes bytes, past the $loadCapBytes-byte load cap — refusing to overwrite it; move or shrink it, or raise the store byte budget"
             return
         }
         try {

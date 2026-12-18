@@ -331,8 +331,9 @@ milliseconds, at its header or at the entry that crosses.
 What the cap does not bound is stated plainly: work proportional to
 the bytes themselves (a near-cap packet of long strings still costs
 its 1,000,000 bytes to read, hash and verify, and an escape-dense
-string costs its escapes), and the size of a local store or queue
-file at load, which has no declared cap yet. The exact boundary
+string costs its escapes). The size of a local store file at load
+has its own declared cap (section 4.3); the payment queue file
+does not yet, for the reason stated there. The exact boundary
 (1,024 decodes, 1,025 is malformed, nested, in CBOR keys, as many
 small containers, and with structural-looking strings) is pinned by
 the same constructed cases in all four implementations, in each
@@ -671,10 +672,10 @@ neighbor sent something (discovery) or via an explicit attempt
   existing `max_packets` rule: Python, JavaScript and Rust refuse a
   byte cap below 1, while a directly built Kotlin store coerces it
   to 0 — "the newest only", never a crash and never unbounded.
-  Load applies both caps, newest kept and evictions counted, with
-  deliberately no file-size pre-check: a legitimate pre-upgrade
-  queue far over the byte cap loads and trims once instead of being
-  quarantined and lost. The save-error contract is now the same in
+  Load applies both caps, newest kept and evictions counted: a
+  legitimate pre-upgrade queue over the byte cap but within the
+  store-file load cap declared below loads and trims once instead
+  of being quarantined and lost. The save-error contract is now the same in
   all four — it used to diverge, Python and JavaScript raising from
   the mutating call while Kotlin recorded the failure and the Rust
   node discarded the store's error, so a full disk crashed the
@@ -701,9 +702,52 @@ neighbor sent something (discovery) or via an explicit attempt
   held only in memory on a full disk is lost on restart, the
   recorded save error is the only signal, and nothing retries the
   save until the next mutation. And the one-time load of a
-  pre-upgrade oversized file parses it whole before trimming it.
+  pre-upgrade oversized file within the load cap parses it whole
+  before trimming it.
   Pinned by the behavioral conformance matrix (byte budget, better
   copy, load trim and full-disk cases).
+* Fixed (Dec/2026, all four implementations): the store file has a
+  declared load cap, checked by file size before any of it is read:
+  `4 * max_bytes + 1,000,000 + 65,536` bytes — 33,065,536 at the
+  default 8,000,000-byte budget. The queue's own count and byte
+  caps only apply after the whole file has been parsed, so without
+  this a runaway, hand-grown or hostile file was unbounded startup
+  work and memory: measured (Dec/2026, shared reference machine,
+  so the seconds are indicative, not a benchmark), a 33,348,890-byte
+  file of 48,000 entries cost roughly 9 to 19 seconds to parse in
+  the Python reference, against under a millisecond to refuse it by
+  size — and that file is past the declared default cap. The formula
+  is headroom, not a fit: an honest file holds at most the byte
+  budget of encoded packets plus much smaller bookkeeping, except
+  that a single newest packet larger than the whole budget is kept
+  alone (above), so the 1,000,000 term — the wire packet cap,
+  section 2.2 — allows one maximum wire packet even under a tiny
+  custom budget, and 64 KiB is bookkeeping slack; without that term
+  the cap could refuse the store's own file, a case pinned by test
+  in all four implementations. A file of exactly the cap loads. One
+  byte past it, the file is refused untouched: not read, not parsed,
+  not quarantined or renamed, and no later save overwrites it —
+  unread contents are neither known corrupt nor known ours to
+  replace, and may be a queue written under a far larger budget.
+  The store starts empty in memory, the load error names the actual
+  size and the cap, and every later save refuses with that reason of
+  its own (never the foreign-PEM one) until the operator moves or
+  shrinks the file, or raises the budget, and restarts. Within the
+  cap, load is unchanged: PEM refusal, corruption quarantine, and a
+  legacy pre-byte-cap queue loading and trimming once. No wire
+  format or store-file format changed. Honest limits: the size is
+  measured once, before reading — one writer at a time is the
+  store's model, so a file growing mid-load under a second writer is
+  not rechecked; a packet handed to the store API directly, past
+  the 1,000,000-byte wire cap no node path accepts, can still write
+  a file a tiny budget then refuses at load (refused untouched, not
+  lost); and work within the cap is bounded, not cheap — a file at
+  the cap still parses whole once. The payment queue file remains
+  without a load cap, deliberately for now: no count or byte budget
+  exists for queued intents yet, so a load cap alone could refuse a
+  queue the software itself legitimately grew; the intent budget and
+  its load cap must land together, and that is the next named queue
+  item, not a hidden gap.
 * Fixed (Dec/2026, all four implementations): pending packets read
   oldest first by `stored_at`, ties in the order the entries
   arrived in — the same tie rule eviction uses. Retrieval used to

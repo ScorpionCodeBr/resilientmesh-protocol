@@ -925,4 +925,136 @@ class PacketStoreTest {
         assertEquals(expected, store.allPending().map { it.packetId })
         assertEquals(expected, store.pendingFor(bob.nodeId).map { it.packetId })
     }
+
+    @Test
+    fun `store file of exactly the load cap loads`() {
+        // The four-language load cap, 4 * maxBytes + 1,000,000 +
+        // 65,536: the
+        // default spelled out, a negative budget coerced to the
+        // effective 0 the caps enforce (so the 1,065,536 floor,
+        // below it), and a budget whose quadruple overflows Int
+        // still exact in Long.
+        assertEquals(33_065_536L, PacketStore().loadCapBytes)
+        assertEquals(1_065_536L, PacketStore(maxBytes = -5).loadCapBytes)
+        assertEquals(8_591_000_124L, PacketStore(maxBytes = Int.MAX_VALUE).loadCapBytes)
+
+        // A small budget keeps the boundary cheap to reach: an
+        // honest file padded with trailing whitespace (which the
+        // parser accepts) to exactly the cap still loads whole,
+        // no error, no quarantine -- the cap refuses past itself,
+        // not at itself.
+        val dir = Files.createTempDirectory("rmp-store-load-cap-exact")
+        val path = dir.resolve("store.json")
+        val queued = packet("at the cap")
+        assertTrue(storeAt(path, maxBytes = 1_000).add(queued))
+        val cap = 1_069_536L // 4 * 1,000 + 1,000,000 + 65,536
+        val honest = Files.readAllBytes(path)
+        assertTrue(honest.size < cap)
+        Files.write(path, honest + " ".repeat((cap - honest.size).toInt()).toByteArray())
+        assertEquals(cap, Files.size(path))
+
+        val store = storeAt(path, maxBytes = 1_000)
+        assertEquals(cap, store.loadCapBytes)
+        assertEquals(listOf(queued.packetId), store.allPending().map { it.packetId })
+        assertNull(store.lastLoadError)
+        assertNull(store.quarantinedPath)
+    }
+
+    @Test
+    fun `store file one byte past the load cap is refused untouched`() {
+        // One byte past the cap the file is not read at all, even
+        // though this one would parse: the bound is on the length
+        // measured before reading, or a hand-grown file is an
+        // unbounded startup parse again. Never examined means
+        // never quarantined, renamed or overwritten either -- it
+        // may be a queue written under a far larger budget -- so
+        // the store starts empty, names the size and the cap, and
+        // every later save refuses with that reason of its own
+        // while the in-memory queue stays alive.
+        val dir = Files.createTempDirectory("rmp-store-load-cap-past")
+        val path = dir.resolve("store.json")
+        assertTrue(storeAt(path, maxBytes = 1_000).add(packet("never read back")))
+        val cap = 1_069_536L // 4 * 1,000 + 1,000,000 + 65,536
+        val honest = Files.readAllBytes(path)
+        Files.write(path, honest + " ".repeat((cap + 1 - honest.size).toInt()).toByteArray())
+        val before = Files.readAllBytes(path)
+        assertEquals(cap + 1, Files.size(path))
+
+        val store = storeAt(path, maxBytes = 1_000)
+        assertEquals(0, store.size())
+        assertNotNull(store.lastLoadError)
+        assertTrue(store.lastLoadError!!.contains((cap + 1).toString()))
+        assertTrue(store.lastLoadError!!.contains(cap.toString()))
+        assertNull(store.quarantinedPath)
+        assertTrue(before.contentEquals(Files.readAllBytes(path)))
+
+        // A later mutation queues in memory and its save refuses:
+        // recorded, naming the load cap rather than the PEM
+        // refusal, the file byte-for-byte what it was, and no
+        // quarantine or temp file left beside it.
+        val queued = packet("queued anyway")
+        assertTrue(store.add(queued))
+        assertEquals(listOf(queued.packetId), store.allPending().map { it.packetId })
+        assertNotNull(store.lastSaveError)
+        assertTrue(store.lastSaveError!!.contains((cap + 1).toString()))
+        assertTrue(store.lastSaveError!!.contains(cap.toString()))
+        assertFalse(store.lastSaveError!!.contains("PEM"))
+        assertTrue(before.contentEquals(Files.readAllBytes(path)))
+        Files.list(dir).use { listing ->
+            assertEquals(
+                listOf("store.json"),
+                listing.map { it.fileName.toString() }.toList(),
+            )
+        }
+    }
+
+    @Test
+    fun `honest queue at the byte budget reloads well under the load cap`() {
+        // Why the cap never refuses an honest file, measured: a
+        // queue charged exactly its whole byte budget -- the most
+        // a store under that budget writes, bookkeeping included
+        // on disk -- lands far under the load cap and
+        // reloads entire, no eviction, no error.
+        val dir = Files.createTempDirectory("rmp-store-load-cap-honest")
+        val path = dir.resolve("store.json")
+        val packets = (0..3).map { packet("$it" + "x".repeat(20_000)) }
+        val budget = packets.sumOf { it.toJsonBytes().size }
+        val store = storeAt(path, maxBytes = budget)
+        for (queued in packets) {
+            assertTrue(store.add(queued))
+            nowMs += 1_000
+        }
+        assertEquals(0, store.evicted)
+        assertEquals(budget.toLong(), store.storedBytes)
+        assertTrue(Files.size(path) < store.loadCapBytes)
+
+        val reloaded = storeAt(path, maxBytes = budget)
+        assertEquals(
+            packets.map { it.packetId },
+            reloaded.allPending().map { it.packetId },
+        )
+        assertEquals(budget.toLong(), reloaded.storedBytes)
+        assertEquals(0, reloaded.evicted)
+        assertNull(reloaded.lastLoadError)
+        assertNull(reloaded.quarantinedPath)
+    }
+
+    @Test
+    fun `tiny budget store reloads its own lone large packet`() {
+        // The 1,000,000 term: one newest packet over the whole
+        // budget is kept alone, so a tiny budget writes a file far
+        // past 4 * maxBytes + 65,536 (here 69,536); one maximum
+        // wire packet plus slack must always fit.
+        val dir = Files.createTempDirectory("rmp-store-load-cap-lone")
+        val path = dir.resolve("store.json")
+        val queued = packet("x".repeat(300_000))
+        assertTrue(storeAt(path, maxBytes = 1_000).add(queued))
+        assertTrue(Files.size(path) > 69_536L)
+        val reloaded = storeAt(path, maxBytes = 1_000)
+        assertNull(reloaded.lastLoadError)
+        assertEquals(
+            listOf(queued.packetId),
+            reloaded.allPending().map { it.packetId },
+        )
+    }
 }

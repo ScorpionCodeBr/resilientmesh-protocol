@@ -51,7 +51,11 @@ import {
   linkNodes,
   unlinkNodes,
 } from "./node.mjs";
-import { DEFAULT_MAX_STORE_BYTES, PacketStore } from "./store.mjs";
+import {
+  DEFAULT_MAX_STORE_BYTES,
+  PacketStore,
+  storeLoadCapBytes,
+} from "./store.mjs";
 import {
   INFINITY_METRIC,
   LINK_COST,
@@ -4212,6 +4216,125 @@ check("store load trims past the byte cap without quarantine", () => {
     assert.equal(tiny.evicted, 2);
     assert.equal(tiny.storedBytes, jsonPacketBytes(big));
     assert.ok(tiny.storedBytes > tiny.maxBytes);
+  });
+});
+
+check("store load cap: exact cap loads, cap+1 refused untouched", () => {
+  // The declared cap, pinned as literals from the contract
+  // (4 * maxBytes + 1,000,000 + 65,536), not recomputed.
+  assert.equal(storeLoadCapBytes(DEFAULT_MAX_STORE_BYTES), 33_065_536);
+  assert.equal(new PacketStore().loadCapBytes, 33_065_536);
+  assert.equal(storeLoadCapBytes(2_000), 1_073_536);
+  withTempDir((dir) => {
+    let nowMs = 1_700_000_000_000;
+    const now = () => nowMs;
+    const { b, packets } = storeTestPackets(["queued"]);
+    const packet = packets[0];
+    const base = JSON.stringify({
+      [`${packet.origin}:${packet.packet_id}`]: {
+        destination: b.nodeId,
+        packet: packet.toDict(),
+        stored_at: nowMs / 1000 - 100,
+        attempts: 0,
+      },
+    });
+    // A valid queue padded with trailing whitespace (which the
+    // strict parser accepts) to exactly the cap of a small
+    // budget loads cleanly: the cap refuses only past itself.
+    const maxBytes = 2_000;
+    const cap = 1_073_536;
+    const exact =
+      base + " ".repeat(cap - Buffer.byteLength(base, "utf8"));
+    assert.equal(Buffer.byteLength(exact, "utf8"), cap);
+    const exactPath = join(dir, "exact.json");
+    writeFileSync(exactPath, exact, "utf8");
+    const loaded = new PacketStore({ path: exactPath, maxBytes, now });
+    assert.equal(loaded.loadCapBytes, cap);
+    assert.equal(loaded.lastLoadError, null);
+    assert.equal(loaded.quarantinedPath, null);
+    assert.deepEqual(
+      loaded.allPending().map((pending) => pending.packet_id),
+      [packet.packet_id],
+    );
+
+    // One byte past the cap: refused by stat before any read —
+    // empty store, the error names the actual size and the cap,
+    // and the file is neither quarantined nor renamed.
+    const overPath = join(dir, "over.json");
+    const over = Buffer.from(exact + " ", "utf8");
+    writeFileSync(overPath, over);
+    const refused = new PacketStore({ path: overPath, maxBytes, now });
+    assert.equal(refused.size, 0);
+    assert.ok(refused.lastLoadError.includes(String(cap + 1)));
+    assert.ok(refused.lastLoadError.includes(String(cap)));
+    assert.match(refused.lastLoadError, /load cap/);
+    assert.equal(refused.quarantinedPath, null);
+    assert.equal(existsSync(`${overPath}.corrupt`), false);
+    assert.deepEqual(readFileSync(overPath), over);
+    // Later mutations keep working in memory but never overwrite
+    // the unread file; the save error is its own over-cap
+    // message, not the foreign-PEM one.
+    assert.equal(refused.add(packet), true);
+    assert.equal(refused.size, 1);
+    assert.match(refused.lastSaveError, /load cap/);
+    assert.match(refused.lastSaveError, /refusing to overwrite/);
+    assert.doesNotMatch(refused.lastSaveError, /PEM/);
+    assert.deepEqual(readFileSync(overPath), over);
+    assert.equal(refused.remove(packet.packet_id, packet.origin), true);
+    assert.deepEqual(readFileSync(overPath), over);
+    assert.equal(existsSync(`${overPath}.corrupt`), false);
+
+    // An honest store filled to near a small byte budget writes
+    // a file far under its load cap and reloads whole.
+    const { packets: queued } = storeTestPackets(
+      ["a", "b", "c"].map((ch) => ch.repeat(1_000)),
+    );
+    const sizes = queued.map(jsonPacketBytes);
+    const budget = sizes[1] + sizes[2] + 100;
+    const honestPath = join(dir, "honest.json");
+    const honest = new PacketStore({
+      path: honestPath,
+      maxBytes: budget,
+      now,
+    });
+    for (const entry of queued) {
+      assert.equal(honest.add(entry), true);
+      nowMs += 1_000;
+    }
+    assert.equal(honest.storedBytes, sizes[1] + sizes[2]);
+    assert.ok(budget - honest.storedBytes <= 100);
+    assert.ok(statSync(honestPath).size < storeLoadCapBytes(budget));
+    const reloaded = new PacketStore({
+      path: honestPath,
+      maxBytes: budget,
+      now,
+    });
+    assert.equal(reloaded.lastLoadError, null);
+    assert.equal(reloaded.quarantinedPath, null);
+    assert.deepEqual(
+      reloaded.allPending().map((pending) => pending.packet_id),
+      [queued[1].packet_id, queued[2].packet_id],
+    );
+  });
+});
+
+check("store load cap: tiny budget reloads its own lone large packet", () => {
+  // The 1,000,000 term: one newest packet over the whole budget
+  // is kept alone, so a tiny budget writes a file far past
+  // 4 * maxBytes + 65,536 (here 69,536); one maximum wire packet
+  // plus slack must always fit.
+  withTempDir((dir) => {
+    const { packets } = storeTestPackets(["x".repeat(300_000)]);
+    const path = join(dir, "lone.json");
+    const store = new PacketStore({ path, maxBytes: 1_000 });
+    assert.equal(store.add(packets[0]), true);
+    assert.ok(statSync(path).size > 69_536);
+    const reloaded = new PacketStore({ path, maxBytes: 1_000 });
+    assert.equal(reloaded.lastLoadError, null);
+    assert.deepEqual(
+      reloaded.allPending().map((pending) => pending.packet_id),
+      [packets[0].packet_id],
+    );
   });
 });
 
