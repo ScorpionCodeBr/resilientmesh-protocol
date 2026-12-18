@@ -469,6 +469,88 @@ expectMalformed("nesting deeper than 64 is malformed", () => {
   });
 }
 
+// The number scanner, measured before it was suspected (Dec/2026):
+// parseNumber matches its pattern against text.slice(pos), which
+// would be quadratic if the slice copied the remainder per number.
+// It does not, on either engine this code can run on: a wire packet
+// at both caps (1,023 small numbers, then a string filling the
+// 1,000,000-byte frame) parsed in ~1-2 ms through
+// Packet.fromJsonBytes -- copying the ~1 MB remainder 1,023 times
+// cannot take 2 ms -- and an uncapped store-shaped array of zeros
+// grew roughly linearly, not fourfold per doubling (128k/256k/512k/
+// 1M/2M characters: ~133/83/109/378/425 ms best-of-five on a loaded
+// shared machine, Node 24; Bun/JavaScriptCore the same shape). The
+// other token scanners measured linear too: escapes, whitespace,
+// literals, small strings, and the pattern itself refuses hostile
+// spellings (a 1 MB digit run ending in ".", ".x" or "e+") in under
+// a millisecond, no backtracking blowup. So the scanner stays as it
+// is; what is pinned here is the grammar, against the platform
+// parser as the independent oracle, and the linear cost, with a
+// bound only a copying slice could cross. The honest residual: the
+// parser is linear with a large constant (JSON.parse read the same
+// 1 MB zeros in ~16 ms), so a store file at its byte cap filled
+// with tiny tokens is seconds of synchronous CPU at startup --
+// bounded by the byte cap, not by an entry cap, and an entry cap
+// for the store is a four-implementation design decision, not a
+// scanner fix.
+check("JSON number grammar agrees with the platform parser", () => {
+  const valid = [
+    "0", "-0", "123", "-123", "9007199254740991", "-9007199254740991",
+    "0.5", "-0.0", "5.0", "1e10", "1E+10", "1e-10", "1.5e-3", "0e0",
+    "1e999", "1e-999", "123.456e789", "0.000001",
+  ];
+  for (const text of valid) {
+    // Where the semantics coincide the values are identical, -0
+    // and the overflowed exponent included; a float spelling
+    // arrives wrapped, which is this parser's declared difference.
+    assert.equal(unwrap(parseJsonStrict(text)), JSON.parse(text), text);
+    // The same number at other offsets -- after whitespace, a
+    // string, nested -- is the same number: position is not an input.
+    assert.equal(unwrap(parseJsonStrict(`  [${text}]`)[0]), JSON.parse(text), text);
+    assert.equal(
+      unwrap(parseJsonStrict(`{"s":"${"x".repeat(1000)}","n":[${text}]}`).n[0]),
+      JSON.parse(text),
+      text,
+    );
+  }
+  const invalid = [
+    "01", "-01", "+1", ".5", "1.", "1e", "1e+", "1e++1", "--1", "-",
+    "0x10", "1..2", "1a", "1_000", "NaN", "Infinity", "-Infinity",
+    "1e1.5", "[1 2]", "[1,]", "١", "１", "1 2", "[01]", '{"a":1.}',
+  ];
+  for (const text of invalid) {
+    assert.throws(() => JSON.parse(text), SyntaxError, text); // the oracle refuses it too
+    assert.throws(() => parseJsonStrict(text), Malformed, text);
+  }
+  // The declared divergences from JSON.parse, each pinned above or
+  // in the digit-cap checks: float spellings stay CborFloat, an
+  // integer past the safe range stays exact instead of rounding,
+  // and an integer past 4,300 digits is malformed where the
+  // platform parser answers Infinity.
+  assert.ok(parseJsonStrict("5.0") instanceof CborFloat);
+  assert.equal(parseJsonStrict("9007199254740993"), 9007199254740993n);
+  assert.equal(JSON.parse("9007199254740993"), 9007199254740992);
+  assert.equal(JSON.parse("9".repeat(4301)), Infinity);
+});
+check("many small JSON numbers cost linear time, not a copy each", () => {
+  // 256,000 numbers in 512,001 characters, the store file's
+  // uncapped shape: a slice that copied the remainder per number
+  // would move ~65 GB here and take seconds; the linear scanner
+  // measured ~109 ms best-of-five on a loaded machine. The bound
+  // is generous for a loaded machine and still far under what
+  // copying costs; the parsed value is asserted, not just the time.
+  const text = "[" + "0,".repeat(255_999) + "7]";
+  let best = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const started = performance.now();
+    const items = parseJsonStrict(text);
+    best = Math.min(best, performance.now() - started);
+    assert.equal(items.length, 256_000);
+    assert.equal(items.at(-1), 7);
+  }
+  assert.ok(best < 2000, `256k-number array took ${best.toFixed(1)} ms`);
+});
+
 expectMalformed("coerced ttl (text) in CBOR packet is malformed", () => {
   const map = decodeCbor(goodPacket);
   map.set(6, "5");

@@ -2694,6 +2694,70 @@ limiting against DoS; no PKI/automatic key exchange.
   85 JS wire checks + 146 node checks + 13 transport checks, demo
   ALL SCENARIOS PASSED; the Rust and Kotlin unit suites were
   untouched and not re-run, nor was Kotlin live interop).
+* **A full store file no longer costs minutes at startup
+  (Dec/2026):** response-speed round, two real quadratic defects
+  fixed and one suspicion measured away; numbers from a shared,
+  loaded machine, indicative, simulation only. (1) Rust store
+  load was quadratic three times over -- each rekeyed entry found
+  by scanning the queue, cap enforcement rescanning, re-summing
+  and memmoving per evicted victim, and the clamped-key check
+  testing every key against every survivor. The file cap admits
+  some 97,000 minimal packets against a 500-packet queue:
+  measured release, 20,000 entries took 10,517 ms to load against
+  about 0.6 s to parse, some four minutes extrapolated at the
+  cap, before the node answers anything. Indexed/sorted once:
+  20,000 entries 692 ms, 96,000 entries (32.5 MB) 5,499 ms
+  against 2,302 ms parse-only, linear. Equivalence: survivors,
+  order and eviction count held against the naive one-at-a-time
+  loop as oracle over 400 deterministic rounds (ties, protected
+  oldest, absent protected key, one packet past the byte cap),
+  plus rekey/trim behavior. (2) Python triggered route updates
+  rebuilt the whole per-destination emission map on every entry
+  check: one advertisement at both declared caps at once (a full
+  1,024-route table retracting, 512 recorded destinations)
+  measured roughly 415 ms of CPU even when the spent budget then
+  suppressed it whole, now 54 ms -- the map is pruned once per
+  advertisement and each check prunes only the destination it
+  judges, so every verdict is the old one (600 steps against the
+  old rule as an independent oracle, a structural one-walk check,
+  emissions unchanged). The remaining cost is declared, not
+  hidden: chunks are still signed linearly before a spent budget
+  suppresses them. Parity was checked, not assumed: JavaScript
+  and Kotlin already prune once per advertisement into a hash
+  map, and Rust prunes once with a bounded vector scan (1,024
+  entries against 512 recorded destinations measured about
+  4.3-4.5 ms under load) -- Python was the only outlier, so no
+  untested Kotlin change was shipped. (3) JavaScript's number
+  scanner, suspected of copying the text remainder per number,
+  was proved linear on both engines it can run on (wire packet at
+  both caps about 1.4-2.3 ms; an uncapped store-shaped array
+  growing roughly linearly, not fourfold per doubling); a sticky
+  pattern showed no reliable gain and was not applied. What is
+  pinned instead: the number grammar against the platform parser
+  as oracle, and a linear-cost regression bound only a copying
+  slice could cross. Honest residuals and the named next queue:
+  the store file is byte-capped, not entry-capped, in every
+  implementation -- a cap-sized file of tiny tokens is still
+  seconds of synchronous CPU at startup (the JavaScript parser is
+  linear with a constant roughly 10-15x the platform parser; Rust
+  memory amplification at the cap unmeasured), and an entry cap
+  is a four-implementation design decision, recommended, not
+  silently taken here; Kotlin's load-time cap eviction still has
+  the one-at-a-time quadratic shape Rust just lost, and its CBOR
+  comparator re-encodes keys per comparison -- both read-only
+  findings this round, to fix with the compiled core tested, not
+  on inspection; the Python payment queue still saves its whole
+  file per mutation (no internal sweep caller; declared in SPEC
+  section 8; a batch API is a scope decision); smaller linear
+  items recorded in code comments (Rust string escaping per
+  non-ASCII character, destinations bounded by the 500-packet
+  queue, raw-token exception messages). Simulation only -- no
+  radio claim (976 Python tests outside the interop suites, in
+  chunks, plus 23 Python/JavaScript/Rust interop tests, 87 JS
+  wire checks + 146 node checks + 13 transport checks, 184 Rust
+  library tests + 48 vector tests, demo ALL SCENARIOS PASSED;
+  Kotlin was untouched and its unit suite and live interop were
+  not re-run, declared).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

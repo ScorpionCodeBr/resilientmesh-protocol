@@ -97,6 +97,7 @@
 //! repeating a key — which Python's `json` tolerates — reads as
 //! corrupt here and is quarantined, as in the JavaScript store.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -624,6 +625,19 @@ impl PacketStore {
             );
             return;
         };
+        // Key -> position, built once: finding each rekeyed entry
+        // by scanning the queue made load quadratic in the file's
+        // entry count, and the load cap admits some 97,000 minimal
+        // packets (measured Dec/2026, release: 20,000 entries took
+        // 10.5 s to load against 0.6 s to parse, the excess growing
+        // with the square). The map only indexes; insertion order
+        // still lives in `entries` alone.
+        let mut positions: HashMap<String, usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, (key, _))| (key.clone(), index))
+            .collect();
         for (_key, entry) in &file_entries {
             // Rekey from the stored packet itself: files written
             // before the key carried the origin used the bare
@@ -679,9 +693,12 @@ impl PacketStore {
             };
             // A repeated rekeyed entry overwrites in place, keeping
             // the first insertion position (the reference's dict).
-            match self.entries.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, existing)) => *existing = loaded,
-                None => self.entries.push((key, loaded)),
+            match positions.get(&key) {
+                Some(&index) => self.entries[index].1 = loaded,
+                None => {
+                    positions.insert(key.clone(), self.entries.len());
+                    self.entries.push((key, loaded));
+                }
             }
         }
         // Enforce the queue bounds on what was loaded, not just on
@@ -720,9 +737,10 @@ impl PacketStore {
         // recorded in `last_save_error` by `save` for the node to
         // surface, and must not fail construction — the in-memory
         // queue is still correct for this run.
+        let surviving: HashSet<&str> = self.entries.iter().map(|(key, _)| key.as_str()).collect();
         if clamped_keys
             .iter()
-            .any(|key| self.entries.iter().any(|(k, _)| k == key))
+            .any(|key| surviving.contains(key.as_str()))
         {
             self.save();
         }
@@ -1190,7 +1208,7 @@ impl PacketStore {
     // Evict oldest first while either cap is exceeded and more
     // than one entry remains, never the protected entry (the
     // one just added or replaced; on load nothing is protected,
-    // so the newest is what survives). A loop, not one eviction:
+    // so the newest is what survives). Never one eviction only:
     // one large packet can put the queue several entries over
     // the byte cap. The last entry standing is kept even when
     // it alone exceeds `max_bytes`, as the inbox keeps its
@@ -1198,30 +1216,72 @@ impl PacketStore {
     // honest queued mail faster than the count cap did; that is
     // today's trust model, with no per-origin quota.
     fn enforce_caps(&mut self, protected: Option<&str>) {
-        while self.entries.len() > 1
-            && (self.entries.len() > self.max_packets || self.stored_bytes() > self.max_bytes)
-        {
-            // Oldest by stored_at; ties keep the earliest
-            // inserted (the reference's min over insertion order).
-            let mut oldest: Option<usize> = None;
-            for (index, (key, entry)) in self.entries.iter().enumerate() {
-                if Some(key.as_str()) == protected {
-                    continue;
-                }
-                let older = match oldest {
-                    None => true,
-                    Some(current) => entry.stored_at < self.entries[current].1.stored_at,
-                };
-                if older {
-                    oldest = Some(index);
-                }
-            }
-            let Some(oldest) = oldest else {
+        // The same evictions the one-at-a-time loop made, chosen in
+        // one sort instead of rescanning, re-summing the byte total
+        // and memmoving the queue per victim: on load the file cap
+        // admits some 97,000 minimal packets against a 500-packet
+        // queue, and that loop was quadratic in the excess
+        // (measured Dec/2026, release, shared CPU: loading 5,000 /
+        // 10,000 / 20,000 valid minimal packets took 0.95 / 2.7 /
+        // 10.5 s while parsing the same files took 0.20 / 0.29 /
+        // 0.62 s -- some four minutes extrapolated at the load cap,
+        // at startup, before the node answers anything). Victims
+        // are exactly the loop's order -- oldest by `stored_at`,
+        // ties earliest inserted, the protected entry never among
+        // them -- and the count is exactly where the loop stopped:
+        // one entry left, or both caps holding. `stored_at` is
+        // always finite here (load refuses a non-finite one and
+        // clamps the rest; an add stamps a millisecond clock), and
+        // the comparison is the loop's own `<`, so -0.0 ties with
+        // 0.0 by insertion as before. The byte total is summed
+        // once, wide enough that subtracting victims is exact
+        // where `stored_bytes` saturates; the two can only differ
+        // past a queue no memory holds. A test holds survivors,
+        // order and `evicted` against the naive loop.
+        if self.entries.len() <= 1 {
+            return;
+        }
+        let mut bytes: u128 = self
+            .entries
+            .iter()
+            .map(|(_, entry)| entry.packet_json.len() as u128)
+            .sum();
+        if self.entries.len() <= self.max_packets && bytes <= self.max_bytes as u128 {
+            return;
+        }
+        let mut victims: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (key, _))| Some(key.as_str()) != protected)
+            .map(|(index, _)| index)
+            .collect();
+        victims.sort_by(|&a, &b| {
+            self.entries[a]
+                .1
+                .stored_at
+                .partial_cmp(&self.entries[b].1.stored_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.cmp(&b))
+        });
+        let mut remaining = self.entries.len();
+        let mut dropped = vec![false; self.entries.len()];
+        for victim in victims {
+            if remaining <= 1 || (remaining <= self.max_packets && bytes <= self.max_bytes as u128)
+            {
                 break;
-            };
-            self.entries.remove(oldest);
+            }
+            dropped[victim] = true;
+            bytes -= self.entries[victim].1.packet_json.len() as u128;
+            remaining -= 1;
             self.evicted += 1;
         }
+        let mut index = 0;
+        self.entries.retain(|_| {
+            let keep = !dropped[index];
+            index += 1;
+            keep
+        });
     }
 }
 
@@ -2761,6 +2821,151 @@ mod tests {
         let before = store.save_count();
         assert!(store.add(packet("origin-a", "id-live", 5)).unwrap());
         assert_eq!(store.save_count(), before, "not re-triggerable");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cap_enforcement_matches_the_naive_one_at_a_time_loop() {
+        // The oracle is the original loop, transcribed plainly:
+        // rescan for the oldest unprotected entry, drop it, repeat
+        // while either cap is exceeded and more than one remains.
+        // The sorted implementation must leave the same survivors
+        // in the same order and count the same evictions, across
+        // ties (including -0.0 against 0.0), protected entries
+        // that are the oldest, a protected key that is absent,
+        // byte caps one packet alone exceeds and queues already
+        // within both caps.
+        let mut state = 0x2545f4914f6cdd1du64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let stamps = [-0.0, 0.0, 1.0, 1.0, 2.5, 3.0, 3.0, 10.0, 99.0];
+        for round in 0..400 {
+            let n = next() % 41;
+            let rows: Vec<(String, f64, usize)> = (0..n)
+                .map(|i| {
+                    (
+                        format!("k{i}"),
+                        stamps[next() % stamps.len()],
+                        1 + next() % 900,
+                    )
+                })
+                .collect();
+            let max_packets = 1 + next() % 12;
+            let max_bytes = 1 + next() % 6000;
+            let protected = match next() % 4 {
+                0 => None,
+                1 => Some("absent".to_string()),
+                _ if n > 0 => Some(format!("k{}", next() % n)),
+                _ => None,
+            };
+            // Naive loop.
+            let mut oracle = rows.clone();
+            let mut oracle_evicted = 0usize;
+            while oracle.len() > 1
+                && (oracle.len() > max_packets
+                    || oracle.iter().map(|r| r.2).sum::<usize>() > max_bytes)
+            {
+                let mut oldest: Option<usize> = None;
+                for (index, (key, stored_at, _)) in oracle.iter().enumerate() {
+                    if Some(key.as_str()) == protected.as_deref() {
+                        continue;
+                    }
+                    let older = match oldest {
+                        None => true,
+                        Some(current) => *stored_at < oracle[current].1,
+                    };
+                    if older {
+                        oldest = Some(index);
+                    }
+                }
+                let Some(oldest) = oldest else { break };
+                oracle.remove(oldest);
+                oracle_evicted += 1;
+            }
+            let mut store =
+                PacketStore::with_limits_and_bytes(None, 86_400.0, max_packets, max_bytes).unwrap();
+            for (key, stored_at, size) in &rows {
+                store.entries.push((
+                    key.clone(),
+                    Entry {
+                        destination: "dest".to_string(),
+                        packet: packet("origin-a", key, 5),
+                        stored_at: *stored_at,
+                        attempts: 0,
+                        packet_json: "x".repeat(*size),
+                    },
+                ));
+            }
+            store.enforce_caps(protected.as_deref());
+            let survivors: Vec<&str> = store.entries.iter().map(|(key, _)| key.as_str()).collect();
+            let expected: Vec<&str> = oracle.iter().map(|(key, _, _)| key.as_str()).collect();
+            assert_eq!(
+                survivors, expected,
+                "round {round}: {rows:?} caps {max_packets}/{max_bytes} protected {protected:?}"
+            );
+            assert_eq!(store.evicted, oracle_evicted, "round {round}");
+        }
+    }
+
+    #[test]
+    fn load_rekeyed_duplicate_overwrites_in_place_and_trims_a_large_queue() {
+        // Two file keys rekeying to one packet: the later entry's
+        // bookkeeping wins, the first insertion position stays
+        // (visible where timestamps tie). Then a queue far past
+        // the count cap loads trimmed to the newest -- the shape
+        // whose quadratic load the index and the sorted eviction
+        // replaced; correctness here, the timing is recorded in
+        // `enforce_caps`.
+        let dir = temp_dir("rekey-trim");
+        let path = dir.join("store.json");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as f64;
+        let entry = |label: &str, attempts: u64, stored_at: f64| {
+            format!(
+                "{{\"attempts\": {attempts}, \"packet\": {}, \"stored_at\": {stored_at}}}",
+                packet("origin-a", label, 5).to_json().unwrap()
+            )
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"x1\": {}, \"b\": {}, \"x2\": {}}}",
+                entry("id-a", 0, now - 100.0),
+                entry("id-b", 0, now - 50.0),
+                entry("id-a", 7, now - 50.0),
+            ),
+        )
+        .unwrap();
+        let store = PacketStore::open(&path);
+        assert_eq!(store.entries.len(), 2);
+        assert_eq!(store.entries[0].1.packet.packet_id, id_for("id-a"));
+        assert_eq!(store.entries[0].1.attempts, 7, "later bookkeeping wins");
+        assert_eq!(store.entries[1].1.packet.packet_id, id_for("id-b"));
+
+        let mut text = String::from("{");
+        for i in 0..3_000 {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(&format!(
+                "\"k{i}\": {}",
+                entry(&format!("id-{i}"), 0, now - 80_000.0 + i as f64)
+            ));
+        }
+        text.push('}');
+        std::fs::write(&path, text).unwrap();
+        let mut store = PacketStore::open(&path);
+        assert_eq!(store.len().unwrap(), DEFAULT_MAX_PACKETS);
+        assert_eq!(store.evicted, 3_000 - DEFAULT_MAX_PACKETS);
+        assert!(!store.contains(&id_for("id-2499"), Some("origin-a")));
+        assert!(store.contains(&id_for("id-2500"), Some("origin-a")));
+        assert!(store.contains(&id_for("id-2999"), Some("origin-a")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
