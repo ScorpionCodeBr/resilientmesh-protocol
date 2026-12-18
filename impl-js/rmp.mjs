@@ -32,6 +32,21 @@ export class CborFloat {
 
 export class Malformed extends Error {}
 
+// A declared JSON entry cap was crossed while parsing (see
+// parseJsonStrict's `entryCaps`): its own error, not ordinary
+// malformed JSON, because the store-and-forward loader refuses
+// such a file intact instead of quarantining it as corrupt.
+// `scope` is "top-level" or "total" and `cap` the cap crossed;
+// parsing stops at the crossing entry, so no exact count for
+// the whole text is known or claimed.
+export class JsonEntryCapError extends Malformed {
+  constructor(scope, cap) {
+    super(`JSON crosses the ${cap}-entry ${scope} entry cap`);
+    this.scope = scope;
+    this.cap = cap;
+  }
+}
+
 function fail(message) {
   throw new Malformed(message);
 }
@@ -437,14 +452,35 @@ export function canonicalJson(value, spaced = false) {
 // entry starts, so the entry that crosses the cap is refused before
 // it is materialized. Only the wire packet passes it (the same
 // 1,024 as the CBOR frame cap, SPEC 2.2; the largest JSON packet
-// any encoder here produces carries 21): the store-and-forward file
-// legitimately holds hundreds of packets and parses uncapped.
-export function parseJsonStrict(text, maxEntries = null) {
+// any encoder here produces carries 21). `entryCaps`, when given
+// as {topLevel, total}, is the store-and-forward file's pair of
+// caps instead (storeLoadEntryCaps in store.mjs, the only caller
+// that passes it): members of the top-level object, and every
+// container entry in the text with those members included,
+// crossing either throwing JsonEntryCapError at the crossing
+// entry so the rest of the text is never parsed -- counting
+// after a whole parse would save none of the parse. The
+// top-level cap is checked first when one entry crosses both.
+// Entries are charged as encountered, before the key is even
+// read, so a repeated key counts toward both caps (conservative:
+// a file whose repeated keys carry it past a cap is refused for
+// the cap, not quarantined for the repetition), and a cap
+// crossed before a later syntax error is reported as the cap.
+// Without either argument the parse is uncapped, as before.
+export function parseJsonStrict(text, maxEntries = null, entryCaps = null) {
   let pos = 0;
   let entries = 0;
+  let topLevelEntries = 0;
   const err = (m) => fail(`malformed JSON: ${m} at ${pos}`);
-  function chargeEntry() {
+  function chargeEntry(topLevel = false) {
     entries++;
+    if (topLevel) topLevelEntries++;
+    if (entryCaps !== null) {
+      if (topLevel && topLevelEntries > entryCaps.topLevel)
+        throw new JsonEntryCapError("top-level", entryCaps.topLevel);
+      if (entries > entryCaps.total)
+        throw new JsonEntryCapError("total", entryCaps.total);
+    }
     if (maxEntries !== null && entries > maxEntries)
       fail(`JSON packet carries more than ${maxEntries} container entries`);
   }
@@ -470,7 +506,9 @@ export function parseJsonStrict(text, maxEntries = null) {
     skipWs();
     if (text[pos] === "}") { pos++; return obj; }
     for (;;) {
-      chargeEntry();
+      // Depth 0 is the top level itself; every nested object is
+      // parsed at depth 1 or more.
+      chargeEntry(depth === 0);
       skipWs();
       if (text[pos] !== '"') err("object key is not a string");
       const key = parseString();

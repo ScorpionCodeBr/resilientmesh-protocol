@@ -793,6 +793,63 @@ neighbor sent something (discovery) or via an explicit attempt
   have refused a queue the software itself legitimately grew. That
   named item has since landed as one piece — the intent budget, its
   declared load cap and corruption quarantine together (section 8).
+* Fixed (Dec/2026, all four implementations): the store file also
+  has two declared entry load caps, because the byte cap alone
+  admits millions of tiny tokens — measured in simulation on a
+  shared loaded machine (CPU time, indicative), a file at the
+  33,065,536-byte cap holding roughly 2.8 million tiny top-level
+  members, or one array of roughly 16.5 million zeros, cost
+  seconds of synchronous CPU and up to roughly twenty times the
+  file in memory at startup in every implementation, before the
+  queue's own caps could apply. The caps, the same in all four:
+  top-level members at `4 * max_packets + 512` and container
+  entries in total — object members plus array items, top level
+  included — at `1,040 * max_packets + 65,536` (2,512 and 585,536
+  at the default 500-packet queue; 1,040 is the wire packet's
+  1,024-entry cap of section 2.2 plus entry bookkeeping, so a
+  queue this software writes, even of maximum-container packets,
+  sits well inside both). Exactly at a cap loads normally. One
+  entry past either, the file is refused intact, never trimmed to
+  the cap: the same refusal as the byte cap above — empty in
+  memory, not quarantined or renamed, no later save overwrites
+  it, the load error names the cap crossed without claiming a
+  total nobody counted — until the operator moves the file or
+  raises the packet cap and restarts. The byte cap is still
+  judged first, by size. Declared break: shrinking a
+  configuration past those multiples, or a legacy queue grown
+  far past them (20,000 valid packets against a 500-packet queue,
+  say), is now refused untouched instead of loading and trimming
+  once; raising the cap back loads it whole, and nothing is lost
+  either way. The hand parsers (Kotlin, JavaScript, Rust) charge
+  each entry inside the parse, before building it or reading its
+  key — duplicates count as encountered, the top-level cap is
+  named when one member crosses both, and the parse stops at the
+  crossing entry, so damage later in the file is never reached
+  and such a file is refused rather than quarantined. Python
+  proves the total cap from a fast upper bound (commas plus
+  containers; strings only inflate it) and pays an exact hand
+  scan, stopping at the crossing, only for a file that could be
+  past it; inside the bound the platform parser runs and the
+  top-level cap is the parsed object's size — so repeated
+  top-level keys inside the bound still collapse there, the
+  pre-existing divergence that this load never rejected
+  duplicates, now bounded rather than removed. Malformed or
+  over-deep files within the caps quarantine exactly as before,
+  in all four. Measured after, same simulation and machine: the
+  two hostile shapes refuse in roughly 0.03-0.8 s of CPU
+  depending on implementation and shape (from roughly 1.1-4.3 s),
+  honest 500-packet queues unchanged within noise. Honest limits:
+  the file is still read whole up to the byte cap — the caps bound
+  the parse, not the read (Rust also still collects the text into
+  a character vector first, roughly four bytes per character);
+  work up to a cap is proportional to that cap, by design; a
+  packet handed to the store API directly, past the wire entry
+  cap, is not covered, as with the byte cap; and the payment
+  queue's file keeps its section 8 byte cap without entry caps
+  for now, a named residual. Pinned by the behavioral-matrix case
+  "store entry caps refused intact, exact caps load" — the same
+  exact-cap, one-past, untouched-after-save and honest-trim cases
+  in all four implementations.
 * Fixed (Dec/2026, all four implementations): pending packets read
   oldest first by `stored_at`, ties in the order the entries
   arrived in — the same tie rule eviction uses. Retrieval used to

@@ -101,9 +101,10 @@ MAX_JSON_DEPTH = 64
 # 1,000,000-byte packet cap still admitted ~450,000 array items or
 # 100,000 small objects whose parse cost tens to over a hundred
 # milliseconds of CPU before any signature was checked (measured
-# Dec/2026). This caps the wire packet only: the store-and-forward
-# file and the payment queue legitimately hold hundreds of packets
-# and thousands of entries, and their loads never call the check.
+# Dec/2026). This number caps the wire packet only: the
+# store-and-forward file legitimately holds hundreds of packets
+# and declares its own, larger entry caps (rmp/store.py, built on
+# this one); the payment queue's same shape is a named residual.
 MAX_JSON_PACKET_ENTRIES = 1_024
 
 # The pre-parse scans below walk the text once, by hand, in or out
@@ -255,29 +256,45 @@ def json_nesting_too_deep(text: str) -> bool:
 
 
 
-def json_packet_entries_too_many(text: str) -> bool:
-    """True when `text` carries more than `MAX_JSON_PACKET_ENTRIES`
-    container entries in total, counted exactly as the other three
-    implementations' strict parsers count while parsing (an object
-    member once, an array item once, nested containers adding
-    their own, a repeated key still an entry in the text -- it is
-    malformed either way). Brackets, commas and colons inside a
-    string are not structure, escapes included. Best effort on
-    malformed text -- `json.loads` is still the judge of validity
-    -- but never a false verdict on well-formed JSON.
+def json_entry_upper_bound(text: str) -> int:
+    """An upper bound on the container entries in `text`, from
+    three C-speed counts: entries never outnumber the commas plus
+    the containers (each non-empty container holds its commas plus
+    one), and commas or brackets inside strings only inflate the
+    bound, never shrink it. A text whose bound is at or under a
+    total-entry cap is within that cap without a scan -- repeated
+    keys included, since their commas are counted too. Past the
+    cap the bound proves nothing: only the exact scan below can
+    tell structure from string content."""
+    return text.count(",") + text.count("{") + text.count("[")
 
-    Two phases, like the depth check above: entries never outnumber
-    the commas plus the containers (each non-empty container holds
-    its commas plus one), so three C-speed counts clear an honest
-    packet without a scan, and only a text that could pass the cap
-    pays the exact token scan, which stops at the entry that
-    crosses it instead of counting a hostile frame whole."""
-    if (
-        text.count(",") + text.count("{") + text.count("[")
-        <= MAX_JSON_PACKET_ENTRIES
-    ):
-        return False
+
+def json_entry_cap_crossed(
+    text: str, total_cap: int, top_cap: int | None = None
+) -> str | None:
+    """Which entry cap `text` crosses, by exact token scan:
+    ``"total"`` when its container entries in total (every object
+    member and array item, nested containers adding their own,
+    the top level's members included) pass `total_cap`, ``"top"``
+    when `top_cap` is given and the top-level object's members
+    pass it (a top level that is not an object has no members),
+    else None. Exactly at a cap crosses nothing.
+
+    Counted exactly as the other three implementations' strict
+    parsers count while parsing (an object member once, an array
+    item once, a repeated key still an entry in the text).
+    Brackets, commas and colons inside a string are not structure,
+    escapes included. Best effort on malformed text --
+    `json.loads` is still the judge of validity -- but never a
+    false verdict on well-formed JSON. The scan stops at the entry
+    that crosses a cap instead of counting a hostile text whole,
+    so a crossed verdict names the cap, never an exact count; a
+    member crossing both caps at once is named ``"top"``, the
+    narrower fact. Callers clear ordinary text with
+    `json_entry_upper_bound` first: this scan is linear, but in
+    Python, not at C speed."""
     entries = 0
+    top_entries = 0
     stack: list[str] = []
     value_next = True  # the next token starts a value, not a key
     key_next = False  # the next string is an object key
@@ -285,8 +302,8 @@ def json_packet_entries_too_many(text: str) -> bool:
         if token == "{" or token == "[":
             if value_next and stack and stack[-1] == "[":
                 entries += 1  # this container is an array item
-                if entries > MAX_JSON_PACKET_ENTRIES:
-                    return True
+                if entries > total_cap:
+                    return "total"
             stack.append(token)
             value_next = token == "["
             key_next = token == "{"
@@ -302,16 +319,32 @@ def json_packet_entries_too_many(text: str) -> bool:
             key_next = False
         elif key_next and token.startswith('"'):
             entries += 1  # one object member, key and value together
-            if entries > MAX_JSON_PACKET_ENTRIES:
-                return True
+            if top_cap is not None and len(stack) == 1:
+                top_entries += 1  # a member of the top-level object
+                if top_entries > top_cap:
+                    return "top"
+            if entries > total_cap:
+                return "total"
             key_next = False
         else:  # a string value or a scalar
             if value_next and stack and stack[-1] == "[":
                 entries += 1
-                if entries > MAX_JSON_PACKET_ENTRIES:
-                    return True
+                if entries > total_cap:
+                    return "total"
             value_next = False
-    return False
+    return None
+
+
+def json_packet_entries_too_many(text: str) -> bool:
+    """True when `text` carries more than `MAX_JSON_PACKET_ENTRIES`
+    container entries in total (see `json_entry_cap_crossed` for
+    the counting). Two phases, like the depth check above: the
+    C-speed upper bound clears an honest packet without a scan,
+    and only a text that could pass the cap pays the exact token
+    scan."""
+    if json_entry_upper_bound(text) <= MAX_JSON_PACKET_ENTRIES:
+        return False
+    return json_entry_cap_crossed(text, MAX_JSON_PACKET_ENTRIES) is not None
 
 
 class PacketType(str, Enum):

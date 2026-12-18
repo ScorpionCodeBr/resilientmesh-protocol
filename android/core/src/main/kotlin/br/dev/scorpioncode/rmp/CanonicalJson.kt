@@ -215,6 +215,24 @@ fun compareCodePoints(a: String, b: String): Int {
 // ---------------------------------------------------------------------------
 
 /**
+ * A parse aborted at an entry cap ([JsonParser.parseWithEntryCaps]):
+ * [topLevel] when the top-level member cap tripped, the total
+ * container-entry cap otherwise, [cap] the cap itself. Only that
+ * the input carries more than [cap] is known -- the parse stopped
+ * at the first entry past it, so no total is claimed. Apart from
+ * [IllegalArgumentException] on purpose: over a cap is not
+ * malformed, and the one caller treats the two differently.
+ */
+internal class JsonEntryCapExceeded(val topLevel: Boolean, val cap: Long) :
+    Exception(
+        if (topLevel) {
+            "more than $cap top-level entries, past the $cap-entry top-level load cap"
+        } else {
+            "more than $cap container entries in total, past the $cap-entry total load cap"
+        }
+    )
+
+/**
  * A small JSON parser: objects (keys in wire order), arrays, strings
  * (with `\uXXXX` escapes and surrogate pairs), numbers (integer form
  * -> Long, otherwise -> Double), true/false/null. Throws
@@ -246,27 +264,82 @@ object JsonParser {
      * signature was checked (measured Dec/2026, on the reference
      * machine, not a phone). Wire packet only: the
      * store-and-forward file legitimately holds hundreds of
-     * packets and parses with no cap.
+     * packets, so it parses under its own far larger caps
+     * ([parseWithEntryCaps]), never this one.
      */
     const val MAX_PACKET_ENTRIES = 1_024
 
-    fun parse(text: String, maxEntries: Int? = null): JsonValue {
-        val parser = Parser(text, maxEntries)
+    fun parse(text: String, maxEntries: Int? = null): JsonValue =
+        run(Parser(text, maxEntries))
+
+    /**
+     * [parse] with two caps enforced inside the parse, for the
+     * store file and nothing else: at most [maxTopLevelMembers]
+     * members in a top-level object, and at most
+     * [maxTotalEntries] container entries in total -- every
+     * object member and array item at every level, the top level
+     * included, counted exactly as [MAX_PACKET_ENTRIES] counts.
+     * Inside, not after: a cap checked on the finished value
+     * would pay the whole hostile parse first, which is the cost
+     * being bounded, so the parse aborts at the first entry past
+     * a cap, before that entry is built. Entries are charged as
+     * encountered, so a repeated key counts toward both caps
+     * even though a duplicate within them still rejects the
+     * input as malformed, exactly as [parse] always did. Past a
+     * cap this throws [JsonEntryCapExceeded], deliberately not
+     * the [IllegalArgumentException] malformed input throws: an
+     * over-cap file is not known corrupt, and the store refuses
+     * it intact instead of quarantining it. Long caps, so a cap
+     * derived from a large Int configuration cannot overflow.
+     * The wire path never calls this and is unchanged.
+     */
+    internal fun parseWithEntryCaps(
+        text: String,
+        maxTopLevelMembers: Long,
+        maxTotalEntries: Long,
+    ): JsonValue = run(Parser(text, null, maxTopLevelMembers, maxTotalEntries))
+
+    private fun run(parser: Parser): JsonValue {
         val value = parser.parseValue()
         parser.skipWhitespace()
-        if (parser.pos != text.length) {
+        if (parser.pos != parser.text.length) {
             throw IllegalArgumentException("trailing characters after JSON value")
         }
         return value
     }
 
-    private class Parser(val text: String, val maxEntries: Int?) {
+    private class Parser(
+        val text: String,
+        val maxEntries: Int?,
+        val maxTopLevelMembers: Long? = null,
+        val maxTotalEntries: Long? = null,
+    ) {
         var pos = 0
-        var entries = 0
+        // Long, like the caps they are held against: the counts
+        // themselves can never wrap under a cap.
+        var entries = 0L
+        var topLevelMembers = 0L
 
-        /** One container entry starting, charged before it is built. */
-        fun chargeEntry() {
+        /** One container entry starting, charged before it is
+         * built -- and before its key is even read, so repeated
+         * keys count as encountered (see [parseWithEntryCaps]).
+         * The top-level cap is judged first when one entry
+         * crosses both, so the refusal names the tighter fact. */
+        fun chargeEntry(topLevelMember: Boolean = false) {
+            if (topLevelMember) {
+                topLevelMembers++
+                maxTopLevelMembers?.let { cap ->
+                    if (topLevelMembers > cap) {
+                        throw JsonEntryCapExceeded(topLevel = true, cap = cap)
+                    }
+                }
+            }
             entries++
+            maxTotalEntries?.let { cap ->
+                if (entries > cap) {
+                    throw JsonEntryCapExceeded(topLevel = false, cap = cap)
+                }
+            }
             if (maxEntries != null && entries > maxEntries) {
                 throw IllegalArgumentException(
                     "JSON packet carries more than $maxEntries container entries"
@@ -313,7 +386,9 @@ object JsonParser {
                 return map
             }
             while (true) {
-                chargeEntry()
+                // Depth 0 is the root value alone, so only its
+                // members charge the top-level cap.
+                chargeEntry(topLevelMember = depth == 0)
                 skipWhitespace()
                 val key = parseString()
                 skipWhitespace()

@@ -35,8 +35,16 @@
 //! trims once, never quarantined for its size; a file past
 //! that cap is refused untouched — not read, quarantined, or
 //! overwritten by a later save — with the size and cap in
-//! `last_load_error`, so startup parse work and memory stay
-//! bounded). Saved files are
+//! `last_load_error`. Entries are capped too
+//! ([`store_file_entry_caps`]: `4 * max_packets + 512`
+//! top-level members, `1_040 * max_packets + 65_536` container
+//! entries in total, enforced inside the parser on this load
+//! only), because a byte-capped file of tiny tokens is still
+//! millions of entries; one entry past either cap is refused
+//! intact the same way, never trimmed to the cap, so shrinking
+//! a configuration past those multiples refuses its own file
+//! untouched instead of trimming it, and startup parse work
+//! and memory stay bounded). Saved files are
 //! owner-only (0600) on Unix. A copy of a stored packet with more
 //! TTL left replaces the stored one, keeping the original
 //! `stored_at` and attempt count; a copy with as much or less
@@ -103,7 +111,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{escape_json_string, format_json_float, parse_json_strict, Packet, Value};
+use crate::{
+    escape_json_string, format_json_float, parse_json_store_capped, CappedJsonError, JsonEntryCap,
+    Packet, Value,
+};
 
 pub const DEFAULT_MAX_AGE_SECONDS: f64 = 24.0 * 3600.0;
 pub const DEFAULT_MAX_PACKETS: usize = 500;
@@ -142,6 +153,48 @@ pub fn store_file_load_cap(max_bytes: usize) -> u64 {
         .saturating_mul(4)
         .saturating_add(crate::MAX_PACKET_BYTES as u64)
         .saturating_add(65_536)
+}
+
+/// The most entries [`PacketStore`] will parse out of a store
+/// file for a given `max_packets`, as `(top-level members,
+/// container entries in total)`: `4 * max_packets + 512` and
+/// `1_040 * max_packets + 65_536` (2,512 and 585,536 at the
+/// default 500), with saturating arithmetic. The byte cap above
+/// bounds the file, not what parsing it builds: a file at the
+/// default byte cap spelled as tiny tokens is some 2.6 million
+/// top-level members or one 16.5-million-item array, seconds of
+/// synchronous CPU and hundreds of megabytes at startup
+/// (measured Dec/2026, release, shared machine) for a queue
+/// that keeps 500 packets. Four queues' worth of top-level
+/// members plus 512 still loads and trims every legacy or
+/// reconfigured file short of that multiple, invalid entries
+/// included; 1,040 a packet leaves room for a maximum
+/// 1,024-entry wire packet (SPEC 2.2) plus the store's own
+/// bookkeeping around it, and 65,536 is slack on top. A packet
+/// handed to the store API directly, past the wire entry cap,
+/// is not covered, as with the byte cap.
+///
+/// Both caps are enforced inside the hand parser, on the store
+/// load only, so the parse stops at the entry that crosses one
+/// instead of materializing the file to refuse it; entries
+/// count as encountered, a repeated key included. Exactly at a
+/// cap loads. One entry past either, the file is refused
+/// intact — never trimmed to the cap, quarantined, renamed, or
+/// overwritten by a later save, the byte cap's mechanism and
+/// wording — with the cap named in `last_load_error` and no
+/// exact count claimed, because the parse stopped at the
+/// crossing. The byte cap is judged first, from metadata, and a
+/// file malformed before any crossing is quarantined as
+/// corrupt, as before. The declared break, identical in all
+/// four implementations: shrinking a configuration so far that
+/// its own file stands past these multiples refuses that file
+/// untouched instead of trimming it — move it aside, or reopen
+/// it under limits nearer the ones that wrote it.
+pub fn store_file_entry_caps(max_packets: usize) -> (usize, usize) {
+    (
+        max_packets.saturating_mul(4).saturating_add(512),
+        max_packets.saturating_mul(1_040).saturating_add(65_536),
+    )
 }
 
 // A stored packet's encoded JSON text ([`Packet::to_json`],
@@ -225,10 +278,14 @@ pub struct PacketStore {
     // The file at `path` is a PEM identity file, not a queue:
     // never quarantine or overwrite it (see `load`).
     foreign_file: bool,
-    // `(size, cap)` when the file at `path` was over
-    // `store_file_load_cap` at load: it was not read, and `save`
-    // must never overwrite it either (see `load`).
-    oversized_file: Option<(u64, u64)>,
+    // The save-refusal message when the file at `path` was
+    // refused intact at load — over the byte cap
+    // (`store_file_load_cap`, unread) or an entry cap
+    // (`store_file_entry_caps`, unparsed past the crossing):
+    // one mechanism for both, so `save` can never overwrite a
+    // file load would not touch (see `load`). The message is
+    // worded at the refusal, where the numbers are.
+    refused_file: Option<String>,
     // Open batch scopes (see `batch`): while this is non-zero a
     // mutation only sets `batch_dirty`, and the outermost
     // `end_batch` runs the one atomic save.
@@ -348,7 +405,7 @@ impl PacketStore {
             quarantined_path: None,
             last_load_error: None,
             foreign_file: false,
-            oversized_file: None,
+            refused_file: None,
             batch_depth: 0,
             batch_dirty: false,
             #[cfg(test)]
@@ -422,8 +479,10 @@ impl PacketStore {
 
     /// Why the store file found on load was corrupt, if it was
     /// (unparseable, empty, or not a JSON object), unreadable,
-    /// a PEM identity file, or over the load cap
-    /// ([`store_file_load_cap`], naming its size and the cap).
+    /// a PEM identity file, over the byte load cap
+    /// ([`store_file_load_cap`], naming its size and the cap),
+    /// or over an entry cap ([`store_file_entry_caps`], naming
+    /// the cap and claiming no exact count past it).
     /// `None` on a clean or missing file.
     pub fn last_load_error(&self) -> Option<&str> {
         self.last_load_error.as_deref()
@@ -566,7 +625,10 @@ impl PacketStore {
             Ok(meta) if meta.is_file() => {
                 let cap = store_file_load_cap(self.max_bytes);
                 if meta.len() > cap {
-                    self.oversized_file = Some((meta.len(), cap));
+                    self.refused_file = Some(format!(
+                        "store file is {} bytes, over the {cap}-byte load cap — refusing to overwrite it; move it aside or point the store at its own file",
+                        meta.len()
+                    ));
                     self.last_load_error = Some(format!(
                         "store file is {} bytes, over the {cap}-byte load cap — refusing to read or touch it; move it aside or point the store at its own file",
                         meta.len()
@@ -611,9 +673,40 @@ impl PacketStore {
             );
             return;
         }
-        let data = match parse_json_strict(&text) {
+        // Entries second, inside the parser (see
+        // `store_file_entry_caps`): the byte cap above still
+        // admits millions of tiny tokens, so the parse itself
+        // stops at the member or container entry that crosses a
+        // cap. Over a cap is not corrupt — the file is refused
+        // intact through the byte cap's own mechanism, never
+        // trimmed to the cap or quarantined, and `save` refuses
+        // to overwrite it. "More than" is all the error may
+        // claim: the parse stopped at the crossing, so no exact
+        // count was ever measured. Malformed before any crossing
+        // quarantines exactly as before.
+        let (top_cap, total_cap) = store_file_entry_caps(self.max_packets);
+        let data = match parse_json_store_capped(&text, top_cap, total_cap) {
             Ok(data) => data,
-            Err(error) => {
+            Err(CappedJsonError::EntryCap(crossed)) => {
+                let what = match crossed {
+                    JsonEntryCap::TopObjectMembers(cap) => format!(
+                        "store file has more than {cap} top-level entries, over the top-level entry load cap for max_packets={}",
+                        self.max_packets
+                    ),
+                    JsonEntryCap::TotalEntries(cap) => format!(
+                        "store file has more than {cap} container entries in total, over the total entry load cap for max_packets={}",
+                        self.max_packets
+                    ),
+                };
+                self.refused_file = Some(format!(
+                    "{what} — refusing to overwrite it; move it aside or point the store at its own file"
+                ));
+                self.last_load_error = Some(format!(
+                    "{what} — refusing to touch it; move it aside or point the store at its own file"
+                ));
+                return;
+            }
+            Err(CappedJsonError::Malformed(error)) => {
                 self.quarantine(&path, format!("corrupt store file: {error}"));
                 return;
             }
@@ -627,10 +720,12 @@ impl PacketStore {
         };
         // Key -> position, built once: finding each rekeyed entry
         // by scanning the queue made load quadratic in the file's
-        // entry count, and the load cap admits some 97,000 minimal
-        // packets (measured Dec/2026, release: 20,000 entries took
-        // 10.5 s to load against 0.6 s to parse, the excess growing
-        // with the square). The map only indexes; insertion order
+        // entry count, and the byte cap alone admitted some 97,000
+        // minimal packets (measured Dec/2026, release: 20,000
+        // entries took 10.5 s to load against 0.6 s to parse, the
+        // excess growing with the square; the entry caps above now
+        // bound the count first, and a large `max_packets` still
+        // admits a large file). The map only indexes; insertion order
         // still lives in `entries` alone.
         let mut positions: HashMap<String, usize> = self
             .entries
@@ -750,8 +845,9 @@ impl PacketStore {
     // returning it: no mutation errors for I/O (see the module
     // docs), the in-memory queue stays authoritative, and the
     // next successful save clears `last_save_error`. The
-    // foreign-PEM and oversized-file refusals are recorded the
-    // same way, each with its own message. Nothing
+    // foreign-PEM and refused-file (byte or entry cap)
+    // refusals are recorded the same way, each with its own
+    // message. Nothing
     // retries until the next mutation, so a queue held only in
     // memory on a full disk is still lost on restart —
     // `last_save_error` is the signal.
@@ -780,10 +876,8 @@ impl PacketStore {
             );
             return;
         }
-        if let Some((size, cap)) = self.oversized_file {
-            self.last_save_error = Some(format!(
-                "store file is {size} bytes, over the {cap}-byte load cap — refusing to overwrite it; move it aside or point the store at its own file"
-            ));
+        if let Some(refusal) = &self.refused_file {
+            self.last_save_error = Some(refusal.clone());
             return;
         }
         #[cfg(test)]
@@ -1218,9 +1312,11 @@ impl PacketStore {
     fn enforce_caps(&mut self, protected: Option<&str>) {
         // The same evictions the one-at-a-time loop made, chosen in
         // one sort instead of rescanning, re-summing the byte total
-        // and memmoving the queue per victim: on load the file cap
-        // admits some 97,000 minimal packets against a 500-packet
-        // queue, and that loop was quadratic in the excess
+        // and memmoving the queue per victim: on load the byte cap
+        // alone admitted some 97,000 minimal packets against a
+        // 500-packet queue (the entry caps bound the count now; a
+        // large `max_packets` still admits a large file), and that
+        // loop was quadratic in the excess
         // (measured Dec/2026, release, shared CPU: loading 5,000 /
         // 10,000 / 20,000 valid minimal packets took 0.95 / 2.7 /
         // 10.5 s while parsing the same files took 0.20 / 0.29 /
@@ -1288,7 +1384,7 @@ impl PacketStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::canonical_json;
+    use crate::{canonical_json, parse_json_strict};
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -2287,6 +2383,264 @@ mod tests {
     }
 
     #[test]
+    fn store_entry_caps_refused_intact_exact_caps_load() {
+        // The contract, identical in all four implementations:
+        // top-level members at 4 * max_packets + 512, container
+        // entries in total at 1_040 * max_packets + 65_536,
+        // enforced inside the parser on the store load only.
+        // Exactly at a cap loads; one entry past either is
+        // refused intact, never trimmed to the cap.
+        assert_eq!(store_file_entry_caps(1), (516, 66_576));
+        assert_eq!(store_file_entry_caps(DEFAULT_MAX_PACKETS), (2_512, 585_536));
+        let dir = temp_dir("entry-caps");
+        let open = |path: &PathBuf, max_packets: usize| {
+            PacketStore::with_limits(Some(path.clone()), 86_400.0, max_packets).unwrap()
+        };
+        let members = |count: usize| {
+            let body: Vec<String> = (0..count).map(|i| format!("\"k{i}\":0")).collect();
+            format!("{{{}}}", body.join(","))
+        };
+        // 516 invalid members, exactly the top-level cap for
+        // max_packets=1: loads (each entry dropped as no stored
+        // packet), no error, no quarantine, file left as found.
+        let path = dir.join("top.json");
+        let exact = members(516);
+        std::fs::write(&path, &exact).unwrap();
+        let mut store = open(&path, 1);
+        assert_eq!(store.len().unwrap(), 0);
+        assert_eq!(store.last_load_error(), None);
+        assert_eq!(store.quarantined_path(), None);
+        assert_eq!(std::fs::read(&path).unwrap(), exact.as_bytes());
+        drop(store);
+        // 517: refused intact — empty in memory, the cap named
+        // with no exact count claimed past it, no quarantine,
+        // and the bytes identical after the load and after a
+        // save attempt, which refuses with its own message.
+        let over = members(517);
+        std::fs::write(&path, &over).unwrap();
+        let mut store = open(&path, 1);
+        assert_eq!(store.len().unwrap(), 0);
+        let error = store.last_load_error().unwrap();
+        assert!(error.contains("more than 516 top-level entries"), "{error}");
+        assert!(error.contains("top-level entry load cap"), "{error}");
+        assert!(!error.contains("517"), "no exact count: {error}");
+        assert_eq!(store.quarantined_path(), None);
+        assert!(!dir.join("top.json.corrupt").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), over.as_bytes());
+        assert!(store.add(packet("origin-a", "id-new", 5)).unwrap());
+        let save_error = store.last_save_error().unwrap();
+        assert!(save_error.contains("516"), "{save_error}");
+        assert!(save_error.contains("refusing to overwrite"), "{save_error}");
+        assert_eq!(std::fs::read(&path).unwrap(), over.as_bytes());
+        assert!(!dir.join("top.json.corrupt").exists());
+        drop(store);
+        // The total: {"a":{"x":[0 ...]}} is the `a` member, the
+        // `x` member and every zero, so 66,574 zeros stand
+        // exactly at 66,576 and load; 66,575 are refused intact
+        // the same way, the total cap named.
+        let path = dir.join("total.json");
+        let nested = |zeros: usize| {
+            format!("{{\"a\":{{\"x\":[{}]}}}}", vec!["0"; zeros].join(","))
+        };
+        let exact = nested(66_574);
+        std::fs::write(&path, &exact).unwrap();
+        let mut store = open(&path, 1);
+        assert_eq!(store.len().unwrap(), 0);
+        assert_eq!(store.last_load_error(), None);
+        assert_eq!(store.quarantined_path(), None);
+        assert_eq!(std::fs::read(&path).unwrap(), exact.as_bytes());
+        drop(store);
+        let over = nested(66_575);
+        std::fs::write(&path, &over).unwrap();
+        let mut store = open(&path, 1);
+        assert_eq!(store.len().unwrap(), 0);
+        let error = store.last_load_error().unwrap();
+        assert!(
+            error.contains("more than 66576 container entries in total"),
+            "{error}"
+        );
+        assert!(error.contains("total entry load cap"), "{error}");
+        assert!(!error.contains("66577"), "no exact count: {error}");
+        assert_eq!(store.quarantined_path(), None);
+        assert!(!dir.join("total.json.corrupt").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), over.as_bytes());
+        assert!(store.add(packet("origin-a", "id-new", 5)).unwrap());
+        let save_error = store.last_save_error().unwrap();
+        assert!(save_error.contains("66576"), "{save_error}");
+        assert!(save_error.contains("refusing to overwrite"), "{save_error}");
+        assert_eq!(std::fs::read(&path).unwrap(), over.as_bytes());
+        assert!(!dir.join("total.json.corrupt").exists());
+        drop(store);
+        // Equivalence inside the caps: five valid packets under
+        // max_packets=2 trim exactly as before the caps existed.
+        // Expected by hand: stored 500..100 seconds ago, oldest
+        // first, so the two newest survive in that order and
+        // three evictions are counted.
+        let path = dir.join("trim.json");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let clock_ms = Rc::new(Cell::new(((now - 500.0) * 1000.0) as i64));
+        let mut writer = open(&path, 500);
+        writer.set_clock({
+            let clock_ms = clock_ms.clone();
+            move || clock_ms.get()
+        });
+        for i in 0..5 {
+            assert!(writer.add(packet("origin-a", &format!("id-{i}"), 5)).unwrap());
+            clock_ms.set(clock_ms.get() + 100_000);
+        }
+        drop(writer);
+        let mut store = open(&path, 2);
+        assert_eq!(store.last_load_error(), None);
+        assert_eq!(store.quarantined_path(), None);
+        assert_eq!(store.evicted, 3);
+        let pending: Vec<String> = store
+            .all_pending()
+            .unwrap()
+            .iter()
+            .map(|packet| packet.packet_id.clone())
+            .collect();
+        assert_eq!(pending, vec![id_for("id-3"), id_for("id-4")]);
+        // Round-trip: a mutation saves the trimmed queue whole,
+        // and it reloads as the same two packets, nothing
+        // evicted, nothing refused.
+        store.mark_attempt(&id_for("id-4"), Some("origin-a")).unwrap();
+        assert_eq!(store.last_save_error(), None);
+        drop(store);
+        let on_disk: Value = parse_json_strict(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let Value::Map(entries) = &on_disk else {
+            panic!("store file is an object")
+        };
+        assert_eq!(entries.len(), 2);
+        let mut reopened = open(&path, 2);
+        assert_eq!(reopened.last_load_error(), None);
+        assert_eq!(reopened.evicted, 0);
+        let pending: Vec<String> = reopened
+            .all_pending()
+            .unwrap()
+            .iter()
+            .map(|packet| packet.packet_id.clone())
+            .collect();
+        assert_eq!(pending, vec![id_for("id-3"), id_for("id-4")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn store_entry_caps_duplicates_malformed_byte_cap_first_saturation() {
+        // Extreme configurations saturate instead of wrapping
+        // into a small cap that would refuse everything.
+        assert_eq!(
+            store_file_entry_caps(usize::MAX),
+            (usize::MAX, usize::MAX)
+        );
+        let dir = temp_dir("entry-caps-edges");
+        let open = |path: &PathBuf| {
+            PacketStore::with_limits(Some(path.clone()), 86_400.0, 1).unwrap()
+        };
+        // A repeated key counts as encountered: 516 unique
+        // members and a repeat of the first as the 517th stop at
+        // the cap, refused intact — the parser never read the
+        // repeated key. A repeat within the caps is the corrupt
+        // JSON it always was, and quarantines.
+        let path = dir.join("dup-over.json");
+        let body: Vec<String> = (0..516).map(|i| format!("\"k{i}\":0")).collect();
+        let over = format!("{{{0},\"k0\":0}}", body.join(","));
+        std::fs::write(&path, &over).unwrap();
+        let mut store = open(&path);
+        assert_eq!(store.len().unwrap(), 0);
+        assert!(store
+            .last_load_error()
+            .is_some_and(|e| e.contains("top-level entry load cap")));
+        assert_eq!(store.quarantined_path(), None);
+        assert_eq!(std::fs::read(&path).unwrap(), over.as_bytes());
+        drop(store);
+        for (name, contents) in [
+            ("dup-within.json", "{\"a\":0,\"a\":0}".to_string()),
+            ("malformed.json", "{\"a\":}".to_string()),
+            ("array-within.json", "[0]".to_string()),
+            // Exactly the total cap as a top-level array: not
+            // refused (the top-level cap counts object members,
+            // and there are none), then quarantined for not being
+            // a queue object, as before.
+            (
+                "array-exact.json",
+                format!("[{}]", vec!["0"; 66_576].join(",")),
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, &contents).unwrap();
+            let mut store = open(&path);
+            assert_eq!(store.len().unwrap(), 0, "{name}");
+            assert!(store.quarantined_path().is_some(), "{name}");
+            assert!(store
+                .last_load_error()
+                .is_some_and(|e| e.contains("corrupt store file")), "{name}");
+        }
+        // One zero past the total in a top-level array is refused
+        // intact at the total cap, and damage after a crossing
+        // is never reached: 517 members and trailing junk refuse
+        // at the cap, not as corruption.
+        for (name, contents, cap) in [
+            (
+                "array-over.json",
+                format!("[{}]", vec!["0"; 66_577].join(",")),
+                "total entry load cap",
+            ),
+            (
+                "junk-after.json",
+                format!(
+                    "{{{}}} @@@",
+                    (0..517)
+                        .map(|i| format!("\"k{i}\":0"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                "top-level entry load cap",
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, &contents).unwrap();
+            let mut store = open(&path);
+            assert_eq!(store.len().unwrap(), 0, "{name}");
+            assert!(
+                store.last_load_error().is_some_and(|e| e.contains(cap)),
+                "{name}"
+            );
+            assert_eq!(store.quarantined_path(), None, "{name}");
+            assert_eq!(std::fs::read(&path).unwrap(), contents.as_bytes(), "{name}");
+        }
+        // The byte cap is judged first, from metadata: a file
+        // past both refuses unread under the byte cap's message,
+        // and its save refusal is that same mechanism's.
+        let path = dir.join("both.json");
+        let members = format!(
+            "{{{}}}",
+            (0..517)
+                .map(|i| format!("\"k{i}\":0"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let byte_cap = store_file_load_cap(1_000) as usize;
+        let over = format!("{members}{}", " ".repeat(byte_cap + 1 - members.len()));
+        std::fs::write(&path, &over).unwrap();
+        let mut store =
+            PacketStore::with_limits_and_bytes(Some(path.clone()), 86_400.0, 1, 1_000).unwrap();
+        assert_eq!(store.len().unwrap(), 0);
+        let error = store.last_load_error().unwrap();
+        assert!(error.contains("-byte load cap"), "{error}");
+        assert!(!error.contains("entry load cap"), "{error}");
+        assert_eq!(store.quarantined_path(), None);
+        assert!(store.add(packet("origin-a", "id-new", 5)).unwrap());
+        assert!(store
+            .last_save_error()
+            .is_some_and(|e| e.contains("-byte load cap")));
+        assert_eq!(std::fs::read(&path).unwrap(), over.as_bytes());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn honest_file_at_full_byte_budget_is_far_under_load_cap() {
         // A queue filled to exactly max_bytes of encoded packets
         // writes a file well under the load cap (bookkeeping is
@@ -2915,11 +3269,13 @@ mod tests {
     fn load_rekeyed_duplicate_overwrites_in_place_and_trims_a_large_queue() {
         // Two file keys rekeying to one packet: the later entry's
         // bookkeeping wins, the first insertion position stays
-        // (visible where timestamps tie). Then a queue far past
-        // the count cap loads trimmed to the newest -- the shape
-        // whose quadratic load the index and the sorted eviction
-        // replaced; correctness here, the timing is recorded in
-        // `enforce_caps`.
+        // (visible where timestamps tie). Then a queue at
+        // exactly the top-level entry cap (2,512 at the default
+        // 500: the largest file this configuration still parses,
+        // one member more being refused intact) loads trimmed to
+        // the newest -- the shape whose quadratic load the index
+        // and the sorted eviction replaced; correctness here, the
+        // timing is recorded in `enforce_caps`.
         let dir = temp_dir("rekey-trim");
         let path = dir.join("store.json");
         let now = SystemTime::now()
@@ -2949,7 +3305,7 @@ mod tests {
         assert_eq!(store.entries[1].1.packet.packet_id, id_for("id-b"));
 
         let mut text = String::from("{");
-        for i in 0..3_000 {
+        for i in 0..2_512 {
             if i > 0 {
                 text.push(',');
             }
@@ -2962,10 +3318,10 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let mut store = PacketStore::open(&path);
         assert_eq!(store.len().unwrap(), DEFAULT_MAX_PACKETS);
-        assert_eq!(store.evicted, 3_000 - DEFAULT_MAX_PACKETS);
-        assert!(!store.contains(&id_for("id-2499"), Some("origin-a")));
-        assert!(store.contains(&id_for("id-2500"), Some("origin-a")));
-        assert!(store.contains(&id_for("id-2999"), Some("origin-a")));
+        assert_eq!(store.evicted, 2_512 - DEFAULT_MAX_PACKETS);
+        assert!(!store.contains(&id_for("id-2011"), Some("origin-a")));
+        assert!(store.contains(&id_for("id-2012"), Some("origin-a")));
+        assert!(store.contains(&id_for("id-2511"), Some("origin-a")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

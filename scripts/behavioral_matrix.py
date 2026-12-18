@@ -405,6 +405,12 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "one received frame pays at most one store save"),
         "Rust": (f"{RS}/node.rs", "one_received_frame_rewrites_the_store_file_at_most_once"),
     },
+    "store entry caps refused intact, exact caps load": {
+        "Python": (f"{PY}/test_store_entry_caps.py", "test_store_entry_caps_refused_intact_exact_caps_load"),
+        "Kotlin": (f"{KT}/StoreEntryCapsTest.kt", "store entry caps refused intact, exact caps load"),
+        "JavaScript": (f"{JS}/test-node.mjs", "store entry caps refused intact, exact caps load"),
+        "Rust": (f"{RS}/store.rs", "store_entry_caps_refused_intact_exact_caps_load"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

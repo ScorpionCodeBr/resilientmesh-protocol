@@ -5624,6 +5624,60 @@ class PacketStore(
         4L * maxBytes.coerceAtLeast(0) + MAX_PACKET_BYTES + 65_536L
 
     /**
+     * Most entries the store file may carry and still be parsed
+     * at load, the same two rules in all four implementations:
+     * [loadCapTopLevelEntries] members in the top-level object
+     * (`4 * maxPackets + 512`) and [loadCapTotalEntries]
+     * container entries in total (`1,040 * maxPackets + 65,536`
+     * -- every object member and array item at every level, the
+     * top level included). Both follow the effective packet cap
+     * actually enforced, coerced to at least 0 as the caps coerce
+     * it, and both are Long: 1,040 times a large Int cap
+     * overflows Int.
+     *
+     * The byte cap alone still admitted a cap-sized file of tiny
+     * tokens, parsed whole at startup before any cap could trim
+     * it (measured Dec/2026 on the JVM, shared loaded machine,
+     * main-thread CPU, simulation only, not a phone: a
+     * 33,065,527-byte file of 2,848,053 tiny members took about
+     * 1.15 s of CPU and some 340 MB of heap to load, one
+     * 16,500,000-item array about 1.50 s and some 325 MB, both
+     * to start empty, one run each; refused inside the parser
+     * they take some 25-50 ms and 65-110 ms of CPU warm, about
+     * 65 MB of heap, most of it the read and decode of a file
+     * the byte cap already bounds, and an honest 500-packet
+     * queue loaded in the same some 20-30 ms either way). So
+     * the caps live inside the hand parser ([JsonParser.parseWithEntryCaps]), aborting
+     * at the first entry past one, entries charged as encountered
+     * -- a repeated key counts, though a duplicate within the
+     * caps still quarantines as malformed, as it always did.
+     *
+     * An honest file never meets them: it holds at most
+     * [maxPackets] entries (one lone newest packet under a cap
+     * coerced to 0, far under the 512 floor), and one stored
+     * entry is its top-level member, four bookkeeping fields and
+     * a packet of at most the wire's 1,024 container entries --
+     * 1,029 against the 1,040 charged per packet, with 64K of
+     * slack besides. A packet handed to the store API directly,
+     * past the wire caps, is not covered, exactly as under
+     * [loadCapBytes]. The multiples leave room for a queue
+     * written under a larger cap to load and trim once, but only
+     * so far, and the break is declared: shrink the packet cap
+     * past what these multiples admit and the file is refused
+     * intact -- not quarantined, not trimmed to the cap, no later
+     * save overwriting it (see load) -- recoverable by raising
+     * the cap again. Exactly either cap loads; one entry more is
+     * refused. The byte cap is judged first, before a byte is
+     * read, so a file past both is refused for its size.
+     */
+    val loadCapTopLevelEntries: Long =
+        4L * maxPackets.coerceAtLeast(0) + 512L
+
+    /** The total-entry half of [loadCapTopLevelEntries]. */
+    val loadCapTotalEntries: Long =
+        1_040L * maxPackets.coerceAtLeast(0) + 65_536L
+
+    /**
      * Encoded JSON bytes currently queued (the sum charged
      * against [maxBytes]). Reading prunes expired entries first,
      * as [size] does, so the total never counts a packet the
@@ -5744,8 +5798,9 @@ class PacketStore(
      * Set whenever load found corruption — the file existed but
      * did not parse as a JSON object (an empty file counts) —
      * whether or not the quarantine rename below succeeded, and
-     * likewise for an unreadable file, a PEM identity file, or a
-     * file past [loadCapBytes] (naming its size and the cap), so
+     * likewise for an unreadable file, a PEM identity file, a
+     * file past [loadCapBytes] (naming its size and the cap) or
+     * past an entry cap (naming the cap), so
      * the caller can surface that queued packets may have been
      * lost instead of the store silently starting empty.
      */
@@ -5776,6 +5831,14 @@ class PacketStore(
     // from foreignFile so a refused save names the real reason,
     // never the PEM one.
     private var oversizedFileBytes: Long? = null
+
+    // The file at `path` was past an entry cap at load, in the
+    // words that name which cap and its size: the parse aborted
+    // inside it, so its content was never examined whole and it
+    // is never quarantined or overwritten either (see load) --
+    // the byte cap's mechanism, kept apart from it so a refused
+    // save names the real reason.
+    private var entryCappedFile: String? = null
 
     init {
         if (path != null) load()
@@ -5928,7 +5991,24 @@ class PacketStore(
             return
         }
         val data = try {
-            JsonParser.parse(text)
+            // The entry caps, inside the parser (see
+            // loadCapTopLevelEntries): the byte cap above was
+            // judged first, before reading, and a file within
+            // both caps parses exactly as it always did.
+            JsonParser.parseWithEntryCaps(
+                text, loadCapTopLevelEntries, loadCapTotalEntries,
+            )
+        } catch (e: JsonEntryCapExceeded) {
+            // Past an entry cap is not corrupt: the parse stopped
+            // at the first entry past it, so the file was never
+            // examined whole -- it may be a queue written under a
+            // far larger packet cap. Refused intact, as past the
+            // byte cap: empty start, no quarantine or rename, and
+            // no later save overwrites it (see save). Malformed
+            // within the caps still quarantines below.
+            entryCappedFile = e.message
+            lastLoadError = "store file carries ${e.message} — refusing to touch it; move or shrink it, or raise the store packet cap"
+            return
         } catch (e: Exception) {
             // The file exists but does not parse (an empty file
             // counts): corrupt. Quarantine it and start empty
@@ -6036,11 +6116,11 @@ class PacketStore(
         // newest packet larger than the whole byte cap loads alone
         // instead of being dropped. Survivors keep their original
         // insertion order, and cap evictions count in `evicted`.
-        // Within the load cap no size check quarantines an
-        // oversized queue: a legitimate pre-upgrade file parses
-        // whole once and trims here. A file past the load cap
-        // never reaches this point (see the check at the top of
-        // load), so that one-time parse is bounded too.
+        // Within the byte and entry caps no size check quarantines
+        // an oversized queue: a legitimate pre-upgrade file parses
+        // whole once and trims here. A file past any of them never
+        // reaches this point (see the checks at the top of load),
+        // so that one-time parse is bounded too.
         val newest = entries.entries.withIndex()
             .maxWithOrNull(
                 compareBy<IndexedValue<Map.Entry<Pair<String, String>, Entry>>> {
@@ -6183,6 +6263,16 @@ class PacketStore(
             // operator moves or shrinks the file (or raises the
             // budget) and restarts.
             lastSaveError = "store file is $fileBytes bytes, past the $loadCapBytes-byte load cap — refusing to overwrite it; move or shrink it, or raise the store byte budget"
+            return
+        }
+        entryCappedFile?.let { capped ->
+            // Never examined whole at load, so never ours to
+            // replace, exactly as past the byte cap above: the
+            // in-memory queue stays authoritative and every save
+            // refuses naming the entry cap, until the operator
+            // moves or shrinks the file (or raises the packet
+            // cap) and restarts.
+            lastSaveError = "store file carries $capped — refusing to overwrite it; move or shrink it, or raise the store packet cap"
             return
         }
         try {

@@ -692,15 +692,46 @@ pub fn canonical_json(value: &Value, spaced: bool) -> Result<String> {
 // level) and the NaN/Infinity literals are malformed (SPEC 2.2), and
 // a float spelling (5.0, 5e0) stays a float so exact-type checks can
 // reject it where an integer is required.
+/// Which entry cap a capped JSON parse crossed, and the cap
+/// itself. The parser stops at the entry that crosses it, so the
+/// text is known to carry *more than* the cap and nothing exact
+/// past that: no caller may report a total count from this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsonEntryCap {
+    /// Members of the top-level object (the store file's queue
+    /// entries, valid or not).
+    TopObjectMembers(usize),
+    /// Container entries in total: object members plus array
+    /// items, at every level, the top level included.
+    TotalEntries(usize),
+}
+
+/// Why a store-capped JSON parse failed: the text is malformed,
+/// or it crossed an entry cap partway through. The store must
+/// tell the two apart — malformed is quarantined, over a cap is
+/// refused untouched — so the cap never travels as a message
+/// string to be matched on.
+pub(crate) enum CappedJsonError {
+    Malformed(Malformed),
+    EntryCap(JsonEntryCap),
+}
+
 struct JsonParser<'a> {
     chars: Vec<char>,
     pos: usize,
-    /// Container entries seen so far, and the cap on them when the
-    /// caller is the wire packet (SPEC 2.2). `None` parses uncapped:
-    /// the store-and-forward file legitimately holds hundreds of
-    /// packets and thousands of entries.
+    /// Container entries seen so far, and the cap on them when
+    /// the caller passes one: the wire packet's 1,024 (SPEC 2.2)
+    /// or the store file's total. `None` parses uncapped.
     entries: usize,
     max_entries: Option<usize>,
+    /// Members of the top-level object seen so far, and the
+    /// store file's cap on them. Only the store load passes one;
+    /// a top level that is not an object has no members to cap
+    /// and is bounded by the total alone.
+    top_members: usize,
+    max_top_members: Option<usize>,
+    /// The cap the parse stopped at, when it stopped at one.
+    crossed: Option<JsonEntryCap>,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -711,11 +742,38 @@ impl JsonParser<'_> {
 
     /// One container entry starting: an object member (key and value
     /// together) or an array item, charged before it is built, so
-    /// the entry that crosses the cap is refused unmaterialized.
-    fn charge_entry(&mut self) -> Result<()> {
-        self.entries += 1;
+    /// the entry that crosses a cap is refused unmaterialized and
+    /// nothing past it is parsed at all. Charged as encountered,
+    /// before the key is even read: a repeated key counts like
+    /// any other member, so a member that is both repeated and
+    /// one past a cap stops the parse at the cap, while a repeat
+    /// within the caps stays the malformed JSON it always was.
+    /// `top_object_member` also charges the store file's
+    /// top-level cap, checked first when one member crosses both
+    /// caps at once (either refusal is true; the top level is
+    /// the one a queue file is judged by first). Counters
+    /// saturate, so a cap saturated at `usize::MAX` by an extreme
+    /// configuration can never wrap into a refusal.
+    fn charge_entry(&mut self, top_object_member: bool) -> Result<()> {
+        self.entries = self.entries.saturating_add(1);
+        if top_object_member {
+            self.top_members = self.top_members.saturating_add(1);
+            if let Some(cap) = self.max_top_members {
+                if self.top_members > cap {
+                    self.crossed = Some(JsonEntryCap::TopObjectMembers(cap));
+                    return fail(format!(
+                        "JSON top-level object carries more than {cap} members"
+                    ));
+                }
+            }
+        }
         if let Some(cap) = self.max_entries {
             if self.entries > cap {
+                self.crossed = Some(JsonEntryCap::TotalEntries(cap));
+                // The wire packet's wording, kept exact: it is the
+                // only caller this message reaches, because the
+                // store load reads `crossed` and words its own
+                // refusal.
                 return fail(format!(
                     "JSON packet carries more than {cap} container entries"
                 ));
@@ -776,7 +834,7 @@ impl JsonParser<'_> {
             return Ok(Value::Map(entries));
         }
         loop {
-            self.charge_entry()?;
+            self.charge_entry(depth == 0)?;
             self.skip_ws();
             if self.peek() != Some('"') {
                 return self.err("object key is not a string");
@@ -813,7 +871,7 @@ impl JsonParser<'_> {
             return Ok(Value::Array(items));
         }
         loop {
-            self.charge_entry()?;
+            self.charge_entry(false)?;
             items.push(self.parse_value(depth + 1)?);
             self.skip_ws();
             match self.peek() {
@@ -974,27 +1032,71 @@ pub fn parse_json_strict(text: &str) -> Result<Value> {
 /// [`parse_json_strict`] with a cap on container entries in total
 /// (SPEC 2.2): an object member counts once, an array item once,
 /// nested containers add their own, strings and scalars are not
-/// entries however long. Only the wire packet passes a cap -- the
-/// same 1,024 as the CBOR frame cap, against 21 for the largest
-/// JSON packet any encoder here produces -- because a ~1 MB packet
-/// of hundreds of thousands of entries was materialized whole
-/// before any signature was checked (measured Dec/2026). The text
-/// is still collected into chars first, so work proportional to the
-/// bytes themselves is not bounded by this, only the entries.
+/// entries however long. The wire packet passes the same 1,024 as
+/// the CBOR frame cap, against 21 for the largest JSON packet any
+/// encoder here produces, because a ~1 MB packet of hundreds of
+/// thousands of entries was materialized whole before any
+/// signature was checked (measured Dec/2026); the store load has
+/// its own two caps (`parse_json_store_capped`). The text is still
+/// collected into chars first, so work proportional to the bytes
+/// themselves is not bounded by this, only the entries.
 pub fn parse_json_strict_capped(text: &str, max_entries: Option<usize>) -> Result<Value> {
+    parse_json_limits(text, max_entries, None).0
+}
+
+/// The store file's parse: [`parse_json_strict`] stopped inside
+/// the parser at either entry cap — members of the top-level
+/// object, or container entries in total at every level, the top
+/// included — so a byte-capped file of tiny tokens is never
+/// materialized whole just to be refused (see
+/// `store::store_file_entry_caps` for the numbers). Exactly at a
+/// cap parses; one entry past it returns
+/// [`CappedJsonError::EntryCap`] with nothing past that entry
+/// read, which also means a file malformed only *after* the
+/// crossing entry is refused at the cap, not judged malformed —
+/// the parse never reached the damage. Malformed before any
+/// crossing stays malformed. Entries count as encountered,
+/// repeated keys included (see `JsonParser::charge_entry`). The
+/// text is still collected into a `Vec<char>` first — some four
+/// bytes a character, so a file at the byte cap costs that much
+/// memory and a linear scan whatever the caps refuse; what the
+/// caps bound is the entries built on top of it.
+pub(crate) fn parse_json_store_capped(
+    text: &str,
+    max_top_members: usize,
+    max_entries: usize,
+) -> std::result::Result<Value, CappedJsonError> {
+    let (value, crossed) = parse_json_limits(text, Some(max_entries), Some(max_top_members));
+    match (value, crossed) {
+        (Ok(value), _) => Ok(value),
+        (Err(_), Some(cap)) => Err(CappedJsonError::EntryCap(cap)),
+        (Err(error), None) => Err(CappedJsonError::Malformed(error)),
+    }
+}
+
+fn parse_json_limits(
+    text: &str,
+    max_entries: Option<usize>,
+    max_top_members: Option<usize>,
+) -> (Result<Value>, Option<JsonEntryCap>) {
     let mut parser = JsonParser {
         chars: text.chars().collect(),
         pos: 0,
         entries: 0,
         max_entries,
+        top_members: 0,
+        max_top_members,
+        crossed: None,
         _marker: std::marker::PhantomData,
     };
-    let value = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.chars.len() {
-        return parser.err("trailing characters");
-    }
-    Ok(value)
+    let value = parser.parse_value(0).and_then(|value| {
+        parser.skip_ws();
+        if parser.pos != parser.chars.len() {
+            return parser.err("trailing characters");
+        }
+        Ok(value)
+    });
+    (value, parser.crossed)
 }
 
 // ---------------------------------------------------------------------------

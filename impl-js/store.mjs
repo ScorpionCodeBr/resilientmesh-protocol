@@ -31,7 +31,14 @@
 // quarantined for its size; a file past that cap is refused
 // untouched: not read, parsed, quarantined or overwritten by
 // later saves, the store starts empty, and `lastLoadError`
-// names the actual size and the cap); when a clamped entry
+// names the actual size and the cap; within the byte cap, two
+// entry caps bound the parse itself -- top-level members at
+// 4 * maxPackets + 512 and container entries in total at
+// 1,040 * maxPackets + 65,536, enforced inside the hand parser
+// as each entry is encountered -- and a file crossing either is
+// refused intact the same way, never trimmed to the cap and
+// never quarantined, `lastLoadError` naming the cap crossed);
+// when a clamped entry
 // survives, the normalized
 // queue is written back during load, so the clamp cannot be
 // undone by a restart and evade expiry (a write-back failure
@@ -71,7 +78,7 @@
 // re-encoding the text of) every packet; the file is
 // byte-identical to the uncached serializer's. A store
 // mutation never throws for I/O: a failed save (full disk, the
-// foreign-PEM or over-load-cap refusal) is recorded in
+// foreign-PEM or refused-file refusal) is recorded in
 // `lastSaveError`, the
 // in-memory queue stays authoritative, and the next successful
 // save clears it — the packet was already relayed or queued,
@@ -98,7 +105,13 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 
-import { CborFloat, Packet, canonicalJson, parseJsonStrict } from "./rmp.mjs";
+import {
+  CborFloat,
+  JsonEntryCapError,
+  Packet,
+  canonicalJson,
+  parseJsonStrict,
+} from "./rmp.mjs";
 
 export const DEFAULT_MAX_AGE_SECONDS = 24 * 3600;
 export const DEFAULT_MAX_PACKETS = 500;
@@ -127,6 +140,48 @@ export const DEFAULT_MAX_STORE_BYTES = 8_000_000;
 // of exactly the cap loads.
 export function storeLoadCapBytes(maxBytes) {
   return 4 * maxBytes + 1_000_000 + 65_536;
+}
+
+// The declared store-file entry caps, the same in all four
+// implementations, enforced inside the hand parser on the store
+// load path only (parseJsonStrict's `entryCaps`; the wire packet
+// keeps its own 1,024, and no other caller passes them):
+// top-level object members at 4 * maxPackets + 512,
+// and container entries in total -- object members plus array
+// items, the top-level members included -- at 1,040 * maxPackets
+// + 65,536. The byte cap alone admits a file of millions of tiny
+// members or one array of millions of zeros, seconds of startup
+// CPU and many times the file in memory for a queue that cannot
+// be honest (measured Dec/2026 in simulation, shared loaded
+// machine, CPU time: a roughly 33 MB file of about 2.84 million
+// tiny top-level members took about 4.3 s to load and one
+// 16.5-million-zero array about 3.6 s, against about 80 ms for
+// an honest 500-packet queue); the parser stops at the crossing
+// entry, so the same two files then took roughly 60 ms and
+// 320 ms of CPU, the read plus the entries up to the cap, never
+// the whole parse, and the honest queue was unchanged within
+// noise. An honest current file
+// sits far inside both: at most maxPackets members, and 1,040
+// per packet leaves room for a 1,024-entry wire packet plus its
+// store wrapper, with slack besides -- a packet handed to the
+// store API directly with a payload past the wire entry cap is
+// not covered, as with the byte cap. A legacy queue within both
+// caps still load-and-trims once; the declared break is that
+// shrinking a configuration past these multiples refuses the
+// file intact instead of trimming it (see _load). Exactly a cap
+// loads. The caps saturate at Number.MAX_SAFE_INTEGER, so an
+// extreme maxPackets never overflows to Infinity or loses
+// integer precision in any reachable range: below the saturation
+// point the arithmetic is exact, and no text this runtime can
+// hold carries anywhere near that many entries.
+export function storeLoadEntryCaps(maxPackets) {
+  return {
+    topLevel: Math.min(Number.MAX_SAFE_INTEGER, 4 * maxPackets + 512),
+    total: Math.min(
+      Number.MAX_SAFE_INTEGER,
+      1_040 * maxPackets + 65_536,
+    ),
+  };
 }
 
 // A packet's stored dict and the size charged for it: the UTF-8
@@ -270,11 +325,12 @@ export class PacketStore {
     // The file at `path` is a PEM identity file, not a queue:
     // never quarantine or overwrite it (see _load).
     this._foreignFile = false;
-    // The file at `path` was over the declared load cap at stat
-    // time ({size, cap}), so it was never read: later saves must
-    // not overwrite it either (see _load and _save). Null
-    // otherwise.
-    this._oversizedFile = null;
+    // The file at `path` was refused intact on load -- over the
+    // declared byte cap at stat time, or crossing a declared
+    // entry cap while parsing -- so later saves must not
+    // overwrite it either (see _load and _save). Holds the
+    // refusal a save records in `lastSaveError`; null otherwise.
+    this._refusedFile = null;
     if (this.path) this._load();
   }
 
@@ -282,6 +338,12 @@ export class PacketStore {
   // (storeLoadCapBytes of its maxBytes).
   get loadCapBytes() {
     return storeLoadCapBytes(this.maxBytes);
+  }
+
+  // This store's declared store-file entry caps
+  // (storeLoadEntryCaps of its maxPackets).
+  get loadEntryCaps() {
+    return storeLoadEntryCaps(this.maxPackets);
   }
 
   // -- persistence ----------------------------------------------------
@@ -310,11 +372,16 @@ export class PacketStore {
     }
     const cap = this.loadCapBytes;
     if (size > cap) {
-      this._oversizedFile = { size, cap };
-      this.lastLoadError =
+      // The byte cap is judged first, before any read; the entry
+      // caps below only ever see a file within it.
+      this._refuseFile(
         `store file is ${size} bytes, over the ${cap}-byte load cap — ` +
-        "refusing to read or touch it; move it aside or point the " +
-        "store at its own file";
+          "refusing to read or touch it; move it aside or point the " +
+          "store at its own file",
+        `store file is ${size} bytes, over the ${cap}-byte load cap — ` +
+          "refusing to overwrite a file that was never read; move it " +
+          "aside or point the store at its own file",
+      );
       return;
     }
     let text;
@@ -341,9 +408,41 @@ export class PacketStore {
     }
     let data;
     try {
-      data = parseJsonStrict(text);
+      data = parseJsonStrict(text, null, this.loadEntryCaps);
     } catch (error) {
-      // Unparseable (an empty file included): corrupt.
+      if (error instanceof JsonEntryCapError) {
+        // Past a declared entry cap (storeLoadEntryCaps): the
+        // parser stopped at the crossing entry, so the rest of
+        // the file was never parsed and no exact count for the
+        // whole file is known or claimed. Refused intact, never
+        // trimmed to the cap and never quarantined -- the file
+        // may be an honest queue from a larger configuration,
+        // which is exactly the declared break: shrinking
+        // maxPackets past the caps' multiples refuses it
+        // untouched instead of trimming it, and raising the
+        // configuration back loads it whole. The store starts
+        // empty and later saves refuse too, the byte cap's
+        // mechanism. Repeated keys count as encountered, and a
+        // cap crossed before a later syntax error is refused
+        // here rather than quarantined for that error, both as
+        // the parser declares.
+        const which =
+          error.scope === "top-level"
+            ? `${error.cap}-entry top-level entry cap`
+            : `${error.cap}-entry total entry cap`;
+        this._refuseFile(
+          `store file crosses the ${which} while parsing — ` +
+            "refusing to touch it; move it aside, raise " +
+            "maxPackets, or point the store at its own file",
+          `store file crosses the ${which} while parsing — ` +
+            "refusing to overwrite a file that was not loaded; " +
+            "move it aside, raise maxPackets, or point the store " +
+            "at its own file",
+        );
+        return;
+      }
+      // Unparseable (an empty file included), nesting past the
+      // parser's depth bound too: corrupt, as before.
       this._quarantineCorrupt(error?.message ?? String(error));
       return;
     }
@@ -405,10 +504,10 @@ export class PacketStore {
     // newest packet over the byte cap is kept alone), counting
     // cap evictions in `evicted` as add-time evictions are counted.
     // No file-size pre-check quarantines anything: a legitimate
-    // pre-upgrade queue over the byte cap but within the declared
-    // load cap loads and trims once (parsing it whole that one
-    // time), it is not lost; past the load cap the file was
-    // refused untouched above, never read this far.
+    // pre-upgrade queue over the byte budget but within the
+    // declared byte and entry caps loads and trims once, it is
+    // not lost; past any of those caps the file was refused
+    // untouched above, never reaching this pass.
     const nowSeconds = this._now() / 1000;
     const clampedKeys = new Set();
     const live = [...collected.entries()]
@@ -449,6 +548,16 @@ export class PacketStore {
     // `lastSaveError`, and the in-memory queue still holds the
     // packets.
     if (survivors.some((key) => clampedKeys.has(key))) this._save();
+  }
+
+  // Refuse the file at `path` intact: the store starts empty
+  // (nothing was loaded into it), `lastLoadError` names what was
+  // crossed, no quarantine, and _save records `saveError` instead
+  // of ever overwriting the file. One mechanism for the byte cap
+  // and both entry caps.
+  _refuseFile(loadError, saveError) {
+    this._refusedFile = { saveError };
+    this.lastLoadError = loadError;
   }
 
   // A corrupt store file is renamed aside to the first free
@@ -524,7 +633,7 @@ export class PacketStore {
   }
 
   // Never throws: a failed save (full disk, unwritable path, the
-  // foreign-PEM or over-load-cap refusal) is recorded in
+  // foreign-PEM or refused-file refusal) is recorded in
   // `lastSaveError` and the
   // in-memory queue stays authoritative; the next successful
   // save clears it. The mutation already happened in memory, and
@@ -541,15 +650,12 @@ export class PacketStore {
       this.lastSaveError = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file";
       return;
     }
-    if (this._oversizedFile) {
-      // Refused unread at load for its size, so its contents are
-      // unknown: a save must not destroy them. The in-memory
-      // queue stays authoritative, as for any failed save.
-      const { size, cap } = this._oversizedFile;
-      this.lastSaveError =
-        `store file is ${size} bytes, over the ${cap}-byte load cap — ` +
-        "refusing to overwrite a file that was never read; move it " +
-        "aside or point the store at its own file";
+    if (this._refusedFile) {
+      // Refused intact at load, unread past the byte cap or
+      // unparsed past an entry cap, so its contents are not this
+      // queue's to destroy. The in-memory queue stays
+      // authoritative, as for any failed save.
+      this.lastSaveError = this._refusedFile.saveError;
       return;
     }
     try {
@@ -914,11 +1020,11 @@ export class PacketStore {
   // already within both caps returns before collecting
   // anything, so an ordinary add pays no sort. A check in
   // test-node.mjs holds survivors, order, `evicted` and the
-  // byte accounting against the naive loop. What this does not
-  // bound is the linear part: a file at the byte cap still
-  // parses and validates every entry once, seconds of CPU and
-  // the memory to match — an entry cap for the store file is a
-  // separate four-implementation decision, not this fix.
+  // byte accounting against the naive loop. The linear part this
+  // left -- a file at the byte cap parsing and validating every
+  // entry once -- is bounded by the declared entry caps the
+  // parser now enforces on load (storeLoadEntryCaps), which stop
+  // the parse at the crossing entry.
   _enforceCaps(protectedKey) {
     const overCaps = () =>
       this._entries.size > 1 &&

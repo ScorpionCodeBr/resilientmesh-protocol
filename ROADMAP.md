@@ -2811,6 +2811,56 @@ limiting against DoS; no PKI/automatic key exchange.
   checks + 148 node checks + 13 transport checks; Python and Rust
   code untouched and their suites not re-run, nor the :app module or
   Kotlin live interop, declared).
+* **A cap-sized store file of tiny tokens is refused intact, not
+  parsed (Dec/2026):** the entry cap designed in the previous entry,
+  implemented in all four implementations. Two caps beside the byte
+  cap, which is still judged first by size: top-level members at
+  `4 * max_packets + 512` and container entries in total (object
+  members plus array items, top level included) at
+  `1,040 * max_packets + 65,536` -- 2,512 and 585,536 at the
+  default queue, well above any file this software writes.
+  Exactly at a cap loads; one entry past either is refused intact
+  by the byte cap's own mechanism, never trimmed to the cap: empty
+  in memory, not quarantined, no later save overwrites it, the
+  error names the cap without claiming a total nobody counted.
+  The hand parsers (Kotlin, JavaScript, Rust) charge each entry
+  inside the parse and stop at the crossing one; Python proved
+  with numbers that a pure after-parse count saves nothing (the
+  hostile parse is already paid: roughly 3.6 s of CPU and 465 MB
+  for 2.8 million members) and an always-on hand scan would double
+  an honest load, so it proves the total cap from a fast upper
+  bound and hand-scans only a file that could be past it.
+  Measured in simulation, shared loaded machine, CPU time,
+  indicative, files at the 33,065,536-byte cap: roughly 2.8
+  million tiny top-level members fell from about 3.8/4.3/1.1/3.3 s
+  (Python/JavaScript/Kotlin JVM/Rust release) to about
+  0.12/0.06/0.03-0.05 warm/0.15-0.20 s, and one array of roughly
+  16.5 million zeros from about 1.2/3.6/1.5/1.5-1.7 s to about
+  0.78/0.32/0.07-0.11 warm/0.21-0.30 s, memory down from several
+  hundred megabytes to roughly the file plus the runtime; honest
+  500-packet queues unchanged within noise everywhere. Parity by
+  one new behavioral-matrix case, 252/252 cells (63 cases): the
+  same exact-cap, one-past, bytes-untouched-after-load-and-save
+  and honest-trim cases in all four, expected survivors computed
+  by hand. Declared break, demonstrated on valid queues: shrinking
+  a configuration past the multiples, or a legacy queue grown far
+  past them, is refused untouched instead of loading and trimming
+  once -- raising the cap back loads it whole. Honest residuals:
+  the file is still read whole up to the byte cap (the caps bound
+  the parse, not the read; Rust still collects a character vector
+  first, its dominant remaining cost), Python's exact scan is
+  Python (the hostile array's 0.78 s), repeated top-level keys
+  inside the bound still collapse in Python (the pre-existing
+  divergence, now bounded), and the payment queue's file keeps its
+  byte cap without entry caps -- that, the payment queue's
+  whole-file save per mutation (a batch API is a scope decision)
+  and the smaller linear items are the named next queue.
+  Simulation only -- no radio claim (984 Python tests outside the
+  interop suites plus 23 Python/JavaScript/Rust interop tests, 87
+  JS wire checks + 149 node checks + 13 transport checks, 472
+  Kotlin `:core` tests on the JVM, 186 Rust library tests + 48
+  vector tests, demo ALL SCENARIOS PASSED; Kotlin live interop and
+  the `:app` module not re-run, declared).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

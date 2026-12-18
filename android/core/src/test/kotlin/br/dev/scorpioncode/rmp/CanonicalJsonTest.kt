@@ -161,9 +161,11 @@ class CanonicalJsonTest {
         // their own, strings not entries however structural-looking.
         // The largest real JSON packet carries 21; without the cap a
         // ~1 MB packet of ~450,000 items was built whole before any
-        // signature was checked. Wire packet only: the store file
-        // parses uncapped. The same constructed cases run in Python
-        // (tests/test_json_entry_cap.py), JavaScript and Rust.
+        // signature was checked. Wire packet only: the plain parse
+        // stays uncapped, and the store file passes its own far
+        // larger caps (StoreEntryCapsTest). The same constructed
+        // cases run in Python (tests/test_json_entry_cap.py),
+        // JavaScript and Rust.
         val cap = 1_024 // SPEC 2.2, spelled out: the test is the oracle
         fun zeros(n: Int) = "[" + List(n) { "0" }.joinToString(",") + "]"
         fun obj(n: Int) =
@@ -196,7 +198,7 @@ class CanonicalJsonTest {
                 error.message!!.contains("1024 container entries"), error.message
             )
         }
-        // The wire door itself, and the store shape uncapped.
+        // The wire door itself, and the plain parse uncapped.
         val wire = assertThrows(IllegalArgumentException::class.java) {
             RmpPacket.fromJsonBytes(obj(cap + 1).toByteArray(Charsets.UTF_8))
         }

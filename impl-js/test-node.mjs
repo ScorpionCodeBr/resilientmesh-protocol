@@ -55,6 +55,7 @@ import {
   DEFAULT_MAX_STORE_BYTES,
   PacketStore,
   storeLoadCapBytes,
+  storeLoadEntryCaps,
 } from "./store.mjs";
 import {
   INFINITY_METRIC,
@@ -4593,6 +4594,153 @@ check("store load cap: tiny budget reloads its own lone large packet", () => {
       reloaded.allPending().map((pending) => pending.packet_id),
       [packets[0].packet_id],
     );
+  });
+});
+
+check("store entry caps refused intact, exact caps load", () => {
+  // The declared caps, pinned as literals from the contract
+  // shared by all four implementations (top-level members at
+  // 4 * maxPackets + 512, container entries in total at
+  // 1,040 * maxPackets + 65,536), not recomputed. An extreme
+  // configuration saturates instead of overflowing.
+  assert.deepEqual(storeLoadEntryCaps(1), { topLevel: 516, total: 66_576 });
+  assert.deepEqual(storeLoadEntryCaps(500), {
+    topLevel: 2_512,
+    total: 585_536,
+  });
+  assert.deepEqual(new PacketStore().loadEntryCaps, {
+    topLevel: 2_512,
+    total: 585_536,
+  });
+  assert.deepEqual(storeLoadEntryCaps(1e308), {
+    topLevel: Number.MAX_SAFE_INTEGER,
+    total: Number.MAX_SAFE_INTEGER,
+  });
+  withTempDir((dir) => {
+    let nowMs = 1_700_000_000_000;
+    const now = () => nowMs;
+    const { b, packets } = storeTestPackets(["queued"]);
+    const packet = packets[0];
+    const tinyMembers = (count) =>
+      "{" +
+      Array.from({ length: count }, (_, i) => `"k${i}":0`).join(",") +
+      "}";
+    // Refused intact, the whole contract in one place: empty in
+    // memory, no quarantine, the error naming the cap crossed,
+    // and the bytes identical after the load and after a later
+    // add whose save is refused and recorded.
+    const refusedIntact = (name, text, capPattern) => {
+      const path = join(dir, name);
+      const bytes = Buffer.from(text, "utf8");
+      writeFileSync(path, bytes);
+      const store = new PacketStore({ path, maxPackets: 1, now });
+      assert.equal(store.size, 0);
+      assert.match(store.lastLoadError, capPattern);
+      assert.equal(store.quarantinedPath, null);
+      assert.equal(existsSync(`${path}.corrupt`), false);
+      assert.deepEqual(readFileSync(path), bytes);
+      assert.equal(store.add(packet), true);
+      assert.equal(store.size, 1); // in memory only
+      assert.match(store.lastSaveError, capPattern);
+      assert.match(store.lastSaveError, /refusing to overwrite/);
+      assert.deepEqual(readFileSync(path), bytes);
+      assert.equal(existsSync(`${path}.corrupt`), false);
+    };
+
+    // (1) Exactly the top-level cap of tiny invalid members
+    // loads with no error and no quarantine: the members are
+    // dropped as malformed entries, as they always were, and a
+    // clean load never rewrites the file.
+    const exactTopPath = join(dir, "exact-top.json");
+    const exactTop = Buffer.from(tinyMembers(516), "utf8");
+    writeFileSync(exactTopPath, exactTop);
+    const exactTopStore = new PacketStore({
+      path: exactTopPath,
+      maxPackets: 1,
+      now,
+    });
+    assert.equal(exactTopStore.size, 0);
+    assert.equal(exactTopStore.lastLoadError, null);
+    assert.equal(exactTopStore.quarantinedPath, null);
+    assert.deepEqual(readFileSync(exactTopPath), exactTop);
+
+    // (2) One member past it: refused intact, never trimmed to
+    // the cap. A repeated key as the crossing member counts as
+    // encountered, so that file is refused for the cap too, not
+    // quarantined for the repetition.
+    refusedIntact("over-top.json", tinyMembers(517), /516-entry top-level entry cap/);
+    refusedIntact(
+      "duplicate-over-top.json",
+      tinyMembers(516).slice(0, -1) + ',"k0":0}',
+      /516-entry top-level entry cap/,
+    );
+
+    // (3) Exactly the total cap: the top-level member, its one
+    // nested member and 66,574 array items are 66,576 container
+    // entries, and the file loads clean (the one entry is not a
+    // stored packet and is dropped).
+    const zeros = (count) => `{"a":{"x":[${"0,".repeat(count - 1)}0]}}`;
+    const exactTotalPath = join(dir, "exact-total.json");
+    writeFileSync(exactTotalPath, zeros(66_574), "utf8");
+    const exactTotalStore = new PacketStore({
+      path: exactTotalPath,
+      maxPackets: 1,
+      now,
+    });
+    assert.equal(exactTotalStore.size, 0);
+    assert.equal(exactTotalStore.lastLoadError, null);
+    assert.equal(exactTotalStore.quarantinedPath, null);
+
+    // (4) One zero past it: refused intact for the total cap,
+    // the top level carrying a single member.
+    refusedIntact("over-total.json", zeros(66_575), /66576-entry total entry cap/);
+
+    // (5) Honest equivalence, expected by hand: a queue of five
+    // valid packets within both caps still load-and-trims under
+    // maxPackets 2 exactly as before the caps -- the two newest
+    // by stored_at survive, three cap evictions counted, no
+    // error -- and the store's own file round-trips unchanged.
+    const { packets: five } = storeTestPackets(["1", "2", "3", "4", "5"]);
+    const legacyPath = join(dir, "legacy.json");
+    writeFileSync(
+      legacyPath,
+      JSON.stringify(
+        Object.fromEntries(
+          five.map((entry, i) => [
+            `${entry.origin}:${entry.packet_id}`,
+            {
+              destination: b.nodeId,
+              packet: entry.toDict(),
+              stored_at: nowMs / 1000 - (5 - i) * 100,
+              attempts: 0,
+            },
+          ]),
+        ),
+      ),
+      "utf8",
+    );
+    const trimmed = new PacketStore({ path: legacyPath, maxPackets: 2, now });
+    assert.equal(trimmed.lastLoadError, null);
+    assert.equal(trimmed.quarantinedPath, null);
+    assert.equal(trimmed.evicted, 3);
+    assert.deepEqual(
+      trimmed.allPending().map((pending) => pending.packet_id),
+      [five[3].packet_id, five[4].packet_id],
+    );
+    const ownPath = join(dir, "own.json");
+    const own = new PacketStore({ path: ownPath, maxPackets: 2, now });
+    assert.equal(own.add(five[0]), true);
+    nowMs += 1_000;
+    assert.equal(own.add(five[1]), true);
+    const ownBytes = readFileSync(ownPath);
+    const reloaded = new PacketStore({ path: ownPath, maxPackets: 2, now });
+    assert.equal(reloaded.lastLoadError, null);
+    assert.equal(reloaded.quarantinedPath, null);
+    assert.deepEqual(
+      reloaded.allPending().map((pending) => pending.packet_id),
+      [five[0].packet_id, five[1].packet_id],
+    );
+    assert.deepEqual(readFileSync(ownPath), ownBytes);
   });
 });
 

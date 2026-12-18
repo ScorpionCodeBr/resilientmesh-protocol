@@ -28,6 +28,8 @@ from rmp.packet import (
     MAX_JSON_DEPTH,
     MAX_PACKET_BYTES,
     Packet,
+    json_entry_cap_crossed,
+    json_entry_upper_bound,
     json_nesting_too_deep,
 )
 
@@ -76,6 +78,89 @@ def store_file_load_cap_bytes(max_bytes: int) -> int:
     `STORE_FILE_LOAD_SLACK_BYTES`). A file exactly at the cap
     loads normally; one byte past it is refused untouched."""
     return 4 * max_bytes + MAX_PACKET_BYTES + STORE_FILE_LOAD_SLACK_BYTES
+
+
+# Declared store-file entry caps, the same in all four
+# implementations, beside the byte cap above (which is still
+# checked first, by stat, before anything is read). Bytes alone
+# did not bound startup work: a file at the default byte cap can
+# be ~2.8 million tiny top-level members or one array of ~16.5
+# million zeros, and loading either was measured (Dec/2026,
+# simulation, shared loaded machine, CPU time) at seconds of CPU
+# and hundreds of megabytes of parsed structure, all to keep at
+# most `max_packets` packets. So two caps on what the file may
+# carry, both scaled to the queue it claims to be:
+#
+# - top-level members <= 4 * max_packets + 512;
+# - container entries in total (every object member and array
+#   item in the file, the top level's included) <=
+#   1040 * max_packets + 65,536, where 1040 is the wire packet's
+#   1,024-entry cap (SPEC section 2.2) plus per-entry bookkeeping.
+#
+# Exactly at a cap loads normally; one entry past it the file is
+# refused intact, never trimmed to the cap -- the same refusal as
+# the byte cap (empty in memory, no quarantine, the file
+# untouched, later saves refused and recorded), because a file
+# that far past the queue it claims to be is not known to be ours
+# to rewrite, and trimming it would first pay the parse the caps
+# exist to refuse. Declared break, in all four: shrinking
+# `max_packets` past these multiples (a queue written under a far
+# larger configuration) now refuses the file untouched instead of
+# trimming it once; within the multiples, an over-cap honest
+# queue still loads and trims exactly as before. A file this
+# software writes from wire packets is far inside both (at most
+# `max_packets` members, each a <=1,024-entry packet plus a
+# handful of bookkeeping members); a packet handed to the store
+# API directly, past the wire entry cap, is not covered, as with
+# the byte cap. Python integers do not overflow, so an extreme
+# `max_packets` only makes the caps extreme, never wraps them.
+#
+# Where Python enforces them, measured rather than assumed. The
+# hand parsers count while parsing; here the platform parser is
+# C and the exact token scan is Python, so neither pure shape
+# won: counting only after `json.loads` still paid the whole
+# hostile parse and its memory (~3.6 s of CPU and ~465 MB peak
+# for the tiny-members file above, ~1.0 s and ~200 MB for the
+# zeros), while scanning every file by hand added ~39 ms to an
+# honest 500-packet load whose parse is ~2 ms. The hybrid in
+# `_load` pays neither: three C-speed counts bound the total
+# entries (`json_entry_upper_bound`, ~1 ms on that honest file),
+# and only a file whose bound passes the total cap -- the only
+# kind that could be past it -- pays the exact scan, which stops
+# at the crossing entry (the tiny-members file refused in well
+# under a tenth of a second, the zeros in under a second, no
+# parsed structure either way). A file within the bound is
+# within the total cap by construction, repeated keys included,
+# so it parses at C speed and only the top-level cap is left,
+# which the parsed object answers in O(1).
+#
+# Two honest edges of that shape. Repeated top-level keys: the
+# scan counts text entries, as the hand parsers do, but a file
+# within the total bound never meets the scan, and the platform
+# parser collapses repeats before the top-level check -- so many
+# repeats of one key, under the total cap, load here where the
+# strict parsers reject the repeated key itself. That divergence
+# predates these caps (this load never rejected repeated keys);
+# the caps only bound it. And precedence: a file both past an
+# entry cap and malformed or too deep can be refused intact
+# rather than quarantined, exactly as a file past the byte cap
+# already was; malformed or deep within the caps is quarantined
+# as it always was.
+def store_file_top_entry_cap(max_packets: int) -> int:
+    """Most top-level members a store file for a queue of
+    `max_packets` packets may carry (see the entry-cap comment
+    above). Exactly at the cap loads; one past it is refused
+    intact."""
+    return 4 * max_packets + 512
+
+
+def store_file_total_entry_cap(max_packets: int) -> int:
+    """Most container entries in total -- every object member and
+    array item, the top level's included -- a store file for a
+    queue of `max_packets` packets may carry (see the entry-cap
+    comment above). Exactly at the cap loads; one past it is
+    refused intact."""
+    return 1040 * max_packets + 65_536
 
 
 def same_file_path(a, b) -> bool:
@@ -204,18 +289,51 @@ class PacketStore:
         # The file at `path` is a PEM identity file, not a queue:
         # never quarantine or overwrite it (see _load).
         self._foreign_file = False
-        # The file at `path` is past the declared load cap, so it
-        # was never read: its content is unknown (a runaway queue,
-        # evidence, or a file that was never a queue at all), so
+        # The file at `path` is past a declared load cap -- bytes
+        # (never read) or entries (never parsed whole) -- so its
+        # content is not known to be this queue (a runaway queue,
+        # evidence, or a file that was never a queue at all), and
         # it is never quarantined or overwritten either. Holds the
-        # refusal message, naming the actual size and the cap,
-        # which every later save records in `last_save_error`
-        # instead of writing (see _load and _save).
-        self._oversized_file_refusal: str | None = None
+        # refusal message, naming the cap that was crossed, which
+        # every later save records in `last_save_error` instead of
+        # writing (see _load and _save).
+        self._load_refusal: str | None = None
         if self.path and self.path.exists():
             self._load()
 
     # -- persistence ----------------------------------------------------
+
+    def _refuse_file(self, message: str) -> None:
+        """Refuse the file at `path` intact: empty in memory, no
+        quarantine, the file untouched, and every later save
+        records `message` in `last_save_error` instead of writing
+        (see `_save`). One mechanism for the byte cap and both
+        entry caps, so no cap can drift into trimming or
+        overwriting what another refuses."""
+        self._load_refusal = message
+        self.last_load_error = message
+
+    def _entry_cap_refusal(self, crossed: str) -> str:
+        """The refusal for an entry cap the exact scan saw crossed.
+        The scan stops at the crossing entry, so this names the
+        cap and never claims a count it did not finish."""
+        if crossed == "top":
+            what = (
+                f"more than {self.file_top_entry_cap} top-level "
+                "entries, past the top-level entry load cap "
+                "(4 * max_packets + 512)"
+            )
+        else:
+            what = (
+                f"more than {self.file_total_entry_cap} container "
+                "entries in total, past the total entry load cap "
+                "(1040 * max_packets + 65,536)"
+            )
+        return (
+            f"store file carries {what} — refusing to load, "
+            "quarantine, or overwrite it; move or shrink it, "
+            "raise max_packets, or point the store at its own file"
+        )
 
     def _load(self) -> None:
         # The declared load cap, checked by stat before any of the
@@ -233,13 +351,12 @@ class PacketStore:
         except OSError:
             size = None
         if size is not None and size > self.file_load_cap_bytes:
-            self._oversized_file_refusal = (
+            self._refuse_file(
                 f"store file is {size} bytes, past the "
                 f"{self.file_load_cap_bytes}-byte load cap — refusing "
                 "to read, quarantine, or overwrite it; move or "
                 "shrink it, or point the store at its own file"
             )
-            self.last_load_error = self._oversized_file_refusal
             return
         try:
             text = self.path.read_text(encoding="utf-8")
@@ -266,6 +383,28 @@ class PacketStore:
             self._foreign_file = True
             self.last_load_error = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
             return
+        # The entry caps (see their comment at the top), first
+        # half: only a file whose C-speed entry bound passes the
+        # total cap can be past it, so only that file pays the
+        # exact token scan, which judges both caps and stops at
+        # the crossing entry -- no parsed structure, however
+        # hostile the file. Before the depth scan on purpose: its
+        # bracket walk over millions of shallow empty objects was
+        # measured at seconds of CPU (a named residual), and a
+        # depth-first order would let exactly that shape spend it
+        # before the entry caps refused it in a fraction of a
+        # second. A file within the bound is within the total cap
+        # by construction; its top-level cap is judged after the
+        # parse, below.
+        if json_entry_upper_bound(text) > self.file_total_entry_cap:
+            crossed = json_entry_cap_crossed(
+                text,
+                self.file_total_entry_cap,
+                self.file_top_entry_cap,
+            )
+            if crossed is not None:
+                self._refuse_file(self._entry_cap_refusal(crossed))
+                return
         if json_nesting_too_deep(text):
             # Deeper than any queue this software writes (a stored
             # packet nests a handful of levels), and malformed by
@@ -293,6 +432,25 @@ class PacketStore:
             # and start empty instead of crashing the node or
             # letting the next save overwrite the evidence.
             self._quarantine_corrupt(f"corrupt store file: {exc}")
+            return
+        if isinstance(data, dict) and len(data) > self.file_top_entry_cap:
+            # The entry caps, second half: this file was within
+            # the total bound (or the exact scan cleared it, in
+            # which case this cannot fire), so the parse it just
+            # paid was bounded by the total cap, and the top-level
+            # cap is one O(1) look at the parsed object. The count
+            # here is exact -- of distinct keys, the platform
+            # parser having collapsed any repeats (the declared
+            # edge at the top of this file) -- so the refusal may
+            # name it. Refused intact, never trimmed to the cap.
+            self._refuse_file(
+                f"store file carries {len(data)} top-level entries, "
+                f"past the {self.file_top_entry_cap}-entry top-level "
+                "entry load cap (4 * max_packets + 512) — refusing "
+                "to load, quarantine, or overwrite it; move or "
+                "shrink it, raise max_packets, or point the store "
+                "at its own file"
+            )
             return
         if not isinstance(data, dict):
             self._quarantine_corrupt(
@@ -372,11 +530,12 @@ class PacketStore:
         # count in `evicted`, like evictions to make room in
         # `add`. Oversized is not corrupt, so nothing here is
         # quarantined for size: a legitimate pre-byte-cap queue
-        # over the byte cap but within the declared file load cap
+        # over the byte cap but within the declared file load caps
         # loads and trims once, not lost -- the honest cost is
-        # that one load parses the whole file before trimming it.
-        # Past the load cap the file was already refused untouched
-        # at the top of `_load`, before any of it was read.
+        # that one load parses the whole file before trimming it,
+        # bounded now by the entry caps as well as the bytes.
+        # Past any load cap the file was already refused untouched
+        # above, never trimmed to the cap.
         if self._entries:
             newest = max(
                 enumerate(self._entries),
@@ -556,12 +715,13 @@ class PacketStore:
         if self._foreign_file:
             self.last_save_error = "store file looks like a PEM identity file, not a queue — refusing to touch it; point the store at its own file"
             return
-        if self._oversized_file_refusal is not None:
-            # Never read, so never known to be ours to replace:
-            # the in-memory queue keeps working, the file on disk
-            # stays byte-identical until the operator moves or
-            # shrinks it and the store is created again.
-            self.last_save_error = self._oversized_file_refusal
+        if self._load_refusal is not None:
+            # Past a load cap, so never known to be ours to
+            # replace: the in-memory queue keeps working, the file
+            # on disk stays byte-identical until the operator moves
+            # or shrinks it (or raises the configuration) and the
+            # store is created again.
+            self.last_save_error = self._load_refusal
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -788,6 +948,19 @@ class PacketStore:
         startup: 4 * `max_bytes` + 1,000,000 + 64 KiB (see
         `store_file_load_cap_bytes`)."""
         return store_file_load_cap_bytes(self.max_bytes)
+
+    @property
+    def file_top_entry_cap(self) -> int:
+        """Declared cap on the store file's top-level members:
+        4 * `max_packets` + 512 (see `store_file_top_entry_cap`)."""
+        return store_file_top_entry_cap(self.max_packets)
+
+    @property
+    def file_total_entry_cap(self) -> int:
+        """Declared cap on the store file's container entries in
+        total: 1040 * `max_packets` + 65,536 (see
+        `store_file_total_entry_cap`)."""
+        return store_file_total_entry_cap(self.max_packets)
 
     @property
     def stored_bytes(self) -> int:

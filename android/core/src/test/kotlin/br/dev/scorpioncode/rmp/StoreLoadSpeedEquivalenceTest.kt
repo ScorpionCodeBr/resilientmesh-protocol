@@ -162,20 +162,34 @@ class StoreLoadSpeedEquivalenceTest {
     @Test
     fun `a queue far past the count cap loads trimmed to the newest`() {
         // The shape whose quadratic load the sorted eviction
-        // replaced, at a size a unit test can carry: 3,000 valid
-        // packets against the 500-packet queue. Correctness here;
+        // replaced, at the largest size that still trims: the
+        // entry caps (StoreEntryCapsTest) admit 4 * 500 + 512 =
+        // 2,512 top-level entries against the 500-packet queue,
+        // where this test once loaded 3,000. Correctness here;
         // the timing is recorded in storeCapVictims.
-        val packets = (0 until 3_000).map { packet(it) }
-        val path = storeFile(
-            packets.mapIndexed { i, p -> p to (nowMs / 1000.0 - 80_000.0 + i * 20.0) },
+        val packets = (0 until 2_513).map { packet(it) }
+        fun fileOf(n: Int) = storeFile(
+            packets.take(n).mapIndexed { i, p ->
+                p to (nowMs / 1000.0 - 80_000.0 + i * 20.0)
+            },
         )
-        val store = PacketStore(clockMs = { nowMs }, path = path)
+        val store = PacketStore(clockMs = { nowMs }, path = fileOf(2_512))
         assertEquals(DEFAULT_MAX_PACKETS, store.size())
-        assertEquals(3_000 - DEFAULT_MAX_PACKETS, store.evicted)
+        assertEquals(2_512 - DEFAULT_MAX_PACKETS, store.evicted)
         assertEquals(
-            packets.takeLast(DEFAULT_MAX_PACKETS).map { it.packetId },
+            packets.take(2_512).takeLast(DEFAULT_MAX_PACKETS).map { it.packetId },
             store.allPending().map { it.packetId },
         )
+        // One valid packet more is the caps' declared break, on a
+        // real queue and not only on junk: refused intact, never
+        // trimmed to the cap, recoverable by raising the packet cap.
+        val pastPath = fileOf(2_513)
+        val before = Files.readAllBytes(pastPath)
+        val refused = PacketStore(clockMs = { nowMs }, path = pastPath)
+        assertEquals(0, refused.size())
+        assertTrue(refused.lastLoadError!!.contains("2512"), refused.lastLoadError)
+        assertEquals(null, refused.quarantinedPath)
+        assertTrue(before.contentEquals(Files.readAllBytes(pastPath)))
     }
 
     @Test
