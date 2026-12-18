@@ -1111,6 +1111,22 @@ Rules:
   implementations (one behavioral-matrix case covering
   rotation, revocation and ACK), with the relay's actual
   emissions and the far node's state as oracles.
+* **A retired alias delivers; it does not keep the old keys.**
+  Fragmented packets to an alias are confirmed or reset under the
+  current key, never partial-ACKed, and accepted only by a sender
+  that knows the recorded rotation chain — the mechanism and its
+  confirmation limits are in section 6.6. One limit belongs here,
+  plainly: a sender that had learned the old beacon and
+  auto-encrypted to the retired X25519 key delivers ciphertext the
+  rotated node can no longer decrypt, because rotation drops the
+  old private keys; any ACK means the bytes were delivered, never
+  that the message is readable or was read. The alias, the node's
+  own rotation history and the registry all die at restart, so a
+  restarted node no longer treats the retired address as its own.
+  There is no re-announcement on an alias packet, by decision:
+  deduplication would eat an exact re-emission at relays that saw
+  the original, and the exception needed to revive it would leave
+  a permanent replay-triggered emission surface.
 * **What it does NOT solve:** a stolen key can be rotated by the
   thief before the owner revokes it — the race is decided by arrival
   order, and the honest defense is to revoke a stolen key, not to
@@ -2121,6 +2137,54 @@ fits a LoRa frame:
    budget-charged re-emissions of genuine fragments (one fragment in,
    at most one out). Per-hop selective retransmission without the
    sender's resend as the clock remains future work.
+7. **A retired alias is confirmed on completion, never in part.**
+   A rotated node treats its retired alias as itself for the
+   completed-duplicate full ACK, the route-then-confirm complete
+   ACK, and the empty-bitmap reset for a poisoned, unparseable or
+   TTL-version-mismatched reassembly, always signed with the
+   current key — and it never sends a partial ACK for an alias.
+   Fragments are unauthenticated, and a sender that missed the
+   rotation would not trust the current signer anyway, so alias
+   partials would mostly buy forwarded airtime, not recovery.
+   The sender instead accepts a signer at any point of the
+   destination's recorded rotation chain — an intermediate key
+   included, under the same 16-hop, cycle-safe rules as resolving
+   the chain (section 4.6) — only when the signature verifies
+   under that signer; with no recorded destination or no chain
+   link it fails closed and records nothing. The sent-ids shortcut
+   that ends an ACK at its origin keeps today's order for an exact
+   destination match and is widened to the chain only after the
+   signer's signature verifies. A breadcrumb is likewise looked up
+   exactly first; only on a miss are the newest entries scanned,
+   at most 256, for the same `packet_id` whose stored destination's
+   chain contains the signer, and chain matches that do not agree
+   on one neighbor flood rather than unicast to a reachable wrong
+   one. Relay-repair evidence (item 6 above) follows the recorded
+   chain the same way. No wire change, no new frame type or
+   announcement emission, and no new options or budgets: an alias
+   complete or reset is the same one budget-charged ACK a
+   current-address packet draws. Pinned in all four
+   implementations (three behavioral-matrix cases: known chain
+   confirmed with no partials, unknown rotation delivered
+   unconfirmed, and forgery and a broken chain refused).
+   The limits are real. A sender that never learned the rotation
+   gets delivery without confirmation: it spends its 3 attempts
+   sending the whole packet each time, reports failure, and stores the
+   packet — and if it auto-encrypted to the retired X25519 key,
+   what was delivered is ciphertext the rotated node can no longer
+   decrypt (section 4.6). With no partial-ACK loss recovery, a
+   lossy alias packet may never complete within those 3 attempts
+   where a current-address one would. A relay that never learned
+   the rotation records no repair evidence for the current key's
+   reset, and its repair cache consumes the retransmissions as
+   known duplicates until the entry expires, so a poisoned alias
+   packet may not complete through that relay within the sender's
+   attempts. The alias itself ends at restart (section 4.6).
+   Trusting the recorded chain means a stolen key anywhere in it
+   can forge a confirmation — never message content, which stays
+   signed end to end — the same class as a stolen destination key,
+   now stated for the chain; and, pre-existing and unchanged here,
+   an exact ACK from a revoked destination still records.
 
 ### Measured delivery (10% frame loss, 500-character text)
 
@@ -2954,8 +3018,8 @@ rate limiting (section 4.5), key rotation and revocation (section
 |---|---|---|
 | Python (`rmp/`) | Full node; reference implementation | Python suite in `tests/`, demo in `scripts/demo_mesh.py` |
 | Kotlin (`android/core/`) | Full core node, byte-identical wire format, identity + queue persistence in the reference's PEM/JSON file formats; Android app adds BLE/Wi-Fi Direct transports that compile but have never run on a phone | 416 `:core` tests, `VectorsTest`, debug APK build |
-| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 124 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
-| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 197 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
+| JavaScript (`impl-js/`) | Wire layer + node (beacons, E2EE, flooding, distance-vector routing, rate limiting, fragmentation with reliable signed bitmap ACKs routed back along breadcrumbs, store-and-forward, key rotation/revocation, emulated medium and real loopback TCP transports, identity + queue persistence in the reference's PEM/JSON file formats); no radio | 77 vector/negative checks, 129 node checks, 13 transport checks, live exchange with Python in simulation (including route convergence, routed unicast, directed ACKs and persistence files both ways) and over real loopback sockets |
+| Rust (`impl-rs/`) | Wire layer + full node including routing, fragmentation/reliable ACKs, rotation/revocation, emulated medium and real loopback TCP, identity + queue persistence in the reference's PEM/JSON file formats; no radio | 206 Rust tests, live exchange with Python in simulation (including persistence files both ways) and over real loopback sockets |
 
 All four consume the same conformance vectors
 (`android/core/src/test/resources/vectors.json`); `docs/INTEROP.md`

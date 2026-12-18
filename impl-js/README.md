@@ -274,7 +274,13 @@ in simulation, mirroring the reference node's core behavior
   node only, and packets/beacons from a revoked origin are dropped.
   Both frames flood once with TTL 5; a forged copy never poisons
   the flood deduplication. The registry is bounded (1,024
-  rotations/revocations/contact keys).
+  rotations/revocations/contact keys). A packet built for a
+  retired alias is confirmed on completion or reset only, signed
+  with the current key and never with partial ACKs, and a sender
+  who knows the recorded rotation chain accepts an ACK from any
+  key in it; a sender who never learned the rotation gets
+  delivery without confirmation — there is no re-announcement
+  mechanism, by decision, and the alias dies at restart.
 
 ## Transports (`transport.mjs`)
 

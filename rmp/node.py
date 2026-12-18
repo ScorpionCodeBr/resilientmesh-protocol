@@ -3165,6 +3165,25 @@ class Node:
         while len(self._seen_acks) > self.max_seen_acks:
             self._seen_acks.pop(next(iter(self._seen_acks)))
 
+    def _addressed_here(self, node_id: str | None) -> bool:
+        """True when `node_id` is this node: its current address or
+        one it retired by rotation and keeps as a delivery alias.
+
+        Fragment handling treats an alias as this node for
+        completion, never for partials (see `_handle_fragment`):
+        the router already delivers alias packets here, so a
+        completion or a reset is this node's to answer, signed
+        with the current key — but fragments are unauthenticated,
+        and a sender that never learned the rotation cannot tell
+        that signer from a stranger's, so it would reject every
+        partial ACK and forward it onward, up to one flood per
+        fragment. Alias loss recovery stays coarse by decision:
+        whole retransmission rounds, no partial bitmaps.
+        """
+        return node_id is not None and (
+            node_id == self.node_id or node_id in self._old_node_ids
+        )
+
     def _remember_breadcrumb(
         self, packet_id: str, destination: str, from_node: str
     ) -> None:
@@ -3191,6 +3210,65 @@ class Node:
             self._ack_breadcrumbs[key] = from_node
             while len(self._ack_breadcrumbs) > self.max_ack_breadcrumbs:
                 self._ack_breadcrumbs.pop(next(iter(self._ack_breadcrumbs)))
+
+    def _breadcrumb_for(self, packet_id: str, signer_id: str) -> str | None:
+        """The return-path neighbor for an ACK, or None to flood.
+
+        The exact key wins first, in every implementation: the
+        signer is the destination the breadcrumb was stored under,
+        so that entry is the return path and no scan runs. Only on
+        an exact miss may the destination have rotated since the
+        fragments passed -- the breadcrumb names a retired address,
+        the ACK is signed by a successor -- so the newest entries
+        are scanned for the same packet_id whose stored
+        destination's recorded chain contains the signer. The scan
+        is bounded at the table's default size
+        (``MAX_ACK_BREADCRUMBS``) however large the table was
+        configured, and it is pure airtime saving: a relay that
+        never learned the rotation, or a packet older than the
+        scan, floods exactly as before. The caller has already
+        verified the ACK's signature, and every breadcrumb was
+        recorded from a verified completion, so the scan trusts
+        nothing the exact lookup did not.
+
+        Ambiguity among chain matches floods. An id is only unique
+        per origin, so two retired addresses of one chain can hold
+        breadcrumbs for the same packet_id through different
+        neighbors -- packets reusing the id, built before different
+        rotations -- and the ACK itself names neither. Picking the
+        newest would unicast to a reachable wrong neighbor, and a
+        unicast that reaches somebody never falls back to flooding:
+        the ACK would die there and the sender would report failure
+        for a delivered message. Only chain matches that agree on
+        one neighbor unicast; anything else costs airtime, never
+        delivery. (A conflicting entry older than the scan is not
+        seen, exactly as a return path older than the scan is not
+        found.) An exact entry beside a chain match through another
+        neighbor still wins: the scan is a fallback for a missing
+        exact entry, never a veto on one. The honest edge is that
+        an ACK names the id and the signer, not the packet's
+        original address, so a same-id ACK genuinely answering a
+        retired-address packet follows the exact entry when both
+        are held.
+        """
+        exact = self._ack_breadcrumbs.get((packet_id, signer_id))
+        if exact is not None:
+            return exact
+        neighbors = set()
+        scanned = 0
+        for stored_id, destination in reversed(self._ack_breadcrumbs):
+            if scanned >= MAX_ACK_BREADCRUMBS:
+                break
+            scanned += 1
+            if stored_id != packet_id:
+                continue
+            if signer_id in self.key_registry.chain_ids(destination):
+                neighbors.add(
+                    self._ack_breadcrumbs[(stored_id, destination)]
+                )
+        if len(neighbors) == 1:
+            return neighbors.pop()
+        return None
 
     def _send_ack(self, ack: Ack, next_hop: str | None = None) -> bool:
         """Send an ACK frame for a fragmented packet (partial,
@@ -3309,26 +3387,42 @@ class Node:
         that arrives by flood is converted back to a unicast here
         whenever a breadcrumb exists, so one failed hop does not make
         the rest of the path flood.
+
+        A retired destination is answered under its current key, so
+        everywhere this handler asks "is the signer the destination"
+        the recorded rotation chain answers too (see
+        `KeyRegistry.chain_ids`): the tracker records a chain ACK
+        for a packet built for the old address, a chain ACK for a
+        packet this node originated ends here, and a breadcrumb
+        stored under the old address still carries the ACK back.
+        A node that never learned the rotation knows no chain past
+        the old address: at the origin the ACK confirms nothing,
+        at a relay it floods — airtime and confirmation are what
+        the missing announcement costs, never delivery.
         """
         try:
             ack = decode_ack(raw)
         except ValueError:
             return
-        if ack.packet_id in self._ack_tracker and self._ack_tracker.record(ack):
+        if ack.packet_id in self._ack_tracker and self._ack_tracker.record(
+            ack, self.key_registry.chain_ids
+        ):
             # I originated the packet and the ACK is genuine (signed
-            # by its destination, right fragment count): it ends
-            # here. An ACK the tracker rejects is NOT eaten: an id
-            # is only unique per origin, so it may answer another
-            # origin's packet reusing this id for a different
-            # destination — that ACK still has somewhere to go, and
-            # it falls through to the relay path below (a forgery
-            # signed with the attacker's own key is deduplicated
-            # under that key and dies at the genuine origin; a
-            # garbage signature is dropped by verify_signer).
+            # by its destination or a recorded successor of it,
+            # right fragment count): it ends here. An ACK the
+            # tracker rejects is NOT eaten: an id is only unique
+            # per origin, so it may answer another origin's packet
+            # reusing this id for a different destination — that ACK
+            # still has somewhere to go, and it falls through to the
+            # relay path below (a forgery signed with the attacker's
+            # own key is deduplicated under that key and dies at the
+            # genuine origin; a garbage signature is dropped by
+            # verify_signer).
             return
         # The ACK's signer is the destination it answers for.
         signer_id = crypto.node_id_from_public_key(ack.signer_pubkey)
-        if signer_id in self._sent_packet_ids.get(ack.packet_id, ()):
+        sent_destinations = self._sent_packet_ids.get(ack.packet_id, ())
+        if signer_id in sent_destinations:
             # I originated this packet best-effort to that
             # destination (no tracker entry, or the tracker already
             # rejected the ACK above): the ACK ends here too — this
@@ -3339,6 +3433,21 @@ class Node:
             return
         if not ack.verify_signer():
             return  # forged signature: neither remembered nor forwarded
+        if any(
+            signer_id in self.key_registry.chain_ids(destination)
+            for destination in sent_destinations
+        ):
+            # The same ending, widened to the rotation chain: the
+            # packet was built for a retired address and its ACK is
+            # signed by a recorded successor. Only after
+            # verify_signer, unlike the exact match above — the
+            # exact shortcut writes no state and eats only the copy
+            # in hand, but a widened shortcut must not end ACKs on
+            # an unverified claim to be the destination's new key.
+            # Id reuse by another origin to the same destination
+            # was already eaten by the exact shortcut; this adds
+            # only that destination's own later keys.
+            return
         # Signed evidence for the relay repair cache, recorded
         # before the dedup/spent-TTL/budget returns below: a spent
         # or duplicate copy is still the destination's signed
@@ -3363,7 +3472,7 @@ class Node:
             return
         self._remember_ack(key, ack.ttl)
         forwarded = encode_ack(ack.forwarded())
-        next_hop = self._ack_breadcrumbs.get((ack.packet_id, signer_id))
+        next_hop = self._breadcrumb_for(ack.packet_id, signer_id)
         if next_hop is not None:
             if self._transmit_raw_to(forwarded, ack.packet_id, next_hop):
                 return
@@ -3403,7 +3512,10 @@ class Node:
         while len(self._last_ack_sent) > self.max_last_ack_sent:
             self._last_ack_sent.pop(next(iter(self._last_ack_sent)))
 
-    def _send_reset_ack(self, fragment, from_node: str | None) -> None:
+    def _send_reset_ack(
+        self, fragment, from_node: str | None,
+        packet_destination: str | None = None,
+    ) -> None:
         """Empty-bitmap ACK: "my reassembly of this packet failed
         verification and was discarded -- retransmit everything"
         (see rmp/ack.py). Signed like any ACK, so only the real
@@ -3411,11 +3523,29 @@ class Node:
         bitmap is forgotten only when the reset actually goes
         out: a budget-suppressed reset leaves the sender still
         believing that bitmap, and this node must not pretend
-        otherwise."""
+        otherwise. An alias reset forgets no bitmap: an alias sent
+        no partial, and a same-id current packet's entry is not
+        this packet's to drop.
+
+        Which destination decides that last part: the reassembled
+        packet's, whenever a packet exists (`packet_destination`).
+        The fragment header is unauthenticated and anyone can
+        relabel it, while the destination inside the packet is a
+        signed field -- on the poisoned path the signature itself
+        failed, but that field is still the one every branch in
+        `_handle_fragment` already judged "addressed here" by, so
+        the bitmap guard follows the same address instead of a
+        second, weaker one. Only the unparseable reassembly has no
+        packet, and there the header is all there is."""
+        destination = (
+            fragment.destination
+            if packet_destination is None
+            else packet_destination
+        )
         if self._send_ack(
             Ack(fragment.packet_id, fragment.total, frozenset()),
             next_hop=from_node,
-        ):
+        ) and destination == self.node_id:
             self._last_ack_sent.pop(
                 (fragment.packet_id, fragment.total), None
             )
@@ -3504,13 +3634,32 @@ class Node:
         can repair its downstream twin), none of it for a complete
         ACK. The last signed statement heard wins; a replayed stale
         ACK can only draw capped, budget-charged re-emissions of
-        genuine fragments."""
+        genuine fragments.
+
+        "The signer is the destination" follows the recorded
+        rotation chain, like the tracker and the breadcrumb: a
+        packet cached under a retired address is reset under the
+        current key, and without the chain that reset recorded no
+        evidence here — the sender's whole retransmission was then
+        consumed by this cache as known duplicates, nothing was
+        repaired downstream, and a poisoned alias packet could
+        never complete through a relay that had already carried it.
+        The limit that remains, declared: a relay that never
+        learned the rotation knows no chain past the retired
+        address, so the current key's reset still records no
+        evidence there and a poisoned alias packet does not
+        complete through that relay within the sender's attempts
+        -- the cache consumes the retransmissions until it expires.
+        Nothing here can teach the relay the chain; that is the
+        missing announcement's cost, as at the origin.
+        """
         self._purge_relay_repair()
         for key, entry in self._relay_repair.items():
             packet_id, _origin, destination, _ttl, total = key
             if (
                 packet_id != ack.packet_id
-                or destination != signer_id
+                or signer_id
+                not in self.key_registry.chain_ids(destination)
                 or total != ack.total
             ):
                 continue
@@ -3653,8 +3802,11 @@ class Node:
         # at the same position) must not draw a complete ACK
         # mid-stream and swallow that fragment. A genuine duplicate
         # arriving after that reassembles and is confirmed by the
-        # router's duplicate decision below.
-        if fragment.destination == self.node_id:
+        # router's duplicate decision below. A retired alias counts
+        # as addressed here (see `_addressed_here`): the completion
+        # was delivered through the alias, so its duplicate is this
+        # node's to confirm, under the current key.
+        if self._addressed_here(fragment.destination):
             chunk_hashes = self._completed_fragments.get(
                 (fragment.packet_id, fragment.total)
             )
@@ -3700,7 +3852,12 @@ class Node:
             # snapshot is this fragment's version (v0.8): the ACK
             # answers the version that just arrived, not a mix --
             # and this destination's partial, not a same-id packet
-            # addressed elsewhere that this node is relaying.
+            # addressed elsewhere that this node is relaying. The
+            # current address only, never an alias: a sender that
+            # never learned the rotation rejects the current key's
+            # partial and forwards it, so alias partials would buy
+            # up to one flood per fragment for a bitmap the likely
+            # sender cannot trust (see `_addressed_here`).
             if fragment.destination == self.node_id:
                 snapshot = self._reassembler.snapshot(
                     fragment.packet_id, ttl=fragment.ttl,
@@ -3729,7 +3886,10 @@ class Node:
         # partial-ACK bitmap has done its job either way. Dropping
         # it here is what keeps completed packets from accumulating
         # one entry each; a late duplicate fragment is answered
-        # from _completed_fragments, not from this table.
+        # from _completed_fragments, not from this table. Current
+        # address only: an alias sent no partial, so it has no
+        # bitmap here to drop — and must not drop a same-id current
+        # packet's.
         if fragment.destination == self.node_id:
             self._last_ack_sent.pop(
                 (fragment.packet_id, fragment.total), None
@@ -3742,8 +3902,13 @@ class Node:
             # partial is already discarded by the reassembler; tell
             # the sender to retransmit everything (empty-bitmap
             # reset ACK, see rmp/ack.py) instead of leaving it to
-            # believe the partial bitmaps it already received.
-            if fragment.destination == self.node_id:
+            # believe the partial bitmaps it already received. A
+            # retired alias counts as addressed here (see
+            # `_addressed_here`): the packet would have been
+            # delivered through the alias, so its reset is this
+            # node's to sign too. No packet parsed, so the fragment
+            # header is the only address there is.
+            if self._addressed_here(fragment.destination):
                 self._send_reset_ack(fragment, from_node)
             return "invalid"
         # The fragment header's TTL version must be the reassembled
@@ -3798,10 +3963,14 @@ class Node:
             # genuine version; a TTL-0 mismatch is a dead copy and
             # draws nothing. It is not handed to the router at all,
             # so nothing is delivered, relayed, stored or learned.
-            if packet.destination == self.node_id and packet.ttl > 0:
-                self._send_reset_ack(fragment, from_node)
+            # Alias included, like every completion branch here:
+            # delivery goes through the alias, so the reset does too.
+            if self._addressed_here(packet.destination) and packet.ttl > 0:
+                self._send_reset_ack(
+                    fragment, from_node, packet.destination
+                )
             return "invalid"
-        if packet.destination == self.node_id and not (
+        if self._addressed_here(packet.destination) and not (
             0 < packet.ttl <= DEFAULT_TTL
             and crypto.node_id_from_public_key(packet.origin_pubkey)
             == packet.origin
@@ -3817,9 +3986,18 @@ class Node:
             # a dead version, not a poisoning: no reset, so a live
             # version in flight is not disturbed.
             if packet.ttl > 0:
-                self._send_reset_ack(fragment, from_node)
+                self._send_reset_ack(
+                    fragment, from_node, packet.destination
+                )
             return self._handle_packet(packet, from_node)
-        if packet.destination == self.node_id and packet.ttl > 0:
+        if self._addressed_here(packet.destination) and packet.ttl > 0:
+            # A retired alias included (see `_addressed_here`): the
+            # router delivers alias packets here, so this is also
+            # the only place their completion can be remembered --
+            # without it the completed-duplicate answer above was
+            # dead code for an alias, and a sender that knows the
+            # rotation chain still heard silence for a delivered
+            # message. The ACK is signed with the current key.
             # Route first, then confirm: the sender stops
             # retransmitting as soon as a complete ACK arrives and
             # counts it as delivery, so the ACK must mean the packet
@@ -3854,7 +4032,9 @@ class Node:
                     next_hop=from_node,
                 )
             else:
-                self._send_reset_ack(fragment, from_node)
+                self._send_reset_ack(
+                    fragment, from_node, packet.destination
+                )
             return result
         # A TTL-0 completion addressed here is a copy that died en
         # route (v0.8: with fragment versioning the lowest version

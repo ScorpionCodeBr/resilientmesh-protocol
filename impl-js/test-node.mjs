@@ -6448,4 +6448,410 @@ check("replayed retraction cannot keep a destination dead", () => {
   assert.ok(table.lookup("r0"));
 });
 
+
+// -- retired alias / ACK after key rotation (SPEC sections 4.6, 6.6) --
+// A packet built for a retired address is confirmed on completion
+// or reset only, signed with the current key, never with partial
+// ACKs; a sender who knows the recorded rotation chain accepts
+// any key in it, and a sender who never learned the rotation gets
+// delivery without confirmation. Oracles are the frames actually
+// emitted at the transport and the reliable-send results, in
+// simulation over in-memory links, no radio. Packets are built
+// before the sender learns a rotation (normal construction
+// resolves to the current address), plaintext, and every ACK and
+// rotation below is a real signed frame.
+
+function aliasPacket(sender, oldId) {
+  return sender._createPacket("TEXT", oldId, {
+    encrypted: false,
+    text: LONG_TEXT,
+  });
+}
+
+function aliasFragments(packet, ttl = packet.ttl) {
+  return fragmentBytes(packet.toCbor(), packet.packet_id, {
+    maxBytes: 200,
+    destination: packet.destination,
+    ttl,
+  });
+}
+
+const ackKinds = (frames) =>
+  frames.map((frame) => {
+    const ack = decodeAck(frame);
+    return ack.received.length === 0
+      ? "reset"
+      : ack.received.length === ack.total
+        ? "complete"
+        : "partial";
+  });
+
+// Wire sender and destination directly, counting every ACK frame
+// the destination actually emits.
+function wireAliasPair(a, b, bAcks) {
+  a.transmit = (frame) => {
+    b.receive(frame, a.nodeId);
+    return 1;
+  };
+  b.transmit = (frame) => {
+    if (isAckFrame(frame)) bAcks.push(Buffer.from(frame));
+    a.receive(frame, b.nodeId);
+    return 1;
+  };
+}
+
+await checkAsync("alias completion confirmed when chain known, no partials", async () => {
+  const a = new MeshNode({ name: "A", maxFrameBytes: 200 });
+  const b = new MeshNode({ name: "B", maxFrameBytes: 200 });
+  const oldId = b.nodeId;
+  const packet = aliasPacket(a, oldId); // built while partitioned
+  const rotation = b.rotateIdentity();
+  assert.equal(a.receive(rotation), "rotation"); // learned in flight
+  assert.equal(packet.destination, oldId); // the packet never moved
+  assert.equal(a.resolve(oldId), b.nodeId);
+  const bAcks = [];
+  wireAliasPair(a, b, bAcks);
+  const result = await a.sendReliable(packet, { ackWaitMs: 0 });
+  assert.ok(result.fragmentsSent > 2);
+  assert.equal(result.delivered, true);
+  assert.equal(result.attempts, 1);
+  assert.equal(b.inbox.length, 1);
+  assert.equal(b.inbox[0].text, LONG_TEXT);
+  // Exactly one ACK left B, the complete one, signed with the
+  // current key. This is red on the old alias-aware node twice
+  // over: it emitted a partial ACK per fragment for the alias
+  // (the airtime-worst behavior of the four implementations),
+  // and the origin's exact-signer check rejected them all.
+  assert.deepEqual(ackKinds(bAcks), ["complete"]);
+  assert.equal(decodeAck(bAcks[0]).verify(b.nodeId), true);
+});
+
+await checkAsync("unknown rotation delivered, honestly unconfirmed", async () => {
+  const a = new MeshNode({ name: "A", maxFrameBytes: 200 });
+  const b = new MeshNode({ name: "B", maxFrameBytes: 200 });
+  const packet = aliasPacket(a, b.nodeId);
+  b.rotateIdentity(); // A never hears the announcement
+  const bAcks = [];
+  wireAliasPair(a, b, bAcks);
+  const result = await a.sendReliable(packet, { ackWaitMs: 0 });
+  // The honest limit, by decision (no re-announcement mechanism):
+  // delivered through the alias, never confirmed, stored for a
+  // later retry after the full attempt budget.
+  assert.equal(b.inbox.length, 1);
+  assert.equal(b.inbox[0].text, LONG_TEXT);
+  assert.equal(result.delivered, false);
+  assert.equal(result.attempts, 3);
+  assert.equal(result.stored, true);
+  assert.equal(a.pending.length, 1);
+  // The airtime bound is pinned, not just the result: B answered
+  // completions and duplicates, and not one partial ACK — a
+  // sender who missed the rotation would reject and forward each
+  // partial from the unknown signer.
+  assert.ok(bAcks.length > 0);
+  assert.ok(ackKinds(bAcks).every((kind) => kind === "complete"));
+});
+
+await checkAsync("alias ACK forgery and broken chain refused", async () => {
+  // Forgery: an attacker with neither the old nor the new key,
+  // knowing the cleartext id, total and both public ids.
+  {
+    const a = new MeshNode({ name: "A", maxFrameBytes: 200 });
+    const b = new MeshNode({ name: "B", maxFrameBytes: 200 });
+    const attacker = new MeshNode({ name: "attacker" });
+    const oldId = b.nodeId;
+    const oldPubkey = b.signingPubkey;
+    const packet = aliasPacket(a, oldId);
+    const total = aliasFragments(packet).length;
+    const rotation = b.rotateIdentity();
+    // A stranger cannot extend the chain: a rotation naming the
+    // victim's old key but signed with the attacker's own key is
+    // refused, and does not block the genuine announcement.
+    const thief = Identity.generate("attacker");
+    const fields = {
+      old_pubkey: oldPubkey,
+      new_pubkey: thief.signingPubkey,
+      new_enc_pubkey: thief.encryptionPubkey,
+      timestamp_us: Date.now() * 1000,
+      ttl: 5,
+    };
+    const stranger = encodeRotation({
+      ...fields,
+      signature: thief.sign(
+        encodeCbor(
+          new Map([
+            [1, "RMP-ROTATE"],
+            [2, fields.old_pubkey],
+            [3, fields.new_pubkey],
+            [4, fields.new_enc_pubkey],
+            [5, fields.timestamp_us],
+          ]),
+        ),
+      ),
+    });
+    assert.equal(a.receive(stranger), "invalid");
+    assert.equal(a.resolve(oldId), oldId);
+    assert.equal(a.receive(rotation), "rotation");
+    const sent = [];
+    a.transmit = (frame) => {
+      sent.push(Buffer.from(frame));
+      return 1;
+    };
+    const promise = a.sendReliable(packet, { ackWaitMs: 50, maxAttempts: 2 });
+    const fragments = sent.filter((frame) => !isAckFrame(frame));
+    assert.equal(fragments.length, total);
+    const tracker = a._ackTracker.get(packet.packet_id);
+    // A complete ACK signed with the attacker's own key, and a
+    // copy carrying the destination's new public key with a
+    // garbage signature: neither confirms anything.
+    const forgedOut = [];
+    attacker.transmit = (frame) => forgedOut.push(Buffer.from(frame));
+    attacker._sendAck(packet.packet_id, total, [...Array(total).keys()]);
+    a.receive(forgedOut[0]);
+    assert.equal(tracker.complete, false);
+    assert.equal(
+      a.receive(
+        encodeAck({
+          packet_id: packet.packet_id,
+          total,
+          received: [...Array(total).keys()],
+          ttl: 5,
+          signer_pubkey: b.signingPubkey,
+          signature: Buffer.alloc(64, 9),
+        }),
+      ),
+      "dropped",
+    );
+    assert.equal(tracker.complete, false);
+    assert.equal(tracker.received.size, 0);
+    // No dedup state from either forgery blocks the genuine ACK.
+    b.transmit = (frame) => {
+      a.receive(frame, b.nodeId);
+      return 1;
+    };
+    for (const frame of fragments) b.receive(frame, a.nodeId);
+    const result = await promise;
+    assert.equal(result.delivered, true);
+    assert.equal(result.attempts, 1);
+    assert.equal(b.inbox.length, 1);
+  }
+
+  // The whole chain, not only its end: an ACK signed by an
+  // intermediate key, before a second rotation the sender
+  // already learned, is still the destination answering — and a
+  // signer beyond a broken chain is refused.
+  const d = new MeshNode({ name: "D", maxFrameBytes: 200 });
+  const oldId = d.nodeId;
+  const known = new MeshNode({ name: "known", maxFrameBytes: 200 });
+  const broken = new MeshNode({ name: "broken", maxFrameBytes: 200 });
+  const packet = aliasPacket(known, oldId);
+  const otherPacket = aliasPacket(broken, oldId);
+  const first = d.rotateIdentity();
+  const intermediateId = d.nodeId;
+  // The genuine intermediate ACK, signed while that key was
+  // current, captured before the second rotation.
+  const dOut = [];
+  d.transmit = (frame) => {
+    dOut.push(Buffer.from(frame));
+    return 1;
+  };
+  const total = aliasFragments(packet).length;
+  d._sendAck(packet.packet_id, total, [...Array(total).keys()]);
+  const intermediateAck = dOut.at(-1);
+  assert.equal(decodeAck(intermediateAck).verify(intermediateId), true);
+  const second = d.rotateIdentity();
+  const otherTotal = aliasFragments(otherPacket).length;
+  d._sendAck(otherPacket.packet_id, otherTotal, [
+    ...Array(otherTotal).keys(),
+  ]);
+  const currentAck = dOut.at(-1); // signed by the current key
+  assert.equal(known.receive(first), "rotation");
+  assert.equal(known.receive(second), "rotation");
+  assert.equal(known.resolve(oldId), d.nodeId);
+  known.transmit = () => 1;
+  const knownPromise = known.sendReliable(packet, {
+    ackWaitMs: 50,
+    maxAttempts: 2,
+  });
+  assert.equal(known.receive(intermediateAck), "ack");
+  const knownResult = await knownPromise;
+  assert.equal(knownResult.delivered, true);
+  assert.equal(knownResult.attempts, 1);
+  // The other sender knows only the first link, so the current
+  // key is beyond its chain: the same kind of genuine frame
+  // confirms nothing there.
+  assert.equal(broken.receive(first), "rotation");
+  assert.equal(broken.resolve(oldId), intermediateId);
+  broken.transmit = () => 1;
+  const brokenPromise = broken.sendReliable(otherPacket, {
+    ackWaitMs: 30,
+    maxAttempts: 2,
+  });
+  broken.receive(currentAck);
+  assert.equal(broken._ackTracker.get(otherPacket.packet_id).complete, false);
+  const brokenResult = await brokenPromise;
+  assert.equal(brokenResult.delivered, false);
+  assert.equal(brokenResult.attempts, 2);
+  assert.equal(brokenResult.stored, true);
+});
+
+check("alias poisoned and TTL-mismatch resets; duplicate re-draws the complete ACK", () => {
+  const { node: a, frames } = capturingNode({ name: "A", maxFrameBytes: 200 });
+  const { node: b, frames: bOut } = capturingNode({ name: "B", maxFrameBytes: 200 });
+  a.sendText(b.nodeId, LONG_TEXT); // addressed to what becomes the alias
+  b.rotateIdentity();
+  bOut.length = 0; // the rotation announcement is not an ACK
+  const genuine = decodeFragment(frames[0]);
+  const poisoned = encodeFragment({
+    ...genuine,
+    chunk: Buffer.alloc(genuine.chunk.length, 0x5a),
+  });
+  b.receive(poisoned); // forged chunk wins the slot (CRC is not a MAC)
+  for (const frame of frames) b.receive(frame);
+  assert.equal(b.inbox.length, 0);
+  // Exactly one signed reset, no partials on the way, no complete.
+  assert.deepEqual(ackKinds(bOut), ["reset"]);
+  assert.equal(decodeAck(bOut[0]).verify(b.nodeId), true);
+  for (const frame of frames) b.receive(frame);
+  assert.equal(b.inbox.length, 1);
+  assert.equal(b.inbox[0].text, LONG_TEXT);
+  assert.deepEqual(ackKinds(bOut), ["reset", "complete"]);
+  // A duplicate fragment after completion re-draws the complete
+  // ACK from the chunk hashes, alias included, with no second
+  // delivery.
+  assert.equal(b.receive(frames[1]), "fragment");
+  assert.deepEqual(ackKinds(bOut), ["reset", "complete", "complete"]);
+  assert.equal(b.inbox.length, 1);
+
+  // The TTL-version-mismatch reset was the one alias answer this
+  // node used to withhold: fragments whose header TTL names a
+  // different version than the packet inside draw the same
+  // empty-bitmap reset for an alias as for the current address.
+  const sender = new MeshNode({ name: "S", maxFrameBytes: 200 });
+  const { node: dest, frames: destOut } = capturingNode({
+    name: "D",
+    maxFrameBytes: 200,
+  });
+  const packet = aliasPacket(sender, dest.nodeId);
+  dest.rotateIdentity();
+  destOut.length = 0;
+  for (const frame of aliasFragments(packet, packet.ttl - 1))
+    dest.receive(frame);
+  assert.equal(dest.inbox.length, 0);
+  assert.deepEqual(ackKinds(destOut), ["reset"]);
+  assert.equal(decodeAck(destOut[0]).verify(dest.nodeId), true);
+});
+
+await checkAsync("alias ACK routes multi-hop to the origin; poisoned alias repairs through the relay", async () => {
+  // A - R - B, no beacons and no routes. R learned the rotation,
+  // so the breadcrumb stored under the retired address still
+  // carries the current key's ACK back: one unicast per hop,
+  // nothing flooded.
+  {
+    const a = new MeshNode({ name: "A", maxFrameBytes: 200 });
+    const r = new MeshNode({ name: "R", maxFrameBytes: 200 });
+    const b = new MeshNode({ name: "B", maxFrameBytes: 200 });
+    const oldId = b.nodeId;
+    const packet = aliasPacket(a, oldId);
+    const rotation = b.rotateIdentity();
+    assert.equal(a.receive(rotation), "rotation");
+    assert.equal(r.receive(rotation), "rotation");
+    const counts = wirePeers(
+      new Map([
+        [a, [r]],
+        [r, [a, b]],
+        [b, [r]],
+      ]),
+    );
+    const result = await a.sendReliable(packet, { ackWaitMs: 0 });
+    assert.equal(result.delivered, true);
+    assert.equal(result.attempts, 1);
+    assert.equal(b.inbox.length, 1);
+    assert.equal(b.inbox[0].text, LONG_TEXT);
+    assert.equal(r._ackBreadcrumbs.get(`${packet.packet_id}:${oldId}`), a.nodeId);
+    const unicast = [...counts.values()].reduce((n, c) => n + c.unicastAck, 0);
+    const broadcast = [...counts.values()].reduce(
+      (n, c) => n + c.broadcastAck,
+      0,
+    );
+    assert.equal(unicast, 2); // B -> R -> A, the one complete ACK
+    assert.equal(broadcast, 0);
+  }
+
+  // The same line, poisoned downstream: a forged chunk of the
+  // relayed version is already at B, so B's first reassembly
+  // fails and resets under its current key. The relay must hear
+  // that reset as repair evidence for the packet it cached under
+  // the retired address — refused, the sender's whole
+  // retransmission would be consumed by the repair cache as
+  // known duplicates and the packet could never complete.
+  {
+    const a = new MeshNode({ name: "A", maxFrameBytes: 200 });
+    const r = new MeshNode({ name: "R", maxFrameBytes: 200 });
+    const b = new MeshNode({ name: "B", maxFrameBytes: 200 });
+    const oldId = b.nodeId;
+    const packet = aliasPacket(a, oldId);
+    const rotation = b.rotateIdentity();
+    assert.equal(a.receive(rotation), "rotation");
+    assert.equal(r.receive(rotation), "rotation");
+    wirePeers(
+      new Map([
+        [a, [r]],
+        [r, [a, b]],
+        [b, [r]],
+      ]),
+    );
+    const downstream = fragmentBytes(
+      withTtl(packet.toCbor(), packet.ttl - 1),
+      packet.packet_id,
+      { maxBytes: 200, destination: oldId, ttl: packet.ttl - 1 },
+    );
+    const first = decodeFragment(downstream[0]);
+    b.receive(
+      encodeFragment({ ...first, chunk: Buffer.alloc(first.chunk.length, 0x5a) }),
+      r.nodeId,
+    );
+    const result = await a.sendReliable(packet, { ackWaitMs: 0 });
+    assert.equal(result.delivered, true);
+    assert.equal(result.attempts, 2); // reset, then the repaired round
+    assert.equal(b.inbox.length, 1);
+    assert.equal(b.inbox[0].text, LONG_TEXT);
+  }
+
+  // The breadcrumb chain scan stays bounded to the newest
+  // MAX_ACK_BREADCRUMBS entries however large a cap was
+  // configured: an alias return path older than the scan floods
+  // (null here), a recent one is found, and matches naming
+  // different neighbors flood rather than guess.
+  {
+    const relay = new MeshNode({ maxAckBreadcrumbs: MAX_ACK_BREADCRUMBS + 44 });
+    const dest = new MeshNode({ name: "D" });
+    const oldId = dest.nodeId;
+    assert.equal(relay.receive(dest.rotateIdentity()), "rotation");
+    const packetId = "cd".repeat(16);
+    const neighbor = "aa".repeat(32);
+    relay._rememberBreadcrumb(packetId, oldId, neighbor);
+    for (let i = 0; i < MAX_ACK_BREADCRUMBS; i++)
+      relay._rememberBreadcrumb(
+        i.toString(16).padStart(32, "0"),
+        "bb".repeat(32),
+        neighbor,
+      );
+    assert.equal(relay._breadcrumbNextHop(packetId, dest.nodeId), null);
+    const recent = "ce".repeat(16);
+    relay._rememberBreadcrumb(recent, oldId, neighbor);
+    assert.equal(relay._breadcrumbNextHop(recent, dest.nodeId), neighbor);
+    relay._rememberBreadcrumb(recent, dest.nodeId, "ee".repeat(32));
+    // The exact entry wins first, as before the chain scan existed.
+    assert.equal(relay._breadcrumbNextHop(recent, dest.nodeId), "ee".repeat(32));
+    // Two chain addresses of one id naming different neighbors are
+    // two packets, not one return path: flood, never guess.
+    const intermediateId = dest.nodeId;
+    assert.equal(relay.receive(dest.rotateIdentity()), "rotation");
+    const ambiguous = "cf".repeat(16);
+    relay._rememberBreadcrumb(ambiguous, oldId, neighbor);
+    relay._rememberBreadcrumb(ambiguous, intermediateId, "ee".repeat(32));
+    assert.equal(relay._breadcrumbNextHop(ambiguous, dest.nodeId), null);
+  }
+});
+
 console.log(`\n${checks} checks passed`);

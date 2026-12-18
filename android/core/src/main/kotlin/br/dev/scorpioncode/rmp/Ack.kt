@@ -332,12 +332,27 @@ class AckTracker(private val maxTracked: Int = MAX_TRACKED_PACKETS) {
     /**
      * Record an ACK. Returns true when it belongs to a packet this
      * node is tracking AND it is genuine: signed by the packet's
-     * destination (see [Ack.verify]). A forged ACK — signed by anyone
-     * else, tampered with after signing, or unsigned — is rejected
-     * and changes nothing, so it can never fake delivery. An ACK for
-     * a packet nobody tracks, or with a wrong total, is ignored as
-     * before. A tracker entry without a destination accepts nothing
-     * (fail-closed).
+     * destination, or by a key that destination verifiably rotated
+     * to. [chainIds] names who may answer for a destination (the
+     * node's `KeyRegistry.chainIds`: the destination plus its
+     * recorded, signature-verified successors); the default trusts
+     * the destination alone, so a tracker with no registry behind it
+     * behaves exactly as before. The widening is what confirms a
+     * packet built for a retired address — built before the sender
+     * learned the rotation, completed and signed for by the key the
+     * destination holds now (SPEC sections 4.6, 6.6). It grants a
+     * stranger nothing: every chain link is signed by the previous
+     * key, so only a holder of a chain key can sign, and the
+     * signature must still verify under the signer the frame names
+     * (see [Ack.verify]). A forged ACK — signed by anyone else,
+     * carrying a chain key with a garbage signature, tampered with
+     * after signing, or unsigned — is rejected and changes nothing,
+     * so it can never fake delivery. An ACK for a packet nobody
+     * tracks, or with a wrong total, is ignored as before. A tracker
+     * entry without a destination accepts nothing (fail-closed).
+     * Revocation is not consulted, as it never was here: an exact ACK
+     * from a revoked destination still records, and so does a chain
+     * one.
      *
      * Completion needs a single complete ACK: partial bitmaps only
      * say which (unauthenticated) fragment bytes the destination
@@ -347,11 +362,14 @@ class AckTracker(private val maxTracked: Int = MAX_TRACKED_PACKETS) {
      * confirmation is cleared and the sender retransmits all.
      */
     @Synchronized
-    fun record(ack: Ack): Boolean {
+    fun record(ack: Ack, chainIds: (String) -> Set<String> = { setOf(it) }): Boolean {
         val state = states[ack.packetId] ?: return false
         if (ack.total != state.total) return false
         val destination = state.destination ?: return false
-        if (!ack.verify(destination)) return false
+        if (ack.signerPubkey.size != 32) return false
+        val signerId = Crypto.nodeIdFromPublicKey(ack.signerPubkey)
+        if (signerId !in chainIds(destination)) return false
+        if (!ack.verify(signerId)) return false
         when {
             ack.received.isEmpty() -> {
                 state.received.clear()

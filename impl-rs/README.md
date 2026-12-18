@@ -42,9 +42,9 @@ spelling, canonical base64, timestamp conversion, strict JSON),
 unit tests in `src/node.rs` pin the node behavior below, unit
 tests in `src/identity.rs`/`src/store.rs` pin the persistence
 formats and semantics, and unit tests in `src/transport.rs` pin
-the transports — 180 Rust tests in total (46 vector and
-negative-case checks, 12 codec unit tests, 102 node unit tests,
-3 identity tests, 7 store tests, 8 transport tests).
+the transports — 206 Rust tests in total (46 vector and
+negative-case checks, 12 codec unit tests, 126 node unit tests,
+3 identity tests, 11 store tests, 8 transport tests).
 
 ## Wire layer (`src/lib.rs`)
 
@@ -278,13 +278,18 @@ reliably, rotates and revokes keys, and persists:
   to the new key. Learned X25519 contact keys (from beacons and
   rotation announcements) are capped at 1,024, least recently
   learned-or-used first, never evicting a current neighbor's
-  key while a rotation-only key can go. Two limits are
+  key while a rotation-only key can go. One limit is
   inherited from the Python reference: fragments carry no
   origin, so a revoked node's fragments still cost reassembly
-  slots until the reassembled packet is dropped, and fragment
-  ACKs are answered only for the current address, so a reliable
-  send to a retired address is delivered through the alias but
-  never ACKed.
+  slots until the reassembled packet is dropped. A reliable
+  send to a retired address is delivered through the alias and
+  confirmed on completion or reset only, signed with the
+  current key and never with partial ACKs: a sender who knows
+  the rotation chain accepts the ACK, a sender who never
+  learned the rotation gets delivery without confirmation
+  (and ciphertext the rotated node can no longer decrypt, if
+  it auto-encrypted to the retired X25519 key), and the alias
+  dies at restart.
 
 ## Transports (`src/transport.rs`)
 

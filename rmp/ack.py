@@ -519,7 +519,7 @@ class AckTracker:
             state = self._states.get(packet_id)
             return state["destination"] if state else None
 
-    def record(self, ack: Ack) -> bool:
+    def record(self, ack: Ack, chain_ids=None) -> bool:
         """Record an ACK. Returns True when it belongs to a packet
         this node is tracking AND it is genuine: signed by the
         packet's destination (see `Ack.verify`). A forged ACK — signed
@@ -527,6 +527,23 @@ class AckTracker:
         rejected and changes nothing, so it can never fake delivery.
         An ACK for a packet nobody tracks, or with a wrong fragment
         count, is ignored as before.
+
+        `chain_ids`, when given, maps a destination to the ids of
+        its recorded rotation chain (the destination plus its
+        successors — see `KeyRegistry.chain_ids`), and a signer
+        anywhere in that chain counts as the destination. A packet
+        built for a retired address — built before the rotation
+        was learned, or stored and forwarded late — is delivered
+        through the destination's alias and answered under its
+        current key, so the exact destination alone would refuse
+        the genuine ACK and report failure for a delivered message.
+        This trusts no new key: every chain link was signed by the
+        previous key, and the retired key itself could already ACK
+        exactly. A sender that never learned the rotation knows no
+        chain past the destination and still gets no confirmation —
+        nothing here can tell the current key from a stranger's.
+        Revocation is not consulted, exactly as for an exact ACK
+        today: a revoked destination's ACK still records.
 
         Completion needs a single complete ACK: partial bitmaps only
         say which (unauthenticated) fragment bytes the destination
@@ -542,7 +559,15 @@ class AckTracker:
             if state is None or ack.total != state["total"]:
                 return False
             destination = state["destination"]
-            if destination is None or not ack.verify(destination):
+            if destination is None or len(ack.signer_pubkey) != 32:
+                return False
+            signer_id = crypto.node_id_from_public_key(ack.signer_pubkey)
+            accepted = (
+                (destination,)
+                if chain_ids is None
+                else chain_ids(destination)
+            )
+            if signer_id not in accepted or not ack.verify(signer_id):
                 return False
             if not ack.received:
                 state["received"] = set()

@@ -125,13 +125,18 @@
 //! per file: there is no locking, here or in the reference.
 //!
 //! Honest limits of this round: no radio (see above).
-//! Two limits are inherited from the Python reference unchanged:
+//! One limit is inherited from the Python reference unchanged:
 //! fragments carry no origin, so a revoked node's fragments still
 //! cost reassembly slots until the reassembled packet is dropped
-//! (bounded by the reassembly caps), and fragment ACKs are only
-//! answered for the current address, so a reliable send to a
-//! retired address is delivered through the alias but never
-//! ACKed. Route updates are never relayed either:
+//! (bounded by the reassembly caps). A reliable send to a
+//! retired address is delivered through the alias and confirmed
+//! on completion or reset only, signed with the current key and
+//! never with partial ACKs, so a sender who knows the rotation
+//! chain is confirmed while a sender who never learned the
+//! rotation gets delivery without confirmation — and, if it
+//! auto-encrypted to the retired X25519 key, delivery of
+//! ciphertext the rotated node can no longer decrypt. The alias
+//! itself dies at restart. Route updates are never relayed either:
 //! each node advertises its own table, so an update travels one
 //! hop. As in Python, a route update is authenticated to the
 //! neighbor that sent it, not to the route's origin, so a lying
@@ -1362,25 +1367,43 @@ impl KeyRegistry {
             .map(|(_, recorded)| recorded)
     }
 
+    /// `node_id` plus every successor the recorded, signature-
+    /// verified rotations lead to, in chain order, under the same
+    /// rules `resolve` follows: at most `MAX_RESOLVE_HOPS` hops,
+    /// and a cycle stops before the id that would repeat. An
+    /// unknown id — including the broadcast destination `"*"` —
+    /// is its own one-id chain. This is the set of keys that may
+    /// ACK a packet addressed to `node_id`: accepting only
+    /// `resolve` would reject a genuine ACK signed by an
+    /// intermediate key before a second rotation the sender
+    /// already learned (SPEC sections 4.6/6.6). Every link is
+    /// signed by the previous key, so the set trusts no key the
+    /// destination itself did not hand over to.
+    pub fn chain_ids(&self, node_id: &str) -> Vec<String> {
+        let mut chain: Vec<String> = vec![node_id.to_string()];
+        let mut current = node_id.to_string();
+        for _ in 0..MAX_RESOLVE_HOPS {
+            let Some(next) = self.rotation_for(&current) else {
+                break;
+            };
+            if chain.iter().any(|id| id == next) {
+                break;
+            }
+            chain.push(next.to_string());
+            current = next.to_string();
+        }
+        chain
+    }
+
     /// Follow the rotation chain from `node_id` to the current
     /// id. Returns `node_id` unchanged when no rotation is
     /// known — including for the broadcast destination `"*"`. A
     /// cycle or a chain longer than `MAX_RESOLVE_HOPS` stops at
     /// the last id reached.
     pub fn resolve(&self, node_id: &str) -> String {
-        let mut seen: Vec<String> = vec![node_id.to_string()];
-        let mut current = node_id.to_string();
-        for _ in 0..MAX_RESOLVE_HOPS {
-            let Some(next) = self.rotation_for(&current) else {
-                return current;
-            };
-            if seen.iter().any(|id| id == next) {
-                return current;
-            }
-            seen.push(next.to_string());
-            current = next.to_string();
-        }
-        current
+        self.chain_ids(node_id)
+            .pop()
+            .unwrap_or_else(|| node_id.to_string())
     }
 
     /// Process a received revocation at `now_ms`.
@@ -5449,16 +5472,45 @@ impl MeshNode {
         }
     }
 
+    // True when `node_id` is an address of this node: the
+    // current id or one retired by rotation and kept as a
+    // delivery alias (SPEC section 4.6).
+    fn is_own_address(&self, node_id: &str) -> bool {
+        node_id == self.node_id || self.old_node_ids.iter().any(|id| id == node_id)
+    }
+
     // Record an ACK against a tracked reliable send. True only
     // when it belongs to the tracked packet AND is genuine:
-    // signed by the packet's destination, right fragment count.
-    // Completion needs a single complete ACK — partial bitmaps
-    // only say which unauthenticated fragment bytes the
-    // destination holds, and their union can cover every index
-    // while no version ever verified. An empty bitmap is the
+    // right fragment count (the caller already matched the
+    // packet id), and signed by the packet's destination or by
+    // a key that destination verifiably rotated to — a packet
+    // built before the sender learned the rotation is delivered
+    // through the retired alias and ACKed with the current key,
+    // so the exact destination alone would never confirm it
+    // (SPEC sections 4.6/6.6). The chain is the recorded one
+    // only (`KeyRegistry::chain_ids`, same hop and cycle rules
+    // as `resolve`), the signature must verify under that
+    // signer, and a destination with no known rotation is a
+    // one-id chain, so an unknown signer fails closed exactly
+    // as before. Revocation is deliberately not consulted: an
+    // exact ACK from a revoked destination always recorded, and
+    // this round does not change that contract. Completion
+    // needs a single complete ACK — partial bitmaps only say
+    // which unauthenticated fragment bytes the destination
+    // holds, and their union can cover every index while no
+    // version ever verified. An empty bitmap is the
     // destination's reset: every confirmation is cleared.
-    fn record_ack(state: &mut ReliableState, ack: &Ack) -> bool {
-        if ack.total != state.total as i128 || !ack.verify(&state.destination) {
+    fn record_ack(registry: &KeyRegistry, state: &mut ReliableState, ack: &Ack) -> bool {
+        if ack.total != state.total as i128 {
+            return false;
+        }
+        let signer_id = node_id_from_public_key(&ack.signer_pubkey);
+        if !registry
+            .chain_ids(&state.destination)
+            .iter()
+            .any(|id| id == &signer_id)
+            || !ack.verify(&signer_id)
+        {
             return false;
         }
         if ack.received.is_empty() {
@@ -5612,7 +5664,20 @@ impl MeshNode {
     // signature verified and before any deduplication, spent-TTL
     // or budget return: a spent or duplicate copy is still signed
     // evidence of what the destination lacks. The signer names the
-    // destination, so only entries addressed to it are touched. A
+    // destination, so only entries addressed to it are touched --
+    // addressed to it or to a retired alias of it: a packet cached
+    // under a retired address is reset or confirmed under the
+    // current key (SPEC sections 4.6/6.6), and evidence this relay
+    // refused to hear would leave the sender's whole
+    // retransmission consumed by this cache as known duplicates
+    // with nothing missing, so a poisoned alias packet could never
+    // complete through a relay that had already carried it. The
+    // chain is the recorded one only (`KeyRegistry::chain_ids`,
+    // every link signed by the previous key), so this trusts no
+    // key the exact match would not; a relay that never learned
+    // the rotation records nothing, as before -- its cache still
+    // consumes the retransmission, an honest limit of a partition
+    // the rotation announcement never crossed. A
     // complete ACK clears the missing set; an empty-bitmap reset
     // means the destination discarded its reassembly, so every
     // index is missing and each resent fragment can repair its
@@ -5621,10 +5686,17 @@ impl MeshNode {
     // stale ACK can therefore only cause bounded, capped,
     // budget-charged re-emissions of genuine fragments.
     fn record_relay_repair_evidence(&mut self, ack: &Ack, signer_id: &str) {
+        // Disjoint field borrows: the cache is mutated while the
+        // registry answers which keys a destination verifiably
+        // rotated to.
+        let registry = &self.key_registry;
         for entry in &mut self.relay_repair_cache {
             if entry.packet.packet_id != ack.packet_id
-                || entry.packet.destination != signer_id
                 || entry.total as i128 != ack.total
+                || !registry
+                    .chain_ids(&entry.packet.destination)
+                    .iter()
+                    .any(|chain_id| chain_id == signer_id)
             {
                 continue;
             }
@@ -5760,12 +5832,16 @@ impl MeshNode {
             return; // malformed ACK: ignored silently
         };
         self.purge_expired_relay_repairs();
+        // Disjoint field borrows: the tracker entry is mutated
+        // while the registry answers which keys the destination
+        // verifiably rotated to.
+        let registry = &self.key_registry;
         if let Some(state) = self
             .ack_tracker
             .iter_mut()
             .find(|state| state.packet.packet_id == ack.packet_id)
         {
-            if Self::record_ack(state, &ack) {
+            if Self::record_ack(registry, state, &ack) {
                 return; // genuine ACK for my packet: it ends here
             }
             // Rejected by the tracker: not eaten. An id is only
@@ -5773,13 +5849,18 @@ impl MeshNode {
             // origin's packet reusing the id for a different
             // destination — it falls through to the relay path.
         }
-        // The ACK's signer is the destination it answers for.
+        // The ACK's signer is the destination it answers for —
+        // or a key that destination rotated to, when the packet
+        // still carries the retired address.
         let signer_id = node_id_from_public_key(&ack.signer_pubkey);
-        if self
+        let sent_destinations = self
             .sent_packet_ids
             .iter()
             .find(|(id, _)| id == &ack.packet_id)
-            .is_some_and(|(_, destinations)| destinations.contains(&signer_id))
+            .map(|(_, destinations)| destinations.clone());
+        if sent_destinations
+            .as_ref()
+            .is_some_and(|destinations| destinations.contains(&signer_id))
         {
             // I originated this packet to that destination
             // best-effort (or the tracker already rejected the
@@ -5787,8 +5868,29 @@ impl MeshNode {
             // different destination is relayed below.
             return;
         }
+        // The chain-widened half of the same shortcut, decided
+        // here but honored only after the signature verifies
+        // below: neither half writes state, so an unverified
+        // copy being eaten could not block the genuine ACK
+        // either way, but the widened match still never decides
+        // on an unverified shape — a garbage signature under a
+        // successor's public key dies as a forgery, not as "my
+        // packet". Id reuse by another origin to the same
+        // destination was already eaten by the exact shortcut;
+        // widening adds only that destination's own later keys.
+        let chain_of_sent = sent_destinations.as_ref().is_some_and(|destinations| {
+            destinations.iter().any(|destination| {
+                self.key_registry
+                    .chain_ids(destination)
+                    .iter()
+                    .any(|id| id == &signer_id)
+            })
+        });
         if !ack.verify_signer() {
             return; // forged signature: neither remembered nor forwarded
+        }
+        if chain_of_sent {
+            return; // my packet, ACKed by the destination's later key
         }
         // Signed evidence for relay repair, before the
         // deduplication, spent-TTL and budget returns below: a
@@ -5853,7 +5955,52 @@ impl MeshNode {
             .ack_breadcrumbs
             .iter()
             .find(|((id, destination), _)| id == &ack.packet_id && destination == &signer_id)
-            .map(|(_, neighbor)| neighbor.clone());
+            .map(|(_, neighbor)| neighbor.clone())
+            .or_else(|| {
+                // A packet still addressed to a retired alias was
+                // breadcrumbed under that old destination, while
+                // its ACK is signed by the current key, so the
+                // exact lookup above misses at every relay and
+                // the ACK floods. One bounded scan — the newest
+                // `MAX_ACK_BREADCRUMBS` entries at most, however
+                // the table was configured -- for the same packet
+                // id whose stored destination verifiably rotated
+                // to this signer. The signature already verified
+                // above, and every chain link is signed by the
+                // previous key, so this trusts no key the exact
+                // lookup would not. Pure airtime saving: no match
+                // keeps the flood fallback below exactly as it
+                // was. Matches naming different neighbors flood
+                // too: the same id addressed to two addresses of
+                // one chain is two packets (an id is only unique
+                // per origin, and a verified packet reusing a
+                // learned id can plant the second entry), and a
+                // unicast to a reachable wrong neighbor never
+                // falls back, so guessing could lose an ACK the
+                // flood would have delivered.
+                let skip = self
+                    .ack_breadcrumbs
+                    .len()
+                    .saturating_sub(MAX_ACK_BREADCRUMBS);
+                let mut next_hop: Option<String> = None;
+                for ((id, destination), neighbor) in self.ack_breadcrumbs.iter().skip(skip) {
+                    if id != &ack.packet_id
+                        || !self
+                            .key_registry
+                            .chain_ids(destination)
+                            .iter()
+                            .any(|chain_id| chain_id == &signer_id)
+                    {
+                        continue;
+                    }
+                    match &next_hop {
+                        Some(found) if found != neighbor => return None,
+                        Some(_) => {}
+                        None => next_hop = Some(neighbor.clone()),
+                    }
+                }
+                next_hop
+            });
         self.transmit_ack_frame(&forwarded, next_hop.as_deref());
     }
 
@@ -5886,7 +6033,19 @@ impl MeshNode {
         // reassembles and relays/delivers on its own. A
         // mismatching chunk drops the entry, so a later chunk that
         // happens to match cannot draw a complete ACK mid-stream.
-        if fragment.destination.as_deref() == Some(self.node_id.as_str()) {
+        // "Here" includes a retired alias (SPEC sections
+        // 4.6/6.6): completion is confirmed, signed with the
+        // current key, for the current address and every alias
+        // alike — only partial ACKs below stay current-address
+        // only. A mismatching chunk addressed to an alias drops
+        // the entry just as one addressed to the current id
+        // always could; no new class of attacker appears, the
+        // ids are equally public.
+        if fragment
+            .destination
+            .as_deref()
+            .is_some_and(|destination| self.is_own_address(destination))
+        {
             let key = (fragment.packet_id.clone(), total);
             if let Some(pos) = self.completed_fragments.iter().position(|(k, _)| k == &key) {
                 let chunk_hash: [u8; 32] = Sha256::digest(&fragment.chunk).into();
@@ -5914,13 +6073,23 @@ impl MeshNode {
             Err(_) => return ReceiveStatus::Fragment,
         };
         let Some((completed, chunks)) = completed else {
-            // Partial: if this fragment is for us, ACK what we
-            // hold — but only when the bitmap changed, so a
-            // duplicate fragment does not trigger a repeat ACK.
-            // The snapshot is this fragment's exact version and
-            // this destination's partial, and the ACK goes
-            // straight back to the neighbor that delivered the
-            // fragment.
+            // Partial: if this fragment is for the current
+            // address, ACK what we hold — but only when the
+            // bitmap changed, so a duplicate fragment does not
+            // trigger a repeat ACK. The snapshot is this
+            // fragment's exact version and this destination's
+            // partial, and the ACK goes straight back to the
+            // neighbor that delivered the fragment.
+            // A retired alias deliberately draws NO partial ACK
+            // (SPEC sections 4.6/6.6): fragments are
+            // unauthenticated, and a sender who missed the
+            // rotation — the likely reason the packet carries
+            // the old address — would reject the current key's
+            // partial and forward it, up to one flood per
+            // fragment. Alias loss recovery stays coarse, full
+            // retransmission rounds, and completion or reset
+            // below is the one signed answer an alias packet
+            // gets.
             if fragment.destination.as_deref() == Some(self.node_id.as_str()) {
                 if let Some((_, received)) = self.reassembler.snapshot_version(
                     &fragment.packet_id,
@@ -5958,11 +6127,16 @@ impl MeshNode {
         let packet = match Packet::from_bytes(&completed) {
             Ok(packet) => packet,
             Err(_) => {
-                // Unparseable reassembly addressed to us: a forged
+                // Unparseable reassembly addressed to us — the
+                // current address or a retired alias: a forged
                 // fragment (valid CRC, wrong bytes) can do this.
                 // Tell the sender to retransmit everything instead
                 // of leaving it to believe the partial bitmaps.
-                if fragment.destination.as_deref() == Some(self.node_id.as_str()) {
+                if fragment
+                    .destination
+                    .as_deref()
+                    .is_some_and(|destination| self.is_own_address(destination))
+                {
                     self.send_reset_ack(&fragment.packet_id, total, from);
                 }
                 return ReceiveStatus::Invalid;
@@ -5976,11 +6150,12 @@ impl MeshNode {
         // is unauthenticated, so it may only ever agree with the
         // packet, never restate it.
         if fragment.ttl != Some(packet.ttl) {
-            // Addressed here with hops left, it draws the same
-            // empty-bitmap reset as a poisoned reassembly, so
-            // the sender retransmits the genuine version; a
-            // TTL-0 mismatch is a dead copy and draws nothing.
-            if packet.destination == self.node_id && packet.ttl > 0 {
+            // Addressed here — current address or retired alias
+            // — with hops left, it draws the same empty-bitmap
+            // reset as a poisoned reassembly, so the sender
+            // retransmits the genuine version; a TTL-0 mismatch
+            // is a dead copy and draws nothing.
+            if self.is_own_address(&packet.destination) && packet.ttl > 0 {
                 self.send_reset_ack(&fragment.packet_id, total, from);
             }
             return ReceiveStatus::Invalid;
@@ -6019,8 +6194,9 @@ impl MeshNode {
                 self.remember_breadcrumb(&packet.packet_id, &packet.destination, from_node);
             }
         }
-        if packet.destination == self.node_id && !verified {
-            // Poisoned reassembly: one forged fragment with the
+        if self.is_own_address(&packet.destination) && !verified {
+            // Poisoned reassembly, current address or retired
+            // alias alike: one forged fragment with the
             // genuine TTL/total won a slot and the whole packet
             // fails verification. NEVER ACK or remember this
             // completion — that would tell the sender "delivered"
@@ -6035,7 +6211,7 @@ impl MeshNode {
             }
             return self.handle_packet(packet, from);
         }
-        if packet.destination == self.node_id && packet.ttl > 0 {
+        if self.is_own_address(&packet.destination) && packet.ttl > 0 {
             // Route first, then confirm: the sender stops
             // retransmitting on a complete ACK and counts it as
             // delivery, so the ACK must mean the packet was
@@ -6043,7 +6219,14 @@ impl MeshNode {
             // a verified packet (the origin crossed its rate-limit
             // budget). A duplicate was delivered by its first
             // copy, so it confirms too. Anything else gets the
-            // reset, like a poisoned reassembly.
+            // reset, like a poisoned reassembly. A retired alias
+            // confirms exactly this way, signed with the current
+            // key and charged the same one control-frame budget
+            // unit as the current address: a sender who knows
+            // the rotation chain accepts it, and a sender who
+            // never learned the rotation gets delivery without
+            // confirmation — no re-announcement is triggered,
+            // by decision (SPEC sections 4.6/6.6).
             let result = self.handle_packet(packet.clone(), from);
             if matches!(result, ReceiveStatus::Delivered | ReceiveStatus::Duplicate) {
                 self.remember_completed(&packet.packet_id, total, &chunks);
@@ -13860,4 +14043,716 @@ mod tests {
         assert!(b.transmit_frame_to("someone", b"frame"));
     }
 
+    // -- retired alias ACKs (SPEC sections 4.6/6.6) ------------------
+    // Simulation only: frames are captured and handed to the next
+    // node by the test; no radio is involved. The oracles are the
+    // real signed frames each node emits and the observable
+    // delivery results, never a formula.
+
+    fn feed_frames(node: &mut MeshNode, frames: &[Vec<u8>], from: &str) -> ReceiveStatus {
+        let mut status = ReceiveStatus::Fragment;
+        for frame in frames {
+            status = node.receive_from(frame, Some(from));
+        }
+        status
+    }
+
+    #[test]
+    fn alias_completion_confirmed_when_chain_known_no_partials() {
+        // B rotates while A is partitioned. A built the reliable
+        // packet to the old id first, learns the rotation second,
+        // and sends the prebuilt packet third: the packet still
+        // carries the retired address, so only the alias can
+        // deliver it and only the chain can confirm it.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let old_b = b.node_id.clone();
+        let text = long_text();
+        let packet = a
+            .build_text_packet(&old_b, &text, Encryption::Plain)
+            .unwrap();
+        assert_eq!(packet.destination, old_b);
+        b.rotate_identity().unwrap();
+        assert_ne!(b.node_id, old_b);
+        let rotation = drain(&b_frames);
+        assert_eq!(rotation.len(), 1);
+        assert_eq!(a.receive(&rotation[0]), ReceiveStatus::Rotation);
+        assert_eq!(a.resolve(&old_b), b.node_id);
+        drain(&a_frames); // A's flood forward of the rotation
+        let result = a.send_reliable(packet.clone(), reliable_now()).unwrap();
+        assert_eq!(result.attempts, 1);
+        let fragments = drain(&a_frames);
+        let total = fragments.len();
+        assert!(total > 1);
+        for frame in &fragments {
+            assert_eq!(
+                decode_fragment(frame).unwrap().destination.as_deref(),
+                Some(old_b.as_str())
+            );
+        }
+        // Zero partial ACKs for the alias: every fragment but the
+        // last draws no emission at all, on either channel.
+        let a_id = a.node_id.clone();
+        assert_eq!(
+            feed_frames(&mut b, &fragments[..total - 1], &a_id),
+            ReceiveStatus::Fragment
+        );
+        assert!(drain_directed(&b_directed).is_empty(), "alias partial ACK");
+        assert!(drain(&b_frames).is_empty(), "alias partial flood");
+        // Completion draws exactly one complete ACK, signed with
+        // the current key, directed back to the sender.
+        assert_eq!(
+            b.receive_from(&fragments[total - 1], Some(&a_id)),
+            ReceiveStatus::Delivered
+        );
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.inbox()[0].packet.destination, old_b);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some(text.as_str()));
+        let acks = drain_directed(&b_directed);
+        assert_eq!(acks.len(), 1);
+        assert_eq!(acks[0].0, a_id);
+        assert!(drain(&b_frames).is_empty());
+        let complete = decode_ack(&acks[0].1).unwrap();
+        assert!(complete.is_complete());
+        assert_eq!(complete.total, total as i128);
+        assert!(complete.verify(&b.node_id));
+        assert!(!complete.verify(&old_b));
+        // The sender, who knows the chain, confirms in attempt 1.
+        assert_eq!(a.receive(&acks[0].1), ReceiveStatus::Ack);
+        assert!(drain(&a_frames).is_empty());
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 1);
+        assert_eq!(result.fragments_sent, total);
+        assert!(result.missing.is_empty());
+        assert!(!result.stored);
+        // A duplicate fragment after completion re-draws the
+        // complete ACK from the chunk hashes, alias included,
+        // and with no tracker left the verified chain signer
+        // still ends at the origin instead of being forwarded.
+        assert_eq!(
+            b.receive_from(&fragments[0], Some(&a_id)),
+            ReceiveStatus::Fragment
+        );
+        let acks = drain_directed(&b_directed);
+        assert_eq!(acks.len(), 1);
+        assert!(decode_ack(&acks[0].1).unwrap().is_complete());
+        assert_eq!(a.receive(&acks[0].1), ReceiveStatus::Ack);
+        assert!(
+            drain(&a_frames).is_empty(),
+            "chain ACK for my own packet was forwarded"
+        );
+    }
+
+    #[test]
+    fn alias_ack_forgery_and_broken_chain_refused() {
+        // The attacker holds neither the old nor the new key and
+        // knows every public value: the packet id, the fragment
+        // count, both public ids. Nothing it can sign confirms,
+        // the chain cannot be extended by a stranger, and no
+        // deduplication state blocks the genuine ACK behind the
+        // forgeries.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let x = plain_node("X", 9);
+        let old_b = b.node_id.clone();
+        let old_pubkey = b.signing_pubkey();
+        let packet = a
+            .build_text_packet(&old_b, &long_text(), Encryption::Plain)
+            .unwrap();
+        b.rotate_identity().unwrap();
+        let rotation = drain(&b_frames).pop().unwrap();
+        // A rotation the stranger signs with its own key, naming
+        // the victim's old id and itself as the successor, is
+        // refused before the genuine one arrives.
+        let mut stranger = Rotation {
+            old_node_id: old_b.clone(),
+            new_node_id: x.node_id.clone(),
+            old_pubkey: old_pubkey.to_vec(),
+            new_pubkey: x.signing_pubkey().to_vec(),
+            new_enc_pubkey: x.encryption_pubkey().to_vec(),
+            timestamp_us: T0 as i128 * 1000,
+            ttl: MAX_KEY_FRAME_TTL,
+            signature: vec![0u8; 64],
+        };
+        stranger.signature = x
+            .identity
+            .sign(&stranger.signing_bytes().unwrap())
+            .to_vec();
+        assert!(!stranger.verify());
+        assert_eq!(
+            a.receive(&encode_rotation(&stranger).unwrap()),
+            ReceiveStatus::Rotation
+        );
+        assert_eq!(a.resolve(&old_b), old_b, "stranger extended the chain");
+        assert!(drain(&a_frames).is_empty());
+        // The genuine rotation still applies behind it.
+        assert_eq!(a.receive(&rotation), ReceiveStatus::Rotation);
+        assert_eq!(a.resolve(&old_b), b.node_id);
+        drain(&a_frames);
+        let waiting = ReliableOptions {
+            max_attempts: 3,
+            ack_wait_ms: 60_000,
+        };
+        a.send_reliable(packet.clone(), waiting).unwrap();
+        let fragments = drain(&a_frames);
+        let total = fragments.len();
+        assert!(total > 1);
+        let all: Vec<i128> = (0..total as i128).collect();
+        // Before the genuine send lands: a complete ACK signed
+        // with the attacker's own key. The tracker refuses it
+        // (it is relayed once, as another origin's ACK reusing
+        // the id may be) and confirms nothing.
+        let own_key = signed_ack(&x, &packet.packet_id, total as i128, all.clone(), MAX_ACK_TTL);
+        assert_eq!(a.receive(&own_key), ReceiveStatus::Ack);
+        assert_eq!(drain(&a_frames).len(), 1);
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.missing, (0..total).collect::<Vec<_>>());
+        // During the send: the new public key copied onto a
+        // complete ACK with a garbage signature. Dropped as a
+        // forgery, forwarded nowhere, confirming nothing.
+        let mut garbage =
+            decode_ack(&signed_ack(&b, &packet.packet_id, total as i128, all, MAX_ACK_TTL))
+                .unwrap();
+        garbage.signature[0] ^= 0xff;
+        assert!(!garbage.verify_signer());
+        assert_eq!(
+            a.receive(&crate::encode_ack(&garbage).unwrap()),
+            ReceiveStatus::Ack
+        );
+        assert!(drain(&a_frames).is_empty());
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.missing, (0..total).collect::<Vec<_>>());
+        // The genuine delivery behind both forgeries still
+        // confirms in attempt 1.
+        let a_id = a.node_id.clone();
+        assert_eq!(feed_frames(&mut b, &fragments, &a_id), ReceiveStatus::Delivered);
+        let acks = drain_directed(&b_directed);
+        assert_eq!(acks.len(), 1);
+        assert!(decode_ack(&acks[0].1).unwrap().verify(&b.node_id));
+        a.receive(&acks[0].1);
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 1);
+        // Broken chain: a genuine signature is not enough when
+        // the sender's recorded chain does not reach the signer.
+        // The destination rotated d0 -> d1 -> d2, but this sender
+        // learned only the first link, so d2 is a stranger to it.
+        let d0 = plain_node("D0", 4);
+        let d1 = plain_node("D1", 5);
+        let d2 = plain_node("D2", 6);
+        let first = encode_rotation(&make_rotation(&d0, &d1)).unwrap();
+        let (mut c, c_frames, _) = capturing_node("C", 3);
+        let packet = c
+            .build_text_packet(&d0.node_id, &long_text(), Encryption::Plain)
+            .unwrap();
+        c.receive(&first);
+        drain(&c_frames);
+        c.send_reliable(packet.clone(), waiting).unwrap();
+        let total = drain(&c_frames).len();
+        let beyond = signed_ack(
+            &d2,
+            &packet.packet_id,
+            total as i128,
+            (0..total as i128).collect(),
+            MAX_ACK_TTL,
+        );
+        c.receive(&beyond);
+        let result = c.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.missing, (0..total).collect::<Vec<_>>());
+        drain(&c_frames); // the refused ACK, relayed as a stranger's
+        let known = signed_ack(
+            &d1,
+            &packet.packet_id,
+            total as i128,
+            (0..total as i128).collect(),
+            MAX_ACK_TTL,
+        );
+        c.receive(&known);
+        assert!(c.poll_reliable(&packet.packet_id).unwrap().delivered);
+    }
+
+    #[test]
+    fn unknown_rotation_delivered_honestly_unconfirmed() {
+        // A never learns the rotation. The alias still delivers,
+        // the current key's complete ACK is a stranger's shape
+        // to A, and the honest outcome is three full rounds, no
+        // confirmation, and the packet stored. The airtime is
+        // pinned, not just the result: zero partial ACKs ever,
+        // one complete ACK for the completion, and then the
+        // completed-duplicate answer per resent fragment -- the
+        // same per-duplicate answer the current address always
+        // gave, control-budget charged -- of which the origin
+        // forwards only the first copy.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let old_b = b.node_id.clone();
+        b.rotate_identity().unwrap();
+        drain(&b_frames); // the announcement A never hears
+        let (packet, _) = a
+            .send_text_reliable(&old_b, &long_text(), Encryption::Plain, reliable_now())
+            .unwrap();
+        assert_eq!(packet.destination, old_b);
+        let mut fragments = drain(&a_frames);
+        let total = fragments.len();
+        assert!(total > 1);
+        let a_id = a.node_id.clone();
+        let mut b_acks: Vec<Vec<u8>> = Vec::new();
+        let mut a_forwards = 0usize;
+        let mut result = None;
+        for round in 1..=3usize {
+            feed_frames(&mut b, &fragments, &a_id);
+            assert!(drain(&b_frames).is_empty());
+            let acks: Vec<Vec<u8>> = drain_directed(&b_directed)
+                .into_iter()
+                .map(|(_, frame)| frame)
+                .collect();
+            for ack in &acks {
+                a.receive(ack);
+            }
+            a_forwards += drain(&a_frames).len();
+            b_acks.extend(acks);
+            result = a.poll_reliable(&packet.packet_id);
+            let snapshot = result.clone().unwrap();
+            if round < 3 {
+                assert!(!snapshot.delivered);
+                assert_eq!(snapshot.attempts, round + 1);
+                assert_eq!(snapshot.missing, (0..total).collect::<Vec<_>>());
+                fragments = drain(&a_frames);
+                assert_eq!(fragments.len(), total, "full retransmission round");
+            }
+        }
+        let result = result.unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.attempts, 3);
+        assert!(result.stored);
+        assert_eq!(result.missing, (0..total).collect::<Vec<_>>());
+        assert_eq!(b.inbox().len(), 1, "delivered exactly once");
+        assert!(a
+            .pending()
+            .iter()
+            .any(|entry| entry.packet.packet_id == packet.packet_id));
+        assert_eq!(b_acks.len(), 1 + 2 * total);
+        for ack in &b_acks {
+            let ack = decode_ack(ack).unwrap();
+            assert!(ack.is_complete(), "a partial ACK escaped for an alias");
+            assert!(ack.verify(&b.node_id));
+        }
+        assert_eq!(a_forwards, 1, "only the first unknown ACK floods on");
+    }
+
+    #[test]
+    fn registry_chain_ids_hops_cycle_and_unknown() {
+        let mut registry = KeyRegistry::default();
+        assert_eq!(registry.chain_ids("unknown-id"), vec!["unknown-id"]);
+        assert_eq!(registry.chain_ids(BROADCAST_DESTINATION), vec!["*"]);
+        // A cycle stops before the id that would repeat.
+        let a = plain_node("A", 1);
+        let b = plain_node("B", 2);
+        assert_eq!(
+            registry.apply_rotation(&make_rotation(&a, &b), T0),
+            RotationOutcome::Applied
+        );
+        assert_eq!(
+            registry.apply_rotation(&make_rotation(&b, &a), T0),
+            RotationOutcome::Applied
+        );
+        assert_eq!(
+            registry.chain_ids(&a.node_id),
+            vec![a.node_id.clone(), b.node_id.clone()]
+        );
+        assert_eq!(registry.resolve(&a.node_id), b.node_id);
+        // More recorded hops than the resolver follows: the chain
+        // is the start plus MAX_RESOLVE_HOPS successors, and
+        // resolve is its last id.
+        let nodes: Vec<MeshNode> = (0..20u8)
+            .map(|i| plain_node("N", 20 + i))
+            .collect();
+        let mut registry = KeyRegistry::default();
+        for pair in nodes.windows(2) {
+            assert_eq!(
+                registry.apply_rotation(&make_rotation(&pair[0], &pair[1]), T0),
+                RotationOutcome::Applied
+            );
+        }
+        let chain = registry.chain_ids(&nodes[0].node_id);
+        assert_eq!(chain.len(), MAX_RESOLVE_HOPS + 1);
+        assert_eq!(chain.last().unwrap(), &nodes[MAX_RESOLVE_HOPS].node_id);
+        assert_eq!(registry.resolve(&nodes[0].node_id), *chain.last().unwrap());
+    }
+
+    #[test]
+    fn alias_ack_intermediate_key_accepted() {
+        // The destination rotated twice, d0 -> d1 -> d2. An ACK
+        // signed by the intermediate key -- genuine, sent before
+        // the second rotation the sender already learned -- must
+        // confirm, which accepting only resolve() would refuse.
+        // The broken-chain refusal is pinned with the forgeries
+        // in alias_ack_forgery_and_broken_chain_refused.
+        let d0 = plain_node("D0", 4);
+        let d1 = plain_node("D1", 5);
+        let d2 = plain_node("D2", 6);
+        let first = encode_rotation(&make_rotation(&d0, &d1)).unwrap();
+        let second = encode_rotation(&make_rotation(&d1, &d2)).unwrap();
+        let waiting = ReliableOptions {
+            max_attempts: 3,
+            ack_wait_ms: 60_000,
+        };
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let packet = a
+            .build_text_packet(&d0.node_id, &long_text(), Encryption::Plain)
+            .unwrap();
+        a.receive(&first);
+        a.receive(&second);
+        drain(&a_frames);
+        assert_eq!(
+            a.key_registry().chain_ids(&d0.node_id),
+            vec![d0.node_id.clone(), d1.node_id.clone(), d2.node_id.clone()]
+        );
+        a.send_reliable(packet.clone(), waiting).unwrap();
+        let total = drain(&a_frames).len();
+        assert!(total > 1);
+        // The fragment count is checked before the chain: a
+        // chain signer naming another total confirms nothing.
+        let wrong_total = signed_ack(
+            &d1,
+            &packet.packet_id,
+            total as i128 + 1,
+            (0..total as i128 + 1).collect(),
+            MAX_ACK_TTL,
+        );
+        a.receive(&wrong_total);
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.missing, (0..total).collect::<Vec<_>>());
+        // The intermediate key's genuine complete ACK confirms.
+        let intermediate = signed_ack(
+            &d1,
+            &packet.packet_id,
+            total as i128,
+            (0..total as i128).collect(),
+            MAX_ACK_TTL,
+        );
+        a.receive(&intermediate);
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 1);
+
+    }
+
+    #[test]
+    fn alias_poisoned_unparseable_and_ttl_mismatch_draw_one_reset() {
+        // Each failed reassembly addressed to a retired alias
+        // draws exactly one signed empty-bitmap reset and no
+        // partial or complete ACK: a parseable packet whose
+        // signature fails, a genuine packet under a fragment TTL
+        // version that is not its own, and bytes that parse as
+        // nothing at all.
+        let (mut a, _a_frames, _) = capturing_node("A", 1);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let old_b = b.node_id.clone();
+        b.rotate_identity().unwrap();
+        drain(&b_frames);
+        let a_id = a.node_id.clone();
+        let one_reset = |b: &mut MeshNode, frames: &[Vec<u8>], packet_id: &str| {
+            assert_eq!(feed_frames(b, frames, &a_id), ReceiveStatus::Invalid);
+            let acks = drain_directed(&b_directed);
+            assert_eq!(acks.len(), 1, "exactly one answer for {packet_id}");
+            assert_eq!(acks[0].0, a_id);
+            assert!(drain(&b_frames).is_empty());
+            let reset = decode_ack(&acks[0].1).unwrap();
+            assert_eq!(reset.packet_id, packet_id);
+            assert_eq!(reset.total, frames.len() as i128);
+            assert!(reset.received.is_empty());
+            assert!(!reset.is_complete());
+            assert!(reset.verify(&b.node_id));
+            assert!(b.inbox().is_empty());
+        };
+        let mut poisoned = a
+            .build_text_packet(&old_b, &long_text(), Encryption::Plain)
+            .unwrap();
+        poisoned.signature.as_mut().unwrap()[0] ^= 0xff;
+        let frames = fragment_bytes(
+            &poisoned.to_cbor().unwrap(),
+            &poisoned.packet_id,
+            MAX_FRAGMENT_BYTES,
+            Some(&old_b),
+            Some(DEFAULT_TTL),
+        )
+        .unwrap();
+        assert!(frames.len() > 1);
+        one_reset(&mut b, &frames, &poisoned.packet_id.clone());
+        let genuine = a
+            .build_text_packet(&old_b, &long_text(), Encryption::Plain)
+            .unwrap();
+        let frames = fragment_bytes(
+            &genuine.to_cbor().unwrap(),
+            &genuine.packet_id,
+            MAX_FRAGMENT_BYTES,
+            Some(&old_b),
+            Some(DEFAULT_TTL - 1),
+        )
+        .unwrap();
+        one_reset(&mut b, &frames, &genuine.packet_id.clone());
+        let garbage_id = "11".repeat(16);
+        let frames = fragment_bytes(
+            &vec![0xaau8; 500],
+            &garbage_id,
+            MAX_FRAGMENT_BYTES,
+            Some(&old_b),
+            Some(DEFAULT_TTL),
+        )
+        .unwrap();
+        assert!(frames.len() > 1);
+        one_reset(&mut b, &frames, &garbage_id);
+    }
+
+    #[test]
+    fn alias_ack_multi_hop_follows_breadcrumb_chain() {
+        // A -- R -- B, B rotated, both A and R learned it, the
+        // packet still carries the retired address. R breadcrumbs
+        // the verified reassembly under the old destination; the
+        // ACK comes back signed by the new key, misses the exact
+        // lookup, and the bounded chain scan still sends it
+        // directed to A: one unicast per hop, no flood.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let relay_options = NodeOptions {
+            max_frame_bytes: MAX_FRAGMENT_BYTES,
+            ..NodeOptions::named("R")
+        };
+        let (mut r, r_frames, _) = capturing_node_with(relay_options, 7);
+        let (r_directed, _) = directed_capture(&mut r);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let old_b = b.node_id.clone();
+        let text = long_text();
+        let packet = a
+            .build_text_packet(&old_b, &text, Encryption::Plain)
+            .unwrap();
+        b.rotate_identity().unwrap();
+        let rotation = drain(&b_frames).pop().unwrap();
+        assert_eq!(r.receive(&rotation), ReceiveStatus::Rotation);
+        assert_eq!(a.receive(&rotation), ReceiveStatus::Rotation);
+        drain(&r_frames);
+        drain(&a_frames);
+        a.send_reliable(packet.clone(), reliable_now()).unwrap();
+        let fragments = drain(&a_frames);
+        let total = fragments.len();
+        assert!(total > 1);
+        let a_id = a.node_id.clone();
+        let r_id = r.node_id.clone();
+        assert_eq!(feed_frames(&mut r, &fragments, &a_id), ReceiveStatus::Relayed);
+        let relayed = drain(&r_frames);
+        assert_eq!(relayed.len(), total);
+        assert!(drain_directed(&r_directed).is_empty());
+        for frame in &relayed {
+            let fragment = decode_fragment(frame).unwrap();
+            assert_eq!(fragment.destination.as_deref(), Some(old_b.as_str()));
+            assert_eq!(fragment.ttl, Some(DEFAULT_TTL - 1));
+        }
+        assert_eq!(feed_frames(&mut b, &relayed, &r_id), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some(text.as_str()));
+        let acks = drain_directed(&b_directed);
+        assert_eq!(acks.len(), 1, "one complete ACK, no partials");
+        assert_eq!(acks[0].0, r_id);
+        assert!(drain(&b_frames).is_empty());
+        // The relay: exact breadcrumb miss, chain hit, one
+        // directed unicast to A and no flood.
+        assert_eq!(
+            r.receive_from(&acks[0].1, Some(&b.node_id.clone())),
+            ReceiveStatus::Ack
+        );
+        let forwarded = drain_directed(&r_directed);
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].0, a_id);
+        assert_eq!(decode_ack(&forwarded[0].1).unwrap().ttl, MAX_ACK_TTL - 1);
+        assert!(drain(&r_frames).is_empty(), "the alias ACK flooded");
+        a.receive(&forwarded[0].1);
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 1);
+        assert!(result.missing.is_empty());
+    }
+    #[test]
+    fn alias_poisoned_downstream_repairs_through_the_relay() {
+        // A -- R -- B, B rotated, both A and R learned it, the
+        // packet still carries the retired address, and a forged
+        // chunk of the relayed version is already at B: B's first
+        // reassembly fails and resets under its current key. The
+        // relay must hear that reset as repair evidence for the
+        // packet it cached under the retired address -- refused,
+        // the sender's whole retransmission would be consumed by
+        // the repair cache as known duplicates with nothing
+        // missing, and a poisoned alias packet could never
+        // complete through a relay that had already carried it.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let relay_options = NodeOptions {
+            max_frame_bytes: MAX_FRAGMENT_BYTES,
+            ..NodeOptions::named("R")
+        };
+        let (mut r, r_frames, _) = capturing_node_with(relay_options, 7);
+        let (r_directed, _) = directed_capture(&mut r);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let (b_directed, _) = directed_capture(&mut b);
+        let old_b = b.node_id.clone();
+        let text = long_text();
+        let packet = a
+            .build_text_packet(&old_b, &text, Encryption::Plain)
+            .unwrap();
+        b.rotate_identity().unwrap();
+        let rotation = drain(&b_frames).pop().unwrap();
+        assert_eq!(r.receive(&rotation), ReceiveStatus::Rotation);
+        assert_eq!(a.receive(&rotation), ReceiveStatus::Rotation);
+        drain(&r_frames);
+        drain(&a_frames);
+        a.send_reliable(packet.clone(), reliable_now()).unwrap();
+        let fragments = drain(&a_frames);
+        let total = fragments.len();
+        assert!(total > 1);
+        let a_id = a.node_id.clone();
+        let r_id = r.node_id.clone();
+        assert_eq!(feed_frames(&mut r, &fragments, &a_id), ReceiveStatus::Relayed);
+        let relayed = drain(&r_frames);
+        assert_eq!(relayed.len(), total);
+        assert!(drain_directed(&r_directed).is_empty());
+        // The forged chunk lands first, same header and length,
+        // valid CRC as anyone can mint; the genuine burst behind
+        // it completes a poisoned reassembly, so B delivers
+        // nothing and answers with exactly one signed reset under
+        // its current key.
+        let mut forged = decode_fragment(&relayed[0]).unwrap();
+        forged.chunk = vec![0x5a; forged.chunk.len()];
+        let forged_frame = encode_fragment(&forged).unwrap();
+        assert_eq!(
+            b.receive_from(&forged_frame, Some(&r_id)),
+            ReceiveStatus::Fragment
+        );
+        assert_eq!(feed_frames(&mut b, &relayed, &r_id), ReceiveStatus::Invalid);
+        assert!(b.inbox().is_empty());
+        let acks = drain_directed(&b_directed);
+        assert_eq!(acks.len(), 1, "one reset, no partials");
+        assert_eq!(acks[0].0, r_id);
+        assert!(drain(&b_frames).is_empty());
+        let reset = decode_ack(&acks[0].1).unwrap();
+        assert!(reset.received.is_empty());
+        assert!(reset.verify(&b.node_id));
+        assert!(!reset.verify(&old_b));
+        // The reset crosses the relay on the breadcrumb chain and
+        // reaches the sender, who retransmits every fragment.
+        assert_eq!(
+            r.receive_from(&acks[0].1, Some(&b.node_id.clone())),
+            ReceiveStatus::Ack
+        );
+        let forwarded = drain_directed(&r_directed);
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].0, a_id);
+        assert!(drain(&r_frames).is_empty());
+        a.receive(&forwarded[0].1);
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(!result.delivered);
+        assert_eq!(result.attempts, 2);
+        let resent = drain(&a_frames);
+        assert_eq!(resent.len(), total);
+        // Every resent fragment is a known duplicate at the relay;
+        // the reset it heard is the only reason each one repairs
+        // its downstream twin instead of dying in the cache.
+        feed_frames(&mut r, &resent, &a_id);
+        let repaired = drain(&r_frames);
+        assert_eq!(
+            repaired.len(),
+            total,
+            "the relay consumed the retransmission without repairing"
+        );
+        assert!(drain_directed(&r_directed).is_empty());
+        for (index, frame) in repaired.iter().enumerate() {
+            let fragment = decode_fragment(frame).unwrap();
+            assert_eq!(fragment.packet_id, packet.packet_id);
+            assert_eq!(fragment.index, index as i128);
+            assert_eq!(fragment.destination.as_deref(), Some(old_b.as_str()));
+            assert_eq!(fragment.ttl, Some(DEFAULT_TTL - 1));
+        }
+        assert_eq!(feed_frames(&mut b, &repaired, &r_id), ReceiveStatus::Delivered);
+        assert_eq!(b.inbox().len(), 1);
+        assert_eq!(b.inbox()[0].text.as_deref(), Some(text.as_str()));
+        let acks = drain_directed(&b_directed);
+        assert_eq!(acks.len(), 1);
+        assert!(decode_ack(&acks[0].1).unwrap().is_complete());
+        r.receive_from(&acks[0].1, Some(&b.node_id.clone()));
+        let forwarded = drain_directed(&r_directed);
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].0, a_id);
+        a.receive(&forwarded[0].1);
+        let result = a.poll_reliable(&packet.packet_id).unwrap();
+        assert!(result.delivered);
+        assert_eq!(result.attempts, 2);
+        assert!(result.missing.is_empty());
+    }
+    #[test]
+    fn alias_breadcrumb_ambiguity_floods_never_guesses() {
+        // Two chain addresses of one packet id naming different
+        // neighbors are two packets, not one return path (an id is
+        // only unique per origin): the ACK floods, because a
+        // unicast to a reachable wrong neighbor never falls back.
+        // The breadcrumbs are seeded directly -- honest traffic
+        // cannot mint the id reuse on demand -- but the oracle is
+        // the real signed ACK and which channel the relay emits it
+        // on. The same neighbor under both addresses still draws
+        // the directed unicast, and an exact entry wins first, as
+        // before the chain scan existed.
+        let (mut r, r_frames, _) = capturing_node("R", 7);
+        let (r_directed, _) = directed_capture(&mut r);
+        let (mut b, b_frames, _) = capturing_node("B", 2);
+        let old_b = b.node_id.clone();
+        b.rotate_identity().unwrap();
+        let intermediate_b = b.node_id.clone();
+        let first = drain(&b_frames).pop().unwrap();
+        assert_eq!(r.receive(&first), ReceiveStatus::Rotation);
+        b.rotate_identity().unwrap();
+        let second = drain(&b_frames).pop().unwrap();
+        assert_eq!(r.receive(&second), ReceiveStatus::Rotation);
+        assert_eq!(r.resolve(&old_b), b.node_id);
+        drain(&r_frames);
+        let neighbor = "aa".repeat(32);
+        let other = "ee".repeat(32);
+        // Ambiguous: different neighbors, so no guess.
+        let ambiguous = "cf".repeat(16);
+        r.remember_breadcrumb(&ambiguous, &old_b, &neighbor);
+        r.remember_breadcrumb(&ambiguous, &intermediate_b, &other);
+        let ack = signed_ack(&b, &ambiguous, 2, vec![0, 1], MAX_ACK_TTL);
+        assert_eq!(r.receive(&ack), ReceiveStatus::Ack);
+        assert!(drain_directed(&r_directed).is_empty(), "guessed a neighbor");
+        let flooded = drain(&r_frames);
+        assert_eq!(flooded.len(), 1);
+        assert_eq!(decode_ack(&flooded[0]).unwrap().ttl, MAX_ACK_TTL - 1);
+        // One neighbor under both chain addresses: one return
+        // path, directed.
+        let agreed = "ce".repeat(16);
+        r.remember_breadcrumb(&agreed, &old_b, &neighbor);
+        r.remember_breadcrumb(&agreed, &intermediate_b, &neighbor);
+        let ack = signed_ack(&b, &agreed, 2, vec![0, 1], MAX_ACK_TTL);
+        assert_eq!(r.receive(&ack), ReceiveStatus::Ack);
+        let directed = drain_directed(&r_directed);
+        assert_eq!(directed.len(), 1);
+        assert_eq!(directed[0].0, neighbor);
+        assert!(drain(&r_frames).is_empty());
+        // An exact entry for the signer wins before the scan, even
+        // beside a chain entry naming another neighbor.
+        let exact = "cd".repeat(16);
+        r.remember_breadcrumb(&exact, &old_b, &neighbor);
+        r.remember_breadcrumb(&exact, &b.node_id.clone(), &other);
+        let ack = signed_ack(&b, &exact, 2, vec![0, 1], MAX_ACK_TTL);
+        assert_eq!(r.receive(&ack), ReceiveStatus::Ack);
+        let directed = drain_directed(&r_directed);
+        assert_eq!(directed.len(), 1);
+        assert_eq!(directed[0].0, other);
+        assert!(drain(&r_frames).is_empty());
+    }
 }

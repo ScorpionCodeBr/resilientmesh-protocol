@@ -339,6 +339,24 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "full disk does not crash receive"),
         "Rust": (f"{RS}/node.rs", "full_disk_does_not_crash_receive"),
     },
+    "retired-alias completion confirmed when chain known, no partials": {
+        "Python": (f"{PY}/test_ack.py", "test_alias_completion_confirmed_when_chain_known_no_partials"),
+        "Kotlin": (f"{KT}/RetiredAliasAckTest.kt", "alias completion confirmed when chain known no partials"),
+        "JavaScript": (f"{JS}/test-node.mjs", "alias completion confirmed when chain known, no partials"),
+        "Rust": (f"{RS}/node.rs", "alias_completion_confirmed_when_chain_known_no_partials"),
+    },
+    "unknown rotation delivered, honestly unconfirmed": {
+        "Python": (f"{PY}/test_ack.py", "test_unknown_rotation_delivered_honestly_unconfirmed"),
+        "Kotlin": (f"{KT}/RetiredAliasAckTest.kt", "unknown rotation delivered honestly unconfirmed"),
+        "JavaScript": (f"{JS}/test-node.mjs", "unknown rotation delivered, honestly unconfirmed"),
+        "Rust": (f"{RS}/node.rs", "unknown_rotation_delivered_honestly_unconfirmed"),
+    },
+    "alias ACK forgery and broken chain refused": {
+        "Python": (f"{PY}/test_ack.py", "test_alias_ack_forgery_and_broken_chain_refused"),
+        "Kotlin": (f"{KT}/RetiredAliasAckTest.kt", "alias ack forgery and broken chain refused"),
+        "JavaScript": (f"{JS}/test-node.mjs", "alias ACK forgery and broken chain refused"),
+        "Rust": (f"{RS}/node.rs", "alias_ack_forgery_and_broken_chain_refused"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

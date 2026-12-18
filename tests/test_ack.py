@@ -1613,3 +1613,655 @@ def test_relay_repair_cache_expires():
     r.receive(medium.raw_fragment(a.node_id, 2), from_node=a.node_id)
     assert medium.fragment_log == before
     assert len(d.inbox) == 0
+
+
+# ---------------------------------------------------------------------------
+# Retired alias / ACK after key rotation (SPEC 4.6, 6.6)
+#
+# A packet built for an address the destination has since retired is
+# delivered through the alias and answered under the current key --
+# completion and reset only, never partials. A sender that recorded
+# the rotation chain accepts that signer; a sender that never learned
+# the rotation gets delivery without confirmation, honestly. No wire
+# change, no re-announcement. Simulation only.
+# ---------------------------------------------------------------------------
+
+def _record_ack_frames(medium):
+    """Log every ACK transmission: (sender, method, target, Ack).
+
+    Counted at the transport, before delivery, so a test can say
+    exactly how many ACK frames a node emitted and of what kind --
+    the airtime claim, not just the delivery result.
+    """
+    log = []
+    orig_transmit = medium.transmit
+    orig_transmit_to = medium.transmit_to
+
+    def transmit(sender_id, profile, data, packet_id):
+        if is_ack(data):
+            log.append((sender_id, "broadcast", None, decode_ack(data)))
+        return orig_transmit(sender_id, profile, data, packet_id)
+
+    def transmit_to(sender_id, profile, data, packet_id, target_id):
+        if is_ack(data):
+            log.append((sender_id, "unicast", target_id, decode_ack(data)))
+        return orig_transmit_to(
+            sender_id, profile, data, packet_id, target_id
+        )
+
+    medium.transmit = transmit
+    medium.transmit_to = transmit_to
+    return log
+
+
+def _acks_from(log, node_id):
+    return [ack for sender, _m, _t, ack in log if sender == node_id]
+
+
+def _alias_scenario(relays=0, learn=True):
+    """A [- relay] - B on lossless LoRa, with a packet built for B's
+    address BEFORE B rotates while everyone else is offline.
+
+    The packet is the honest alias case: signed for the old address
+    because that was B's address when it was built (normal
+    construction resolves the chain, so nothing built later names
+    the alias). With `learn`, the other nodes then receive the real
+    rotation frame; without it, they never hear of the rotation.
+    Returns (medium, nodes, old_id, old_pubkey, packet, announcement),
+    B last.
+    """
+    medium = SimulatedMedium(seed=11)
+    a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+    nodes = [a]
+    for i in range(relays):
+        nodes.append(
+            make_node(f"R{i}", medium=medium, profiles=[LORA_LOSSLESS])
+        )
+    b = make_node("B", medium=medium, profiles=[LORA_LOSSLESS])
+    nodes.append(b)
+    spacing = 80 if relays else 50
+    for i, node in enumerate(nodes):
+        medium.set_position(node.node_id, spacing * i, 0)
+    old_id, old_pubkey = b.node_id, b.identity.public_key_bytes
+    packet = a._create_packet(
+        PacketType.TEXT, old_id, {"encrypted": False, "text": TEXT_500}
+    )
+    for node in nodes[:-1]:
+        medium.set_online(node.node_id, False)
+    announcement = b.rotate_identity()
+    for node in nodes[:-1]:
+        medium.set_online(node.node_id, True)
+    if learn:
+        for node in nodes[:-1]:
+            assert node.receive(announcement.to_bytes()) == "rotation"
+    return medium, nodes, old_id, old_pubkey, packet, announcement
+
+
+def test_alias_completion_confirmed_when_chain_known_no_partials():
+    """The chain is known by ACK time: one complete ACK, delivered.
+
+    B rotated while A was offline; A had already built the packet
+    for the old address, then learned the rotation, then sent. The
+    router always delivered through the alias, but fragment
+    handling tested the current address only, so B answered nothing
+    and A reported failure for a delivered message. Now B confirms
+    the completion under its current key and A, whose recorded
+    chain contains that key, accepts it in attempt 1. Exactly one
+    ACK frame crosses the transport and it is the complete one:
+    an alias sends no partials, because a sender that never learned
+    the rotation could not trust the signer and would forward every
+    partial onward -- up to one flood per fragment.
+    """
+    medium, (a, b), _old, _pub, packet, _ann = _alias_scenario()
+    log = _record_ack_frames(medium)
+    result = a.send_reliable(packet, ack_wait_s=0)
+    assert result.delivered
+    assert result.attempts == 1
+    assert result.fragments_sent == 6
+    assert [p.payload["text"] for p in b.inbox] == [TEXT_500]
+    assert len(log) == 1, f"ACK frames: {log}"
+    sender, method, target, ack = log[0]
+    assert (sender, method, target) == (b.node_id, "unicast", a.node_id)
+    assert ack.is_complete() and ack.total == 6
+    # Signed with the current key, never the retired one.
+    assert ack.signer_pubkey == b.identity.public_key_bytes
+    assert ack.verify(b.node_id)
+
+
+def test_unknown_rotation_delivered_honestly_unconfirmed():
+    """A never learned the rotation: delivered, never confirmed.
+
+    The declared limit, pinned with its real airtime. B delivers
+    through the alias and answers under a key A cannot tell from a
+    stranger's, so A confirms nothing, uses all 3 attempts and
+    stores the packet. B emits no partial ACK in any round. What it
+    does emit, exactly: 13 complete ACKs -- the completion, then
+    one per duplicate fragment in each of the 2 retransmission
+    rounds (6 + 6), which is the pre-existing completed-duplicate
+    answer, not a new alias cost -- and A forwards only the first
+    of them, deduplication eating the rest. Confirmation is what
+    the missing announcement costs, never delivery; no
+    re-announcement mechanism buys it back (by decision: the flood
+    deduplication would eat the repeat at the first relay that saw
+    the original, and a cooldown exception is a permanent replay
+    surface for a message already delivered).
+    """
+    medium, (a, b), _old, _pub, packet, _ann = _alias_scenario(
+        learn=False
+    )
+    log = _record_ack_frames(medium)
+    result = a.send_reliable(packet, ack_wait_s=0)
+    assert not result.delivered
+    assert result.attempts == 3
+    assert result.fragments_sent == 18
+    assert result.missing == [0, 1, 2, 3, 4, 5]
+    assert result.stored  # kept for a later retry, not dropped
+    assert [p.payload["text"] for p in b.inbox] == [TEXT_500]
+    from_b = _acks_from(log, b.node_id)
+    assert len(from_b) == 13
+    assert all(ack.is_complete() for ack in from_b)  # zero partials
+    assert len(_acks_from(log, a.node_id)) == 1  # first copy forwarded
+
+
+def test_alias_ack_forgery_and_broken_chain_refused():
+    """Chain acceptance trusts no key the destination did not vouch for.
+
+    Three forgeries, all real frames: a rotation a stranger signs
+    with its own key naming the victim's old address (refused, so
+    the chain cannot be extended from outside); then, while the
+    genuine packet is in flight and the tracker is live, a complete
+    ACK signed with the attacker's own key and a copy carrying the
+    destination's new public key with a garbage signature. Neither
+    completes the tracker, neither blocks the genuine ACK. And a
+    signer beyond a broken chain -- the sender recorded A->B only,
+    the ACK comes from C -- is refused, while B's own ACK still
+    completes afterwards.
+    """
+    import time
+    from dataclasses import replace as dc_replace
+
+    from rmp.fragment import decode_fragment
+    from rmp.identity import Identity
+    from rmp.rotation import RotationAnnouncement
+
+    medium, (a, b), old, old_pubkey, packet, ann = _alias_scenario(
+        learn=False
+    )
+    attacker = Identity.generate("attacker")
+    unsigned = RotationAnnouncement(
+        old_pubkey=old_pubkey,
+        new_pubkey=attacker.public_key_bytes,
+        new_enc_pubkey=attacker.encryption_public_key_bytes,
+        timestamp_us=int(time.time() * 1_000_000),
+    )
+    stranger = dc_replace(
+        unsigned, signature=attacker.sign(unsigned.signing_bytes())
+    )
+    a.receive(stranger.to_bytes())
+    assert a.key_registry.chain_ids(old) == (old,)  # not extended
+    assert a.key_registry.resolve(old) == old
+    assert a.receive(ann.to_bytes()) == "rotation"  # the genuine one
+
+    # Inject both ACK forgeries at A just before the first genuine
+    # fragment leaves: the tracker exists, nothing is confirmed yet.
+    state = {}
+    orig_transmit = medium.transmit
+
+    def transmit(sender_id, profile, data, packet_id):
+        if is_fragment(data) and "complete" not in state:
+            total = decode_fragment(data).total
+            full = frozenset(range(total))
+            own_key = Ack(packet.packet_id, total, full).sign(
+                attacker.sign, attacker.public_key_bytes
+            )
+            garbage = Ack(
+                packet.packet_id, total, full,
+                signer_pubkey=b.identity.public_key_bytes,
+                signature=b"\x00" * 64,
+            )
+            a.receive(encode_ack(own_key))
+            a.receive(encode_ack(garbage))
+            state["complete"] = a._ack_tracker.is_complete(packet.packet_id)
+            state["missing"] = a._ack_tracker.missing(packet.packet_id)
+        return orig_transmit(sender_id, profile, data, packet_id)
+
+    medium.transmit = transmit
+    result = a.send_reliable(packet, ack_wait_s=0)
+    assert state["complete"] is False  # no forgery confirmed anything
+    assert state["missing"] == [0, 1, 2, 3, 4, 5]
+    assert result.delivered and result.attempts == 1  # genuine still does
+    assert [p.payload["text"] for p in b.inbox] == [TEXT_500]
+
+    # Broken chain: the sender recorded only the first of two links.
+    a2, b2, old2, intermediate, first, _second = _two_rotations()
+    assert a2.receive(first.to_bytes()) == "rotation"
+    packet_id = "cd" * 16
+    a2._note_sent(packet_id, old2)
+    a2._ack_tracker.expect(packet_id, 6, old2)
+    beyond = Ack(packet_id, 6, frozenset(range(6))).sign(
+        b2.identity.sign, b2.identity.public_key_bytes
+    )
+    a2.receive(encode_ack(beyond))
+    assert not a2._ack_tracker.is_complete(packet_id)  # C is unrecorded
+    recorded = Ack(packet_id, 6, frozenset(range(6))).sign(
+        intermediate.sign, intermediate.public_key_bytes
+    )
+    a2.receive(encode_ack(recorded))
+    assert a2._ack_tracker.is_complete(packet_id)  # and nothing blocked B
+
+
+def _two_rotations():
+    """A sender and a destination that rotated twice, no medium.
+
+    Returns (a, b, first_id, intermediate_identity, ann1, ann2). The
+    intermediate identity is kept so a test can sign the ACK that
+    key would have sent before the second rotation.
+    """
+    a = make_node("A")
+    b = make_node("B")
+    first_id = b.node_id
+    ann1 = b.rotate_identity()
+    intermediate = b.identity
+    ann2 = b.rotate_identity()
+    return a, b, first_id, intermediate, ann1, ann2
+
+
+def test_alias_ack_from_intermediate_key_accepted():
+    """The whole chain counts, not only its last id.
+
+    The packet names the first address, the ACK was signed by the
+    intermediate key before a second rotation the sender has
+    already learned. Accepting only resolve() -- the current id --
+    would refuse a genuine ACK; every recorded link was signed by
+    the previous key, so every key in the chain is the destination.
+    """
+    a, b, old, intermediate, ann1, ann2 = _two_rotations()
+    assert a.receive(ann1.to_bytes()) == "rotation"
+    assert a.receive(ann2.to_bytes()) == "rotation"
+    assert a.key_registry.resolve(old) == b.node_id  # not the signer
+    packet_id = "cd" * 16
+    a._note_sent(packet_id, old)
+    a._ack_tracker.expect(packet_id, 6, old)
+    ack = Ack(packet_id, 6, frozenset(range(6))).sign(
+        intermediate.sign, intermediate.public_key_bytes
+    )
+    a.receive(encode_ack(ack))
+    assert a._ack_tracker.is_complete(packet_id)
+
+
+def test_poisoned_alias_reassembly_reset_then_duplicate_reconfirms():
+    """A poisoned alias reassembly draws one reset and no complete
+    ACK; the genuine packet then delivers, and a duplicate fragment
+    after completion re-draws the complete ACK from the chunk
+    hashes, alias included. That last answer was dead code while
+    the completion itself was never remembered for an alias."""
+    from dataclasses import replace as dc_replace
+
+    from rmp.fragment import fragment_bytes
+
+    medium, (a, b), old, _pub, packet, _ann = _alias_scenario()
+    log = _record_ack_frames(medium)
+    # Parseable, addressed to the alias, signature broken: the same
+    # signed packet with its text swapped after signing.
+    tampered = dc_replace(
+        packet,
+        payload={
+            "encrypted": False,
+            "text": TEXT_500.replace("Emergency", "Bravo    "),
+        },
+    )
+    for raw in fragment_bytes(
+        tampered.to_cbor(), packet.packet_id, 200,
+        destination=old, ttl=packet.ttl,
+    ):
+        b.receive(raw, from_node=a.node_id)
+    from_b = _acks_from(log, b.node_id)
+    assert len(from_b) == 1 and not from_b[0].received  # the reset
+    assert from_b[0].verify(b.node_id)  # signed, current key
+    assert b.inbox == []
+    result = a.send_reliable(packet, ack_wait_s=0)
+    assert result.delivered and result.attempts == 1
+    assert [p.payload["text"] for p in b.inbox] == [TEXT_500]
+    genuine = fragment_bytes(
+        packet.to_cbor(), packet.packet_id, 200,
+        destination=old, ttl=packet.ttl,
+    )
+    before = len(_acks_from(log, b.node_id))
+    assert b.receive(genuine[0], from_node=a.node_id) == "fragment"
+    from_b = _acks_from(log, b.node_id)
+    assert len(from_b) == before + 1 and from_b[-1].is_complete()
+    assert len(b.inbox) == 1  # confirmed again, delivered once
+
+
+def test_alias_unparseable_and_ttl_mismatch_draw_reset():
+    """The other two completion branches answer an alias too: an
+    unparseable reassembly (no packet, the fragment header is the
+    only address) and a TTL-version mismatch (the signed packet
+    names the alias, the headers were relabeled to another version)
+    each draw exactly one signed empty-bitmap reset, deliver
+    nothing and remember no completion."""
+    from rmp.fragment import fragment_bytes
+
+    for kind in ("unparseable", "ttl-mismatch"):
+        medium, (a, b), old, _pub, packet, _ann = _alias_scenario()
+        log = _record_ack_frames(medium)
+        if kind == "unparseable":
+            raws = fragment_bytes(
+                b"\xff" * 600, packet.packet_id, 200,
+                destination=old, ttl=packet.ttl,
+            )
+        else:
+            raws = fragment_bytes(
+                packet.to_cbor(), packet.packet_id, 200,
+                destination=old, ttl=packet.ttl - 1,
+            )
+        results = [b.receive(raw, from_node=a.node_id) for raw in raws]
+        assert results[-1] == "invalid", kind
+        from_b = _acks_from(log, b.node_id)
+        assert len(from_b) == 1 and not from_b[0].received, kind
+        assert from_b[0].verify(b.node_id), kind
+        assert b.inbox == [], kind
+        # Nothing was remembered as completed: the genuine packet
+        # still has to arrive in full, and then it delivers.
+        result = a.send_reliable(packet, ack_wait_s=0)
+        assert result.delivered and len(b.inbox) == 1, kind
+
+
+def test_reset_bitmap_guard_follows_signed_packet_destination():
+    """Where a packet exists, its signed destination -- not the
+    unauthenticated fragment header -- decides whether a reset
+    forgets the partial bitmap.
+
+    B holds fragment 0 of a current-address packet and has
+    partial-ACKed it, so a duplicate draws nothing. The same signed
+    packet then completes under headers relabeled to the alias and
+    a wrong TTL version: a TTL mismatch, reset. The header says
+    alias, which sent no partial -- but the packet inside names the
+    current address, the address the bitmap belongs to, so the
+    bitmap is forgotten and the duplicate fragment draws the
+    partial ACK again instead of being suppressed as a repeat of a
+    bitmap the sender was just told to discard.
+    """
+    from dataclasses import replace as dc_replace
+
+    from rmp.fragment import fragment_bytes
+
+    medium, (a, b), old, _pub, packet, _ann = _alias_scenario()
+    current = dc_replace(packet, destination=b.node_id)
+    current.sign(a.identity.sign)
+    log = _record_ack_frames(medium)
+    genuine = fragment_bytes(
+        current.to_cbor(), current.packet_id, 200,
+        destination=b.node_id, ttl=current.ttl,
+    )
+    b.receive(genuine[0], from_node=a.node_id)
+    b.receive(genuine[0], from_node=a.node_id)  # duplicate: suppressed
+    from_b = _acks_from(log, b.node_id)
+    assert len(from_b) == 1 and from_b[0].received == frozenset({0})
+    mislabeled = fragment_bytes(
+        current.to_cbor(), current.packet_id, 200,
+        destination=old, ttl=current.ttl - 1,
+    )
+    for raw in mislabeled:
+        b.receive(raw, from_node=a.node_id)
+    from_b = _acks_from(log, b.node_id)
+    assert len(from_b) == 2 and not from_b[1].received  # the reset
+    b.receive(genuine[0], from_node=a.node_id)
+    from_b = _acks_from(log, b.node_id)
+    assert len(from_b) == 3 and from_b[2].received == frozenset({0})
+
+
+def test_alias_ack_multihop_reaches_origin_by_breadcrumb():
+    """A - relay - B, both A and the relay knowing the chain: the
+    breadcrumb was stored under the retired address and the ACK is
+    signed by the successor, so the exact lookup misses -- the
+    bounded chain scan finds it, and the ACK rides home one unicast
+    per hop, no flood, no partials, delivered in attempt 1."""
+    medium, (a, r, b), old, _pub, packet, _ann = _alias_scenario(
+        relays=1
+    )
+    log = _record_ack_frames(medium)
+    result = a.send_reliable(packet, ack_wait_s=0)
+    assert result.delivered and result.attempts == 1
+    assert [p.payload["text"] for p in b.inbox] == [TEXT_500]
+    assert r._ack_breadcrumbs.get((packet.packet_id, old)) == a.node_id
+    assert [(s, m, t) for s, m, t, _ack in log] == [
+        (b.node_id, "unicast", r.node_id),
+        (r.node_id, "unicast", a.node_id),
+    ]
+    assert all(ack.is_complete() for _s, _m, _t, ack in log)
+
+
+def test_alias_breadcrumb_chain_scan_is_bounded():
+    """The chain scan looks at the newest 256 breadcrumbs however
+    large the table was configured: a return path older than that
+    floods exactly as before (airtime, never delivery), one inside
+    the scan unicasts. The table here holds 300, so the bound under
+    test is the scan's, not the table's eviction."""
+    from rmp.node import MAX_ACK_BREADCRUMBS
+
+    for newer, method in ((MAX_ACK_BREADCRUMBS - 1, "unicast"),
+                          (MAX_ACK_BREADCRUMBS, "broadcast")):
+        medium = SimulatedMedium(seed=11)
+        a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+        r = make_node(
+            "R", medium=medium, profiles=[LORA_LOSSLESS],
+            max_ack_breadcrumbs=300,
+        )
+        b = make_node("B", medium=medium, profiles=[LORA_LOSSLESS])
+        for node, x in ((a, 0), (r, 80), (b, 160)):
+            medium.set_position(node.node_id, x, 0)
+        old = b.node_id
+        medium.set_online(a.node_id, False)
+        medium.set_online(r.node_id, False)
+        ann = b.rotate_identity()
+        medium.set_online(a.node_id, True)
+        medium.set_online(r.node_id, True)
+        assert r.receive(ann.to_bytes()) == "rotation"
+        packet_id = "ab" * 16
+        r._remember_breadcrumb(packet_id, old, a.node_id)
+        for i in range(newer):
+            r._remember_breadcrumb(f"{i:032x}", "ee" * 32, a.node_id)
+        log = _record_ack_frames(medium)
+        ack = Ack(packet_id, 6, frozenset(range(6))).sign(
+            b.identity.sign, b.identity.public_key_bytes
+        )
+        r.receive(encode_ack(ack), from_node=b.node_id)
+        from_r = [(m, t) for s, m, t, _x in log if s == r.node_id]
+        expected = (method, a.node_id if method == "unicast" else None)
+        assert from_r == [expected], f"newer={newer}: {from_r}"
+
+
+def test_alias_ack_for_best_effort_packet_ends_at_origin():
+    """No tracker entry: a verified chain ACK for a packet this node
+    originated best-effort to the retired address still ends here,
+    instead of being forwarded onward like a relay's. The widened
+    shortcut runs only after the signature verifies."""
+    medium, (a, b), _old, _pub, packet, _ann = _alias_scenario()
+    log = _record_ack_frames(medium)
+    a._send(packet)
+    assert packet.packet_id not in a._ack_tracker
+    assert [p.payload["text"] for p in b.inbox] == [TEXT_500]
+    assert len(log) == 1 and log[0][0] == b.node_id
+    assert log[0][3].is_complete()
+
+
+def test_alias_reset_is_relay_repair_evidence():
+    """A poisoned alias packet completes through a relay that
+    already carried it.
+
+    One tampered chunk wins a slot in B's downstream reassembly, so
+    B resets under its current key a packet the relay cached under
+    the retired address. Repair evidence follows the recorded
+    chain like the tracker and the breadcrumb: without that, the
+    reset recorded nothing at the relay, the sender's whole
+    retransmission was consumed by the repair cache as known
+    duplicates, and the message could never complete (3 attempts,
+    empty inbox). With it, each resent fragment repairs its
+    downstream twin and delivery is real in attempt 2.
+    """
+    from dataclasses import replace as dc_replace
+
+    from rmp.fragment import decode_fragment, fragment_bytes
+
+    medium, (a, r, b), old, _pub, packet, _ann = _alias_scenario(
+        relays=1
+    )
+    downstream = packet.forwarded()
+    genuine = fragment_bytes(
+        downstream.to_cbor(), packet.packet_id, 200,
+        destination=old, ttl=downstream.ttl,
+    )
+    tampered = dc_replace(
+        downstream,
+        payload={
+            "encrypted": False,
+            "text": TEXT_500.replace("Emergency", "Bravo    "),
+        },
+    )
+    bad = fragment_bytes(
+        tampered.to_cbor(), packet.packet_id, 200,
+        destination=old, ttl=downstream.ttl,
+    )
+    slot = next(
+        i for i in range(len(genuine))
+        if decode_fragment(genuine[i]).data != decode_fragment(bad[i]).data
+    )
+    assert b.receive(bad[slot], from_node=r.node_id) == "fragment"
+    log = _record_ack_frames(medium)
+    result = a.send_reliable(packet, ack_wait_s=0)
+    assert result.delivered and result.attempts == 2
+    assert [p.payload["text"] for p in b.inbox] == [TEXT_500]
+    from_b = _acks_from(log, b.node_id)
+    assert [bool(ack.received) for ack in from_b] == [False, True]
+    assert from_b[1].is_complete()
+    # No partial anywhere: the reset and the complete are the whole
+    # ACK traffic, each carried home by the relay.
+    assert all(
+        not ack.received or ack.is_complete() for _s, _m, _t, ack in log
+    )
+
+
+def test_alias_breadcrumb_ambiguity_floods():
+    """Exact wins; ambiguity among chain matches alone floods.
+
+    The relay knows two rotations, so with no exact entry the
+    bounded chain scan can match this id under both retired
+    addresses. An id is only unique per origin, so those can be
+    return paths through different neighbors, and the ACK names
+    neither packet: choosing the newest would unicast to a
+    reachable neighbor that may be the wrong one -- and a unicast
+    that reaches somebody never falls back to flooding, so the ACK
+    would die there. Chain matches through different neighbors
+    flood, in every implementation; chain matches that agree on
+    one neighbor still unicast to it. An exact entry is never
+    vetoed by the scan: beside chain matches through A, the exact
+    entry through D wins and the ACK unicasts to D.
+    """
+    for case in ("chain-other", "chain-same", "exact"):
+        medium = SimulatedMedium(seed=11)
+        a = make_node("A", medium=medium, profiles=[LORA_LOSSLESS])
+        r = make_node("R", medium=medium, profiles=[LORA_LOSSLESS])
+        b = make_node("B", medium=medium, profiles=[LORA_LOSSLESS])
+        d = make_node("D", medium=medium, profiles=[LORA_LOSSLESS])
+        medium.set_position(a.node_id, 0, 0)
+        medium.set_position(r.node_id, 80, 0)
+        medium.set_position(b.node_id, 160, 0)
+        medium.set_position(d.node_id, 80, 80)  # in range of R only
+        old = b.node_id
+        for node in (a, r, d):
+            medium.set_online(node.node_id, False)
+        first = b.rotate_identity()
+        intermediate = b.node_id
+        second = b.rotate_identity()
+        for node in (a, r, d):
+            medium.set_online(node.node_id, True)
+        assert r.receive(first.to_bytes()) == "rotation"
+        assert r.receive(second.to_bytes()) == "rotation"
+        packet_id = "ab" * 16
+        r._remember_breadcrumb(packet_id, old, a.node_id)
+        r._remember_breadcrumb(
+            packet_id, intermediate,
+            d.node_id if case == "chain-other" else a.node_id,
+        )
+        if case == "exact":
+            r._remember_breadcrumb(packet_id, b.node_id, d.node_id)
+            expected = ("unicast", d.node_id)
+        elif case == "chain-same":
+            expected = ("unicast", a.node_id)
+        else:
+            expected = ("broadcast", None)
+        log = _record_ack_frames(medium)
+        ack = Ack(packet_id, 6, frozenset(range(6))).sign(
+            b.identity.sign, b.identity.public_key_bytes
+        )
+        r.receive(encode_ack(ack), from_node=b.node_id)
+        from_r = [(m, t) for s, m, t, _x in log if s == r.node_id]
+        assert from_r == [expected], f"{case}: {from_r}"
+
+
+def test_alias_reset_through_unlearned_relay_is_declared_limit():
+    """The relay-repair limit, pinned: the sender learned the chain,
+    the relay never did.
+
+    Same poisoned downstream reassembly as
+    `test_alias_reset_is_relay_repair_evidence`, except the relay
+    knows no chain past the retired address, so the current key's
+    reset records no repair evidence there and its cache consumes
+    every retransmission as a known duplicate. The packet does not
+    complete within the sender's attempts and is stored, honestly
+    unconfirmed -- nothing can teach the relay the chain, and no
+    re-announcement mechanism exists by decision. A clean alias
+    packet through the same unlearned relay still delivers; only
+    poisoned-alias loss recovery needs the relay to know.
+    """
+    from dataclasses import replace as dc_replace
+
+    from rmp.fragment import decode_fragment, fragment_bytes
+
+    medium, (a, r, b), old, _pub, packet, ann = _alias_scenario(
+        relays=1, learn=False
+    )
+    # A learns while R is offline, so A's forward of the
+    # announcement does not teach the relay on the way past.
+    medium.set_online(r.node_id, False)
+    assert a.receive(ann.to_bytes()) == "rotation"
+    medium.set_online(r.node_id, True)
+    assert r.key_registry.chain_ids(old) == (old,)
+    downstream = packet.forwarded()
+    genuine = fragment_bytes(
+        downstream.to_cbor(), packet.packet_id, 200,
+        destination=old, ttl=downstream.ttl,
+    )
+    tampered = dc_replace(
+        downstream,
+        payload={
+            "encrypted": False,
+            "text": TEXT_500.replace("Emergency", "Bravo    "),
+        },
+    )
+    bad = fragment_bytes(
+        tampered.to_cbor(), packet.packet_id, 200,
+        destination=old, ttl=downstream.ttl,
+    )
+    slot = next(
+        i for i in range(len(genuine))
+        if decode_fragment(genuine[i]).data != decode_fragment(bad[i]).data
+    )
+    assert b.receive(bad[slot], from_node=r.node_id) == "fragment"
+    result = a.send_reliable(packet, ack_wait_s=0)
+    assert not result.delivered and result.attempts == 3
+    assert result.stored
+    assert b.inbox == []
+    # The clean control the docstring claims: same unlearned relay,
+    # no poisoning -- the complete ACK floods at the relay instead
+    # of riding the breadcrumb, and delivery still confirms.
+    medium, (a, r, b), old, _pub, packet, ann = _alias_scenario(
+        relays=1, learn=False
+    )
+    medium.set_online(r.node_id, False)
+    assert a.receive(ann.to_bytes()) == "rotation"
+    medium.set_online(r.node_id, True)
+    result = a.send_reliable(packet, ack_wait_s=0)
+    assert result.delivered and result.attempts == 1
+    assert [p.payload["text"] for p in b.inbox] == [TEXT_500]

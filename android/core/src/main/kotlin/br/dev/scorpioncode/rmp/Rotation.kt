@@ -515,6 +515,41 @@ class KeyRegistry(
         return current
     }
 
+    /**
+     * Every id on the recorded rotation chain from `nodeId`: the id
+     * itself plus each successor a signature-verified announcement
+     * names, in chain order. Same bounds as [resolve] — at most
+     * [MAX_RESOLVE_HOPS] hops, and a cycle stops the walk before an
+     * id repeats — so the last id here is exactly what [resolve]
+     * returns. An id with no known rotation is a chain of one.
+     *
+     * This is who may answer for `nodeId` (SPEC sections 4.6, 6.6):
+     * a packet built for a retired address is confirmed by the key
+     * the destination holds when it completes, which can be an
+     * intermediate key — the destination rotated again after
+     * signing the ACK, and the sender already learned both links —
+     * so accepting only [resolve]'s final id would reject that
+     * genuine ACK. Every link is signed by the previous key, so the
+     * chain grants a stranger nothing: the old key itself could
+     * always answer, and a stolen chain key is the declared
+     * stolen-key race, whose defense is revocation. Revocation is
+     * deliberately not consulted here, as [resolve] does not
+     * consult it; callers that refuse dead keys check [isRevoked].
+     */
+    @Synchronized
+    fun chainIds(nodeId: String): Set<String> {
+        val chain = LinkedHashSet<String>()
+        chain.add(nodeId)
+        var current = nodeId
+        repeat(MAX_RESOLVE_HOPS) {
+            val next = rotations[current]?.newNodeId ?: return chain
+            if (next in chain) return chain
+            chain.add(next)
+            current = next
+        }
+        return chain
+    }
+
     // -- revocations --------------------------------------------------------
 
     /**

@@ -93,8 +93,9 @@ plus a node that started with the same honest scope as
 `impl-js/node.mjs` (below) and now also routes, fragments and
 ACKs reliably, and rotates and revokes keys, depending on
 `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `hkdf`,
-`sha2` and `getrandom` — 197 tests (46 vector and negative-case
-checks mirroring the JavaScript suite, 151 unit tests), all passing against the
+`sha2` and `getrandom` — 206 tests (46 vector and negative-case
+checks mirroring the JavaScript suite, 12 codec, 126 node,
+3 identity, 11 store and 8 transport tests), all passing against the
 same vectors. It is the portable reference implementation
 for the frozen v1.0 spec
 (SPEC section 14): external peer review of the spec is a
@@ -141,7 +142,7 @@ cross both ways (a Python-written identity PEM and store JSON
 load in the JS node and its retry delivers the queued packet; a
 JS-written identity and store, attempt count included, load in
 Python and deliver). The JS node's own
-suites are `impl-js/test-node.mjs` (124 checks) and
+suites are `impl-js/test-node.mjs` (129 checks) and
 `impl-js/test-transport.mjs` (13 checks: emulated medium plus
 loopback TCP between JS nodes). Its limits are stated in
 `impl-js/README.md`: no radio (a broadcast-only transport
@@ -228,15 +229,15 @@ frozen specification (v1.0) needs.
 ## Behavioral matrix and live pairs
 
 Vectors prove byte agreement; node behavior is held to one list:
-`scripts/behavioral_matrix.py` names 51 behavioral cases (beacon
+`scripts/behavioral_matrix.py` names 54 behavioral cases (beacon
 learning and auto-encryption, multi-hop relay the relay cannot
 read, deduplication, TTL, forged-frame drops, beacon
 replay/restart, neighbor expiry, SOS, official trust, payment
 intents, store-and-forward, reassembly, rate limiting, rotation,
 revocation, route feasibility and retraction, ACK breadcrumbs,
 reliable retransmission, receiver packet-size cap, corrupt-store
-quarantine, local destination/payment validation bounds, signed malformed-payload schema gate, malformed store entries dropped with load cap/clamp, control-frame emission budget, reassembly slot eviction, control-frame 200-byte cap and exact keys, payment-intent replay by rewrap delivered once, timestamp freshness, inbox byte budget, captured copy cannot inflate TTL, TTL-1 relay dropped and never reported delivered, lost reset ACK union of partials never stops retransmission, future stored_at clamp persisted at load so expiry survives restart, captured frames from two incarnations cannot ping-pong presence, same-pair rotation with another encryption key never flooded, different genuine revocation does not block the recorded retry, spent-TTL rotation copy does not block the healthy flood, spent-TTL revocation copy does not block the healthy flood, spent-TTL ACK copy does not block the healthy forward, better-TTL control copy re-floods past a deflated forward, same-bitmap ACK for another total does not block the genuine forward, route metric never reaches infinity with too-far entries rejected unremembered and the ETX crossing dropping and recovering, relay repair of a fragment lost downstream from signed ACK evidence, a throwing application callback cannot kill the relay or the inbox, replayed retraction cannot keep a destination dead, store byte budget evicting oldest with the newest always kept, a better copy unable to grow the store past the byte cap, store load trimming past the byte cap without quarantine, a full disk not crashing receive with the queue kept in memory) and pins each case to the test proving it
-in each of the four implementations — 204/204 cells proven, checked
+quarantine, local destination/payment validation bounds, signed malformed-payload schema gate, malformed store entries dropped with load cap/clamp, control-frame emission budget, reassembly slot eviction, control-frame 200-byte cap and exact keys, payment-intent replay by rewrap delivered once, timestamp freshness, inbox byte budget, captured copy cannot inflate TTL, TTL-1 relay dropped and never reported delivered, lost reset ACK union of partials never stops retransmission, future stored_at clamp persisted at load so expiry survives restart, captured frames from two incarnations cannot ping-pong presence, same-pair rotation with another encryption key never flooded, different genuine revocation does not block the recorded retry, spent-TTL rotation copy does not block the healthy flood, spent-TTL revocation copy does not block the healthy flood, spent-TTL ACK copy does not block the healthy forward, better-TTL control copy re-floods past a deflated forward, same-bitmap ACK for another total does not block the genuine forward, route metric never reaches infinity with too-far entries rejected unremembered and the ETX crossing dropping and recovering, relay repair of a fragment lost downstream from signed ACK evidence, a throwing application callback cannot kill the relay or the inbox, replayed retraction cannot keep a destination dead, store byte budget evicting oldest with the newest always kept, a better copy unable to grow the store past the byte cap, store load trimming past the byte cap without quarantine, a full disk not crashing receive with the queue kept in memory, retired-alias completion confirmed when the rotation chain is known with no partial ACKs, an unknown rotation delivered honestly unconfirmed, alias ACK forgery and a broken chain refused) and pins each case to the test proving it
+in each of the four implementations — 216/216 cells proven, checked
 by `tests/test_behavioral_matrix.py`, so deleting or renaming a
 proving test turns the suite red instead of silently shrinking the
 parity claim.

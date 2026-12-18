@@ -3560,6 +3560,50 @@ class MeshNode(
         }
     }
 
+    /** The breadcrumb neighbor for an ACK signed by [signerId], or
+     * null when this node has no return path for it and the ACK must
+     * flood. The exact key first: the signer is the destination the
+     * packet carried. On a miss, the packet may have been built for
+     * a retired address and confirmed by the destination's current
+     * key (SPEC sections 4.6, 6.6), so the breadcrumb sits under the
+     * old id while the ACK names a later one — scan for the same
+     * packet_id whose stored destination's recorded chain holds the
+     * signer. The scan checks at most the newest
+     * [MAX_ACK_BREADCRUMBS] entries against the chain (the whole
+     * table at the default cap; a deployment that raised the cap
+     * still walks past its older entries to reach them, but runs
+     * no chain query for one, and an older path it skips only
+     * floods). Pure
+     * airtime saving: the flood fallback is unchanged, and a relay
+     * that never learned the rotation simply floods. When same-id
+     * entries on that chain name different neighbors — two origins
+     * reusing the id for two addresses of one destination — there is
+     * no one return path to trust, and a unicast to a reachable wrong
+     * neighbor would never fall back, so that ambiguity floods too.
+     * Caller holds the node lock (receive does) and has verified the
+     * signer signature. */
+    private fun breadcrumbFor(packetId: String, signerId: String): String? {
+        ackBreadcrumbs[packetId to signerId]?.let { return it }
+        val skip = (ackBreadcrumbs.size - MAX_ACK_BREADCRUMBS).coerceAtLeast(0)
+        val neighbors = ackBreadcrumbs.entries.drop(skip)
+            .filter { (key, _) ->
+                key.first == packetId && signerId in keyRegistry.chainIds(key.second)
+            }
+            .map { it.value }
+            .toSet()
+        return neighbors.singleOrNull()
+    }
+
+    /** True when [destination] is this node: its current id, or an
+     * address it retired by rotation and keeps as a delivery alias
+     * (SPEC section 4.6). Fragment handling confirms an alias only
+     * on completion and on reset, never with partial ACKs (see
+     * `handleFragment`), so the two questions — "current id?" and
+     * "addressed here?" — stay visibly different at every site. */
+    private fun addressedHere(destination: String?): Boolean =
+        destination != null &&
+            (destination == nodeId || lock.withLock { destination in oldNodeIdsBacking })
+
     /**
      * Emit one generated ACK (partial, complete or reset),
      * charged against the control-frame budget: fragments are
@@ -3622,10 +3666,13 @@ class MeshNode(
         // at the origin, the trust boundary), and genuine copies —
         // same signer, same total, same bitmap — still deduplicate
         // as before.
-        if (ack.packetId in ackTracker && ackTracker.record(ack)) {
+        if (ack.packetId in ackTracker &&
+            ackTracker.record(ack) { keyRegistry.chainIds(it) }
+        ) {
             // I originated the packet and the ACK is genuine (signed
-            // by its destination, right fragment count): it ends
-            // here. An ACK the tracker rejects is NOT eaten: an id
+            // by its destination or a key that destination verifiably
+            // rotated to, right fragment count — see AckTracker): it
+            // ends here. An ACK the tracker rejects is NOT eaten: an id
             // is only unique per origin, so it may answer another
             // origin's packet reusing this id for a different
             // destination — that ACK still has somewhere to go, and
@@ -3635,19 +3682,38 @@ class MeshNode(
             // garbage signature is dropped by verifySigner).
             return
         }
-        // The ACK's signer is the destination it answers for.
+        // The ACK's signer is the destination it answers for, or a
+        // key that destination rotated to.
         val signerId = Crypto.nodeIdFromPublicKey(ack.signerPubkey)
-        if (signerId in (sentPacketIds[ack.packetId] ?: emptySet())) {
+        val sentDestinations = sentPacketIds[ack.packetId] ?: emptySet()
+        if (signerId in sentDestinations) {
             // I originated this packet best-effort to that
             // destination (no tracker entry, or the tracker already
             // rejected the ACK above): the ACK ends here too — this
             // node is its final recipient, so forwarding it would
             // flood the neighborhood again after it already arrived.
             // The same id signed by a different destination is
-            // another origin's packet and is relayed below.
+            // another origin's packet and is relayed below. This
+            // exact match runs before the signature check, as it
+            // always did: it writes no state, so a garbage-signature
+            // copy is merely eaten and the genuine ACK still records
+            // in the tracker above.
             return
         }
         if (!ack.verifySigner()) return // forged signature: neither remembered nor forwarded
+        if (sentDestinations.any { signerId in keyRegistry.chainIds(it) }) {
+            // The same ending, widened to a retired address: the
+            // packet went to an id whose recorded chain holds the
+            // signer, so the destination's current key is answering
+            // for a packet this node originated. Unlike the exact
+            // match above, this runs only after verifySigner: the
+            // widening must not let an unverified frame naming a
+            // chain key be eaten here on the chain's say-so. Id reuse
+            // by another origin to the same destination was already
+            // eaten by the exact shortcut; this adds only that same
+            // destination's own later keys.
+            return
+        }
         // Signed evidence for the relay repair cache, recorded
         // only now that the signer signature verifies — and before
         // the deduplication, spent-TTL and budget returns below,
@@ -3699,7 +3765,7 @@ class MeshNode(
         // exists, so one failed hop does not make the rest of the
         // path flood.
         val forwarded = encodeAck(ack.forwarded())
-        val nextHop = ackBreadcrumbs[ack.packetId to signerId]
+        val nextHop = breadcrumbFor(ack.packetId, signerId)
         if (nextHop != null) {
             if (unicastRaw(forwarded, nextHop)) return
             // Next hop unreachable: fall back to flooding below.
@@ -3865,8 +3931,16 @@ class MeshNode(
     /**
      * Record one verified signed ACK as repair evidence: for every
      * cached entry the ACK names — same packet_id, the signer is
-     * the entry's destination, same fragment count — the missing
-     * set becomes what that ACK says. A complete ACK clears it; an
+     * the entry's destination or a key that destination verifiably
+     * rotated to, same fragment count — the missing
+     * set becomes what that ACK says. The chain matters here for
+     * the same reason it matters at the origin: a packet built for
+     * a retired address is reset or confirmed by the destination's
+     * current key, and evidence this relay refused to hear would
+     * leave the sender's full retransmission consumed by the cache
+     * below with nothing missing — delivered nowhere, confirmed
+     * never. A relay that never learned the rotation records
+     * nothing, as before. A complete ACK clears it; an
      * empty-bitmap reset makes every index missing (the destination
      * discarded its reassembly, the sender will resend everything,
      * and each late fragment can repair its downstream twin); a
@@ -3880,8 +3954,8 @@ class MeshNode(
         purgeExpiredRelayRepairs()
         for (entry in relayRepairCache.values) {
             if (entry.packet.packetId != ack.packetId ||
-                entry.destination != signerId ||
-                entry.total != ack.total
+                entry.total != ack.total ||
+                signerId !in keyRegistry.chainIds(entry.destination)
             ) {
                 continue
             }
@@ -4028,7 +4102,14 @@ class MeshNode(
         // mid-stream and swallow that fragment. A genuine duplicate
         // arriving after that reassembles and is confirmed by the
         // router's duplicate decision below.
-        if (fragment.destination == nodeId) {
+        // Addressed here includes a retired alias (SPEC sections
+        // 4.6, 6.6): a packet built for the old address completes
+        // and is confirmed below, signed by the current key, so its
+        // late duplicate re-draws that same complete ACK from the
+        // chunk hashes. The hash match is what authorizes the ACK,
+        // exactly as for the current id — the unauthenticated header
+        // only says which table to ask.
+        if (addressedHere(fragment.destination)) {
             val chunkHashes = lock.withLock {
                 completedFragments[fragment.packetId to fragment.total]
             }
@@ -4065,6 +4146,17 @@ class MeshNode(
             // fragment (the first step of the return path). The
             // snapshot is this destination's partial, not a same-id
             // packet addressed elsewhere that this node is relaying.
+            // The CURRENT id only, deliberately: a retired alias
+            // draws no partial ACKs (SPEC sections 4.6, 6.6).
+            // Fragments are unauthenticated, and a sender who missed
+            // the rotation — the usual reason a packet still carries
+            // the old address — cannot verify a partial signed by
+            // the current key against the destination it built for,
+            // so its node would forward each one onward like a relay:
+            // up to a flood per fragment, for information nobody can
+            // use. An alias is confirmed on completion and reset on
+            // failure, one frame each; its loss recovery stays coarse
+            // — full retransmission rounds, no partial-ACK repair.
             if (fragment.destination == nodeId) {
                 val snapshot = reassembler.snapshot(
                     fragment.packetId, ttl = fragment.ttl,
@@ -4118,8 +4210,11 @@ class MeshNode(
         } catch (e: IllegalArgumentException) {
             // Unparseable reassembly addressed to us (forged fragment):
             // ask for a full retransmission instead of leaving the
-            // sender believing its partial bitmaps.
-            if (fragment.destination == nodeId) sendResetAck(fragment, fromNode)
+            // sender believing its partial bitmaps. A retired alias
+            // resets too: it sent no partials to disbelieve, but the
+            // one signed reset is what tells a sender who knows the
+            // chain that nothing here survived, instead of silence.
+            if (addressedHere(fragment.destination)) sendResetAck(fragment, fromNode)
             return "invalid"
         }
         // The fragment header's TTL is never rewritten in transit,
@@ -4131,7 +4226,7 @@ class MeshNode(
         // left. A legacy fragment (no header TTL) disagrees too:
         // null is not the packet's TTL.
         if (fragment.ttl != packet.ttl) {
-            if (packet.destination == nodeId && packet.ttl > 0) {
+            if (addressedHere(packet.destination) && packet.ttl > 0) {
                 sendResetAck(fragment, fromNode)
             }
             return "invalid"
@@ -4173,7 +4268,7 @@ class MeshNode(
         ) {
             rememberBreadcrumb(packet.packetId, packet.destination, fromNode)
         }
-        if (packet.destination == nodeId &&
+        if (addressedHere(packet.destination) &&
             !(packet.ttl in 1..DEFAULT_TTL &&
                 Crypto.nodeIdFromPublicKey(packet.originPubkey) == packet.origin &&
                 packet.verify())
@@ -4181,11 +4276,13 @@ class MeshNode(
             // Poisoned reassembly: never ACK or remember a completion
             // before verification -- that reported "delivered" for a
             // message dropped here. Signed empty-bitmap reset instead
-            // (a TTL-0 dead copy gets no reset).
+            // (a TTL-0 dead copy gets no reset), for a retired alias
+            // as for the current id: the reset is signed by the
+            // current key, and a sender who knows the chain hears it.
             if (packet.ttl > 0) sendResetAck(fragment, fromNode)
             return handlePacket(packet, fromNode)
         }
-        if (packet.destination == nodeId && packet.ttl > 0) {
+        if (addressedHere(packet.destination) && packet.ttl > 0) {
             // Route first, then confirm: the sender stops
             // retransmitting as soon as a complete ACK arrives and
             // counts it as delivery, so the ACK must mean the packet
@@ -4199,6 +4296,16 @@ class MeshNode(
             // so the loss was permanent and invisible. A duplicate
             // was delivered by its first copy (a rate-limited or
             // TTL-0 copy is never remembered), so it confirms too.
+            // A retired alias takes this same path: the router
+            // already delivered it here, and the one complete ACK,
+            // signed by the current key, is what a sender who knows
+            // the rotation chain can finally confirm — where this
+            // node used to deliver in silence and the sender
+            // retransmitted everything, reported failure, and stored
+            // a message that had arrived. A sender who never learned
+            // the rotation still cannot verify that ACK against the
+            // address it built for: delivery without confirmation,
+            // declared, with no re-announcement to rescue it.
             // Anything else gets the empty-bitmap reset, like a
             // poisoned reassembly: the sender retransmits, and if
             // the drop persists it gives up honestly and stores the

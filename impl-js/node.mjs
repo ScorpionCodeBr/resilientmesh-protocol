@@ -79,7 +79,17 @@
 // Reassembly carries the reference's DoS limits
 // (16 concurrent partials, 1 MB held, 60 s expiry on the node's
 // clock). Transports live in transport.mjs (emulated medium and
-// real loopback TCP, SPEC section 6).
+// real loopback TCP, SPEC section 6). A packet addressed to a
+// retired alias is confirmed on completion or reset only, signed
+// with the current key, and never with partial ACKs: fragments
+// are unauthenticated, and a sender who missed the rotation would
+// reject and forward every partial from the unknown signer, so
+// alias loss recovery stays coarse full retransmission. A sender
+// who knows the recorded rotation chain accepts an ACK signed by
+// any key in that chain (every link is signed by the previous
+// key, so this trusts no key the destination itself did not name);
+// a sender who never learned the rotation gets delivery without
+// confirmation. There is no rotation re-announcement mechanism.
 //
 // Distance-vector routing (SPEC section 4.7, routing.mjs) works
 // like the Python reference: the full table is advertised signed
@@ -1207,20 +1217,33 @@ export class MeshNode {
     return [...this._rotationHistory];
   }
 
+  // nodeId plus every successor the recorded, signature-verified
+  // rotations name for it, oldest first — the same walk resolve()
+  // makes, with the same bounds: at most MAX_RESOLVE_HOPS hops,
+  // and a cycle stops at the last id reached. Just [nodeId] when
+  // no rotation is known, including the broadcast destination.
+  // ACK acceptance needs the whole chain, not only its end: a
+  // genuine ACK signed by an intermediate key, before a second
+  // rotation the sender already learned, is still the
+  // destination answering (see _handleAck).
+  _chainIds(nodeId) {
+    const chain = [nodeId];
+    const seen = new Set(chain);
+    for (let hop = 0; hop < MAX_RESOLVE_HOPS; hop++) {
+      const next = this._rotations.get(chain.at(-1))?.new_node_id;
+      if (next === undefined || seen.has(next)) break;
+      seen.add(next);
+      chain.push(next);
+    }
+    return chain;
+  }
+
   // Follow the rotation chain from nodeId to the current address
   // (SPEC section 4.6). Unchanged when no rotation is known —
   // including the broadcast destination. A cycle or a chain longer
   // than MAX_RESOLVE_HOPS stops at the last id reached.
   resolve(nodeId) {
-    const seen = new Set([nodeId]);
-    let current = nodeId;
-    for (let hop = 0; hop < MAX_RESOLVE_HOPS; hop++) {
-      const next = this._rotations.get(current)?.new_node_id;
-      if (next === undefined || seen.has(next)) return current;
-      seen.add(next);
-      current = next;
-    }
-    return current;
+    return this._chainIds(nodeId).at(-1);
   }
 
   // True when nodeId is dead here: signed revocation, local block,
@@ -2893,6 +2916,40 @@ export class MeshNode {
     }
   }
 
+  // The return-path neighbor for an ACK, or null to flood. The
+  // exact (packet_id, signer) entry wins first, as before. On a
+  // miss, the signer may be a later key of the destination the
+  // breadcrumb was recorded for — the packet was addressed to a
+  // retired alias and the ACK is signed with the current key — so
+  // a bounded scan of the newest entries (at most
+  // MAX_ACK_BREADCRUMBS, the table's own default bound, however
+  // large a cap was configured — the oldest entries of a larger
+  // table are the ones a return path is least likely to need)
+  // looks for the same packet_id whose stored destination's
+  // recorded rotation chain contains the signer. Pure airtime
+  // saving: no match floods exactly as before. Matches naming
+  // different neighbors also flood: the same id addressed to two
+  // addresses of one chain is two packets (an id is only unique
+  // per origin, and a verified packet reusing a learned id can
+  // plant the second entry), and a unicast to a reachable wrong
+  // neighbor never falls back, so guessing could lose an ACK the
+  // flood would have delivered.
+  _breadcrumbNextHop(packetId, signerId) {
+    const exact = this._ackBreadcrumbs.get(`${packetId}:${signerId}`);
+    if (exact !== undefined) return exact;
+    const prefix = `${packetId}:`;
+    let nextHop = null;
+    const entries = [...this._ackBreadcrumbs];
+    for (const [key, neighbor] of entries.slice(-MAX_ACK_BREADCRUMBS)) {
+      if (!key.startsWith(prefix)) continue;
+      const destination = key.slice(prefix.length);
+      if (!this._chainIds(destination).includes(signerId)) continue;
+      if (nextHop !== null && nextHop !== neighbor) return null;
+      nextHop = neighbor;
+    }
+    return nextHop;
+  }
+
   // -- relay fragment repair (SPEC sections 6.5-6.6) ----------------
   //
   // A fragment lost downstream of a relay used to be
@@ -3015,8 +3072,17 @@ export class MeshNode {
   }
 
   // Record one verified signed ACK as missing-fragment evidence
-  // on every repair entry it names: the packet_id, the signer as
-  // the destination, and the signed total. A complete ACK clears
+  // on every repair entry it names: the packet_id, the signer in
+  // the destination's recorded rotation chain, and the signed
+  // total. The chain matters here for the same reason it matters
+  // at the origin: a packet cached under a retired address is
+  // reset or confirmed under the current key, and evidence this
+  // relay refused to hear would leave the sender's whole
+  // retransmission consumed by this cache as known duplicates
+  // with nothing missing — nothing repaired downstream, and a
+  // poisoned alias packet could never complete through a relay
+  // that had already carried it. A relay that never learned the
+  // rotation records nothing, as before. A complete ACK clears
   // the missing set; an empty-bitmap reset means the destination
   // discarded its reassembly, so every index is missing and each
   // fragment of the sender's full retransmission can repair its
@@ -3032,8 +3098,8 @@ export class MeshNode {
     for (const entry of this._relayRepairCache.values()) {
       if (
         entry.packetId !== ack.packet_id ||
-        entry.destination !== signerId ||
-        entry.total !== ack.total
+        entry.total !== ack.total ||
+        !this._chainIds(entry.destination).includes(signerId)
       )
         continue;
       if (ack.received.length === ack.total) {
@@ -3187,8 +3253,13 @@ export class MeshNode {
     // sender's tracker, and sent back to the delivering neighbor
     // like any ACK. A budget-suppressed reset leaves the
     // last-ACK-sent tracking untouched, like a suppressed
-    // partial ACK.
-    if (this._sendAck(fragment.packet_id, fragment.total, [], fromNode))
+    // partial ACK. An alias reset forgets no bitmap: an alias
+    // sent no partial, and a same-id current-address packet's
+    // entry is not this packet's to drop.
+    if (
+      this._sendAck(fragment.packet_id, fragment.total, [], fromNode) &&
+      fragment.destination === this.nodeId
+    )
       this._lastAckSent.delete(`${fragment.packet_id}:${fragment.total}`);
   }
 
@@ -3212,7 +3283,17 @@ export class MeshNode {
   // complete ACK carry the same 0x1f byte, and forged
   // unauthenticated fragments under a cleartext id make the real
   // destination sign the decoy); the origin additionally
-  // requires the signer to be the packet's destination. Completion
+  // requires the signer to be in the packet destination's
+  // recorded rotation chain (see _chainIds) — the packet may
+  // have been built to a retired alias and answered, on
+  // completion or reset, with the current key, or answered by an
+  // intermediate key before a later rotation. Every chain link
+  // is signed by the previous key, so this trusts no key the
+  // destination did not itself name; a stolen chain key can forge
+  // confirmation, never content, the same class as a stolen
+  // destination key today, and revocation changes nothing here
+  // (an exact ACK from a revoked destination already recorded).
+  // Completion
   // needs a single complete ACK — a union of partial bitmaps can
   // cover every index while no version ever verified — and an
   // empty bitmap is the destination's reset, clearing every
@@ -3243,8 +3324,24 @@ export class MeshNode {
       return "invalid";
     }
     this._purgeRelayRepairCache();
+    const signerId = nodeIdFromPublicKey(ack.signer_pubkey);
+    // Verified at most once: the tracker, the chain-widened
+    // sent-ids shortcut and the relay path below all ask the same
+    // question of the same signed fields.
+    let signerVerified = null;
+    const verifySigner = () => (signerVerified ??= ack.verifySigner());
     const tracker = this._ackTracker.get(ack.packet_id);
-    if (tracker && ack.total === tracker.total && ack.verify(tracker.destination)) {
+    // Id and signed total first, then the chain, then the
+    // signature under the signer the frame names. Fail-closed
+    // without a destination: a tracker that does not know whom it
+    // is waiting for confirms nothing, as before.
+    if (
+      tracker &&
+      ack.total === tracker.total &&
+      tracker.destination &&
+      this._chainIds(tracker.destination).includes(signerId) &&
+      verifySigner()
+    ) {
       if (ack.received.length === 0) {
         tracker.received.clear();
         tracker.complete = false;
@@ -3259,10 +3356,29 @@ export class MeshNode {
     // An ACK the tracker rejects may answer another origin's packet
     // reusing this id for a different destination — relayed below.
     // But one signed by a destination this node sent the id to ends
-    // here even best-effort: this node is its final recipient.
-    const signerId = nodeIdFromPublicKey(ack.signer_pubkey);
-    if (this._sentPacketIds.get(ack.packet_id)?.has(signerId)) return "ack";
-    if (!ack.verifySigner()) return "dropped"; // forged: unremembered
+    // here even best-effort: this node is its final recipient. The
+    // exact match keeps its old order, before verification — it
+    // writes no state, so a garbage-signature copy is merely eaten
+    // and the genuine ACK still records above. The chain-widened
+    // match (a later key of a destination this id was sent to)
+    // ends here only once the signature verifies under that
+    // signer, so widening the shortcut never widens what an
+    // unverified frame can suppress. Id reuse by another origin
+    // to the same destination was already eaten by the exact
+    // shortcut; the widening adds only that destination's own
+    // later keys.
+    const sentDestinations = this._sentPacketIds.get(ack.packet_id);
+    if (sentDestinations?.has(signerId)) return "ack";
+    if (!verifySigner()) return "dropped"; // forged: unremembered
+    if (
+      sentDestinations &&
+      [...sentDestinations].some(
+        (destination) =>
+          destination &&
+          this._chainIds(destination).includes(signerId),
+      )
+    )
+      return "ack";
     // Signed evidence for the repair cache, never before the
     // signature verifies and before the deduplication, spent-TTL
     // and budget returns below.
@@ -3289,9 +3405,10 @@ export class MeshNode {
     const forwarded = encodeAck({ ...ack, ttl: ack.ttl - 1 });
     const meta = { packetId: ack.packet_id };
     // The ACK's signer is the destination it answers for, which
-    // is the breadcrumb key's second half.
-    const nextHop =
-      this._ackBreadcrumbs.get(`${ack.packet_id}:${signerId}`) ?? null;
+    // is the breadcrumb key's second half — or a later key of
+    // that destination, when the packet went to a retired alias
+    // (see _breadcrumbNextHop).
+    const nextHop = this._breadcrumbNextHop(ack.packet_id, signerId);
     if (nextHop !== null && this._transmitFrameTo(forwarded, nextHop, meta) > 0)
       return "ack";
     // No breadcrumb, or the next hop was unreachable: flood.
@@ -3317,6 +3434,11 @@ export class MeshNode {
     // reported failure for a delivered message. The breadcrumb
     // is recorded below, only once a reassembly completes and
     // verifies (see _rememberBreadcrumb).
+    // A retired alias is mine for completion, not for partials:
+    // the completed-duplicate full ACK below, every reset and the
+    // route-then-confirm complete ACK treat current-or-alias as
+    // addressed here, signed with the current key, while the
+    // partial branch answers the current address only (see there).
     const mine =
       fragment.destination === this.nodeId ||
       this._aliases.has(fragment.destination);
@@ -3364,8 +3486,18 @@ export class MeshNode {
       // this fragment (the first step of the return path). A
       // budget-suppressed ACK does not update the last-ACK-sent
       // tracking, so a later duplicate fragment draws it again
-      // once the budget allows.
-      if (mine) {
+      // once the budget allows. The current address only, never a
+      // retired alias: fragments are unauthenticated, and the
+      // likely-unknown signer makes a sender who missed the
+      // rotation reject and forward each partial — up to one flood
+      // per fragment, drawn by forged fragments naming the alias
+      // as easily as by genuine ones. Alias loss recovery stays
+      // coarse: full retransmission rounds, confirmed or reset
+      // once a reassembly completes, so a lossy alias packet may
+      // never complete within the attempts where a current-address
+      // one would. That is the declared price, in every
+      // implementation.
+      if (fragment.destination === this.nodeId) {
         const snapshot = this._reassembler.snapshot(fragment.packet_id, {
           total: fragment.total,
           destination: fragment.destination,
@@ -3392,7 +3524,10 @@ export class MeshNode {
       }
       return "fragment";
     }
-    if (mine)
+    // Current address only: an alias sent no partial, so it has
+    // no bitmap here to drop — and must not drop a same-id
+    // current-address packet's.
+    if (fragment.destination === this.nodeId)
       this._lastAckSent.delete(`${fragment.packet_id}:${fragment.total}`);
     let packet;
     try {
@@ -3417,12 +3552,18 @@ export class MeshNode {
     // sender retransmits the genuine version; a TTL-0 mismatch
     // is a dead copy and draws nothing. An invalid ttl_proof
     // is the same: "invalid" before any of that, exactly as
-    // the schema gate answers a whole packet.
+    // the schema gate answers a whole packet. Current address or
+    // retired alias alike, judged on the packet's own destination:
+    // this reset was the one alias answer this node used to withhold.
     if (
       fragment.ttl !== packet.ttl ||
       !ttlProofValid(packet.packet_id, packet.ttl, packet.ttl_proof)
     ) {
-      if (packet.destination === this.nodeId && packet.ttl > 0)
+      if (
+        (packet.destination === this.nodeId ||
+          this._aliases.has(packet.destination)) &&
+        packet.ttl > 0
+      )
         this._sendResetAck(fragment, fromNode);
       return "invalid";
     }

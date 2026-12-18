@@ -675,16 +675,39 @@ class KeyRegistry:
         id reached — a rotation chain is short in practice (one hop).
         """
         with self._lock:
-            seen = {node_id}
-            current = node_id
-            for _ in range(MAX_RESOLVE_HOPS):
-                recorded = self._rotations.get(current)
-                nxt = recorded.new_node_id if recorded is not None else None
-                if nxt is None or nxt in seen:
-                    return current
-                seen.add(nxt)
-                current = nxt
-            return current
+            return self._chain_ids_locked(node_id)[-1]
+
+    def chain_ids(self, node_id: str) -> tuple[str, ...]:
+        """`node_id` plus every recorded successor, oldest first.
+
+        The same walk `resolve` makes — at most ``MAX_RESOLVE_HOPS``
+        hops, stopping before a cycle repeats an id — kept whole
+        instead of reduced to its last id. This is what ACK
+        acceptance needs (see `AckTracker.record`): a packet built
+        for a retired address is answered under the destination's
+        current key, and an ACK signed by an intermediate key,
+        before a second rotation the sender already learned, is
+        just as genuine as one signed by the last key. Accepting
+        only `resolve` would refuse it. Every link here was signed
+        by the previous key and verified on arrival, so the chain
+        trusts no key the destination itself did not vouch for.
+        """
+        with self._lock:
+            return self._chain_ids_locked(node_id)
+
+    def _chain_ids_locked(self, node_id: str) -> tuple[str, ...]:
+        ids = [node_id]
+        seen = {node_id}
+        current = node_id
+        for _ in range(MAX_RESOLVE_HOPS):
+            recorded = self._rotations.get(current)
+            nxt = recorded.new_node_id if recorded is not None else None
+            if nxt is None or nxt in seen:
+                break
+            seen.add(nxt)
+            ids.append(nxt)
+            current = nxt
+        return tuple(ids)
 
     # -- revocations ------------------------------------------------------
 
@@ -747,15 +770,7 @@ class KeyRegistry:
         if node_id in self._revocations or node_id in self._local_blocks:
             return True
         # It rotated: the current id is what matters now.
-        resolved = node_id
-        seen = {node_id}
-        for _ in range(MAX_RESOLVE_HOPS):
-            recorded = self._rotations.get(resolved)
-            nxt = recorded.new_node_id if recorded is not None else None
-            if nxt is None or nxt in seen:
-                break
-            seen.add(nxt)
-            resolved = nxt
+        resolved = self._chain_ids_locked(node_id)[-1]
         return resolved in self._revocations or resolved in self._local_blocks
 
     # -- size -------------------------------------------------------------
