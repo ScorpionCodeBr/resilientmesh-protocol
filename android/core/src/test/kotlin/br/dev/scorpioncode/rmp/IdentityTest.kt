@@ -115,6 +115,66 @@ class IdentityTest {
     }
 
     @Test
+    fun `identity file of exactly 65536 bytes loads`() {
+        // The cap is 65,536 bytes in all four implementations and
+        // exactly the cap proceeds: an honest file (238 bytes)
+        // padded with trailing whitespace to the cap is still the
+        // same identity.
+        val identity = Identity.generate()
+        val dir = Files.createTempDirectory("rmp-identity-exact-cap")
+        val path = dir.resolve("identity.pem")
+        identity.save(path)
+        val honest = Files.readAllBytes(path)
+        assertEquals(238, honest.size)
+        Files.write(path, honest + "\n".repeat(65_536 - honest.size).toByteArray(Charsets.US_ASCII))
+        assertEquals(65_536L, Files.size(path))
+        assertEquals(identity.nodeId, Identity.load(path).nodeId)
+    }
+
+    @Test
+    fun `identity file one byte past the cap is refused intact`() {
+        val identity = Identity.generate()
+        val dir = Files.createTempDirectory("rmp-identity-over-cap")
+        val path = dir.resolve("identity.pem")
+        identity.save(path)
+        val honest = Files.readAllBytes(path)
+        val oversized = honest + "\n".repeat(65_537 - honest.size).toByteArray(Charsets.US_ASCII)
+        Files.write(path, oversized)
+        val error = assertThrows(IllegalArgumentException::class.java) { Identity.load(path) }
+        assertEquals(
+            "invalid identity file: $path (65537 bytes, over the 65536-byte cap)",
+            error.message,
+        )
+        // Refused unread and unmodified: never trimmed, never
+        // overwritten, byte for byte what was found.
+        assertArrayEquals(oversized, Files.readAllBytes(path))
+    }
+
+    @Test
+    fun `many identity blocks within the cap are still refused`() {
+        // The byte cap does not replace the exactly-two-blocks
+        // rule: 100 honest copies are 23,800 bytes, well within
+        // the cap, and still not an identity.
+        val identity = Identity.generate()
+        val dir = Files.createTempDirectory("rmp-identity-many-blocks")
+        val path = dir.resolve("identity.pem")
+        identity.save(path)
+        val honest = Files.readAllBytes(path)
+        Files.write(path, ByteArray(honest.size * 100) { honest[it % honest.size] })
+        assertEquals(23_800L, Files.size(path))
+        val error = assertThrows(IllegalArgumentException::class.java) { Identity.load(path) }
+        assertEquals("invalid identity file: $path", error.message)
+    }
+
+    @Test
+    fun `missing identity file still throws no such file`() {
+        val dir = Files.createTempDirectory("rmp-identity-missing")
+        assertThrows(java.nio.file.NoSuchFileException::class.java) {
+            Identity.load(dir.resolve("absent.pem"))
+        }
+    }
+
+    @Test
     fun `fixed seeds rebuild the same identity`() {
         val seed = "11".repeat(32).hexToBytes()
         val a = Crypto.ed25519KeyPairFromSeed(seed)

@@ -58,6 +58,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
+from rmp.limits import error_token
+
 PROTOCOL_VERSION = 1
 DEFAULT_TTL = 5
 BROADCAST_DESTINATION = "*"
@@ -632,7 +634,17 @@ class Packet:
             version = _int_field("version")
             if version != PROTOCOL_VERSION:
                 raise ValueError(f"unsupported protocol version: {version}")
-            pkt_type = PacketType(_str_field("type"))
+            type_name = _str_field("type")
+            try:
+                pkt_type = PacketType(type_name)
+            except ValueError:
+                # The enum's own message quotes the whole token, and
+                # the token is the sender's: same message, bounded
+                # (see rmp.limits.error_token).
+                raise ValueError(
+                    f"{error_token(type_name, quote=True)} is not a "
+                    "valid PacketType"
+                ) from None
             raw_signature = data.get("signature")
             if raw_signature is None:
                 signature = None
@@ -698,7 +710,11 @@ class Packet:
             obj = {}
             for key, value in pairs:
                 if key in obj:
-                    raise ValueError(f"duplicate JSON key: {key!r}")
+                    # The key is the sender's token: quoted bounded
+                    # (see rmp.limits.error_token), never raw.
+                    raise ValueError(
+                        f"duplicate JSON key: {error_token(key, quote=True)}"
+                    )
                 obj[key] = value
             return obj
 

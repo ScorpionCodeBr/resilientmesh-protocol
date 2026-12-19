@@ -372,4 +372,42 @@ await check("loopback TCP: an exactly-1 MB frame is delivered intact", async () 
   }
 });
 
+await check("transport errors bound an untrusted token at 64 characters", async () => {
+  // Short values spelled exactly as always; past 64 characters
+  // the token keeps its first 64 and names the true total. The
+  // profile token is its whole JSON spelling, quotes included:
+  // {"name":" plus 100 letters plus "} is 111 characters, of
+  // which the first 64 are the 9-character opening and 55 letters.
+  const medium = new SimulatedMedium();
+  assert.throws(() => medium.setLinkLoss("a", "b", 1.5), {
+    message: "loss rate must be between 0 and 1, got 1.5",
+  });
+  assert.throws(() => medium.setLinkLoss("a", "b", "l".repeat(70)), {
+    message:
+      "loss rate must be between 0 and 1, got " +
+      "l".repeat(64) +
+      "... (70 characters total)",
+  });
+  assert.throws(() => medium.neighborsOf("a", { name: "p".repeat(100) }), {
+    message:
+      'invalid transport profile: {"name":"' +
+      "p".repeat(55) +
+      "... (111 characters total)",
+  });
+  assert.throws(
+    () => LoopbackTcpTransport.send(1, Buffer.from("x"), { host: "192.0.2.1" }),
+    { message: "loopback transport refuses non-loopback host: 192.0.2.1" },
+  );
+  assert.throws(
+    () =>
+      LoopbackTcpTransport.send(1, Buffer.from("x"), { host: "h".repeat(70) }),
+    {
+      message:
+        "loopback transport refuses non-loopback host: " +
+        "h".repeat(64) +
+        "... (70 characters total)",
+    },
+  );
+});
+
 console.log(`\n${checks} transport checks passed`);

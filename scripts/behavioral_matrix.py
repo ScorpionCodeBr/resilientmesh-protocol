@@ -411,6 +411,18 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "store entry caps refused intact, exact caps load"),
         "Rust": (f"{RS}/store.rs", "store_entry_caps_refused_intact_exact_caps_load"),
     },
+    "identity file cap refused intact, exact cap loads": {
+        "Python": (f"{PY}/test_identity_cap_error_tokens.py", "test_identity_file_one_byte_past_the_cap_is_refused_intact"),
+        "Kotlin": (f"{KT}/IdentityTest.kt", "identity file one byte past the cap is refused intact"),
+        "JavaScript": (f"{JS}/test-node.mjs", "persistence: identity file at the 65536-byte cap loads, one byte past refused intact"),
+        "Rust": (f"{RS}/identity.rs", "identity_file_one_byte_over_the_cap_is_refused_intact"),
+    },
+    "untrusted error tokens bounded at 64 characters": {
+        "Python": (f"{PY}/test_identity_cap_error_tokens.py", "test_400000_character_duplicate_json_key_is_bounded"),
+        "Kotlin": (f"{KT}/ErrorTokenTest.kt", "store retained load error does not retain a long duplicate key"),
+        "JavaScript": (f"{JS}/test.mjs", "error messages bound an untrusted token at 64 characters"),
+        "Rust": (f"{RS}/lib.rs", "long_untrusted_error_tokens_are_truncated_with_the_exact_total"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

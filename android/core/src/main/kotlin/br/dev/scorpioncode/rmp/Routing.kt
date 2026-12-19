@@ -687,7 +687,7 @@ fun encodeRouteUpdate(update: RouteUpdate): ByteArray {
     }
     require(update.entries.all { it.seqno in 1..MAX_WIRE_COUNTER }) {
         "route entry seqno must be in 1..$MAX_WIRE_COUNTER, got " +
-            update.entries.map { it.seqno }
+            errorToken(update.entries.map { it.seqno }.toString())
     }
     require(update.entries.size <= MAX_ROUTES_PER_UPDATE) {
         "route update has ${update.entries.size} entries, at most " +

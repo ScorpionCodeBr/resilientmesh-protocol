@@ -492,11 +492,16 @@ class MeshService : Service() {
     private fun loadOrCreateIdentity(path: java.nio.file.Path): Identity {
         return try {
             Identity.load(path)
-        } catch (e: Exception) {
-            // No identity yet, or the file is corrupt: generate a new
-            // one. A corrupt file is replaced, never reused — an
-            // identity nobody can sign with is worse than a new one.
-            Log.w(TAG, "creating new identity (none found or unreadable)", e)
+        } catch (e: java.nio.file.NoSuchFileException) {
+            // No identity yet: a first run generates one. Only a
+            // missing file is created. An existing file that cannot
+            // be loaded -- corrupt, or past the identity size cap
+            // and therefore never even examined -- is an error the
+            // start reports (SPEC section 3), never silently
+            // overwritten with a fresh identity and a different
+            // node_id: the keys in it may be the only copy, and the
+            // file stays intact for the owner to inspect or restore.
+            Log.w(TAG, "creating new identity (none found)", e)
             Identity.generate().also { it.save(path) }
         }
     }

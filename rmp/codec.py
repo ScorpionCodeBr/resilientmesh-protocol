@@ -46,6 +46,7 @@ from typing import Any
 import cbor2
 
 from rmp.cborframe import loads_frame
+from rmp.limits import error_repr, error_token
 from rmp.packet import (
     BROADCAST_DESTINATION,
     Packet,
@@ -167,7 +168,18 @@ def _timestamp_to_micros(iso_timestamp: str) -> int:
     Integer microseconds (not float seconds) so the round-trip is exact:
     a float would lose the last microsecond digit.
     """
-    parsed = datetime.fromisoformat(iso_timestamp)
+    try:
+        parsed = datetime.fromisoformat(iso_timestamp)
+    except ValueError as exc:
+        if not str(exc).startswith("Invalid isoformat string:"):
+            raise
+        # fromisoformat quotes the whole string, and a transcoded
+        # packet's timestamp is the sender's token: same message,
+        # bounded (see rmp.limits.error_token).
+        raise ValueError(
+            f"Invalid isoformat string: "
+            f"{error_token(iso_timestamp, quote=True)}"
+        ) from None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     delta = parsed - _EPOCH
@@ -278,7 +290,10 @@ def _decode_payload(pkt_type: PacketType, raw: Any) -> dict[str, Any]:
         }
     if isinstance(raw, dict):
         return dict(raw)
-    raise ValueError(f"unexpected CBOR payload for {pkt_type.value}: {raw!r}")
+    # The payload is the sender's value: quoted bounded, never raw.
+    raise ValueError(
+        f"unexpected CBOR payload for {pkt_type.value}: {error_repr(raw)}"
+    )
 
 
 # ---------------------------------------------------------------------------

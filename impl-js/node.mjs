@@ -151,6 +151,7 @@ import {
   REASSEMBLY_MAX_TOTAL_BYTES,
   REASSEMBLY_TIMEOUT_MS,
   ackSigningBytes,
+  boundedErrorToken,
   canonicalJson,
   decodeAck,
   decodeBase64Canonical,
@@ -2627,12 +2628,16 @@ export class MeshNode {
       typeof latitude !== "number" ||
       !coordinateInRange(latitude, -90, 90)
     )
-      throw new TypeError(`latitude out of range: ${String(latitude)}`);
+      throw new TypeError(
+        `latitude out of range: ${boundedErrorToken(latitude)}`,
+      );
     if (
       typeof longitude !== "number" ||
       !coordinateInRange(longitude, -180, 180)
     )
-      throw new TypeError(`longitude out of range: ${String(longitude)}`);
+      throw new TypeError(
+        `longitude out of range: ${boundedErrorToken(longitude)}`,
+      );
     return this._send(
       this._createPacket("LOCATION", destination, {
         latitude,

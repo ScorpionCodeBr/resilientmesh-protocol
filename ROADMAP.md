@@ -2935,6 +2935,73 @@ limiting against DoS; no PKI/automatic key exchange.
   SCENARIOS PASSED; JavaScript and Kotlin code untouched, and the
   Kotlin `:core` and `:app` suites and Kotlin live interop were not
   re-run, declared).
+* **The named destination stops being quadratic, the identity file
+  gets a cap, and no error retains a stranger's token whole
+  (Dec/2026):** the previous entry's D1, D2 and D4, simulation only,
+  shared loaded machine, CPU time quoted, indicative. (1) D1,
+  Python only: the CLI's named-destination split indexed no one and
+  re-folded every neighbor against every word prefix. It now indexes
+  neighbors once (exact, casefolded, accent-folded) and tries only
+  prefix counts a name actually present could match -- bounded by
+  the spaces in those names, deliberately not by word count or
+  length, because accent folding can create a space and can delete
+  arbitrarily many combining marks, both pinned by tests; beacon
+  names are at most 32 characters on the wire, but a directly
+  assembled beacon is not re-checked, so the bound comes from the
+  names present. 64 neighbors and a 401-word message fell from
+  about 3.2 s to about 0.3-0.4 ms, matching or not; the honest small
+  case was unchanged within noise. Equivalence: a differential run
+  against the old algorithm, 9,784 cases of returns and printed
+  output, zero differences, plus hand-oracle tests. Residual: a huge
+  first token of combining marks is still folded once per tried
+  count -- it can legitimately match, and it is the owner's own
+  typed line, not a network path. (2) D2, all four implementations:
+  the identity file (two PKCS#8 PEM blocks, an honest 238 bytes, no
+  rotation history) is refused past 65,536 bytes by size, before
+  reading or parsing, and again by length after the read; exactly
+  65,536 loads, one byte past is refused intact -- never trimmed or
+  overwritten, including by a load-or-create door -- with the error
+  naming the size and the cap, and within the cap the blocks are
+  counted before any key is parsed (SPEC section 3). 5,000 honest
+  copies (1,190,000 bytes) fell from about 519/810/9/9 ms
+  (Python/JavaScript/Rust release/Kotlin JVM) to a stat, and some
+  10 MB from about 4.7/7.2 s and 79/23 ms likewise; honest loads
+  unchanged within noise. The Android service was the one door that
+  broke the contract: it answered any unreadable identity by
+  silently generating a fresh one over the file. Only a missing
+  file is created now; an existing unreadable or over-cap file is a
+  reported start failure and stays intact -- that module was not
+  compiled this round, declared below. Honest limits: a file that
+  grows between size and read can be read once before the length
+  refusal (never parsed), and a FIFO stats as zero. (3) D4, all
+  four: every audited point where an untrusted token reached an
+  exception or a retained error now keeps a token of at most 64
+  characters byte-identical and truncates a longer one to its first
+  64 characters plus the exact total. Measured: Python's
+  400,000-character duplicate JSON key, message 400,048 to 141
+  characters; Kotlin's retained store load error, 2,000,020 to 114;
+  JavaScript and Rust 100,000-character tokens, some 100,000 to
+  113-135. The hand JSON parsers in JavaScript and Rust never named
+  the token and still do not. Residuals: a non-text value's spelling
+  is still built transiently before truncation in Rust and Kotlin
+  (the retained string is what is bounded), counting the exact
+  total is linear in a token already in memory, and the owner's own
+  typed CLI input and local paths are not truncated. Parity by two
+  new behavioral-matrix cases, 260/260 cells (65 cases). The named
+  queue that remains: D3, a size cap on the send APIs (a visible
+  behavior change needing a recorded decision), and the payment
+  queue's batch API (an open scope decision) -- neither implemented
+  nor rejected here; smaller named residuals are a pre-existing
+  Rust store test that flakes when load lands in the same
+  millisecond it sampled, and `NeighborTable.update` not re-checking
+  beacon name length for a directly assembled beacon (the wire path
+  refuses it). Simulation only -- no radio claim (1,018 Python tests
+  outside the interop suites plus 23 Python/JavaScript/Rust interop
+  tests, 88 JS wire checks + 153 node checks + 14 transport checks,
+  488 Kotlin `:core` tests on the JVM, 196 Rust library tests + 48
+  vector tests, demo ALL SCENARIOS PASSED; the `:app` module was
+  edited but not compiled -- no Android SDK on this machine -- and
+  Kotlin live interop was not re-run, declared).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

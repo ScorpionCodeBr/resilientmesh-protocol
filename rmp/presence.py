@@ -83,6 +83,7 @@ from rmp.cborframe import (
     loads_frame,
     wire_counter_in_range,
 )
+from rmp.limits import error_repr
 
 # CBOR map keys of a beacon frame (see the module docstring).
 _BEACON_MARKER = 1
@@ -326,13 +327,17 @@ class Beacon:
         if not isinstance(encryption_pubkey, bytes) or len(encryption_pubkey) != 32:
             raise ValueError("beacon encryption key must be 32 raw bytes")
         if not wire_counter_in_range(counter):
-            raise ValueError(f"beacon counter out of range: {counter!r}")
+            raise ValueError(
+                f"beacon counter out of range: {error_repr(counter)}"
+            )
         if (
             isinstance(timestamp_us, bool)
             or not isinstance(timestamp_us, int)
             or timestamp_us <= 0
         ):
-            raise ValueError(f"beacon timestamp out of range: {timestamp_us!r}")
+            raise ValueError(
+                f"beacon timestamp out of range: {error_repr(timestamp_us)}"
+            )
         if not isinstance(name, str) or len(name) > MAX_BEACON_NAME_LEN:
             raise ValueError("beacon name must be a string of at most "
                              f"{MAX_BEACON_NAME_LEN} characters")

@@ -23,6 +23,19 @@ from pathlib import Path
 
 from rmp import crypto
 
+#: Largest identity file `load` will read, in bytes. An honest file
+#: is two PKCS#8 PEM blocks, about 238 bytes, with no rotation
+#: history in it; 64 KiB is over 250 times that, so no honest file
+#: -- hand-copied, padded, or written by a future encoder with
+#: longer lines -- comes close. Without it the size of the file
+#: chose the startup cost: 5,000 honest copies in one file
+#: (~1.19 MB) cost about 519 ms of CPU parsing keys that were then
+#: refused for their count, and ~10 MB cost about 4.7 s (measured
+#: Dec/2026). Past the cap the file is refused intact -- never
+#: read whole, trimmed, or overwritten -- in all four
+#: implementations.
+MAX_IDENTITY_FILE_BYTES = 65_536
+
 
 class Identity:
     """A node's keys: signing (Ed25519) + encryption (X25519)."""
@@ -93,9 +106,9 @@ class Identity:
         # Write to a fresh temp file in the same directory, then rename
         # over the target. Truncating the target in place (the old code)
         # meant a crash or power loss mid-save left a torn identity file
-        # — and the Android service answers an unreadable identity by
-        # silently generating a new one, so the node would come back
-        # with a different node_id and nobody would know why. The temp
+        # — and an unreadable identity is an error, never silently
+        # replaced, so the node would not come back at all until the
+        # owner restored the file. The temp
         # file is created 0600 by mkstemp before any key material lands
         # in it, and the rename also replaces a pre-existing target
         # wholesale: a target that was 0644 does not keep its old
@@ -129,25 +142,48 @@ class Identity:
         """Load an identity saved by `save()`."""
         from cryptography.hazmat.primitives import serialization
 
+        # Stat before reading: a file past the cap is refused
+        # without its contents ever being read or parsed, and a
+        # file that grows between the stat and the read is refused
+        # the same way on the size actually read. A missing file
+        # still raises FileNotFoundError from the stat, exactly as
+        # the read used to. The file itself is never modified.
+        size = Path(path).stat().st_size
+        if size > MAX_IDENTITY_FILE_BYTES:
+            raise ValueError(
+                f"invalid identity file: {path} ({size} bytes, over "
+                f"the {MAX_IDENTITY_FILE_BYTES}-byte cap)"
+            )
         data = Path(path).read_bytes()
-        keys = []
+        if len(data) > MAX_IDENTITY_FILE_BYTES:
+            raise ValueError(
+                f"invalid identity file: {path} ({len(data)} bytes, "
+                f"over the {MAX_IDENTITY_FILE_BYTES}-byte cap)"
+            )
         # The file has two PEM blocks concatenated; split and load one by one.
         # Anything outside the two blocks is rejected: silently ignoring
         # junk (or accepting swapped/duplicated key types) loaded a file
         # whose node_id came from the wrong key and only failed later,
-        # far from the cause (hidden-client gate, 2026-12-16).
-        for block in data.split(b"-----END PRIVATE KEY-----"):
-            block = block.strip()
-            if not block:
-                continue
+        # far from the cause (hidden-client gate, 2026-12-16). The
+        # blocks are counted BEFORE any key is parsed: a within-cap
+        # file of hundreds of blocks owes one refusal, not hundreds
+        # of PEM parses first (the Android loader already counted
+        # first).
+        blocks = [
+            block.strip()
+            for block in data.split(b"-----END PRIVATE KEY-----")
+        ]
+        blocks = [block for block in blocks if block]
+        if len(blocks) != 2:
+            raise ValueError(f"invalid identity file: {path}")
+        keys = []
+        for block in blocks:
             if not block.startswith(b"-----BEGIN PRIVATE KEY-----"):
                 raise ValueError(f"invalid identity file: {path}")
             block += b"\n-----END PRIVATE KEY-----\n"
             keys.append(
                 serialization.load_pem_private_key(block, password=None)
             )
-        if len(keys) != 2:
-            raise ValueError(f"invalid identity file: {path}")
         from cryptography.hazmat.primitives.asymmetric.ed25519 import (
             Ed25519PrivateKey,
         )

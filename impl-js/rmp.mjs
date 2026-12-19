@@ -51,6 +51,38 @@ function fail(message) {
   throw new Malformed(message);
 }
 
+// One untrusted token named in an error message, bounded: a token
+// of at most 64 characters is spelled exactly as it arrived
+// (quoting and all, so every short message is byte-identical to
+// what it always was), and a longer one keeps its first 64
+// characters followed by "... (<N> characters total)". Without
+// this a third party chooses the length of our error strings —
+// a JSON packet carrying a 100,000-character unknown field made
+// a 100,034-character Malformed message here (measured Dec/2026),
+// for whoever logs, retains or displays it to carry whole.
+// Characters are code points (Array.from), never code units, so
+// a surrogate pair is one character and is never split at the
+// cut; N is that same
+// code-point count. Local paths, numbers and tokens already
+// capped at or under 64 before the message (a 64-hex destination,
+// a regex-matched timestamp) are not passed through here; a
+// number-shaped parameter is, where JavaScript lets a caller fill
+// it with a long string or a many-digit BigInt instead. The
+// one helper every module shares, so no message invents its own
+// spelling; rmp.mjs imports nothing local, so nothing cycles.
+export function boundedErrorToken(value) {
+  const text = String(value);
+  // Code points never outnumber code units, so a short token
+  // needs no walk at all.
+  if (text.length <= 64) return text;
+  const characters = Array.from(text);
+  if (characters.length <= 64) return text;
+  return (
+    characters.slice(0, 64).join("") +
+    `... (${characters.length} characters total)`
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Canonical CBOR encoding (RFC 8949 deterministic encoding: shortest
 // integer/length forms, map keys sorted by their encoded bytes,
@@ -679,7 +711,8 @@ function mapField(map, key, what) {
 }
 function requireOnlyKeys(map, allowed, what) {
   for (const key of map.keys())
-    if (!allowed.includes(key)) fail(`${what} carries unknown key ${key}`);
+    if (!allowed.includes(key))
+      fail(`${what} carries unknown key ${boundedErrorToken(key)}`);
 }
 // Control frames carry exactly the encoder's keys (SPEC 6.3): every
 // required key present, optional keys only where the frame defines
@@ -689,7 +722,7 @@ function requireExactKeys(map, required, optional, what) {
   const allowed = new Set([...required, ...optional]);
   for (const key of map.keys())
     if (typeof key !== "number" || !Number.isInteger(key) || !allowed.has(key))
-      fail(`${what} carries unknown key ${String(key)}`);
+      fail(`${what} carries unknown key ${boundedErrorToken(key)}`);
   for (const key of required)
     if (!map.has(key)) fail(`${what} is missing key ${key}`);
 }
@@ -714,7 +747,8 @@ export function microsToIso(micros) {
 export function isoToMicros(iso) {
   const match =
     /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,6})?(\+00:00|Z)$/.exec(iso);
-  if (!match) fail(`timestamp is not ISO 8601 UTC: ${iso}`);
+  if (!match)
+    fail(`timestamp is not ISO 8601 UTC: ${boundedErrorToken(iso)}`);
   const [, y, mo, d, h, mi, s, frac] = match;
   // Date.UTC normalizes impossible dates (30 February, month 13,
   // hour 25) into a different instant instead of rejecting them;
@@ -1010,11 +1044,14 @@ export class Packet {
       "ttl_proof",
     ];
     for (const key of Object.keys(obj))
-      if (!allowed.includes(key)) fail(`JSON packet carries unknown field ${key}`);
+      if (!allowed.includes(key))
+        fail(`JSON packet carries unknown field ${boundedErrorToken(key)}`);
     for (const key of allowed)
       if (!(key in obj)) fail(`JSON packet is missing field ${key}`);
-    if (obj.version !== 1) fail(`unsupported JSON packet version ${obj.version}`);
-    if (!PACKET_TYPES.includes(obj.type)) fail(`unknown packet type ${obj.type}`);
+    if (obj.version !== 1)
+      fail(`unsupported JSON packet version ${boundedErrorToken(obj.version)}`);
+    if (!PACKET_TYPES.includes(obj.type))
+      fail(`unknown packet type ${boundedErrorToken(obj.type)}`);
     const origin_pubkey = decodeBase64Canonical(obj.origin_pubkey, "origin_pubkey");
     if (origin_pubkey.length !== 32) fail("origin_pubkey is not 32 bytes");
     const signature =
@@ -1183,7 +1220,7 @@ function requireWireCounter(value, what) {
   requireInt(value, what);
   const exact = typeof value === "bigint" ? value : BigInt(value);
   if (exact < 1n || exact > BigInt(MAX_WIRE_COUNTER))
-    fail(`${what} out of range: ${value}`);
+    fail(`${what} out of range: ${boundedErrorToken(value)}`);
   return Number(exact);
 }
 

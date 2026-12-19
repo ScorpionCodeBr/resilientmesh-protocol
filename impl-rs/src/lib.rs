@@ -72,6 +72,44 @@ fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(Malformed(message.into()))
 }
 
+/// An untrusted token as an error message may carry it: at most
+/// 64 characters verbatim, so a short token's message is
+/// byte-identical to interpolating it raw; a longer one keeps
+/// its first 64 characters (characters, not bytes — a multibyte
+/// token is never cut mid-character) followed by
+/// `... (<N> characters total)` with the exact count. Without
+/// this, one crafted frame could make the retained error string
+/// as large as the frame itself — a 100,000-character unknown
+/// JSON field produced a 100,042-character message, and a
+/// 100,000-byte CBOR byte-string key some 300,000 characters of
+/// `Debug` list (measured Dec/2026) — to be stored, logged or
+/// forwarded by whoever handles the error. Local paths, numbers
+/// and constants are not untrusted tokens and never pass here.
+pub fn bounded_error_token(token: &str) -> String {
+    let total = token.chars().count();
+    if total <= 64 {
+        token.to_string()
+    } else {
+        let head: String = token.chars().take(64).collect();
+        format!("{head}... ({total} characters total)")
+    }
+}
+
+/// A wire [`Value`] as an error message may carry it, in the
+/// `Debug` spelling the messages always used. A text value's
+/// token is its own string, so the count a truncated message
+/// names is the string's, and the kept head stays quoted and
+/// escaped exactly as `Debug` spells it; any other value's
+/// token is its `Debug` rendering (a byte string, an array or a
+/// map has no string of its own to count). A value whose token
+/// fits 64 characters renders byte-identically to `{value:?}`.
+fn bounded_value_token(value: &Value) -> String {
+    match value {
+        Value::Text(text) => format!("Text({:?})", bounded_error_token(text)),
+        other => bounded_error_token(&format!("{other:?}")),
+    }
+}
+
 /// A wire value. CBOR and the JSON packet encoding both distinguish
 /// integers from floats, and the distinction is signed content (a
 /// latitude spelled `1` and `1.0` are different packets), so they are
@@ -1335,7 +1373,12 @@ fn require_only_keys(map: &[(Value, Value)], allowed: &[i128], what: &str) -> Re
     for (key, _) in map {
         match key {
             Value::Int(k) if allowed.contains(k) => {}
-            other => return fail(format!("{what} carries unknown key {other:?}")),
+            other => {
+                return fail(format!(
+                    "{what} carries unknown key {}",
+                    bounded_value_token(other)
+                ))
+            }
         }
     }
     Ok(())
@@ -1362,7 +1405,12 @@ fn require_exact_keys(
                 }
                 seen.push(*k);
             }
-            other => return fail(format!("{what} carries unknown key {other:?}")),
+            other => {
+                return fail(format!(
+                    "{what} carries unknown key {}",
+                    bounded_value_token(other)
+                ))
+            }
         }
     }
     for key in required {
@@ -1447,7 +1495,12 @@ pub fn micros_to_iso(micros: i128) -> String {
 /// or `+00:00` suffix and 1–6 fractional digits; the date must be a
 /// real calendar date (no normalization of e.g. February 30).
 pub fn iso_to_micros(iso: &str) -> Result<i128> {
-    let bad = || Malformed(format!("timestamp is not ISO 8601 UTC: {iso}"));
+    let bad = || {
+        Malformed(format!(
+            "timestamp is not ISO 8601 UTC: {}",
+            bounded_error_token(iso)
+        ))
+    };
     let bytes = iso.as_bytes();
     let digit = |i: usize| -> Result<i128> {
         match bytes.get(i) {
@@ -1913,7 +1966,12 @@ impl Packet {
         for (key, _) in entries {
             match key {
                 Value::Text(k) if ALLOWED.contains(&k.as_str()) => {}
-                other => return fail(format!("JSON packet carries unknown field {other:?}")),
+                other => {
+                    return fail(format!(
+                        "JSON packet carries unknown field {}",
+                        bounded_value_token(other)
+                    ))
+                }
             }
         }
         for key in ALLOWED {
@@ -1924,13 +1982,18 @@ impl Packet {
         let field = |key: &str| obj.get_text_key(key).unwrap();
         if field("version") != &Value::Int(1) {
             return fail(format!(
-                "unsupported JSON packet version {:?}",
-                field("version")
+                "unsupported JSON packet version {}",
+                bounded_value_token(field("version"))
             ));
         }
         let packet_type = match field("type") {
             Value::Text(t) if PACKET_TYPES.contains(&t.as_str()) => t.clone(),
-            other => return fail(format!("unknown packet type {other:?}")),
+            other => {
+                return fail(format!(
+                    "unknown packet type {}",
+                    bounded_value_token(other)
+                ))
+            }
         };
         let origin_pubkey = decode_base64_canonical(
             require_text(field("origin_pubkey"), "origin_pubkey")?,
@@ -2061,7 +2124,12 @@ impl Packet {
         let type_code = PACKET_TYPES
             .iter()
             .position(|t| *t == self.packet_type)
-            .ok_or_else(|| Malformed(format!("unknown packet type {}", self.packet_type)))?;
+            .ok_or_else(|| {
+                Malformed(format!(
+                    "unknown packet type {}",
+                    bounded_error_token(&self.packet_type)
+                ))
+            })?;
         let destination = if self.destination == "*" {
             Value::Text("*".to_string())
         } else {
@@ -3438,6 +3506,221 @@ mod tests {
         ] {
             assert_eq!(iso_to_micros(&micros_to_iso(micros)).unwrap(), micros);
         }
+    }
+
+    // A JSON packet dict carrying every allowed field, with the
+    // version and type the caller chooses: enough for `from_dict`
+    // to reach its version and type refusals.
+    fn packet_dict_with(version: Value, packet_type: Value) -> Value {
+        Value::Map(
+            [
+                ("version", version),
+                ("type", packet_type),
+                ("packet_id", Value::text("")),
+                ("origin", Value::text("")),
+                ("origin_pubkey", Value::text("")),
+                ("destination", Value::text("*")),
+                ("ttl", Value::Int(1)),
+                ("ttl_proof", Value::text("")),
+                ("timestamp", Value::text("")),
+                ("payload", Value::Map(vec![])),
+                ("signature", Value::Null),
+            ]
+            .into_iter()
+            .map(|(key, value)| (Value::text(key), value))
+            .collect(),
+        )
+    }
+
+    fn packet_with_type(packet_type: String) -> Packet {
+        Packet {
+            packet_type,
+            packet_id: String::new(),
+            origin: String::new(),
+            origin_pubkey: vec![],
+            destination: "*".to_string(),
+            ttl: 1,
+            ttl_proof: vec![],
+            timestamp: String::new(),
+            payload: Value::Map(vec![]),
+            signature: None,
+        }
+    }
+
+    #[test]
+    fn long_untrusted_error_tokens_are_truncated_with_the_exact_total() {
+        // A plain token: the timestamp, kept to its first 64
+        // characters with the exact count named.
+        assert_eq!(
+            iso_to_micros(&"x".repeat(10_000)).unwrap_err().0,
+            format!(
+                "timestamp is not ISO 8601 UTC: {}... (10000 characters total)",
+                "x".repeat(64)
+            )
+        );
+        // A text value's token is its own string, so the count is
+        // the string's and the head stays quoted as `Debug` had it.
+        let dict = Value::Map(vec![(Value::Text("y".repeat(100)), Value::Int(1))]);
+        assert_eq!(
+            Packet::from_dict(&dict).unwrap_err().0,
+            format!(
+                "JSON packet carries unknown field Text({:?})",
+                format!("{}... (100 characters total)", "y".repeat(64))
+            )
+        );
+        assert_eq!(
+            Packet::from_dict(&packet_dict_with(
+                Value::Text("v".repeat(100)),
+                Value::text("TEXT")
+            ))
+            .unwrap_err()
+            .0,
+            format!(
+                "unsupported JSON packet version Text({:?})",
+                format!("{}... (100 characters total)", "v".repeat(64))
+            )
+        );
+        assert_eq!(
+            Packet::from_dict(&packet_dict_with(
+                Value::Int(1),
+                Value::Text("t".repeat(100))
+            ))
+            .unwrap_err()
+            .0,
+            format!(
+                "unknown packet type Text({:?})",
+                format!("{}... (100 characters total)", "t".repeat(64))
+            )
+        );
+        assert_eq!(
+            packet_with_type("z".repeat(100)).to_cbor().unwrap_err().0,
+            format!(
+                "unknown packet type {}... (100 characters total)",
+                "z".repeat(64)
+            )
+        );
+        // A byte-string CBOR key has no string of its own: its
+        // token is the `Debug` rendering, `Bytes([1, 1, ...])`
+        // for 100 ones — 7 + 100 digits + 99 separators of 2 + 2
+        // = 307 characters, of which the first 64 are `Bytes([`
+        // and nineteen `1, `.
+        let frame = encode_cbor(&Value::Map(vec![(
+            Value::Bytes(vec![1u8; 100]),
+            Value::Int(1),
+        )]))
+        .unwrap();
+        assert_eq!(
+            Packet::from_cbor_bytes(&frame).unwrap_err().0,
+            format!(
+                "packet carries unknown key Bytes([{}... (307 characters total)",
+                "1, ".repeat(19)
+            )
+        );
+        // A control frame's exact-keys refusal bounds its key the
+        // same way (the frame still fits its 200-byte cap).
+        let frame = encode_cbor(&Value::Map(vec![
+            (Value::Int(1), Value::text("RMP-ACK")),
+            (Value::Text("k".repeat(100)), Value::Int(1)),
+        ]))
+        .unwrap();
+        assert!(frame.len() <= MAX_ACK_BYTES);
+        assert_eq!(
+            decode_ack(&frame).unwrap_err().0,
+            format!(
+                "ACK carries unknown key Text({:?})",
+                format!("{}... (100 characters total)", "k".repeat(64))
+            )
+        );
+    }
+
+    #[test]
+    fn short_untrusted_error_tokens_keep_their_exact_old_messages() {
+        // Hand-written expected messages: what interpolating the
+        // token raw (or with `{:?}`) always produced.
+        assert_eq!(
+            iso_to_micros("tomorrow").unwrap_err().0,
+            "timestamp is not ISO 8601 UTC: tomorrow"
+        );
+        let dict = Value::Map(vec![(Value::text("extra"), Value::Int(1))]);
+        assert_eq!(
+            Packet::from_dict(&dict).unwrap_err().0,
+            "JSON packet carries unknown field Text(\"extra\")"
+        );
+        // Quoting and escaping included: a newline in the key
+        // stays the two characters `Debug` spells it as.
+        let dict = Value::Map(vec![(Value::text("a\nb"), Value::Int(1))]);
+        assert_eq!(
+            Packet::from_dict(&dict).unwrap_err().0,
+            "JSON packet carries unknown field Text(\"a\\nb\")"
+        );
+        let frame = encode_cbor(&Value::Map(vec![(Value::Int(99), Value::Int(1))])).unwrap();
+        assert_eq!(
+            Packet::from_cbor_bytes(&frame).unwrap_err().0,
+            "packet carries unknown key Int(99)"
+        );
+        assert_eq!(
+            Packet::from_dict(&packet_dict_with(Value::Int(2), Value::text("TEXT")))
+                .unwrap_err()
+                .0,
+            "unsupported JSON packet version Int(2)"
+        );
+        assert_eq!(
+            Packet::from_dict(&packet_dict_with(Value::Int(1), Value::text("PIGEON")))
+                .unwrap_err()
+                .0,
+            "unknown packet type Text(\"PIGEON\")"
+        );
+        assert_eq!(
+            packet_with_type("PIGEON".to_string())
+                .to_cbor()
+                .unwrap_err()
+                .0,
+            "unknown packet type PIGEON"
+        );
+    }
+
+    #[test]
+    fn error_token_boundary_is_64_characters_kept_65_truncated() {
+        // 64 characters verbatim, no suffix; 65 keeps the same 64
+        // and names the total.
+        assert_eq!(
+            iso_to_micros(&"x".repeat(64)).unwrap_err().0,
+            format!("timestamp is not ISO 8601 UTC: {}", "x".repeat(64))
+        );
+        assert_eq!(
+            iso_to_micros(&"x".repeat(65)).unwrap_err().0,
+            format!(
+                "timestamp is not ISO 8601 UTC: {}... (65 characters total)",
+                "x".repeat(64)
+            )
+        );
+        // The same boundary on a text value's own string, not on
+        // its quoted rendering.
+        let dict = Value::Map(vec![(Value::Text("y".repeat(64)), Value::Int(1))]);
+        assert_eq!(
+            Packet::from_dict(&dict).unwrap_err().0,
+            format!(
+                "JSON packet carries unknown field Text({:?})",
+                "y".repeat(64)
+            )
+        );
+        let dict = Value::Map(vec![(Value::Text("y".repeat(65)), Value::Int(1))]);
+        assert_eq!(
+            Packet::from_dict(&dict).unwrap_err().0,
+            format!(
+                "JSON packet carries unknown field Text({:?})",
+                format!("{}... (65 characters total)", "y".repeat(64))
+            )
+        );
+        // Characters, not bytes: 65 four-byte characters keep 64
+        // whole characters, never a cut one.
+        assert_eq!(
+            iso_to_micros(&"🦀".repeat(65)).unwrap_err().0,
+            format!(
+                "timestamp is not ISO 8601 UTC: {}... (65 characters total)",
+                "🦀".repeat(64)
+            )
+        );
     }
 
     #[test]

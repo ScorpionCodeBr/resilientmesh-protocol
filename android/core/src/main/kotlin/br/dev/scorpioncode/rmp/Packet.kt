@@ -117,7 +117,7 @@ enum class PacketType(val code: Int, val wireName: String) {
     companion object {
         fun fromWireName(name: String): PacketType =
             entries.firstOrNull { it.wireName == name }
-                ?: throw IllegalArgumentException("unknown packet type: $name")
+                ?: throw IllegalArgumentException("unknown packet type: ${errorToken(name)}")
 
         fun fromCode(code: Int): PacketType =
             entries.firstOrNull { it.code == code }
@@ -711,7 +711,7 @@ object PacketCodec {
                     @Suppress("UNCHECKED_CAST")
                     cborToJson(raw) as Map<String, JsonValue>
                 } else {
-                    throw IllegalArgumentException("unexpected CBOR payload for ${type.wireName}: $raw")
+                    throw IllegalArgumentException("unexpected CBOR payload for ${type.wireName}: ${errorToken(raw.toString())}")
                 }
             }
         }
@@ -756,7 +756,7 @@ object PacketCodec {
                     val key = when (k) {
                         is CborValue.Text -> k.value
                         is CborValue.IntVal -> k.value.toString()
-                        else -> throw IllegalArgumentException("unsupported CBOR map key: $k")
+                        else -> throw IllegalArgumentException("unsupported CBOR map key: ${errorToken(k.toString())}")
                     }
                     map[key] = cborToJson(v)
                 }

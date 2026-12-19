@@ -1139,4 +1139,117 @@ check("strict JSON strings: same acceptance, refusal and positions", () => {
   );
 });
 
+check("error messages bound an untrusted token at 64 characters", () => {
+  // Hand-written expectations throughout: at most 64 characters
+  // the message is exactly what it always was, past 64 the token
+  // keeps its first 64 characters and names the true total.
+  // Characters are code points, so a surrogate pair counts once
+  // and is never split. Before this bound the 100,000-character
+  // unknown field below made a 100,034-character message.
+  const unknownField = (key) => () => Packet.fromDict({ [key]: 1 });
+  assert.throws(unknownField("surprise"), {
+    message: "JSON packet carries unknown field surprise",
+  });
+  assert.throws(unknownField("x".repeat(64)), {
+    message: "JSON packet carries unknown field " + "x".repeat(64),
+  });
+  assert.throws(unknownField("x".repeat(65)), {
+    message:
+      "JSON packet carries unknown field " +
+      "x".repeat(64) +
+      "... (65 characters total)",
+  });
+  assert.throws(unknownField("x".repeat(100_000)), {
+    message:
+      "JSON packet carries unknown field " +
+      "x".repeat(64) +
+      "... (100000 characters total)",
+  });
+  // The hand JSON parser never named the token at all: a repeated
+  // 1,000-character key is refused by position only.
+  assert.throws(
+    () =>
+      parseJsonStrict(
+        `{"${"k".repeat(1000)}":1,"${"k".repeat(1000)}":2}`,
+      ),
+    { message: "malformed JSON: repeated JSON object key at 2008" },
+  );
+  // CBOR unknown keys, packet (unbounded frame) and control
+  // frame (a 100-character key still fits 200 bytes) alike.
+  assert.throws(
+    () => Packet.fromCborBytes(encodeCbor(new Map([["zzz", 1]]))),
+    { message: "packet carries unknown key zzz" },
+  );
+  assert.throws(
+    () =>
+      Packet.fromCborBytes(encodeCbor(new Map([["y".repeat(100), 1]]))),
+    {
+      message:
+        "packet carries unknown key " +
+        "y".repeat(64) +
+        "... (100 characters total)",
+    },
+  );
+  assert.throws(
+    () =>
+      decodeAck(
+        encodeCbor(new Map([[1, "RMP-ACK"], ["k".repeat(100), 1]])),
+      ),
+    {
+      message:
+        "ACK carries unknown key " +
+        "k".repeat(64) +
+        "... (100 characters total)",
+    },
+  );
+  // JSON version and type, whatever shape a third party sent.
+  const dict = (fields) => ({
+    version: 1, type: "TEXT", packet_id: 1, origin: 1,
+    origin_pubkey: 1, destination: 1, ttl: 1, timestamp: 1,
+    payload: 1, signature: 1, ttl_proof: 1, ...fields,
+  });
+  assert.throws(() => Packet.fromDict(dict({ version: 99 })), {
+    message: "unsupported JSON packet version 99",
+  });
+  assert.throws(() => Packet.fromDict(dict({ version: "v".repeat(70) })), {
+    message:
+      "unsupported JSON packet version " +
+      "v".repeat(64) +
+      "... (70 characters total)",
+  });
+  assert.throws(() => Packet.fromDict(dict({ type: "PIGEON" })), {
+    message: "unknown packet type PIGEON",
+  });
+  assert.throws(() => Packet.fromDict(dict({ type: "t".repeat(70) })), {
+    message:
+      "unknown packet type " + "t".repeat(64) + "... (70 characters total)",
+  });
+  // Timestamps: short exact, 64 code points of surrogate pairs
+  // (128 code units) still whole, 65 cut between pairs.
+  assert.throws(() => isoToMicros("yesterday"), {
+    message: "timestamp is not ISO 8601 UTC: yesterday",
+  });
+  assert.throws(() => isoToMicros("\u{1f600}".repeat(64)), {
+    message: "timestamp is not ISO 8601 UTC: " + "\u{1f600}".repeat(64),
+  });
+  assert.throws(() => isoToMicros("\u{1f600}".repeat(65)), {
+    message:
+      "timestamp is not ISO 8601 UTC: " +
+      "\u{1f600}".repeat(64) +
+      "... (65 characters total)",
+  });
+  // A number-shaped parameter filled with a many-digit BigInt:
+  // the wire spelling of a counter is at most 21 digits, a local
+  // caller's need not be.
+  assert.throws(() => encodeBeacon({ counter: 0 }), {
+    message: "beacon counter out of range: 0",
+  });
+  assert.throws(() => encodeBeacon({ counter: 10n ** 70n }), {
+    message:
+      "beacon counter out of range: 1" +
+      "0".repeat(63) +
+      "... (71 characters total)",
+  });
+});
+
 console.log(`\n${checks} checks passed`);

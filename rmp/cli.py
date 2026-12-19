@@ -194,29 +194,62 @@ def _split_named_dest(node: Node, rest: str, tail_ok):
     tokens = list(re.finditer(r"\S+", rest))
     if len(tokens) < 2:
         return None, rest, False
-    infos = node.neighbor_infos()
-    for count in range(len(tokens), 1, -1):
+    # Index the neighbors' name forms once, and try only the
+    # prefix lengths that could match one of them. Trying every
+    # prefix of the message against every neighbor -- refolding
+    # each ever-longer candidate once per neighbor -- made a long
+    # /msg quadratic in words times neighbors (64 neighbors, 401
+    # words: seconds), even though no name present came close to
+    # that many words.
+    #
+    # The bound is the spaces in the name forms actually present,
+    # not a word count and not the beacon's 32-character cap, so
+    # it changes no outcome for any name a caller can hold. A
+    # candidate of ``count`` words is joined with ``count - 1``
+    # separator spaces, and no tier removes a space (the exact
+    # form keeps it, case folding maps it to itself, and the
+    # accent fold's decomposition keeps it and it is not a
+    # combining mark), so a name form a candidate matches holds
+    # at least ``count - 1`` spaces. Counting words instead would
+    # be wrong: the accent fold can create a space (a diaeresis
+    # decomposes to a space plus a combining mark) and can delete
+    # whole tokens of combining marks, so a two-word name can
+    # legitimately match a three-word candidate; its folded form
+    # carries the extra space that admits that count here. A
+    # character-length bound would be wrong for the same reason:
+    # combining marks fold away however many are typed. Prefixes
+    # above the bound could only fall through every tier, so the
+    # longest match whose tail parses, the tier precedence, and
+    # the ambiguity refusal below are exactly the ones an
+    # exhaustive scan would reach (``tail_ok`` is the callers'
+    # pure argument predicate).
+    exact: dict[str, set[str]] = {}
+    case_folded: dict[str, set[str]] = {}
+    accent_folded: dict[str, set[str]] = {}
+    for info in node.neighbor_infos():
+        normalized = " ".join((info.name or "").split())
+        exact.setdefault(normalized, set()).add(info.node_id)
+        case_folded.setdefault(
+            normalized.casefold(), set()).add(info.node_id)
+        if info.name:
+            accent_folded.setdefault(
+                _fold_name(normalized), set()).add(info.node_id)
+    max_count = max(
+        (form.count(" ") + 1
+         for forms in (exact, case_folded, accent_folded)
+         for form in forms),
+        default=0,
+    )
+    for count in range(min(len(tokens), max_count), 1, -1):
         candidate = " ".join(t.group() for t in tokens[:count])
         remainder = rest[tokens[count - 1].end():].strip()
         if not tail_ok(remainder):
             continue
-        matches = {
-            info.node_id for info in infos
-            if " ".join((info.name or "").split()) == candidate
-        }
+        matches = exact.get(candidate)
         if not matches:
-            matches = {
-                info.node_id for info in infos
-                if " ".join((info.name or "").split()).casefold()
-                == candidate.casefold()
-            }
+            matches = case_folded.get(candidate.casefold())
         if not matches:
-            matches = {
-                info.node_id for info in infos
-                if info.name
-                and _fold_name(" ".join(info.name.split()))
-                == _fold_name(candidate)
-            }
+            matches = accent_folded.get(_fold_name(candidate))
         if not matches:
             continue
         if len(matches) > 1:
@@ -224,7 +257,7 @@ def _split_named_dest(node: Node, rest: str, tail_ok):
                   f"{len(matches)} neighbors; use the node_id "
                   "prefix from /peers)")
             return None, remainder, True
-        return matches.pop(), remainder, True
+        return next(iter(matches)), remainder, True
     return None, rest, False
 
 

@@ -49,6 +49,7 @@
 import { createInterface } from "node:readline";
 
 import { MeshNode } from "./node.mjs";
+import { boundedErrorToken } from "./rmp.mjs";
 import { TcpNodeLink } from "./transport.mjs";
 
 const pathArg = (value) => (value && value !== "-" ? value : null);
@@ -215,7 +216,9 @@ for await (const line of lines) {
         process.exit(0);
         break;
       default:
-        response = snapshot({ error: `unknown cmd: ${command.cmd}` });
+        response = snapshot({
+          error: `unknown cmd: ${boundedErrorToken(command.cmd)}`,
+        });
     }
   } catch (error) {
     response = snapshot({ error: String(error?.message ?? error) });

@@ -34,6 +34,8 @@
 
 import { connect, createServer } from "node:net";
 
+import { boundedErrorToken } from "./rmp.mjs";
+
 // Characteristics of a transmission medium (SPEC section 6). The
 // values are realistic approximations of each technology, not lab
 // measurements — they exist so the emulation behaves plausibly
@@ -74,7 +76,9 @@ function checkProfile(p) {
     !(p.lossRate >= 0 && p.lossRate <= 1) ||
     !Number.isInteger(p.maxPayloadBytes) || p.maxPayloadBytes < 1
   )
-    throw new TypeError(`invalid transport profile: ${JSON.stringify(p)}`);
+    throw new TypeError(
+      `invalid transport profile: ${boundedErrorToken(JSON.stringify(p))}`,
+    );
   return p;
 }
 
@@ -123,7 +127,9 @@ export class SimulatedMedium {
   // routing avoids it. Pass 0.0 to restore the profile's rate.
   setLinkLoss(a, b, lossRate) {
     if (!(lossRate >= 0 && lossRate <= 1))
-      throw new RangeError(`loss rate must be between 0 and 1, got ${lossRate}`);
+      throw new RangeError(
+        `loss rate must be between 0 and 1, got ${boundedErrorToken(lossRate)}`,
+      );
     const key = [a, b].sort().join("\n");
     if (lossRate === 0) this._linkLoss.delete(key);
     else this._linkLoss.set(key, lossRate);
@@ -483,7 +489,9 @@ export class LoopbackTcpTransport {
   // accident.
   static send(port, frame, { host = "127.0.0.1", timeoutMs = 5_000 } = {}) {
     if (!LOOPBACK_HOSTS.has(host))
-      throw new RangeError(`loopback transport refuses non-loopback host: ${host}`);
+      throw new RangeError(
+        `loopback transport refuses non-loopback host: ${boundedErrorToken(host)}`,
+      );
     const data = asFrame(frame);
     const header = Buffer.alloc(4);
     header.writeUInt32BE(data.length, 0);

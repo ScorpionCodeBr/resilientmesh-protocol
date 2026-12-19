@@ -52,6 +52,13 @@ const X25519_PKCS8_PREFIX: [u8; 16] = [
 const PEM_BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
 const PEM_END: &str = "-----END PRIVATE KEY-----";
 
+/// Largest identity file [`Identity::load`] will read: an honest
+/// file is two PKCS#8 PEM blocks, 238 bytes, with no rotation
+/// history, so 64 KiB leaves generous room for whitespace while
+/// refusing a file of thousands of copies (or anything else that
+/// large) from its metadata, before a byte is read or parsed.
+const MAX_IDENTITY_FILE_BYTES: u64 = 65_536;
+
 fn random_seed() -> io::Result<[u8; 32]> {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed)
@@ -63,6 +70,16 @@ fn invalid_identity(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!("invalid identity file: {}", path.display()),
+    )
+}
+
+fn identity_over_cap(path: &Path, size: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "invalid identity file: {} ({size} bytes, over the {MAX_IDENTITY_FILE_BYTES}-byte cap)",
+            path.display()
+        ),
     )
 }
 
@@ -231,17 +248,42 @@ impl Identity {
     /// Ed25519 block then one X25519 block) — never falls back to
     /// a fresh identity.
     pub fn load(path: &Path, name: impl Into<String>) -> io::Result<Identity> {
+        // Size first, from metadata, before a single byte is
+        // read: a file over the cap is refused untouched — not
+        // read, parsed, trimmed or overwritten (and
+        // `load_or_create_identity` never mints a new identity
+        // over it, because it exists) — since no honest identity
+        // is that large and parsing thousands of copied blocks
+        // would be unbounded startup work. Exactly at the cap
+        // loads. The length is checked again after the read, so
+        // a file that grew between the two is refused the same
+        // way rather than parsed whole.
+        let size = std::fs::metadata(path)?.len();
+        if size > MAX_IDENTITY_FILE_BYTES {
+            return Err(identity_over_cap(path, size));
+        }
         let data = std::fs::read(path)?;
+        if data.len() as u64 > MAX_IDENTITY_FILE_BYTES {
+            return Err(identity_over_cap(path, data.len() as u64));
+        }
         let text = std::str::from_utf8(&data).map_err(|_| invalid_identity(path))?;
-        let mut seeds: Vec<([u8; 16], [u8; 32])> = Vec::new();
         // The file has two PEM blocks concatenated; split and load
         // one by one, as rmp/identity.py does. Anything outside a
         // block (leading junk, a trailing fragment) is invalid.
-        for part in text.split(PEM_END) {
-            let block = part.trim();
-            if block.is_empty() {
-                continue;
-            }
+        // The non-empty blocks are counted before any key material
+        // is parsed: a within-cap file of hundreds of blocks is
+        // refused by the count alone, without a base64 or DER
+        // parse of any of them.
+        let blocks: Vec<&str> = text
+            .split(PEM_END)
+            .map(str::trim)
+            .filter(|block| !block.is_empty())
+            .collect();
+        if blocks.len() != 2 {
+            return Err(invalid_identity(path));
+        }
+        let mut seeds: Vec<([u8; 16], [u8; 32])> = Vec::new();
+        for block in blocks {
             let Some(body) = block.strip_prefix(PEM_BEGIN) else {
                 return Err(invalid_identity(path));
             };
@@ -357,6 +399,116 @@ mod tests {
         std::fs::write(&path, format!("{}{}", blocks[1], blocks[0])).unwrap();
         assert!(Identity::load(&path, "").is_err());
         assert!(Identity::load(&dir.join("missing.pem"), "").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn identity_file_exactly_at_the_65536_byte_cap_loads() {
+        let dir = temp_dir("exact-cap");
+        let path = dir.join("identity.pem");
+        let identity = Identity::from_seeds("A", [7; 32], [9; 32]);
+        identity.save(&path).unwrap();
+        let honest = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(honest.len(), 238);
+        // The honest round trip first, then the same file padded
+        // with trailing whitespace to exactly the cap: the cap
+        // refuses what is over it, never what is at it.
+        assert_eq!(
+            Identity::load(&path, "A").unwrap().node_id(),
+            identity.node_id()
+        );
+        let exact = format!("{honest}{}", " ".repeat(65_536 - honest.len()));
+        assert_eq!(exact.len(), 65_536);
+        std::fs::write(&path, &exact).unwrap();
+        let loaded = Identity::load(&path, "A").unwrap();
+        assert_eq!(loaded.node_id(), identity.node_id());
+        assert_eq!(loaded.encryption_pubkey(), identity.encryption_pubkey());
+        assert_eq!(loaded.sign(b"hello"), identity.sign(b"hello"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn identity_file_one_byte_over_the_cap_is_refused_intact() {
+        let dir = temp_dir("over-cap");
+        let path = dir.join("identity.pem");
+        let identity = Identity::from_seeds("A", [7; 32], [9; 32]);
+        identity.save(&path).unwrap();
+        let honest = std::fs::read_to_string(&path).unwrap();
+        let over = format!("{honest}{}", " ".repeat(65_537 - honest.len()));
+        assert_eq!(over.len(), 65_537);
+        std::fs::write(&path, &over).unwrap();
+        let expected = format!(
+            "invalid identity file: {} (65537 bytes, over the 65536-byte cap)",
+            path.display()
+        );
+        let error = Identity::load(&path, "A").err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), over.as_bytes());
+        // load_or_create must not mint a new identity over an
+        // existing over-cap file either: same refusal, same bytes.
+        let error = load_or_create_identity(&path, "A").err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), over.as_bytes());
+        // A file of thousands of honest copies is refused by its
+        // size alone, with the size named, and left untouched.
+        let copies = honest.repeat(5_000);
+        assert_eq!(copies.len(), 1_190_000);
+        std::fs::write(&path, &copies).unwrap();
+        let error = Identity::load(&path, "A").err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid identity file: {} (1190000 bytes, over the 65536-byte cap)",
+                path.display()
+            )
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), copies.as_bytes());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn many_identity_blocks_within_the_cap_are_refused_by_count_before_key_parsing() {
+        let dir = temp_dir("many-blocks");
+        let path = dir.join("identity.pem");
+        Identity::from_seeds("A", [7; 32], [9; 32])
+            .save(&path)
+            .unwrap();
+        let honest = std::fs::read_to_string(&path).unwrap();
+        // 400 honest blocks, well within the byte cap: refused by
+        // the block count, not by size, and left untouched.
+        let many = honest.repeat(200);
+        assert_eq!(many.len(), 47_600);
+        std::fs::write(&path, &many).unwrap();
+        let error = Identity::load(&path, "A").err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            format!("invalid identity file: {}", path.display())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), many.as_bytes());
+        // Three blocks whose bodies are not key material at all
+        // get the same count refusal; the count is checked before
+        // any base64 or DER parse in `load` (the messages are the
+        // same either way, so the order is structural, in the
+        // code, not something this assertion alone can see).
+        let junk = format!("{PEM_BEGIN}\n!!!\n{PEM_END}\n").repeat(3);
+        std::fs::write(&path, &junk).unwrap();
+        let error = Identity::load(&path, "A").err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("invalid identity file: {}", path.display())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), junk.as_bytes());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_identity_file_is_not_found() {
+        let dir = temp_dir("missing");
+        let error = Identity::load(&dir.join("missing.pem"), "").err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

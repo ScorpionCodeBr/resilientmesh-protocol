@@ -407,7 +407,14 @@ issue).
 * Keys are saved in a PEM file with permission `0600` (only the owner reads
   it): two concatenated PKCS#8 blocks, signing key first, written
   atomically (temp file + rename); a corrupt file is an error, never a
-  silently generated fresh identity. **Whoever loses the private key loses
+  silently generated fresh identity. The honest file is some 238 bytes
+  and carries no rotation history, so every implementation refuses an
+  identity file past 65,536 bytes by size, before reading or parsing
+  it: exactly 65,536 bytes loads, one byte past is refused intact
+  (never trimmed or overwritten, including by a load-or-create door),
+  the error names the size and the cap, and within the cap the blocks
+  are counted before any key is parsed. Only a missing file is ever
+  created fresh. **Whoever loses the private key loses
   the identity** — there is no "forgot password" in a decentralized system.
 
 Implementation: `rmp/identity.py`, `rmp/crypto.py`; the same file format in

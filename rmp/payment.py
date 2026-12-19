@@ -32,6 +32,7 @@ from pathlib import Path
 
 from rmp import crypto
 from rmp.identity import Identity
+from rmp.limits import error_token
 from rmp.packet import (
     MAX_JSON_DEPTH,
     Packet,
@@ -200,11 +201,27 @@ class PaymentIntent:
 
     @classmethod
     def from_dict(cls, data: dict) -> "PaymentIntent":
+        amount = data["amount"]
+        try:
+            amount = int(amount)
+        except ValueError as exc:
+            if not isinstance(amount, str) or not str(exc).startswith(
+                "invalid literal for int()"
+            ):
+                raise
+            # int() quotes the token (the platform trims it only
+            # past ~200 characters), and an intent dict can be a
+            # peer's: same message, bounded like every other
+            # sender token (see rmp.limits.error_token).
+            raise ValueError(
+                "invalid literal for int() with base 10: "
+                f"{error_token(amount, quote=True)}"
+            ) from None
         return cls(
             intent_id=str(data["intent_id"]),
             payer=str(data["payer"]),
             payee=str(data["payee"]),
-            amount=int(data["amount"]),
+            amount=amount,
             currency=str(data["currency"]),
             memo=str(data.get("memo", "")),
             # Preserve the exact numeric type that was signed: an

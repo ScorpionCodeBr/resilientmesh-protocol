@@ -37,12 +37,24 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
 import { dirname } from "node:path";
 
 import { nodeIdFromPublicKey } from "./rmp.mjs";
+
+// Largest identity file load() will read: an honest file is two
+// PKCS#8 PEM blocks, about 238 bytes, so 64 KiB is generous
+// headroom for whitespace or a future block spelling, not a fit.
+// Without it a file of 5,000 honest copies (1,190,000 bytes) cost
+// some 810 ms of CPU here and a ~10 MB one some 7.2 s, every PEM
+// block handed to the crypto parser before the count was judged
+// (measured Dec/2026, shared machine, indicative). Past the cap
+// the file is refused unread and untouched; exactly the cap
+// proceeds.
+export const MAX_IDENTITY_FILE_BYTES = 65_536;
 
 function rawPublicKey(privateKey) {
   return Buffer.from(
@@ -141,13 +153,39 @@ export class Identity {
   // (anything but exactly one Ed25519 block then one X25519
   // block) — never falls back to a fresh identity.
   static load(path, name = "") {
-    const data = readFileSync(path, "utf8");
-    const keys = [];
+    // Stat before reading: a file past MAX_IDENTITY_FILE_BYTES is
+    // refused without being read or parsed, and never modified,
+    // trimmed or overwritten — unread contents cannot be judged,
+    // and loadOrCreateIdentity must not mint a fresh identity
+    // over them either. A missing file still throws ENOENT, now
+    // from the stat. The byte length is judged again after the
+    // read, in case the file grew in between; the read is bytes
+    // so the cap judges bytes, not decoded characters, and the
+    // UTF-8 decode after it is the one readFileSync(path, "utf8")
+    // always did.
+    const overCap = (size) =>
+      new Error(
+        `invalid identity file: ${path} (${size} bytes, over the ` +
+          `${MAX_IDENTITY_FILE_BYTES}-byte cap)`,
+      );
+    const size = statSync(path).size;
+    if (size > MAX_IDENTITY_FILE_BYTES) throw overCap(size);
+    const raw = readFileSync(path);
+    if (raw.length > MAX_IDENTITY_FILE_BYTES) throw overCap(raw.length);
+    const data = raw.toString("utf8");
     // The file has two PEM blocks concatenated; split and load one
-    // by one, as rmp/identity.py does.
-    for (const part of data.split("-----END PRIVATE KEY-----")) {
-      const block = part.trim();
-      if (!block) continue;
+    // by one, as rmp/identity.py does. The blocks are counted
+    // before any crypto parsing, so a within-cap file of hundreds
+    // of blocks is refused on the count, not after hundreds of
+    // key parses.
+    const blocks = data
+      .split("-----END PRIVATE KEY-----")
+      .map((part) => part.trim())
+      .filter((block) => block);
+    if (blocks.length !== 2)
+      throw new Error(`invalid identity file: ${path}`);
+    const keys = [];
+    for (const block of blocks) {
       if (
         !/^-----BEGIN PRIVATE KEY-----[A-Za-z0-9+/=\s]+$/.test(block)
       )
@@ -161,7 +199,6 @@ export class Identity {
       keys.push(key);
     }
     if (
-      keys.length !== 2 ||
       keys[0].asymmetricKeyType !== "ed25519" ||
       keys[1].asymmetricKeyType !== "x25519"
     )

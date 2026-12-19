@@ -407,7 +407,7 @@ object JsonParser {
                 // reading every implementation shares, at any
                 // nesting level.
                 if (map.containsKey(key)) {
-                    throw IllegalArgumentException("duplicate JSON key: $key")
+                    throw IllegalArgumentException("duplicate JSON key: ${errorToken(key)}")
                 }
                 map[key] = value
                 skipWhitespace()
@@ -516,7 +516,7 @@ object JsonParser {
                 raw.toLongOrNull()?.let { return it }
             }
             return raw.toDoubleOrNull()
-                ?: throw IllegalArgumentException("invalid number: $raw")
+                ?: throw IllegalArgumentException("invalid number: ${errorToken(raw)}")
         }
     }
 }

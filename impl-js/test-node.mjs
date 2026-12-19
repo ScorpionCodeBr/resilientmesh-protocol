@@ -16,6 +16,7 @@
 // Run: node impl-js/test-node.mjs   (exit code 0 = all checks passed)
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
   createHash,
   createPrivateKey,
@@ -30,9 +31,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { Identity } from "./identity.mjs";
+import { Identity, loadOrCreateIdentity } from "./identity.mjs";
 import {
   MAX_ACK_BREADCRUMBS,
   MAX_DELIVERED_PAYMENT_INTENTS,
@@ -8548,6 +8550,160 @@ check("one received frame pays at most one store save", () => {
     assert.equal(attemptsAtCallback, 1);
     assert.equal(cbCounter.saves, 1);
   });
+});
+
+check("persistence: identity file at the 65536-byte cap loads, one byte past refused intact", () => {
+  withTempDir((dir) => {
+    const path = join(dir, "identity.pem");
+    const identity = Identity.generate("A");
+    identity.save(path);
+    const honest = readFileSync(path);
+    // The honest round trip first: two PKCS#8 PEM blocks, some
+    // 238 bytes, the same node and the same public keys back.
+    assert.ok(honest.length < 1_000);
+    const loaded = Identity.load(path);
+    assert.equal(loaded.nodeId, identity.nodeId);
+    assert.ok(loaded.signingPubkey.equals(identity.signingPubkey));
+    assert.ok(loaded.encryptionPubkey.equals(identity.encryptionPubkey));
+    // Exactly the cap proceeds: the honest file padded with
+    // trailing whitespace to 65,536 bytes still loads whole.
+    const atCap = Buffer.concat([
+      honest,
+      Buffer.alloc(65_536 - honest.length, 0x20),
+    ]);
+    assert.equal(atCap.length, 65_536);
+    writeFileSync(path, atCap);
+    assert.equal(Identity.load(path).nodeId, identity.nodeId);
+    // One byte past is refused on the stat, unread, with the
+    // exact size and cap named -- and the file is never modified,
+    // trimmed or overwritten, by load or by loadOrCreateIdentity
+    // minting a fresh identity over it.
+    const overCap = Buffer.concat([atCap, Buffer.from(" ")]);
+    writeFileSync(path, overCap);
+    const refusal = {
+      name: "Error",
+      message:
+        `invalid identity file: ${path} ` +
+        "(65537 bytes, over the 65536-byte cap)",
+    };
+    assert.throws(() => Identity.load(path), refusal);
+    assert.ok(readFileSync(path).equals(overCap));
+    assert.throws(() => loadOrCreateIdentity(path), refusal);
+    assert.ok(readFileSync(path).equals(overCap));
+  });
+});
+
+check("persistence: many-block identity within the cap refused on the count", () => {
+  withTempDir((dir) => {
+    const path = join(dir, "identity.pem");
+    const identity = Identity.generate("A");
+    identity.save(path);
+    const honest = readFileSync(path);
+    // 200 honest copies fit the cap (some 47,600 bytes) and carry
+    // 400 perfectly valid key blocks: refused on the block count,
+    // which load() judges before any crypto parsing. The refusal
+    // message is the same one a bad block earns, so no black-box
+    // case can witness the order itself -- it holds by
+    // construction in identity.mjs, and this pins the outcome.
+    const many = Buffer.concat(Array(200).fill(honest));
+    assert.ok(many.length <= 65_536);
+    writeFileSync(path, many);
+    assert.throws(() => Identity.load(path), {
+      message: `invalid identity file: ${path}`,
+    });
+    assert.ok(readFileSync(path).equals(many));
+    // Zero, one and three blocks are the same refusal, and the
+    // two-block behavior is untouched: the honest blocks swapped
+    // (X25519 first) are still not an identity.
+    const [signing, encryption] = honest
+      .toString("utf8")
+      .split("-----END PRIVATE KEY-----")
+      .map((part) => part.trim())
+      .filter((block) => block)
+      .map((block) => `${block}\n-----END PRIVATE KEY-----\n`);
+    const refused = [
+      "",
+      " \n",
+      signing,
+      signing + encryption + signing,
+      encryption + signing,
+    ];
+    for (const text of refused) {
+      writeFileSync(path, text, "utf8");
+      assert.throws(() => Identity.load(path), {
+        message: `invalid identity file: ${path}`,
+      });
+    }
+    writeFileSync(path, signing + encryption, "utf8");
+    assert.equal(Identity.load(path).nodeId, identity.nodeId);
+  });
+});
+
+check("persistence: missing identity file is ENOENT, and loadOrCreate mints it", () => {
+  withTempDir((dir) => {
+    const path = join(dir, "identity.pem");
+    assert.throws(
+      () => Identity.load(path),
+      (error) => error?.code === "ENOENT",
+    );
+    const created = loadOrCreateIdentity(path);
+    assert.equal(Identity.load(path).nodeId, created.nodeId);
+    assert.equal(loadOrCreateIdentity(path).nodeId, created.nodeId);
+  });
+});
+
+check("node and routing errors bound an untrusted token at 64 characters", () => {
+  // JavaScript lets a caller fill a number-shaped parameter with
+  // a long string; the message keeps 64 characters and the true
+  // total, and a short value is spelled exactly as always.
+  const a = new MeshNode({ name: "A" });
+  const b = new MeshNode({ name: "B" });
+  assert.throws(() => a.sendLocation(b.nodeId, "n".repeat(70), 0), {
+    message:
+      "latitude out of range: " + "n".repeat(64) + "... (70 characters total)",
+  });
+  assert.throws(() => a.sendLocation(b.nodeId, 0, "w".repeat(65)), {
+    message:
+      "longitude out of range: " + "w".repeat(64) + "... (65 characters total)",
+  });
+  assert.throws(() => linkCostForQuality(1.5), {
+    message: "reception ratio must be between 0 and 1, got 1.5",
+  });
+  assert.throws(() => linkCostForQuality("r".repeat(70)), {
+    message:
+      "reception ratio must be between 0 and 1, got " +
+      "r".repeat(64) +
+      "... (70 characters total)",
+  });
+  assert.throws(
+    () => new RouteTable(a.nodeId, { maxSeenDestinations: "m".repeat(70) }),
+    {
+      message:
+        "maxSeenDestinations must be >= 1, got " +
+        "m".repeat(64) +
+        "... (70 characters total)",
+    },
+  );
+  // The interop harness answers an unknown command with a
+  // retained error string, not a throw: bounded the same way,
+  // over its real stdin/stdout lines.
+  const harness = join(
+    dirname(fileURLToPath(import.meta.url)),
+    "interop-harness.mjs",
+  );
+  const run = spawnSync(process.execPath, [harness, "T"], {
+    input:
+      JSON.stringify({ cmd: "c".repeat(70) }) +
+      "\n" +
+      JSON.stringify({ cmd: "quit" }) +
+      "\n",
+    encoding: "utf8",
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(
+    JSON.parse(run.stdout.split("\n")[0]).error,
+    "unknown cmd: " + "c".repeat(64) + "... (70 characters total)",
+  );
 });
 
 console.log(`\n${checks} checks passed`);

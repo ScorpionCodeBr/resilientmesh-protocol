@@ -59,6 +59,56 @@ DEFAULT_BLOCK_S = 300.0
 #: (least recently active unblocked origin forgotten first).
 DEFAULT_MAX_TRACKED_SENDERS = 1_024
 
+#: Most characters of an untrusted token an error message may quote.
+#: A peer (or a hostile file) chooses tokens like JSON keys, packet
+#: types and CBOR map keys, and quoting one raw let a frame inside
+#: every byte cap mint a 400,000-character exception (measured
+#: Dec/2026) for every log, retained ``last_load_error`` and
+#: terminal the message reached. 64 characters identify any honest
+#: token -- the longest real one is a 64-character node_id -- and
+#: the total length still says how much was left out.
+MAX_ERROR_TOKEN_CHARS = 64
+
+
+def error_token(token: str, *, quote: bool = False) -> str:
+    """An untrusted token as an error message may quote it.
+
+    At most ``MAX_ERROR_TOKEN_CHARS`` characters the token is
+    rendered exactly as it always was (``repr`` when ``quote``,
+    raw otherwise), so every honest message stays byte-identical.
+    Past that, only the first 64 characters appear, with the same
+    quoting, followed by ``... (<N> characters total)``.
+    """
+    if len(token) <= MAX_ERROR_TOKEN_CHARS:
+        return repr(token) if quote else token
+    head = token[:MAX_ERROR_TOKEN_CHARS]
+    rendered = repr(head) if quote else head
+    return f"{rendered}... ({len(token)} characters total)"
+
+
+def error_repr(value) -> str:
+    """``repr(value)`` bounded like :func:`error_token`, for a wire
+    field that was supposed to be a number or a small map and
+    arrived as whatever the sender chose. Strings and byte strings
+    count their own characters; anything else counts the characters
+    of its ``repr``. A short value renders exactly as ``repr``."""
+    if isinstance(value, str):
+        return error_token(value, quote=True)
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) <= MAX_ERROR_TOKEN_CHARS:
+            return repr(value)
+        return (
+            f"{repr(bytes(value[:MAX_ERROR_TOKEN_CHARS]))}... "
+            f"({len(value)} characters total)"
+        )
+    rendered = repr(value)
+    if len(rendered) <= MAX_ERROR_TOKEN_CHARS:
+        return rendered
+    return (
+        f"{rendered[:MAX_ERROR_TOKEN_CHARS]}... "
+        f"({len(rendered)} characters total)"
+    )
+
 
 class RateLimiter:
     """Per-origin sliding-window rate limiter with a temporary block.

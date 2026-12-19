@@ -10,6 +10,31 @@ import kotlin.math.pow
 // Byte helpers shared by the wire modules.
 // ---------------------------------------------------------------------------
 
+/** Most characters of an untrusted token an error message echoes. */
+internal const val MAX_ERROR_TOKEN_CHARACTERS = 64
+
+/**
+ * An untrusted token as an error message may echo it: whole at
+ * [MAX_ERROR_TOKEN_CHARACTERS] characters or fewer, so a short
+ * token's message is byte-identical to echoing it raw, and past
+ * that the first 64 characters followed by
+ * `... (<N> characters total)`. Without this a peer (or a hostile
+ * store file) chose the length of the exception message -- a
+ * duplicated store key of 2,000,000 characters was retained whole
+ * in `PacketStore.lastLoadError`, measured on the JVM -- and every
+ * log line and warning built from it paid that length again.
+ * Characters are Unicode code points, so a surrogate pair is
+ * never split at the boundary. Local paths, numbers and tokens
+ * already capped before their message are not routed through
+ * here.
+ */
+internal fun errorToken(token: String): String {
+    val total = token.codePointCount(0, token.length)
+    if (total <= MAX_ERROR_TOKEN_CHARACTERS) return token
+    val end = token.offsetByCodePoints(0, MAX_ERROR_TOKEN_CHARACTERS)
+    return token.substring(0, end) + "... ($total characters total)"
+}
+
 /** Lowercase hex of these bytes (like Python `bytes.hex()`). */
 fun ByteArray.toHex(): String {
     val hex = CharArray(size * 2)
@@ -142,7 +167,7 @@ internal fun CborValue.Map.requireExactIntKeys(
         throw IllegalArgumentException(
             "$frame keys must be exactly $required" +
                 (if (optional != null) " plus optional $optional" else "") +
-                ", got $keys",
+                ", got ${errorToken(keys.toString())}",
         )
     }
 }
@@ -518,7 +543,7 @@ object Cbor {
                         // reference rejects it too
                         // (allow_duplicate_keys=False).
                         if (!seenKeys.add(k)) {
-                            throw IllegalArgumentException("duplicate CBOR map key: $k")
+                            throw IllegalArgumentException("duplicate CBOR map key: ${errorToken(k.toString())}")
                         }
                         val v = readValue(depth + 1)
                         entries.add(k to v)

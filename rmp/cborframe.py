@@ -31,6 +31,8 @@ from typing import Any
 
 import cbor2
 
+from rmp.limits import error_repr, error_token
+
 #: Deepest container nesting a frame may carry. Real RMP frames
 #: nest a handful of levels; 64 is generous headroom, and it is the
 #: bound the Android decoder enforces.
@@ -189,7 +191,48 @@ def loads_frame(raw: bytes) -> Any:
         allow_indefinite=False,
         max_depth=MAX_FRAME_DEPTH,
     )
-    value = decoder.decode()
+    try:
+        value = decoder.decode()
+    except Exception as exc:
+        bounded = _bounded_decode_error(exc)
+        if bounded is exc:
+            raise
+        # From None: the original quotes the whole token, so
+        # chaining it would print in a traceback exactly what
+        # bounding the message kept out.
+        raise bounded from None
     if stream.read():
         raise ValueError("trailing bytes after CBOR frame")
     return value
+
+
+def _bounded_decode_error(exc: Exception) -> Exception:
+    """A ``cbor2`` decode error with any sender token bounded.
+
+    The one decode error that quotes input is the duplicate map
+    key (``error decoding map: Duplicate map key: <repr>``; tags,
+    the other door to a quoted token, are refused before decoding),
+    and a packet frame inside every byte cap could mint a
+    400,000-character exception through it (measured Dec/2026).
+    The key is recovered from the quoted ``repr`` so a short key's
+    message stays byte-identical and a long one is truncated with
+    its true total (see :func:`rmp.limits.error_repr`); a ``repr``
+    that does not read back as a literal is bounded as rendered
+    text instead. Every other error passes through untouched.
+    """
+    message = str(exc)
+    marker = "Duplicate map key: "
+    head, found, rendered = message.partition(marker)
+    if not found:
+        return exc
+    import ast
+
+    try:
+        key = ast.literal_eval(rendered)
+    except (SyntaxError, ValueError):
+        bounded = error_token(rendered)
+    else:
+        bounded = error_repr(key)
+    if head + marker + bounded == message:
+        return exc
+    return ValueError(head + marker + bounded)

@@ -48,6 +48,7 @@
 import {
   MAX_CONTROL_FRAME_BYTES,
   MAX_WIRE_COUNTER,
+  boundedErrorToken,
   decodeCbor,
   decodeRouteUpdate,
   encodeRouteUpdate,
@@ -108,7 +109,7 @@ export function linkCostForQuality(receptionRatio) {
     return LINK_COST;
   if (!(receptionRatio >= 0 && receptionRatio <= 1))
     throw new RangeError(
-      `reception ratio must be between 0 and 1, got ${receptionRatio}`,
+      `reception ratio must be between 0 and 1, got ${boundedErrorToken(receptionRatio)}`,
     );
   if (receptionRatio <= 0) return MAX_LINK_COST;
   return Math.min(MAX_LINK_COST, Math.ceil(LINK_COST / receptionRatio));
@@ -172,7 +173,7 @@ export class RouteTable {
   ) {
     if (!Number.isInteger(maxSeenDestinations) || maxSeenDestinations < 1)
       throw new RangeError(
-        `maxSeenDestinations must be >= 1, got ${maxSeenDestinations}`,
+        `maxSeenDestinations must be >= 1, got ${boundedErrorToken(maxSeenDestinations)}`,
       );
     this.ownNodeId = ownNodeId;
     this.expiryMs = expiryMs;

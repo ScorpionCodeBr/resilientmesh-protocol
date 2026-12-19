@@ -150,6 +150,7 @@ from rmp.cborframe import (
     loads_frame,
     wire_counter_in_range,
 )
+from rmp.limits import error_repr
 from rmp.presence import LINK_QUALITY_WINDOW
 
 # CBOR map keys of a route-update frame (see the module docstring).
@@ -927,9 +928,13 @@ def decode_route_update(raw: bytes) -> RouteUpdate:
             or metric < 0
             or metric > INFINITY_METRIC
         ):
-            raise ValueError(f"route entry metric out of range: {metric!r}")
+            raise ValueError(
+                f"route entry metric out of range: {error_repr(metric)}"
+            )
         if not wire_counter_in_range(seqno):
-            raise ValueError(f"route entry seqno out of range: {seqno!r}")
+            raise ValueError(
+                f"route entry seqno out of range: {error_repr(seqno)}"
+            )
         dest = dest_raw.hex()
         if dest in seen_dests:
             raise ValueError(f"route update lists {dest} twice")

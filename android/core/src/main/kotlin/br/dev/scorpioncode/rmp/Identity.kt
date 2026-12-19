@@ -33,6 +33,13 @@ import java.util.Base64
 // `Crypto.x25519PublicKeyFromSeed`).
 // ---------------------------------------------------------------------------
 
+/** Most bytes an identity file may carry and still be read: an
+ * honest file is two PKCS#8 PEM blocks, 238 bytes, so 65,536 is
+ * generous headroom for whitespace, never a protocol value. Past
+ * it [Identity.load] refuses the file unread and untouched -- the
+ * same cap in all four implementations. */
+const val MAX_IDENTITY_FILE_BYTES = 65_536L
+
 class Identity(
     val signingKeyPair: KeyPair,
     val encryptionKeyPair: KeyPair,
@@ -78,10 +85,10 @@ class Identity(
         // it to 0600 before any key material lands in it, fsync, then
         // rename over the target. Writing the target in place (the
         // old code) truncated it first: a crash or battery death
-        // mid-save left a torn identity file, and MeshService answers
-        // an unreadable identity by silently generating a new one —
-        // the phone would come back with a different node_id and the
-        // field test would read it as a discovery failure. The
+        // mid-save left a torn identity file, and an unreadable
+        // identity is an error MeshService reports, never silently
+        // replaced — the phone would not come back at all until the
+        // file was restored. The
         // rename also replaces a pre-existing target wholesale, so a
         // target that was world-readable does not keep its old
         // permissions, and a symlink target is replaced, not followed.
@@ -147,7 +154,38 @@ class Identity(
             // and silently regenerate the identity on every start.
             // (Inference from the platform API levels, not a phone
             // measurement.)
-            val data = String(Files.readAllBytes(path), Charsets.US_ASCII)
+            // The length, before a single byte is read: without a
+            // cap a hand-grown or hostile file was read and split
+            // whole at startup, however large, only to be refused
+            // for not holding exactly two blocks (5,000 copies of
+            // an honest file, 1,190,000 bytes, and a ~10 MB file
+            // were both paid whole, measured on the JVM). Past
+            // MAX_IDENTITY_FILE_BYTES the file is refused unread,
+            // unparsed and unmodified -- never trimmed or
+            // overwritten here, because its content was never
+            // examined; exactly the cap loads. Files.size is a
+            // Java 7 API, present on every runtime this core runs
+            // on (the app's minSdk is 33), and a missing file
+            // throws NoSuchFileException here exactly as the read
+            // below always did.
+            val fileBytes = Files.size(path)
+            if (fileBytes > MAX_IDENTITY_FILE_BYTES) {
+                throw IllegalArgumentException(
+                    "invalid identity file: $path " +
+                        "($fileBytes bytes, over the $MAX_IDENTITY_FILE_BYTES-byte cap)",
+                )
+            }
+            val bytes = Files.readAllBytes(path)
+            // The file may have grown between the size and the
+            // read; what was actually read is held to the same cap
+            // before any of it is parsed.
+            if (bytes.size > MAX_IDENTITY_FILE_BYTES) {
+                throw IllegalArgumentException(
+                    "invalid identity file: $path " +
+                        "(${bytes.size} bytes, over the $MAX_IDENTITY_FILE_BYTES-byte cap)",
+                )
+            }
+            val data = String(bytes, Charsets.US_ASCII)
             val blocks = data.split("-----END PRIVATE KEY-----")
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }

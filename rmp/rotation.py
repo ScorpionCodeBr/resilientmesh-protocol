@@ -81,6 +81,7 @@ import cbor2
 
 from rmp import crypto
 from rmp.cborframe import has_exact_keys, loads_frame
+from rmp.limits import error_repr
 
 # CBOR map keys of a rotation frame (see the module docstring).
 _ROT_MARKER = 1
@@ -325,9 +326,11 @@ class RotationAnnouncement:
             or not isinstance(timestamp_us, int)
             or timestamp_us <= 0
         ):
-            raise ValueError(f"rotation timestamp out of range: {timestamp_us!r}")
+            raise ValueError(
+                f"rotation timestamp out of range: {error_repr(timestamp_us)}"
+            )
         if isinstance(ttl, bool) or not isinstance(ttl, int):
-            raise ValueError(f"rotation TTL out of range: {ttl!r}")
+            raise ValueError(f"rotation TTL out of range: {error_repr(ttl)}")
         if ttl < 0 or ttl > MAX_KEY_FRAME_TTL:
             raise ValueError(f"rotation TTL out of range: {ttl}")
         if not isinstance(signature, bytes) or len(signature) != 64:
@@ -559,10 +562,10 @@ class Revocation:
             or timestamp_us <= 0
         ):
             raise ValueError(
-                f"revocation timestamp out of range: {timestamp_us!r}"
+                f"revocation timestamp out of range: {error_repr(timestamp_us)}"
             )
         if isinstance(ttl, bool) or not isinstance(ttl, int):
-            raise ValueError(f"revocation TTL out of range: {ttl!r}")
+            raise ValueError(f"revocation TTL out of range: {error_repr(ttl)}")
         if ttl < 0 or ttl > MAX_KEY_FRAME_TTL:
             raise ValueError(f"revocation TTL out of range: {ttl}")
         if not isinstance(signature, bytes) or len(signature) != 64:

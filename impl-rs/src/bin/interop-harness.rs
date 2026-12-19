@@ -84,7 +84,7 @@ use std::time::Duration;
 
 use rmp_wire::node::{DeliveryResult, Encryption, MeshNode, NodeOptions, ReliableOptions};
 use rmp_wire::transport::TcpNodeLink;
-use rmp_wire::{canonical_json, from_hex, parse_json_strict, to_hex, Value};
+use rmp_wire::{bounded_error_token, canonical_json, from_hex, parse_json_strict, to_hex, Value};
 
 fn text_map(pairs: Vec<(&str, Value)>) -> Value {
     Value::Map(
@@ -604,6 +604,6 @@ fn handle(
             *quit = true;
             Ok(vec![("status", Value::Text("bye".to_string()))])
         }
-        other => Err(format!("unknown cmd: {other}")),
+        other => Err(format!("unknown cmd: {}", bounded_error_token(other))),
     }
 }
