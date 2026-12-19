@@ -73,6 +73,7 @@ import {
 import { SimulatedMedium, WIFI_DIRECT } from "./transport.mjs";
 import {
   CborFloat,
+  MAX_FRAGMENTED_PACKET_BYTES,
   Packet,
   REASSEMBLY_MAX_CONCURRENT,
   REASSEMBLY_MAX_TOTAL_BYTES,
@@ -542,15 +543,28 @@ check("forged, tampered and malformed frames are dropped silently", () => {
 
 check("oversized packet frame rejected at receiver cap", () => {
   assert.equal(MAX_PACKET_BYTES, 1_000_000);
-  const { node: a, frames } = capturingNode({ name: "A" });
+  const identity = Identity.generate("A");
+  const { node: a, frames } = capturingNode({ name: "A", identity });
   const { node: b, frames: out } = capturingNode({ name: "B" });
   // A validly signed packet whose encoded frame exceeds the cap:
   // rejected as malformed, before parsing/verifying, so nothing
-  // is delivered and nothing is relayed back out.
-  const oversized = a.sendText(b.nodeId, "x".repeat(1_100_000));
+  // is delivered and nothing is relayed back out. The send APIs
+  // refuse to mint one now (the send-size caps below), so it is
+  // assembled directly — a genuine packet's fields, a giant
+  // text, re-signed with the origin's own key — the way a sender
+  // that does not enforce the caps would put it on the air. The
+  // receiver assertion is exactly what it always was.
+  const seed = a.sendText(b.nodeId, "seed");
+  const oversized = new Packet({
+    ...seed,
+    payload: { encrypted: false, text: "x".repeat(1_100_000) },
+    signature: null,
+  });
+  oversized.signature = identity.sign(oversized.signingBytes());
+  const oversizedFrame = oversized.toCbor();
   assert.equal(oversized.verify(), true);
-  assert.ok(frames[0].length > 1_000_000);
-  assert.equal(b.receive(frames[0]), "invalid");
+  assert.ok(oversizedFrame.length > 1_000_000);
+  assert.equal(b.receive(oversizedFrame), "invalid");
   assert.equal(b.inbox.length, 0);
   assert.equal(out.length, 0);
   // A large but under-cap valid packet is still delivered whole.
@@ -8704,6 +8718,403 @@ check("node and routing errors bound an untrusted token at 64 characters", () =>
     JSON.parse(run.stdout.split("\n")[0]).error,
     "unknown cmd: " + "c".repeat(64) + "... (70 characters total)",
   );
+});
+
+// -- originated send-size caps (SPEC sections 2.2 and 6.5) --------
+//
+// A send nobody can receive is refused with a clear error naming
+// the size and the cap — never truncated, never stored. The
+// cheap stage says "at least N bytes" (a lower bound on the user
+// strings' lengths, before any encryption or signing); the exact
+// stage names the true encoded CBOR size. That wording is what
+// lets these checks pin which stage refused, with no timing
+// assertion on a shared machine.
+function sizeRefusal(cap, { atLeast = false, size = null } = {}) {
+  return (error) => {
+    assert.ok(error instanceof RangeError, String(error));
+    assert.match(
+      error.message,
+      new RegExp(
+        `packet would be ${atLeast ? "at least " : ""}` +
+          `${size ?? "\\d+"} bytes encoded, over the ${cap}-byte limit`,
+      ),
+    );
+    if (!atLeast) assert.doesNotMatch(error.message, /at least/);
+    return true;
+  };
+}
+
+check("send size cap: exact encoded cap accepted, one byte past refused", () => {
+  const T = 1_700_000_000_000;
+  const now = () => T;
+  const b = new MeshNode({ name: "B", now });
+  // Calibrate from a probe's real encoded length, not a copied
+  // overhead: 900,000 ASCII characters spell their CBOR length
+  // in the same five bytes the near-cap text will, and every
+  // other field (ids, proof, timestamp, 64-byte signature) is
+  // the same size on the same clock, so the probe's overhead is
+  // the exact packet's overhead.
+  const { node: probe } = capturingNode({ name: "probe", now });
+  const probePacket = probe.sendText(b.nodeId, "x".repeat(900_000));
+  const overhead = probePacket.toCbor().length - 900_000;
+  const exactText = "x".repeat(MAX_PACKET_BYTES - overhead);
+
+  const { node: a, frames } = capturingNode({ name: "A", now });
+  const exact = a.sendText(b.nodeId, exactText);
+  assert.equal(exact.toCbor().length, 1_000_000);
+  assert.equal(frames[0].length, 1_000_000);
+  // Exactly the receiver cap too: delivered whole, not refused
+  // by either side.
+  assert.equal(b.receive(frames[0]), "delivered");
+  assert.equal(b.inbox[0].text, exactText);
+
+  // One ASCII character more is one encoded byte more. Its
+  // length alone is still under the cap, so this is the exact
+  // stage refusing, with the true size — and nothing stored,
+  // marked seen or transmitted.
+  const seenBefore = a._seen.size;
+  assert.throws(
+    () => a.sendText(b.nodeId, `${exactText}x`),
+    sizeRefusal(1_000_000, { size: 1_000_001 }),
+  );
+  assert.equal(a.pending.length, 0);
+  assert.equal(a._seen.size, seenBefore);
+  assert.equal(frames.length, 1);
+  // The node is unharmed: an honest send still goes out.
+  a.sendText(b.nodeId, "still here");
+  assert.equal(frames.length, 2);
+});
+
+check("send size cap: encrypted, broadcast, SOS, location and giant inputs", () => {
+  const T = 1_700_000_000_000;
+  const now = () => T;
+  const { node: a, frames } = capturingNode({ name: "A", now });
+  const b = new MeshNode({ name: "B", now });
+  const refused = (fn, checkError) => {
+    const framesBefore = frames.length;
+    assert.throws(fn, checkError);
+    assert.equal(frames.length, framesBefore);
+    assert.equal(a.pending.length, 0);
+    assert.equal(a._seen.size, 0);
+  };
+
+  // Encrypted: a text calibrated to fill the cap exactly when
+  // plain (a probe's real encoded length, as above) crosses it
+  // under the envelope — ephemeral key, nonce and tag — so the
+  // exact stage refuses it, its length alone still under the cap.
+  const { node: probe } = capturingNode({ name: "probe", now });
+  const plainOverhead =
+    probe.sendText(b.nodeId, "x".repeat(900_000)).toCbor().length - 900_000;
+  refused(
+    () =>
+      a.sendText(b.nodeId, "x".repeat(MAX_PACKET_BYTES - plainOverhead), {
+        recipientEncKey: b.encryptionPubkey,
+      }),
+    sizeRefusal(1_000_000),
+  );
+  // Broadcast counts category and text together: neither string
+  // is near the cap alone, their sum plus overhead is past it.
+  refused(
+    () => a.sendBroadcast("x".repeat(500_000), "c".repeat(499_950)),
+    sizeRefusal(1_000_000),
+  );
+  // An official announcement under a giant category is refused
+  // by the cheap stage, category included in the bound.
+  refused(
+    () => a.sendOfficialAnnouncement("hi", "c".repeat(1_000_000)),
+    sizeRefusal(1_000_000, { atLeast: true, size: 1_000_002 }),
+  );
+  // SOS and a location note answer to the same exact gate.
+  refused(() => a.sendSos("x".repeat(999_950)), sizeRefusal(1_000_000));
+  refused(
+    () => a.sendLocation(b.nodeId, 0, 0, "n".repeat(999_950)),
+    sizeRefusal(1_000_000),
+  );
+  // A payment memo was already bounded; a giant one is refused
+  // on its length alone, with the memo error it always earned.
+  refused(
+    () => a.sendPaymentIntent(b.nodeId, 100, "BRL", "m".repeat(2_000_000)),
+    /memo must be a string of at most 1000 UTF-8 bytes/,
+  );
+  // The giant input: 20,000,000 characters refused by the cheap
+  // stage — "at least" is the proof no packet was encrypted,
+  // encoded or signed to learn it — plain and encrypted alike.
+  const giant = "x".repeat(20_000_000);
+  refused(
+    () => a.sendText(b.nodeId, giant),
+    sizeRefusal(1_000_000, { atLeast: true, size: 20_000_000 }),
+  );
+  refused(
+    () =>
+      a.sendText(b.nodeId, giant, { recipientEncKey: b.encryptionPubkey }),
+    sizeRefusal(1_000_000, { atLeast: true, size: 20_000_000 }),
+  );
+  // Multibyte text is judged in encoded bytes, not characters:
+  // 400,000 three-byte characters are under the cap in length
+  // and over it on the wire. The lower bound never refused a
+  // deliverable packet; the exact stage catches this one.
+  refused(
+    () => a.sendText(b.nodeId, "☂".repeat(400_000)),
+    sizeRefusal(1_000_000),
+  );
+  // Honest sends on every one of those APIs still go out.
+  a.sendSos("help");
+  a.sendBroadcast("water here", "alert");
+  a.sendLocation(b.nodeId, -15.5, -47.25, "here");
+  a.sendPaymentIntent(b.nodeId, 100, "BRL", "thanks");
+  assert.equal(frames.length, 4);
+});
+
+await checkAsync(
+  "send size cap: reliable LoRa path capped at 15104, best-effort is not",
+  async () => {
+    const T = 1_700_000_000_000;
+    const now = () => T;
+    const b = new MeshNode({ name: "B", now });
+    assert.equal(MAX_FRAGMENTED_PACKET_BYTES, 15_104);
+    // Calibrate the exact fragmented packet from a probe, as
+    // above: 1,000 ASCII characters and the near-cap text spell
+    // their CBOR length in the same three bytes.
+    const { node: probe } = capturingNode({ name: "probe", now });
+    const overhead =
+      probe.sendText(b.nodeId, "x".repeat(1_000)).toCbor().length - 1_000;
+    const exactText = "x".repeat(MAX_FRAGMENTED_PACKET_BYTES - overhead);
+
+    // No frame size set: sendReliable defaults to the 200-byte
+    // LoRa frame, so this packet really takes the fragmented
+    // path. Nobody answers, so one attempt sends every fragment
+    // and the packet is stored, honestly.
+    const { node: a, frames } = capturingNode({ name: "A", now });
+    const { packet, result } = await a.sendTextReliable(b.nodeId, exactText, {
+      ackWaitMs: 0,
+      maxAttempts: 1,
+    });
+    assert.equal(packet.toCbor().length, 15_104);
+    assert.equal(result.fragmentsSent, 128);
+    assert.equal(frames.length, 128);
+    assert.ok(frames.every((frame) => frame.length <= 200));
+    assert.equal(result.stored, true);
+    assert.equal(a.pending.length, 1);
+
+    // One byte past, on the same path: the exact stage refuses
+    // before the store, the tracker and the air. A plainly
+    // oversized text is refused by the cheap stage instead.
+    await assert.rejects(
+      () => a.sendTextReliable(b.nodeId, `${exactText}x`, { ackWaitMs: 0 }),
+      sizeRefusal(15_104, { size: 15_105 }),
+    );
+    await assert.rejects(
+      () => a.sendTextReliable(b.nodeId, "x".repeat(20_000), { ackWaitMs: 0 }),
+      sizeRefusal(15_104, { atLeast: true, size: 20_000 }),
+    );
+    assert.equal(a.pending.length, 1); // only the exact packet
+    assert.equal(frames.length, 128);
+    assert.equal(a._ackTracker.size, 0);
+
+    // The condition is the path, not the API name: with a frame
+    // the packet fits in, the same 20,000 characters are
+    // best-effort under the general cap and go out whole.
+    const { node: wide, frames: wideFrames } = capturingNode({
+      name: "wide",
+      now,
+    });
+    const bestEffort = await wide.sendTextReliable(
+      b.nodeId,
+      "x".repeat(20_000),
+      { ackWaitMs: 0, maxFrameBytes: 1_000_000 },
+    );
+    assert.match(bestEffort.result.note, /fits one frame/);
+    assert.equal(wideFrames.length, 1);
+    assert.ok(wideFrames[0].length > 15_104);
+
+    // A packet handed to sendReliable directly answers to the
+    // same cap: a unicast past 15,104 on the fragmented path is
+    // refused before sending or storing, while a broadcast of
+    // the same size stays best-effort, as it always was.
+    const { node: maker } = capturingNode({ name: "maker", now });
+    const unicast = maker.sendText(b.nodeId, "x".repeat(20_000));
+    const broadcast = maker.sendBroadcast("x".repeat(20_000));
+    const { node: c, frames: cFrames } = capturingNode({ name: "C", now });
+    await assert.rejects(
+      () => c.sendReliable(unicast, { ackWaitMs: 0 }),
+      sizeRefusal(15_104, { size: unicast.toCbor().length }),
+    );
+    assert.equal(cFrames.length, 0);
+    assert.equal(c.pending.length, 0);
+    assert.equal(c._seen.size, 0);
+    const sent = await c.sendReliable(broadcast, { ackWaitMs: 0 });
+    assert.match(sent.note, /broadcast: sent best-effort/);
+    assert.equal(cFrames.length, 1);
+  },
+);
+
+check("fragment size cap: exact accepted, one past refused before copying", () => {
+  // Exactly 128 x 118 at the default frame size: 128 fragments,
+  // each inside one frame, reassembling byte for byte.
+  const data = Buffer.from(
+    Array.from({ length: 15_104 }, (_, i) => i % 251),
+  );
+  const fragments = fragmentBytes(data, "ab".repeat(16));
+  assert.equal(fragments.length, 128);
+  assert.ok(fragments.every((frame) => frame.length <= 200));
+  assert.deepEqual(
+    Buffer.concat(fragments.map((frame) => decodeFragment(frame).chunk)),
+    data,
+  );
+  // One byte past is refused on the length alone, naming the
+  // size and the cap. No black-box case can witness that the
+  // copy and the slicing never ran — the order holds by
+  // construction in fragmentBytes, where the length is judged
+  // before Buffer.from — so this pins the refusal itself; the
+  // measured 100 MB numbers are in the round report.
+  assert.throws(
+    () => fragmentBytes(Buffer.alloc(15_105, 7), "ab".repeat(16)),
+    /cannot fragment 15105 bytes, over the 15104-byte limit \(128 fragments of 118 bytes\)/,
+  );
+  // A custom smaller frame inside the cap keeps its behavior:
+  // small data shrinks its chunks to fit, and data whose smaller
+  // chunks no longer fit 128 fragments earns the fragment-count
+  // refusal it always did.
+  const small = fragmentBytes(Buffer.alloc(1_000, 7), "ab".repeat(16), {
+    maxBytes: 80,
+  });
+  assert.ok(small.length > 1);
+  assert.ok(small.every((frame) => frame.length <= 80));
+  assert.throws(
+    () =>
+      fragmentBytes(Buffer.alloc(15_104, 7), "ab".repeat(16), {
+        maxBytes: 100,
+      }),
+    /packet needs 149 fragments, over the limit of 128/,
+  );
+});
+
+check("neighbor table refuses a directly assembled overlong name", () => {
+  const T = 1_700_000_000_000;
+  const identity = Identity.generate("B");
+  // Directly assembled and genuinely signed: the sender's own
+  // beacon fits its name to 32 characters, and the wire decoder
+  // caps only the whole 200-byte frame, so 33 ASCII characters
+  // really do arrive inside one frame for the table to judge.
+  const beacon = (name, counter) => {
+    const fields = {
+      signing_pubkey: identity.signingPubkey,
+      encryption_pubkey: identity.encryptionPubkey,
+      counter,
+      timestamp_us: T * 1000,
+      name,
+    };
+    const signingBytes = encodeCbor(
+      new Map([
+        [1, "RMP-BEACON"],
+        [2, fields.signing_pubkey],
+        [3, fields.encryption_pubkey],
+        [4, counter],
+        [5, fields.timestamp_us],
+        [6, name],
+      ]),
+    );
+    return encodeBeacon({ ...fields, signature: identity.sign(signingBytes) });
+  };
+  const overlong = beacon("n".repeat(33), 1);
+  assert.ok(overlong.length <= 200);
+  assert.equal(decodeBeacon(overlong).verify(), true);
+
+  const a = new MeshNode({ name: "A", now: () => T });
+  // "invalid" is this node's documented receive() word for a
+  // malformed frame; the refusal changes nothing — no neighbor,
+  // and no rate-limiter clock for the sender.
+  assert.equal(a.receive(overlong), "invalid");
+  assert.equal(a.neighbors.size, 0);
+  assert.equal(a._lastAcceptedBeacon.size, 0);
+
+  // Exactly 32 characters is accepted at once, on the same
+  // clock — had the refusal advanced the accepted-beacon clock,
+  // the 500 ms gap would refuse this too. Counted in code
+  // points: 31 ASCII characters and one astral character are 32
+  // characters in 33 UTF-16 units, filling the frame exactly.
+  const exactName = `${"n".repeat(31)}\u{1F600}`;
+  assert.equal([...exactName].length, 32);
+  assert.equal(exactName.length, 33);
+  const exact = beacon(exactName, 2);
+  assert.equal(exact.length, 200);
+  assert.equal(a.receive(exact), "beacon");
+  assert.equal(a.neighbors.get(identity.nodeId).name, exactName);
+});
+
+check("too big for the fragmenting profile: skipped and stored, never a throw", () => {
+  const T = 1_700_000_000_000;
+  const now = () => T;
+  // The general cap is profile-independent, so 20,000 characters
+  // is a deliverable packet that one 200-byte fragmenting profile
+  // cannot carry (past 15,104 encoded bytes). The profile is
+  // skipped, nobody is reached, and the existing store logic
+  // queues it honestly — no throw out of the send, after marking
+  // or anywhere else. This node carries one profile at a time
+  // (maxFrameBytes plus the transmit callbacks), so "another
+  // profile" in this simulation is the large-frame wiring below,
+  // not a second simultaneous one.
+  const a = new MeshNode({ name: "A", now, maxFrameBytes: 200 });
+  const b = new MeshNode({ name: "B", now });
+  linkNodes(a, b);
+  const text = "x".repeat(20_000);
+  const packet = a.sendText(b.nodeId, text);
+  assert.ok(packet.toCbor().length > MAX_FRAGMENTED_PACKET_BYTES);
+  assert.equal(packet.verify(), true);
+  assert.equal(b.inbox.length, 0);
+  assert.equal(a.isQueued(packet.packet_id), true);
+  assert.equal(a.pending.length, 1);
+  // A retry on the same profile is the same honest nothing: no
+  // throw, nothing sent, the packet still queued.
+  assert.deepEqual(a.retryPending(), []);
+  assert.equal(a.pending.length, 1);
+  assert.equal(b.inbox.length, 0);
+  // With a large-frame profile wired in instead, the stored
+  // packet goes out whole and is delivered.
+  a.maxFrameBytes = null;
+  assert.deepEqual(a.retryPending(), [packet.packet_id]);
+  assert.equal(a.pending.length, 0);
+  assert.equal(b.inbox.length, 1);
+  assert.equal(b.inbox[0].text, text);
+
+  // Relay and retry answer the same way. A wide origin puts a
+  // 20,000-character unicast on the air; a 200-byte relay cannot
+  // fragment it onward, so receive() stores it instead of
+  // throwing, and its retry leaves it queued.
+  const { node: origin, frames } = capturingNode({ name: "origin", now });
+  const destination = new MeshNode({ name: "destination", now });
+  origin.sendText(destination.nodeId, text);
+  const { node: relay, frames: relayFrames } = capturingNode({
+    name: "relay",
+    now,
+    maxFrameBytes: 200,
+  });
+  assert.equal(relay.receive(frames[0]), "stored");
+  assert.equal(relayFrames.length, 0);
+  assert.equal(relay.pending.length, 1);
+  assert.deepEqual(relay.retryPending(), []);
+  assert.equal(relay.pending.length, 1);
+  // A broadcast relay keeps the existing relay rule: delivered
+  // locally, not stored by the relay, and still no throw.
+  origin.sendBroadcast(text);
+  assert.equal(relay.receive(frames[1]), "relayed");
+  assert.equal(relay.inbox.length, 1);
+  assert.equal(relay.pending.length, 1); // only the unicast
+  assert.equal(relayFrames.length, 0);
+
+  // Inside the fragment cap but past a smaller custom frame's
+  // 128 fragments is the same skipped profile, not a throw:
+  // fragmentBytes itself still refuses both, as the check above
+  // pins; the transmit path is what absorbs it.
+  const { node: narrow, frames: narrowFrames } = capturingNode({
+    name: "narrow",
+    now,
+    maxFrameBytes: 100,
+  });
+  const narrowPacket = narrow.sendText(b.nodeId, "x".repeat(14_000));
+  assert.ok(narrowPacket.toCbor().length <= MAX_FRAGMENTED_PACKET_BYTES);
+  assert.equal(narrowFrames.length, 0);
+  assert.equal(narrow.isQueued(narrowPacket.packet_id), true);
 });
 
 console.log(`\n${checks} checks passed`);

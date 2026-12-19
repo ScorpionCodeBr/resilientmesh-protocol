@@ -427,6 +427,24 @@ class NeighborTable(
 
     @Synchronized
     fun update(beacon: Beacon, now: Long? = null): String {
+        // Defense in depth, like the counter below: the wire decoder
+        // refuses a name past MAX_BEACON_NAME_LEN code points first,
+        // but a directly assembled Beacon must not plant one either
+        // -- the table would hold (and hand every neighbor listing)
+        // a name no wire frame could carry, of whatever length the
+        // caller built. Refused before the rate limiter and the
+        // signature check, changing nothing: not the neighbor, not
+        // the rate-limiter clock, not the link-quality window. The
+        // count is code points, as in the decoder; a UTF-16 length
+        // past twice the cap is past it in code points too (at most
+        // two units each), so a giant name is refused from its
+        // length alone, without scanning it. Exactly the cap is
+        // accepted, emoji included.
+        if (beacon.name.length > 2 * MAX_BEACON_NAME_LEN ||
+            beacon.name.codePointLength() > MAX_BEACON_NAME_LEN
+        ) {
+            return "name-too-long"
+        }
         // Defense in depth (see MAX_WIRE_COUNTER): the wire decoder
         // refuses an out-of-range counter first, but a directly built
         // Beacon must not plant one either -- a negative counter in

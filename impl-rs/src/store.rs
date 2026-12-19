@@ -1724,11 +1724,19 @@ mod tests {
         // cap 3. Four valid unexpired entries (old/mid/new plus a
         // future stored_at) exceed the cap by one; one entry is
         // already expired and three are malformed (bad packet,
-        // string stored_at, negative attempts).
+        // string stored_at, negative attempts). The sample is
+        // truncated to milliseconds, as in
+        // `future_stored_at_clamp_persisted_at_load_expiry_survives_restart`:
+        // the store clock is whole milliseconds, so a sub-millisecond
+        // sample sat past the clamped value whenever the load landed
+        // in the same millisecond it sampled, and the window
+        // assertion below flaked on a clamp that was exactly right.
+        // The window still binds at the store's own resolution.
         let now_before = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs_f64();
+            .as_millis() as f64
+            / 1000.0;
         let entry = |packet: &Packet, stored_at: Value, attempts: i128| {
             Value::Map(vec![
                 (

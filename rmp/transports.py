@@ -375,7 +375,10 @@ TCP_FRAME_DEADLINE_S = 30.0
 class LoopbackTCPTransport:
     """A real TCP server on 127.0.0.1:port.
 
-    Each message is a frame: 4 bytes (length, big-endian) + packet JSON.
+    Each message is a frame: 4 bytes (length, big-endian) + one wire
+    frame -- a packet as JSON or, when only CBOR fits the frame cap,
+    as CBOR (the node auto-detects the encoding on receipt), or a
+    control frame.
     There is no persistent connection: each send opens a connection,
     sends the frame and closes — simple and sufficient for v0.1. The
     receiver calls the node's `on_receive` (on its own thread; the node

@@ -2236,6 +2236,13 @@ pub const FRAGMENT_PAYLOAD_BYTES: usize = 118;
 /// Hard cap on fragments per packet: 128 x 118 = 15,104 bytes of
 /// encoded packet. Anything larger is a file transfer, not a message.
 pub const MAX_FRAGMENTS_PER_PACKET: usize = 128;
+/// Largest encoded packet fragmentation can carry: 15,104 bytes.
+/// `fragment_bytes` refuses anything longer before copying or
+/// slicing it, and the reliable send path caps originated packets
+/// at the same bound, so a sender is told plainly instead of
+/// minting a packet no fragment round could ever deliver.
+pub const MAX_FRAGMENTED_PACKET_BYTES: usize =
+    MAX_FRAGMENTS_PER_PACKET * FRAGMENT_PAYLOAD_BYTES;
 /// Hard cap on the total size of one reassembled packet (bytes).
 pub const MAX_REASSEMBLED_BYTES: usize = 1_000_000;
 /// Reassembler limits (SPEC 6.5): simultaneous incomplete
@@ -2365,8 +2372,11 @@ pub fn needs_fragmentation(data: &[u8], max_bytes: usize) -> bool {
 /// fragments are returned anyway, as in the Python reference).
 /// Data that already fits is returned as a single fragment —
 /// callers that only fragment when needed check
-/// `needs_fragmentation` first. Empty data and packets needing
-/// more than `MAX_FRAGMENTS_PER_PACKET` fragments are errors.
+/// `needs_fragmentation` first. Empty data is an error, data over
+/// `MAX_FRAGMENTED_PACKET_BYTES` is refused by length before any
+/// of it is copied or sliced (never truncated), and within that
+/// cap a smaller frame cap that would need more than
+/// `MAX_FRAGMENTS_PER_PACKET` fragments is still an error.
 pub fn fragment_bytes(
     data: &[u8],
     packet_id: &str,
@@ -2376,6 +2386,20 @@ pub fn fragment_bytes(
 ) -> Result<Vec<Vec<u8>>> {
     if data.is_empty() {
         return fail("cannot fragment empty data");
+    }
+    // The byte cap first, on the length alone: chunking a huge
+    // packet just to count the chunks built one slice per 118
+    // bytes before the fragment-count error below could fire
+    // (a 100 MB packet collected some 847,000 slices, measured
+    // Dec/2026). Exactly the cap still fragments at the default
+    // chunk size; one byte past it is refused whole.
+    if data.len() > MAX_FRAGMENTED_PACKET_BYTES {
+        return fail(format!(
+            "packet is {} bytes, over the {MAX_FRAGMENTED_PACKET_BYTES}-byte \
+             fragmentation cap ({MAX_FRAGMENTS_PER_PACKET} fragments of \
+             {FRAGMENT_PAYLOAD_BYTES} bytes)",
+            data.len()
+        ));
     }
     let mut chunk_size = FRAGMENT_PAYLOAD_BYTES;
     loop {
@@ -3958,6 +3982,81 @@ mod tests {
         assert!(fragment_bytes(b"", packet_id, MAX_FRAGMENT_BYTES, None, None).is_err());
         let huge = vec![0u8; MAX_FRAGMENTS_PER_PACKET * FRAGMENT_PAYLOAD_BYTES + 1];
         assert!(fragment_bytes(&huge, packet_id, MAX_FRAGMENT_BYTES, None, None).is_err());
+    }
+
+    #[test]
+    fn fragment_bytes_cap_exact_accepted_one_past_refused_before_copying() {
+        assert_eq!(MAX_FRAGMENTED_PACKET_BYTES, 15_104);
+        let packet_id = "0123456789abcdef0123456789abcdef";
+        let destination = "ab".repeat(32);
+        // Exactly the cap at the default frame size: 128 fragments,
+        // every one inside the LoRa frame, joining back to the
+        // packet byte for byte.
+        let data: Vec<u8> = (0..MAX_FRAGMENTED_PACKET_BYTES)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let frames = fragment_bytes(
+            &data,
+            packet_id,
+            MAX_FRAGMENT_BYTES,
+            Some(&destination),
+            Some(5),
+        )
+        .unwrap();
+        assert_eq!(frames.len(), MAX_FRAGMENTS_PER_PACKET);
+        assert!(frames.iter().all(|frame| frame.len() <= MAX_FRAGMENT_BYTES));
+        let mut joined = Vec::new();
+        for frame in &frames {
+            joined.extend_from_slice(&decode_fragment(frame).unwrap().chunk);
+        }
+        assert_eq!(joined, data);
+        // One byte past it, and a giant packet, are refused by
+        // length alone — the error names the exact size and the
+        // cap, and no fragment of a truncated packet exists. The
+        // refusal precedes the chunking loop in the code, so the
+        // giant case copies and slices nothing; that order is what
+        // this pins, not a timing.
+        for size in [MAX_FRAGMENTED_PACKET_BYTES + 1, 10_000_000] {
+            let error = fragment_bytes(
+                &vec![7u8; size],
+                packet_id,
+                MAX_FRAGMENT_BYTES,
+                Some(&destination),
+                Some(5),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(&size.to_string()), "{error}");
+            assert!(error.contains("15104"), "{error}");
+        }
+        // A larger frame cap does not widen the bound: the chunk
+        // and the fragment count are the protocol's, not the
+        // transport's.
+        assert!(fragment_bytes(
+            &vec![7u8; MAX_FRAGMENTED_PACKET_BYTES + 1],
+            packet_id,
+            usize::MAX,
+            None,
+            None,
+        )
+        .is_err());
+        // Within the cap a smaller custom frame keeps the old
+        // behavior: the chunk shrinks until the frames fit, and a
+        // frame so small that even the cap-sized packet would need
+        // more than 128 fragments is still the fragment-count
+        // error, not a silent truncation.
+        let small = &data[..2_000];
+        let frames = fragment_bytes(small, packet_id, 150, Some(&destination), Some(5)).unwrap();
+        assert!(frames.iter().all(|frame| frame.len() <= 150));
+        let mut joined = Vec::new();
+        for frame in &frames {
+            joined.extend_from_slice(&decode_fragment(frame).unwrap().chunk);
+        }
+        assert_eq!(joined, small);
+        let error = fragment_bytes(&data, packet_id, 150, Some(&destination), Some(5))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("fragments"), "{error}");
     }
 
     #[test]

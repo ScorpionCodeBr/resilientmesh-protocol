@@ -3002,6 +3002,79 @@ limiting against DoS; no PKI/automatic key exchange.
   vector tests, demo ALL SCENARIOS PASSED; the `:app` module was
   edited but not compiled -- no Android SDK on this machine -- and
   Kotlin live interop was not re-run, declared).
+* **A message nobody can receive is refused at the send API, in all
+  four languages (Dec/2026):** the previous entries' D3, with its
+  decision recorded rather than slipped in (SPEC sections 2.2 and
+  6.5), simulation only, shared loaded machine, indicative. The
+  decision: refuse with a clear error naming the size and the cap,
+  never truncate (silent corruption), never accept and then drop or
+  store (silent loss, and an undeliverable packet polluting
+  store-and-forward). (1) Every general originated API caps the
+  encoded CBOR packet at exactly 1,000,000 bytes -- the receiver
+  cap, profile-independent -- and a reliable send that will actually
+  take the fragmented LoRa path, and the fragment function itself,
+  answer to 15,104 (128 x 118). Exactly a cap is sent, one byte past
+  refused, nothing stored or marked seen or sent; a hand-built
+  reliable packet meets the same exact gate (encoded once to measure
+  it, no cheap stage), and the Python CLI prints the refusal and
+  keeps running. Two stages: a string-length lower bound before
+  encrypting, copying or signing, worded as a bound, then the real
+  CBOR length with a placeholder 64-byte signature before signing.
+  Measured: fragmenting 100 MB fell from about 209 ms to 0.009 ms in
+  Python, about 327-502 ms of CPU to about 0.03-0.09 ms in
+  JavaScript, 1.35 ms to under 0.5 us in Rust (release), and 20 MB
+  from about 142 ms to 0.026 ms in Kotlin; a 20,000,000-character
+  send, once accepted and stored in about 318 ms in Python, emitted
+  as a 20,000,196-byte frame in about 243-304 ms of CPU in
+  JavaScript, 888 ms minimum plain and 3.4 s encrypted in Rust, and
+  signed and stored in about 1,180 ms in Kotlin, is now refused by
+  length in about 0.04-0.9 ms. The honest price is one extra CBOR
+  encode per originated packet (a small Python message about 0.87 to
+  1.01 ms, noisy, the extra encode about 49 us; a near-cap Rust
+  packet about 5.8 to 9.1 ms minimum, declared). A deliverable
+  general send too big for one fragmenting profile never throws:
+  Python, JavaScript and Kotlin skip that profile and queue it
+  honestly (the last two once threw out of a general send), while
+  Rust was already error-tolerant and hands the whole frame to the
+  caller's transport to judge -- same no-throw outcome, not identical
+  code. (2) The boundary exposed a real transport loss: Python's
+  real loopback TCP sent JSON-or-nothing, so a packet within the cap
+  as CBOR but past it as JSON was dropped by the receiver while the
+  socket write could still count the peer reached. It now falls back
+  to CBOR like the simulated profiles, and sends nothing, reaching
+  nobody, when neither encoding fits. JavaScript and Rust needed no
+  fix -- both nodes are CBOR-first before their TCP links see a frame
+  -- and that is now proved, not assumed, by a cap-sized packet
+  crossing real loopback TCP in each; the Kotlin core has no TCP.
+  (3) The two smaller named residuals close too: a directly
+  assembled beacon name past 32 code points is refused before the
+  rate limit and signature, changing nothing -- Python and Kotlin's
+  table answers `name-too-long`, JavaScript and Rust already refused
+  it at the node gate as invalid (their decoders cap only the
+  200-byte frame), tests added, status words deliberately not
+  claimed identical -- and the flaky Rust store test
+  (`malformed_store_entries_dropped_load_capped_and_clamped`) now
+  samples at the store's millisecond resolution, 100/100 runs green,
+  the window assertion unweakened. Parity by three new
+  behavioral-matrix cases, 272/272 cells (68 cases). Honest limits,
+  in the SPEC in full: a custom frame smaller than 200 bytes can
+  still refuse inside 15,104 on fragment count; Python caps by a
+  LoRa-named profile's presence, so a custom LoRa-named frame larger
+  than 15,104 still answers to 15,104, where Kotlin has no such case
+  (LoRa-like is at most 200 bytes), JavaScript judges by size, and
+  Rust's reliable text API is defined over fragments whatever is
+  wired; a queue file written before the caps may hold an oversized
+  packet on its old retry path; and Kotlin's relay re-encode
+  (`encodeForTransport`) can still throw uncaught -- the named next
+  queue item. The payment queue's batch API stays an open scope
+  decision, neither implemented nor rejected here. Simulation only
+  -- no radio claim (1,032 Python tests outside the interop suites plus 23
+  Python/JavaScript/Rust interop tests, 88 JS wire checks + 159 node
+  checks + 15 transport checks, 498 Kotlin `:core` tests on the JVM,
+  202 Rust library tests + 48 vector tests, demo ALL SCENARIOS
+  PASSED, all re-run on the merged tree; the `:app` module was not
+  compiled -- no Android SDK on this machine -- and Kotlin live
+  interop was not re-run, declared).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

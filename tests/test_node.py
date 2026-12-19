@@ -933,7 +933,19 @@ def test_oversized_packet_frame_rejected_at_receiver_cap():
     assert MAX_PACKET_BYTES == 1_000_000
     sender = make_node("Sender")
     receiver = make_node("Receiver")
-    oversized = sender.send_text(receiver.node_id, "x" * 1_100_000)
+    # Assembled and signed directly, not through send_text: the send
+    # APIs now refuse an over-cap packet before signing it (see
+    # tests/test_send_size_caps.py), so only a hand-built packet --
+    # another implementation's, or an attacker's -- can still put
+    # these bytes in front of a receiver. The receiver assertion is
+    # the one this test always made, unchanged.
+    oversized = Packet(
+        type=PacketType.TEXT,
+        origin=sender.node_id,
+        origin_pubkey=sender.identity.public_key_bytes,
+        destination=receiver.node_id,
+        payload={"encrypted": False, "text": "x" * 1_100_000},
+    ).sign(sender.identity.sign)
     frame = oversized.to_bytes()
     assert len(frame) > 1_000_000
     assert receiver.receive(frame, from_node=sender.node_id) == "invalid"

@@ -423,6 +423,24 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test.mjs", "error messages bound an untrusted token at 64 characters"),
         "Rust": (f"{RS}/lib.rs", "long_untrusted_error_tokens_are_truncated_with_the_exact_total"),
     },
+    "send size cap: exact encoded cap accepted, one byte past refused": {
+        "Python": (f"{PY}/test_send_size_caps.py", "test_send_size_cap_exact_encoded_cap_accepted_one_byte_past_refused"),
+        "Kotlin": (f"{KT}/SendSizeCapsTest.kt", "send size cap exact encoded cap accepted one byte past refused"),
+        "JavaScript": (f"{JS}/test-node.mjs", "send size cap: exact encoded cap accepted, one byte past refused"),
+        "Rust": (f"{RS}/node.rs", "send_size_cap_exact_encoded_cap_accepted_one_byte_past_refused"),
+    },
+    "fragment size cap: exact accepted, one past refused before copying": {
+        "Python": (f"{PY}/test_send_size_caps.py", "test_fragment_bytes_cap_exact_accepted_one_past_refused_before_copying"),
+        "Kotlin": (f"{KT}/SendSizeCapsTest.kt", "fragment size cap exact accepted one past refused before copying"),
+        "JavaScript": (f"{JS}/test-node.mjs", "fragment size cap: exact accepted, one past refused before copying"),
+        "Rust": (f"{RS}/lib.rs", "fragment_bytes_cap_exact_accepted_one_past_refused_before_copying"),
+    },
+    "neighbor table refuses a directly assembled overlong name": {
+        "Python": (f"{PY}/test_send_size_caps.py", "test_neighbor_table_refuses_directly_assembled_overlong_name"),
+        "Kotlin": (f"{KT}/SendSizeCapsTest.kt", "neighbor table refuses a directly assembled overlong name"),
+        "JavaScript": (f"{JS}/test-node.mjs", "neighbor table refuses a directly assembled overlong name"),
+        "Rust": (f"{RS}/node.rs", "neighbor_table_refuses_directly_assembled_overlong_name"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]

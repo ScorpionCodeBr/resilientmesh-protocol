@@ -48,6 +48,7 @@ from rmp.fragment import (
     DEFAULT_MAX_CONCURRENT as DEFAULT_REASSEMBLY_MAX_CONCURRENT,
     DEFAULT_MAX_TOTAL_BYTES as DEFAULT_REASSEMBLY_MAX_TOTAL_BYTES,
     DEFAULT_TIMEOUT_SECONDS as DEFAULT_REASSEMBLY_TIMEOUT_S,
+    MAX_FRAGMENTED_PACKET_BYTES,
     FragmentReassembler,
     decode_fragment,
     fragment_bytes,
@@ -121,6 +122,7 @@ from rmp.store import (
 from rmp.transports import (
     LOOPBACK,
     LORA,
+    MAX_TCP_FRAME_BYTES,
     LoopbackTCPTransport,
     SimulatedMedium,
     TransportProfile,
@@ -420,6 +422,127 @@ def _encode_for_profile(
         return packet.to_cbor()
     except Exception:
         return None
+
+
+def _encode_for_tcp(packet: Packet, json_raw: bytes | None) -> bytes | None:
+    """The wire bytes for `packet` on the real loopback TCP
+    transport, or None when no encoding of it can be received.
+
+    The same fallback `_encode_for_profile` gives the simulated
+    profiles, which real TCP used to miss: it sent the JSON form
+    or nothing, while the TCP receiver drops a frame past
+    MAX_TCP_FRAME_BYTES at its header and `receive` drops a packet
+    past MAX_PACKET_BYTES. A packet within the cap as CBOR but
+    past it as JSON -- exactly what the send-size caps below admit
+    at their boundary -- was therefore lost on the wire, and the
+    socket write could still succeed, so the destination counted
+    as reached and the packet left store-and-forward without
+    arriving anywhere. A packet JSON cannot spell at all
+    (`json_raw` is None) never rode TCP either.
+
+    JSON stays when it fits, so the ordinary path is unchanged;
+    otherwise CBOR rides when it fits -- the receiver auto-detects
+    the encoding by the first byte (`Packet.from_bytes`, which
+    both `_on_tcp_receive` and `receive` go through), and the
+    signature verifies in both. When neither fits, or CBOR cannot
+    be produced, None: the caller sends nothing over TCP and
+    counts nobody reached there, so the router stores the packet
+    like any whose destination was not reached, instead of a
+    doomed frame reporting success. The cap is the smaller of the
+    frame cap and the receiver cap (both 1,000,000 today), because
+    a frame either one drops is a frame not worth sending."""
+    cap = min(MAX_TCP_FRAME_BYTES, MAX_PACKET_BYTES)
+    if json_raw is not None and len(json_raw) <= cap:
+        return json_raw
+    try:
+        cbor = packet.to_cbor()
+    except Exception:
+        return None
+    return cbor if len(cbor) <= cap else None
+
+
+# Send-size caps on originated packets. The decision is to refuse
+# with a clear error, never to truncate (that would silently corrupt
+# the message) and never to accept and then drop or store (silent
+# loss, and an undeliverable packet polluting store-and-forward).
+# Both caps are on the ENCODED CBOR packet, the compact encoding:
+# the JSON form of these packets is never smaller (field names,
+# hex, base64), and every transport falls back to CBOR when JSON
+# does not fit -- the simulated profiles in `_encode_for_profile`,
+# real loopback TCP in `_encode_for_tcp` -- so the CBOR size is
+# the size that decides whether anyone can receive the packet at
+# all.
+#
+# * General originated packets: at most MAX_PACKET_BYTES (1,000,000)
+#   bytes of CBOR, exactly the SPEC 2.2 receiver cap (and the Wi-Fi
+#   Direct/loopback max_payload). A packet past it can never be
+#   received by anyone. The cap is profile-independent -- a default
+#   node has no profiles and still stores what it originates -- so
+#   it states deliverability in the protocol, not the radios this
+#   node happens to have today.
+# * The reliable fragmented LoRa path: at most
+#   MAX_FRAGMENTED_PACKET_BYTES (15,104 = 128 fragments x 118
+#   payload bytes, SPEC 6.5). `fragment_bytes` already refused
+#   past that, but only after the packet was encrypted, signed and
+#   copied; the send APIs now refuse earlier, with the size and
+#   the cap named.
+#
+# Two stages, so a giant input is cheap to refuse and a borderline
+# one is judged exactly: a lower-bound pre-check on the caller's
+# own strings before encrypting, copying or signing anything
+# (`_refuse_user_text_over_cap`), then the real encoded length in
+# the common packet-creation path, measured before signing with a
+# placeholder signature of the real one's length
+# (`Node._create_packet`). A refusal stores nothing and marks
+# nothing seen or sent.
+
+def _send_cap_reason(cap: int) -> str:
+    """Why `cap` is the cap, for the refusal a sender reads."""
+    if cap == MAX_FRAGMENTED_PACKET_BYTES:
+        return " (128 LoRa fragments carry no more)"
+    return " (no receiver accepts a larger packet)"
+
+
+def _refuse_user_text_over_cap(cap: int, *values: object) -> None:
+    """Cheap first stage of the send-size cap: refuse when the
+    caller's own strings alone already pass `cap`.
+
+    ``len(str)`` counts code points, and a string's UTF-8 encoding
+    is never shorter than that; an encrypted text is no smaller
+    either (the ciphertext is the UTF-8 bytes plus the
+    authentication tag). The sum over the strings a packet carries
+    is therefore a true lower bound on its encoded size, before
+    headers and signature add anything -- so a sum past the cap
+    proves the packet unsendable without encrypting, copying or
+    signing any of it, and a sum within the cap proves nothing
+    (the exact encoded check in ``Node._create_packet`` decides).
+    Non-strings count nothing here: whatever they are, the exact
+    check measures the packet they actually make. Raises
+    ValueError naming the lower bound as such, never as the exact
+    size it is not."""
+    lower_bound = sum(
+        len(value) for value in values if isinstance(value, str)
+    )
+    if lower_bound > cap:
+        raise ValueError(
+            f"message too large to send: at least {lower_bound} bytes "
+            f"encoded, over the {cap}-byte cap"
+            f"{_send_cap_reason(cap)}; nothing was sent or stored -- "
+            "shorten it"
+        )
+
+
+def _refuse_encoded_over_cap(encoded_bytes: int, cap: int) -> None:
+    """Exact second stage of the send-size cap: refuse an encoded
+    CBOR packet past `cap`, naming its real encoded size and the
+    cap. Exactly at the cap is accepted."""
+    if encoded_bytes > cap:
+        raise ValueError(
+            f"message too large to send: {encoded_bytes} bytes "
+            f"encoded, over the {cap}-byte cap"
+            f"{_send_cap_reason(cap)}; nothing was sent or stored -- "
+            "shorten it"
+        )
 
 
 # Canonical packet fields and payload schema (adversarial findings
@@ -1907,13 +2030,32 @@ class Node:
     # -- sending (application) ------------------------------------------------
 
     def _create_packet(
-        self, pkt_type: PacketType, destination: str, payload: dict
+        self,
+        pkt_type: PacketType,
+        destination: str,
+        payload: dict,
+        max_encoded_bytes: int = MAX_PACKET_BYTES,
     ) -> Packet:
         """Build and sign a new packet, with origin = this node.
 
         A revoked node cannot send (see `revoke_self`). The
         destination follows the rotation chain first (v0.7): a message
         to an old address goes to the current one.
+
+        The exact send-size check lives here, in the one path every
+        originated packet takes: the packet is encoded as CBOR with
+        a placeholder 64-byte signature and its real encoded length
+        measured BEFORE signing, so an oversized message is refused
+        (ValueError, exact size and cap named) without a signature
+        over it, and nothing is stored or marked seen or sent. The
+        real Ed25519 signature is 64 bytes too, so signing an
+        accepted packet does not change its size. The default cap
+        is the general one (MAX_PACKET_BYTES); the reliable LoRa
+        path passes the fragmentation cap instead (see
+        `_reliable_send_cap`). A payload CBOR cannot encode at all
+        (a lone surrogate in the text, say) raises here too: such a
+        packet could never take the compact encoding the caps and
+        the LoRa/BLE transports are stated in.
         """
         if self._revoked_self:
             raise RuntimeError("cannot send: this identity was revoked")
@@ -1926,8 +2068,31 @@ class Node:
             destination=self.key_registry.resolve(destination),
             payload=payload,
         )
+        packet.signature = b"\x00" * 64  # the real signature's length
+        _refuse_encoded_over_cap(len(packet.to_cbor()), max_encoded_bytes)
+        packet.signature = None
         packet.sign(self.identity.sign)
         return packet
+
+    def _lora_profile(self) -> TransportProfile | None:
+        """This node's LoRa transport profile, or None."""
+        return next((p for p in self.profiles if p.name == LORA.name), None)
+
+    def _reliable_send_cap(self) -> int:
+        """The send-size cap of a reliable send from this node.
+
+        When the send will actually take the fragmented LoRa path
+        -- a LoRa profile is present and so is a medium, the
+        existing condition in `send_reliable` -- the cap is what
+        fragmentation can carry (MAX_FRAGMENTED_PACKET_BYTES,
+        15,104 bytes of CBOR). Without LoRa or a medium the send is
+        best-effort like any other, and the general 1,000,000-byte
+        cap applies. A packet small enough for one LoRa frame is
+        far under either cap, so the single-frame best-effort case
+        needs no third number at the standard 200-byte frame."""
+        if self._lora_profile() is not None and self.medium is not None:
+            return MAX_FRAGMENTED_PACKET_BYTES
+        return MAX_PACKET_BYTES
 
     def _send(self, packet: Packet) -> set[str]:
         """Originate a packet: mark it as seen (so it is not reprocessed
@@ -2060,8 +2225,16 @@ class Node:
         APIs) — anything else raises ValueError before the
         encryption-key lookup, rotation resolution, store or send,
         so a malformed address never occupies the queue.
+
+        A message whose encoded CBOR packet would pass 1,000,000
+        bytes -- the receiver cap, so nobody could ever receive it
+        -- raises ValueError naming the size and the cap, plain or
+        encrypted alike: refused, never truncated, never stored
+        (see `_refuse_user_text_over_cap`). Exactly at the cap is
+        sent.
         """
         validate_unicast_destination(destination)
+        _refuse_user_text_over_cap(MAX_PACKET_BYTES, text)
         payload = self._text_payload(
             text, self._encryption_key_for(destination, encrypt_to)
         )
@@ -2098,12 +2271,25 @@ class Node:
         key was learned from its beacon and no explicit key is given.
         A malformed destination raises ValueError before anything is
         looked up, stored or sent (see `send_text`).
+
+        Size: when this send will take the fragmented LoRa path (a
+        LoRa profile and a medium are present), an encoded packet
+        over 15,104 bytes -- all 128 fragments can carry -- raises
+        ValueError before encrypting or signing, instead of being
+        signed and copied only for fragmentation to refuse it.
+        Without LoRa or a medium the send is best-effort and the
+        general 1,000,000-byte cap applies (see `_reliable_send_cap`).
+        A refusal stores nothing.
         """
         validate_unicast_destination(destination)
+        cap = self._reliable_send_cap()
+        _refuse_user_text_over_cap(cap, text)
         payload = self._text_payload(
             text, self._encryption_key_for(destination, encrypt_to)
         )
-        packet = self._create_packet(PacketType.TEXT, destination, payload)
+        packet = self._create_packet(
+            PacketType.TEXT, destination, payload, max_encoded_bytes=cap
+        )
         result = self.send_reliable(
             packet, max_attempts=max_attempts, ack_wait_s=ack_wait_s
         )
@@ -2123,15 +2309,26 @@ class Node:
         is created *before* the first transmission: on the simulated
         medium, ACKs arrive synchronously while transmitting, so a
         tracker created afterwards would miss them.
+
+        A hand-built packet passes the same send-size gate as an
+        originated one, before anything is sent or stored: 15,104
+        bytes of CBOR when the fragmented LoRa path will be taken,
+        1,000,000 best-effort (see `_reliable_send_cap`), judged on
+        the packet's real encoded length. There is no cheap string
+        pre-check here -- the packet already exists, its per-type
+        CBOR shape drops payload fields a string sum would count,
+        and a base64 ciphertext is longer than the raw bytes it
+        encodes -- so the exact encoding is the only honest measure.
         """
-        lora = next((p for p in self.profiles if p.name == LORA.name), None)
+        lora = self._lora_profile()
+        cbor = packet.to_cbor()
+        _refuse_encoded_over_cap(len(cbor), self._reliable_send_cap())
         if lora is None or self.medium is None:
             self._send(packet)
             return DeliveryResult(
                 packet.packet_id, False, 0, 0,
                 note="no LoRa transport: sent best-effort, delivery unknown",
             )
-        cbor = packet.to_cbor()
         if not needs_fragmentation(cbor, lora.max_payload_bytes):
             self._send(packet)
             return DeliveryResult(
@@ -2288,9 +2485,11 @@ class Node:
         """Send a location (latitude/longitude) to a node.
 
         A malformed destination raises ValueError before anything is
-        stored or sent (see `send_text`).
+        stored or sent (see `send_text`), and so does a note that
+        takes the encoded packet over the 1,000,000-byte cap.
         """
         validate_unicast_destination(destination)
+        _refuse_user_text_over_cap(MAX_PACKET_BYTES, note)
         # Reject coordinates the wire format itself cannot carry
         # (NaN/Infinity are malformed JSON, SPEC section 2.2) or that
         # are outside WGS84, instead of minting a packet every
@@ -2316,8 +2515,12 @@ class Node:
 
         The SOS has conceptual priority (in v0.1 it is a broadcast like
         any other — queue prioritization is future work), but it already
-        carries optional location for the rescue.
+        carries optional location for the rescue. A message that
+        takes the encoded packet over the 1,000,000-byte cap raises
+        ValueError instead of queueing a distress call nobody could
+        ever receive (see `send_text`).
         """
+        _refuse_user_text_over_cap(MAX_PACKET_BYTES, message)
         payload: dict = {"text": message}
         if latitude is not None and longitude is not None:
             payload["latitude"] = latitude
@@ -2340,8 +2543,12 @@ class Node:
         it locally while still relaying it. Signing the claim does
         not make it official; the receivers' trust lists decide.
         Like an SOS, a broadcast that reaches nobody is queued in
-        store-and-forward and retried when a neighbor appears.
+        store-and-forward and retried when a neighbor appears. Text
+        and category together take the encoded packet over the
+        1,000,000-byte cap only by raising ValueError (see
+        `send_text`); the official announcement shares this path.
         """
+        _refuse_user_text_over_cap(MAX_PACKET_BYTES, text, category)
         packet = self._create_packet(
             PacketType.BROADCAST,
             BROADCAST_DESTINATION,
@@ -2386,8 +2593,14 @@ class Node:
         currency and memo within the local payment bounds (see
         `rmp.payment`); anything else raises ValueError before the
         rotation chain is resolved or anything is stored or sent.
+        The memo is already bounded far under the packet cap, but
+        the intent passes the same send-size gate as every other
+        originated packet: the cheap string pre-check runs before
+        the field validation encodes a giant memo to measure it,
+        and `_create_packet` measures the encoded packet exactly.
         """
         validate_unicast_destination(payee, field="payee")
+        _refuse_user_text_over_cap(MAX_PACKET_BYTES, memo, currency)
         validate_payment_fields(amount_cents, currency, memo)
         # The payee follows the rotation chain, like every other
         # destination: an intent addressed to a retired address
@@ -4538,19 +4751,27 @@ class Node:
                     reached |= self.medium.transmit(
                         self.node_id, profile, profile_raw, packet.packet_id
                     )
-        if self._tcp is not None and raw is not None:
-            # TCP: an address cannot be mapped to a node_id with certainty
-            # (an incoming connection uses an ephemeral port), so we use
-            # an honest heuristic: if we managed to deliver to at least
-            # one TCP peer and the destination has already spoken to us
-            # via TCP before, we count it as reached. See SPEC, section 6.4.
-            sent_ok = False
-            for addr in list(self._tcp_peers):
-                host, port = addr.rsplit(":", 1)
-                if LoopbackTCPTransport.send(host, int(port), raw):
-                    sent_ok = True
-            if sent_ok and packet.destination in self._tcp_known_ids:
-                reached.add(packet.destination)
+        if self._tcp is not None:
+            # Real TCP gets the simulated profiles' fallback (see
+            # `_encode_for_tcp`): JSON when it fits the frame cap,
+            # CBOR when only CBOR does or JSON cannot spell the
+            # packet, and nothing -- nobody counted reached --
+            # when neither encoding can be received.
+            tcp_raw = _encode_for_tcp(packet, raw)
+            if tcp_raw is not None:
+                # TCP: an address cannot be mapped to a node_id with
+                # certainty (an incoming connection uses an ephemeral
+                # port), so we use an honest heuristic: if we managed
+                # to deliver to at least one TCP peer and the
+                # destination has already spoken to us via TCP before,
+                # we count it as reached. See SPEC, section 6.4.
+                sent_ok = False
+                for addr in list(self._tcp_peers):
+                    host, port = addr.rsplit(":", 1)
+                    if LoopbackTCPTransport.send(host, int(port), tcp_raw):
+                        sent_ok = True
+                if sent_ok and packet.destination in self._tcp_known_ids:
+                    reached.add(packet.destination)
         return reached
 
     # -- store-and-forward ---------------------------------------------------

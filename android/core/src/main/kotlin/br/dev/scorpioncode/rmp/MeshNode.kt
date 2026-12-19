@@ -2028,7 +2028,50 @@ class MeshNode(
 
     // -- sending (application) ------------------------------------------------
 
-    private fun createPacket(type: PacketType, destination: String, payload: Map<String, JsonValue>): RmpPacket {
+    /**
+     * The cheap half of the send-size gate: refuse, before anything
+     * is encrypted, copied or signed, a message whose caller-supplied
+     * text ALONE is already past [cap]. The measure is the sum of
+     * [String.length] -- UTF-16 units, read in O(1) per string --
+     * and it is a true lower bound on the encoded CBOR packet, so it
+     * can never refuse a deliverable message: a valid character is
+     * at least as many UTF-8 bytes as UTF-16 units (1 unit is 1-3
+     * bytes, a surrogate pair is 2 units and 4 bytes), a lone
+     * surrogate encodes as the one-byte replacement the platform
+     * UTF-8 encoder writes for it -- exactly its one unit, never
+     * less -- an encrypted text rides as ciphertext no shorter than
+     * its plaintext, and the packet around the text only adds bytes.
+     * What passes here can still be past the cap once encoded
+     * (multibyte text, headers); [createPacket] judges that exactly.
+     * The refusal names the at-least size and the cap, and never
+     * echoes the text.
+     */
+    private fun requireSendTextWithinCap(cap: Int, vararg texts: String) {
+        val atLeast = texts.sumOf { it.length.toLong() }
+        if (atLeast > cap) {
+            throw IllegalArgumentException(
+                "packet too large to send: at least $atLeast bytes encoded, " +
+                    "at most $cap bytes",
+            )
+        }
+    }
+
+    /** The exact half of the send-size gate, on an encoded size. */
+    private fun requireEncodedWithinCap(encodedBytes: Int, cap: Int) {
+        if (encodedBytes > cap) {
+            throw IllegalArgumentException(
+                "packet too large to send: $encodedBytes bytes encoded, " +
+                    "at most $cap bytes",
+            )
+        }
+    }
+
+    private fun createPacket(
+        type: PacketType,
+        destination: String,
+        payload: Map<String, JsonValue>,
+        cap: Int = MAX_PACKET_BYTES,
+    ): RmpPacket {
         // A revoked node cannot send (see `revokeSelf`). The
         // destination follows the rotation chain first (v0.7): a
         // message to an old address goes to the current one.
@@ -2048,6 +2091,21 @@ class MeshNode(
             payload = payload,
             ttlProof = seed,
         )
+        // The exact send-size gate, before signing: the encoded CBOR
+        // packet -- the compact encoding every transport falls back
+        // to, never larger than the JSON spelling here -- measured
+        // with a full-size (64-byte) placeholder signature, exactly
+        // as Beacon.create fits its frame. The default cap is the
+        // receiver cap (SPEC 2.2, MAX_PACKET_BYTES), profile-
+        // independent: a packet every receiver must drop unread is
+        // refused here with its size and the cap, instead of being
+        // signed, transmitted into the void or stored until expiry
+        // as if it might still deliver. Never truncated, and nothing
+        // is stored or marked seen on a refusal -- this runs before
+        // `send`. A reliable LoRa send passes the smaller fragmented
+        // cap (see sendTextReliable). Exactly the cap is accepted:
+        // the receiver refuses only past it.
+        requireEncodedWithinCap(packet.copy(signature = ByteArray(64)).toCbor().size, cap)
         return packet.sign { identity.sign(it) }
     }
 
@@ -2166,6 +2224,7 @@ class MeshNode(
      */
     fun sendText(destination: String, text: String, encryptTo: ByteArray? = null): RmpPacket {
         requireUnicastDestination(destination)
+        requireSendTextWithinCap(MAX_PACKET_BYTES, text)
         val payload = textPayload(text, encryptionKeyFor(destination, encryptTo))
         val packet = createPacket(PacketType.TEXT, destination, payload)
         send(packet)
@@ -2187,8 +2246,26 @@ class MeshNode(
         ackWaitS: Double = DEFAULT_ACK_WAIT_S,
     ): Pair<RmpPacket, DeliveryResult> {
         requireUnicastDestination(destination)
+        // The cap this send will actually meet in `sendReliable`,
+        // judged before encrypting or signing. That path fragments
+        // only when a LoRa-like transport exists AND the packet does
+        // not fit one of its frames -- and a packet that fits one
+        // such frame is at most MAX_FRAGMENT_BYTES bytes, far inside
+        // the fragmented cap, so with a LoRa-like transport present
+        // the fragmented cap refuses exactly the packets the
+        // fragmented path would refuse and no single-frame packet.
+        // Without one the send is best-effort under the receiver cap,
+        // like `sendText`. A LoRa frame smaller than the default may
+        // still carry less than the fragmented cap; `fragmentBytes`
+        // refuses that inside the cap, before anything is marked.
+        val cap = if (transports.any { it.maxPayloadBytes <= MAX_FRAGMENT_BYTES }) {
+            MAX_FRAGMENTED_PACKET_BYTES
+        } else {
+            MAX_PACKET_BYTES
+        }
+        requireSendTextWithinCap(cap, text)
         val payload = textPayload(text, encryptionKeyFor(destination, encryptTo))
-        val packet = createPacket(PacketType.TEXT, destination, payload)
+        val packet = createPacket(PacketType.TEXT, destination, payload, cap)
         return packet to sendReliable(packet, maxAttempts = maxAttempts, ackWaitS = ackWaitS)
     }
 
@@ -2203,14 +2280,25 @@ class MeshNode(
         ackWaitS: Double = DEFAULT_ACK_WAIT_S,
     ): DeliveryResult {
         val lora = transports.firstOrNull { it.maxPayloadBytes <= MAX_FRAGMENT_BYTES }
+        // A hand-built packet meets the same gate an originated one
+        // met in `createPacket`, on its exact encoded CBOR: the
+        // receiver cap when no LoRa-like transport takes it, the
+        // fragmented cap when it actually fragments below. There is
+        // no cheap text pre-check here -- the packet is already
+        // built and signed, and its payload strings are not its
+        // encoded size (an encrypted text is base64 in the payload
+        // and raw bytes on the wire, so a length sum could refuse a
+        // deliverable packet). One encode judges it, before anything
+        // is stored, marked seen or tracked.
+        val cbor = packet.toCbor()
         if (lora == null) {
+            requireEncodedWithinCap(cbor.size, MAX_PACKET_BYTES)
             send(packet)
             return DeliveryResult(
                 packet.packetId, false, 0, 0,
                 note = "no LoRa transport: sent best-effort, delivery unknown",
             )
         }
-        val cbor = packet.toCbor()
         if (!needsFragmentation(cbor, lora.maxPayloadBytes)) {
             send(packet)
             return DeliveryResult(
@@ -2218,6 +2306,12 @@ class MeshNode(
                 note = "packet fits one LoRa frame: sent best-effort, delivery unknown",
             )
         }
+        // The fragmented path, actually taken: past what 128
+        // fragments carry the refusal is the send gate's (size and
+        // cap), early and clear, not a fragment count discovered
+        // after copying. `fragmentBytes` holds the same cap for
+        // every other caller.
+        requireEncodedWithinCap(cbor.size, MAX_FRAGMENTED_PACKET_BYTES)
         val fragments = fragmentBytes(cbor, packet.packetId, lora.maxPayloadBytes, destination = packet.destination, ttl = packet.ttl)
         val total = fragments.size
         // The reliable LoRa path originates the packet here, not via
@@ -2339,6 +2433,7 @@ class MeshNode(
         require(coordinateInRange(longitude, -180.0, 180.0)) {
             "longitude out of range: $longitude"
         }
+        requireSendTextWithinCap(MAX_PACKET_BYTES, note)
         val packet = createPacket(
             PacketType.LOCATION,
             destination,
@@ -2350,6 +2445,7 @@ class MeshNode(
 
     /** Send an SOS as broadcast: every node receives and relays it. */
     fun sendSos(message: String, latitude: Double? = null, longitude: Double? = null): RmpPacket {
+        requireSendTextWithinCap(MAX_PACKET_BYTES, message)
         val payload = LinkedHashMap<String, JsonValue>()
         payload["text"] = message
         if (latitude != null && longitude != null) {
@@ -2375,6 +2471,9 @@ class MeshNode(
      * appears.
      */
     fun sendBroadcast(text: String, category: String = "alert", official: Boolean = false): RmpPacket {
+        // Text and category together: either alone can carry the
+        // packet past the cap, and the category is caller text too.
+        requireSendTextWithinCap(MAX_PACKET_BYTES, text, category)
         val packet = createPacket(
             PacketType.BROADCAST,
             BROADCAST_DESTINATION,
@@ -2431,10 +2530,20 @@ class MeshNode(
         require(amountCents in 1..MAX_PAYMENT_AMOUNT_CENTS) {
             "amountCents must be between 1 and $MAX_PAYMENT_AMOUNT_CENTS, got $amountCents"
         }
-        require(PAYMENT_CURRENCY_REGEX.matches(currency)) {
+        // Lengths first: a giant currency never reaches the regex
+        // and a giant memo is never copied into UTF-8 bytes to be
+        // measured (its UTF-16 length is already a lower bound on
+        // its UTF-8 size, see requireSendTextWithinCap). The memo
+        // bound keeps the whole intent far inside the receiver cap;
+        // `createPacket` still judges the encoded packet exactly,
+        // the same gate as every other send.
+        require(currency.length in 3..8 && PAYMENT_CURRENCY_REGEX.matches(currency)) {
             "currency must be 3 to 8 uppercase letters or digits"
         }
-        require(memo.toByteArray(Charsets.UTF_8).size <= MAX_PAYMENT_MEMO_BYTES) {
+        require(
+            memo.length <= MAX_PAYMENT_MEMO_BYTES &&
+                memo.toByteArray(Charsets.UTF_8).size <= MAX_PAYMENT_MEMO_BYTES,
+        ) {
             "memo must be at most $MAX_PAYMENT_MEMO_BYTES UTF-8 bytes"
         }
         require(validDays.isFinite() && validDays > 0) {
@@ -4864,6 +4973,24 @@ class MeshNode(
      * the directed send fails and the flood fallback above runs
      * unchanged.
      *
+     * A packet one transport cannot fragment — past the
+     * [MAX_FRAGMENTED_PACKET_BYTES] fragmented cap, or inside it
+     * but past what a smaller custom frame's shrunken chunks carry
+     * in 128 fragments — skips that transport only, exactly like a
+     * frame that does not fit (mirrors the Python `_transmit`,
+     * which catches the fragment failure per profile): the other
+     * transports are still tried, and the caller's existing
+     * reached/store logic decides the outcome unchanged (an
+     * originated packet nobody reached, or a unicast whose
+     * destination was not reached, is stored; a relayed broadcast
+     * is not, as before).
+     * A general send under the receiver cap therefore never throws
+     * for being too big for LoRa, and neither does relaying or
+     * retrying a large received packet onto a LoRa-like transport;
+     * only a reliable LoRa send, which exists to fragment, refuses
+     * such a packet up front (see `sendReliable`), and
+     * [fragmentBytes] itself still refuses.
+     *
      * One asymmetry the caller should know: after a failed unicast
      * the flood fallback may or may not have reached the next hop —
      * the transport API cannot report recipients — so the next hop is
@@ -4909,9 +5036,22 @@ class MeshNode(
                 // each fragment is unicast to the next hop; a
                 // fragment whose next hop is unreachable falls back
                 // to broadcasting, like a single-frame packet.
+                // Too big to fragment for this transport (see the
+                // docstring above): skip it, never throw out of a
+                // general send, a relay or a retry — the packet may
+                // still ride another transport, and the caller's
+                // reached/store logic decides the rest. Every refusal
+                // `fragmentBytes` makes is an IllegalArgumentException
+                // (the size cap, the fragment count, a malformed id),
+                // as on the relay-repair path.
+                val fragments = try {
+                    fragmentBytes(raw, packet.packetId, transport.maxPayloadBytes, destination = packet.destination, ttl = packet.ttl)
+                } catch (e: IllegalArgumentException) {
+                    continue // this transport cannot carry it fragmented
+                }
                 var anyUnicastOk = false
                 var anyBroadcastOk = false
-                for (frag in fragmentBytes(raw, packet.packetId, transport.maxPayloadBytes, destination = packet.destination, ttl = packet.ttl)) {
+                for (frag in fragments) {
                     if (route != null && canDirect(transport)) {
                         if (directedSend(transportIndex, transport, frag, route.nextHop)) {
                             anyUnicastOk = true

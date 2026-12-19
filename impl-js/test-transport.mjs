@@ -410,4 +410,41 @@ await check("transport errors bound an untrusted token at 64 characters", async 
   );
 });
 
+await check("loopback TCP: a cap-sized packet crosses in CBOR, never lost as oversized JSON", async () => {
+  // The node encodes before the transport sees a frame, and
+  // encodePacket is CBOR-first for every canonical packet, so a
+  // packet at exactly the 1,000,000-byte CBOR send cap (whose JSON
+  // spelling is past the TCP frame cap) must cross real loopback
+  // TCP whole -- the JavaScript half of the Python reference's
+  // TCP CBOR fallback, proved here rather than assumed.
+  const now = () => 1_700_000_000_000;
+  const b = new MeshNode({ name: "B", now });
+  const probe = new MeshNode({ name: "probe", now });
+  probe.transmit = () => 1;
+  const overhead =
+    probe.sendText(b.nodeId, "x".repeat(900_000)).toCbor().length - 900_000;
+  const exactText = "x".repeat(1_000_000 - overhead);
+  const a = new MeshNode({ name: "A", now });
+  const linkA = new TcpNodeLink(a);
+  const linkB = new TcpNodeLink(b);
+  try {
+    await linkA.listen(0);
+    const portB = await linkB.listen(0);
+    linkA.addPeer(portB, b.nodeId);
+    const packet = a.sendText(b.nodeId, exactText);
+    assert.equal(packet.toCbor().length, 1_000_000);
+    assert.ok(
+      Buffer.byteLength(packet.toJson(), "utf8") > 1_000_000,
+      "JSON spelling must be past the frame cap for this check to mean anything",
+    );
+    await linkA.settled();
+    await waitFor(() => b.inbox.length === 1, "cap-sized packet never crossed TCP");
+    assert.equal(b.inbox[0].text, exactText);
+    assert.equal(a.pending.length, 0);
+  } finally {
+    await linkA.stop();
+    await linkB.stop();
+  }
+});
+
 console.log(`\n${checks} transport checks passed`);

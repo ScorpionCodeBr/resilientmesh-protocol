@@ -185,7 +185,8 @@ use crate::{
     fragment_bytes, iso_to_micros, micros_to_iso, needs_fragmentation, node_id_from_public_key,
     to_hex, ttl_chain_packet_id, verify_signature, Ack, Beacon, Fragment, FragmentReassembler,
     Packet, Revocation, Rotation, RouteEntry, RouteUpdate, Value, MAX_ACK_TTL,
-    MAX_CONCURRENT_REASSEMBLIES, MAX_FRAGMENT_BYTES, MAX_REASSEMBLED_BYTES, MAX_WIRE_COUNTER,
+    MAX_CONCURRENT_REASSEMBLIES, MAX_FRAGMENT_BYTES, MAX_FRAGMENTED_PACKET_BYTES,
+    MAX_REASSEMBLED_BYTES, MAX_WIRE_COUNTER,
     REASSEMBLY_TIMEOUT_MS,
 };
 pub use crate::{
@@ -273,7 +274,14 @@ pub const MAX_DELIVERED_PAYMENT_INTENTS: usize = 10_000;
 /// Receiver packet-size cap: a frame longer than this many bytes
 /// is rejected as malformed (`ReceiveStatus::Invalid`) at the
 /// receive entry, before any parsing or signature verification,
-/// so an oversized frame costs the receiver no decode work.
+/// so an oversized frame costs the receiver no decode work. The
+/// originated send APIs refuse at the same bound, measured on
+/// the encoded CBOR packet (SPEC section 2.2): a sender must
+/// never mint, sign, store or transmit a packet every receiver
+/// is required to drop. Refusal is a clear error naming the size
+/// and the cap — never truncation, never accept-and-drop. The
+/// one tighter path is reliable fragmented delivery, capped at
+/// `MAX_FRAGMENTED_PACKET_BYTES` (see `send_text_reliable`).
 pub const MAX_PACKET_BYTES: usize = 1_000_000;
 pub const MAX_PENDING_PACKETS: usize = crate::store::DEFAULT_MAX_PACKETS;
 pub const MAX_SEEN_PACKETS: usize = 10_000;
@@ -487,6 +495,44 @@ fn validate_unicast_destination(destination: &str) -> NodeResult<()> {
     } else {
         fail("destination must be exactly 64 lowercase hex characters")
     }
+}
+
+// The send-size caps, in two stages. Stage one, here: the
+// caller-supplied strings alone, in exact UTF-8 bytes (`str::len`
+// is already bytes, so this copies and scans nothing). Every one
+// of those bytes reaches the encoded packet at least once —
+// plain text and notes travel as themselves, and an encrypted
+// text's ciphertext is the plaintext plus a tag — so a sum past
+// the cap proves the packet past it too, and a giant input is
+// refused before it is encrypted, copied into a payload or
+// signed. Stage two, in `create_packet`, measures the exact
+// encoded CBOR. The error says "at least" because stage one
+// knows only the floor, and it names that floor and the cap.
+fn refuse_oversized_inputs(inputs: &[&str], cap: usize) -> NodeResult<()> {
+    let floor = inputs
+        .iter()
+        .fold(0usize, |total, input| total.saturating_add(input.len()));
+    if floor > cap {
+        return fail(format!(
+            "packet is at least {floor} bytes, over the {cap}-byte send cap; \
+             nothing was sent"
+        ));
+    }
+    Ok(())
+}
+
+// Stage two's verdict on an exact encoded length, shared by
+// `create_packet` (originated packets, before signing) and
+// `send_reliable` (a hand-built packet, already signed by
+// whoever built it).
+fn refuse_oversized_encoded(encoded_len: usize, cap: usize) -> NodeResult<()> {
+    if encoded_len > cap {
+        return fail(format!(
+            "packet is {encoded_len} bytes encoded, over the {cap}-byte send cap; \
+             nothing was sent"
+        ));
+    }
+    Ok(())
 }
 
 // Canonical packet fields and payload schema (adversarial
@@ -4615,11 +4661,18 @@ impl MeshNode {
 
     // -- sending -------------------------------------------------------
 
+    // `cap` is the send-size cap this packet's path carries:
+    // `MAX_PACKET_BYTES` for the general originated APIs, the
+    // fragmentation bound for a reliable text (see
+    // `send_text_reliable`). Every originated packet type goes
+    // through this one constructor, so the exact stage of the
+    // cap lives here and no send API can forget it.
     fn create_packet(
         &mut self,
         packet_type: &str,
         destination: &str,
         payload: Value,
+        cap: usize,
     ) -> NodeResult<Packet> {
         // A revoked node cannot send (see revoke_self). The
         // destination follows the rotation chain first (SPEC
@@ -4644,8 +4697,27 @@ impl MeshNode {
             ttl_proof: ttl_seed.to_vec(),
             timestamp: micros_to_iso(self.now_ms() as i128 * 1000),
             payload,
-            signature: None,
+            // A placeholder of the real signature's length, so
+            // the size measured below is the size signed after it.
+            signature: Some(vec![0u8; 64]),
         };
+        // Stage two of the send-size cap (stage one refused a
+        // giant input by its string lengths alone): the exact
+        // encoded CBOR, measured before signing. CBOR is the
+        // compact form every originated packet can take — its
+        // id and destination are canonical by construction, and
+        // the transmit path falls back to it on any transport —
+        // and the cap is the receiver's own bound, so exactly
+        // the cap is a packet receivers accept and one byte past
+        // it is refused whole here, with the exact size named.
+        // Nothing is stored, marked seen or transmitted on a
+        // refusal: the caller gets the error and the packet was
+        // never signed. The honest cost is one extra encode of
+        // a packet the transmit path encodes again.
+        let encoded = packet
+            .to_cbor()
+            .map_err(|e| NodeError(e.to_string()))?;
+        refuse_oversized_encoded(encoded.len(), cap)?;
         let signing_bytes = packet
             .signing_bytes()
             .map_err(|e| NodeError(e.to_string()))?;
@@ -4699,7 +4771,12 @@ impl MeshNode {
         destination: &str,
         text: &str,
         encryption: Encryption,
+        cap: usize,
     ) -> NodeResult<Packet> {
+        // Stage one of the send-size cap, before the key lookup
+        // (which prunes neighbors) and before any encryption or
+        // copy: a refusal changes nothing.
+        refuse_oversized_inputs(&[text], cap)?;
         let key = match encryption {
             Encryption::Plain => None,
             Encryption::To(key) => Some(*key),
@@ -4718,7 +4795,7 @@ impl MeshNode {
                 ("text", Value::Text(text.to_string())),
             ]),
         };
-        self.create_packet("TEXT", destination, payload)
+        self.create_packet("TEXT", destination, payload, cap)
     }
 
     /// Send a text message, encrypted end to end or readable
@@ -4726,7 +4803,10 @@ impl MeshNode {
     /// no ACK, no retransmission — see `send_text_reliable` for
     /// the reliable variant. With a frame cap set
     /// (`NodeOptions::max_frame_bytes`) a long text is fragmented
-    /// on send like any other packet.
+    /// on send like any other packet. A packet whose encoded CBOR
+    /// would pass `MAX_PACKET_BYTES` — the receiver's own cap —
+    /// is an error naming the size and the cap, and nothing is
+    /// sent or stored; it is never truncated.
     pub fn send_text(
         &mut self,
         destination: &str,
@@ -4734,7 +4814,8 @@ impl MeshNode {
         encryption: Encryption,
     ) -> NodeResult<Packet> {
         validate_unicast_destination(destination)?;
-        let packet = self.build_text_packet(destination, text, encryption)?;
+        let packet =
+            self.build_text_packet(destination, text, encryption, MAX_PACKET_BYTES)?;
         Ok(self.send(packet))
     }
 
@@ -4759,8 +4840,9 @@ impl MeshNode {
     /// the result says so (`delivered` false,
     /// `attempts` 0, a note): there are no fragments to
     /// retransmit, and nothing to ACK that the sender does not
-    /// already know. A text too long to fragment (over 128
-    /// fragments) is an error and nothing is sent.
+    /// already know. A packet over `MAX_FRAGMENTED_PACKET_BYTES`
+    /// encoded (128 fragments of 118 bytes) is an error naming
+    /// the size and the cap, and nothing is sent or stored.
     pub fn send_text_reliable(
         &mut self,
         destination: &str,
@@ -4769,7 +4851,22 @@ impl MeshNode {
         options: ReliableOptions,
     ) -> NodeResult<(Packet, DeliveryResult)> {
         validate_unicast_destination(destination)?;
-        let packet = self.build_text_packet(destination, text, encryption)?;
+        // The fragmentation bound, from the first stage on. This
+        // destination is a canonical node id and the packet id
+        // is canonical by construction, and the reliable frame
+        // cap is at most the 200-byte LoRa frame — so any packet
+        // past the fragmentation bound would necessarily take
+        // the fragmented path in `send_reliable` and be refused
+        // there. Capping the build at the same bound refuses a
+        // giant text by its length alone, before encryption,
+        // and an over-bound one exactly, before signing, instead
+        // of after both.
+        let packet = self.build_text_packet(
+            destination,
+            text,
+            encryption,
+            MAX_FRAGMENTED_PACKET_BYTES,
+        )?;
         let result = self.send_reliable(packet.clone(), options)?;
         Ok((packet, result))
     }
@@ -4780,7 +4877,12 @@ impl MeshNode {
     /// arrive for a packet nobody is tracking. The packet is
     /// fragmented at the smaller of the node's frame cap and the
     /// 200-byte LoRa frame: reliable delivery is defined over
-    /// fragments, whatever transport the caller wired up.
+    /// fragments, whatever transport the caller wired up. A
+    /// hand-built packet is size-capped like an originated one:
+    /// `MAX_FRAGMENTED_PACKET_BYTES` when it actually takes the
+    /// fragmented path, `MAX_PACKET_BYTES` on the best-effort
+    /// paths, refused with the size and the cap named and
+    /// nothing sent, stored or tracked.
     pub fn send_reliable(
         &mut self,
         packet: Packet,
@@ -4805,6 +4907,27 @@ impl MeshNode {
                 note: note.to_string(),
             }
         };
+        // The send-size cap for a packet this node did not build.
+        // The fragmented path below is capped at the
+        // fragmentation bound on its exact CBOR; a packet that
+        // never reaches it — a broadcast, or one whose id or
+        // destination is not canonical hex — is capped at the
+        // receiver's bound on the frame the transmit path would
+        // actually produce (`encode_packet`: CBOR when the packet
+        // can take it, JSON otherwise, since a non-canonical
+        // packet has no CBOR form to measure). Honest limit: a
+        // packet encodable in neither form has no encoded size,
+        // so it keeps its old path — transmitted to nobody and
+        // queued like any other unreached packet — rather than
+        // gaining a new refusal here. The packet is already in
+        // memory whole, so this stage encodes it once to measure
+        // it; the cheap string-length stage belongs to the APIs
+        // that take strings.
+        if packet.destination == BROADCAST_DESTINATION || !Self::fragmentable(&packet) {
+            if let Some(frame) = encode_packet(&packet) {
+                refuse_oversized_encoded(frame.len(), MAX_PACKET_BYTES)?;
+            }
+        }
         if packet.destination == BROADCAST_DESTINATION {
             return Ok(best_effort(
                 self,
@@ -4829,6 +4952,13 @@ impl MeshNode {
                 "packet fits one frame: sent best-effort, delivery unknown",
             ));
         }
+        // It takes the fragmented path, so the fragmentation
+        // bound is its cap — refused here, plainly, before
+        // `fragment_bytes` (which holds the same bound on its own
+        // for every other caller) and before anything is tracked,
+        // marked or stored. A packet that fits one frame above is
+        // at most the 200-byte frame cap, far under either bound.
+        refuse_oversized_encoded(encoded.len(), MAX_FRAGMENTED_PACKET_BYTES)?;
         let fragments = fragment_bytes(
             &encoded,
             &packet.packet_id,
@@ -4995,12 +5125,13 @@ impl MeshNode {
         if !coordinate_in_range(Some(&Value::Float(longitude)), -180.0, 180.0) {
             return fail(format!("longitude out of range: {longitude}"));
         }
+        refuse_oversized_inputs(&[note], MAX_PACKET_BYTES)?;
         let payload = text_map(vec![
             ("latitude", Value::Float(latitude)),
             ("longitude", Value::Float(longitude)),
             ("note", Value::Text(note.to_string())),
         ]);
-        let packet = self.create_packet("LOCATION", destination, payload)?;
+        let packet = self.create_packet("LOCATION", destination, payload, MAX_PACKET_BYTES)?;
         Ok(self.send(packet))
     }
 
@@ -5017,13 +5148,15 @@ impl MeshNode {
         text: &str,
         location: Option<(f64, f64)>,
     ) -> NodeResult<Packet> {
+        refuse_oversized_inputs(&[text], MAX_PACKET_BYTES)?;
         let mut fields = vec![("text", Value::Text(text.to_string()))];
         if let Some((latitude, longitude)) = location {
             fields.push(("latitude", Value::Float(latitude)));
             fields.push(("longitude", Value::Float(longitude)));
         }
         let payload = text_map(fields);
-        let packet = self.create_packet("SOS", BROADCAST_DESTINATION, payload)?;
+        let packet =
+            self.create_packet("SOS", BROADCAST_DESTINATION, payload, MAX_PACKET_BYTES)?;
         Ok(self.send(packet))
     }
 
@@ -5044,12 +5177,15 @@ impl MeshNode {
         category: &str,
         official: bool,
     ) -> NodeResult<Packet> {
+        // Both strings travel whole, so both count at stage one.
+        refuse_oversized_inputs(&[text, category], MAX_PACKET_BYTES)?;
         let payload = text_map(vec![
             ("text", Value::Text(text.to_string())),
             ("category", Value::Text(category.to_string())),
             ("official", Value::Bool(official)),
         ]);
-        let packet = self.create_packet("BROADCAST", BROADCAST_DESTINATION, payload)?;
+        let packet =
+            self.create_packet("BROADCAST", BROADCAST_DESTINATION, payload, MAX_PACKET_BYTES)?;
         Ok(self.send(packet))
     }
 
@@ -5148,7 +5284,11 @@ impl MeshNode {
         };
         intent.push((Value::Text("signature".to_string()), Value::Text(signature)));
         let payload = text_map(vec![("intent", Value::Map(intent))]);
-        let packet = self.create_packet("PAYMENT_INTENT", &payee, payload)?;
+        // The memo and currency bounds above are this API's cheap
+        // stage; the exact stage in `create_packet` still holds
+        // it to the same receiver cap as every other send.
+        let packet =
+            self.create_packet("PAYMENT_INTENT", &payee, payload, MAX_PACKET_BYTES)?;
         Ok(self.send(packet))
     }
 
@@ -8449,14 +8589,23 @@ mod tests {
         let mut b = plain_node("B", 2);
         // A valid signed packet whose encoded frame exceeds the
         // receiver cap: it parses and verifies on its own, so the
-        // rejection below is the size cap, not malformation.
-        a.send_text(
+        // rejection below is the size cap, not malformation. It is
+        // assembled and signed directly, because this node's own
+        // send APIs now refuse to mint one (the send-size cap) —
+        // the receiver must still hold the line against a sender
+        // that does not.
+        let oversized = signed_schema_packet(
+            &a,
+            "TEXT",
             &b.node_id.clone(),
-            &"x".repeat(1_100_000),
-            Encryption::Plain,
+            text_map(vec![
+                ("encrypted", Value::Bool(false)),
+                ("text", Value::Text("x".repeat(1_100_000))),
+            ]),
+            1,
         )
+        .to_cbor()
         .unwrap();
-        let oversized = a_frames.borrow()[0].clone();
         assert!(oversized.len() > MAX_PACKET_BYTES);
         assert!(Packet::from_bytes(&oversized).unwrap().verify());
         assert_eq!(b.receive(&oversized), ReceiveStatus::Invalid);
@@ -8465,11 +8614,307 @@ mod tests {
         // A large packet still under the cap behaves as before.
         a.send_text(&b.node_id.clone(), &"y".repeat(900_000), Encryption::Plain)
             .unwrap();
-        let under_cap = a_frames.borrow()[1].clone();
+        let under_cap = a_frames.borrow()[0].clone();
         assert!(under_cap.len() <= MAX_PACKET_BYTES);
         assert_eq!(b.receive(&under_cap), ReceiveStatus::Delivered);
         assert_eq!(b.inbox().len(), 1);
         assert_eq!(b.inbox()[0].text.as_deref().map(str::len), Some(900_000));
+    }
+
+    #[test]
+    fn send_size_cap_exact_encoded_cap_accepted_one_byte_past_refused() {
+        let (mut a, _a_frames, _) = capturing_node("A", 1);
+        let b = plain_node("B", 2);
+        // No transmit path, so an accepted packet lands in the
+        // store and a refusal can be shown to change nothing.
+        a.transmit = None;
+        // Calibrate by measurement, not by a hand-counted header:
+        // a probe text in the same CBOR length class as the cap
+        // (both past 65,535 bytes, so the text head is the same
+        // width) at this node's fixed clock, to this destination.
+        // The overhead is then exact for the packet below, whose
+        // id, proof, timestamp and signature are all fixed-width.
+        let probe = a
+            .send_text(&b.node_id.clone(), &"p".repeat(900_000), Encryption::Plain)
+            .unwrap();
+        let overhead = probe.to_cbor().unwrap().len() - 900_000;
+        let exact_text = "x".repeat(MAX_PACKET_BYTES - overhead);
+        let packet = a
+            .send_text(&b.node_id.clone(), &exact_text, Encryption::Plain)
+            .unwrap();
+        assert_eq!(packet.to_cbor().unwrap().len(), 1_000_000);
+        assert!(packet.verify(), "the cap-sized packet is genuinely signed");
+        let pending = a.pending().len();
+        let seen = a.seen.len();
+        let sent = a.sent_packet_ids.len();
+        // One more byte of text is one more encoded byte: refused
+        // whole at the exact stage, size and cap named, never
+        // truncated to fit and never accepted-and-dropped.
+        let error = a
+            .send_text(
+                &b.node_id.clone(),
+                &"x".repeat(MAX_PACKET_BYTES - overhead + 1),
+                Encryption::Plain,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("1000001 bytes encoded"), "{error}");
+        assert!(error.contains("1000000-byte send cap"), "{error}");
+        assert_eq!(a.pending().len(), pending, "a refusal stored a packet");
+        assert_eq!(a.seen.len(), seen, "a refusal marked a packet seen");
+        assert_eq!(a.sent_packet_ids.len(), sent, "a refusal noted a send");
+    }
+
+    #[test]
+    fn send_size_caps_cover_encrypted_broadcast_sos_location_and_giants() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let b = plain_node("B", 2);
+        let key = b.encryption_pubkey();
+        // Encrypted, calibrated the same way as the plain cap: the
+        // ciphertext is the plaintext plus its tag and every other
+        // field is fixed-width, so the probe's overhead is exact
+        // and the refusal is the exact stage, not the cheap floor.
+        let probe = a
+            .send_text(&b.node_id.clone(), &"p".repeat(100_000), Encryption::To(&key))
+            .unwrap();
+        assert!(is_encrypted(&probe));
+        let overhead = probe.to_cbor().unwrap().len() - 100_000;
+        drain(&a_frames);
+        let error = a
+            .send_text(
+                &b.node_id.clone(),
+                &"x".repeat(MAX_PACKET_BYTES - overhead + 1),
+                Encryption::To(&key),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("1000001 bytes encoded"), "{error}");
+        assert!(error.contains("1000000-byte send cap"), "{error}");
+        // A giant input is refused by its length alone, plain or
+        // encrypted: "at least" is the cheap stage speaking, before
+        // any encryption, copy or signature. The floor is UTF-8
+        // bytes, not characters.
+        let giant = "x".repeat(20_000_000);
+        for encryption in [Encryption::Plain, Encryption::To(&key)] {
+            let error = a
+                .send_text(&b.node_id.clone(), &giant, encryption)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("at least 20000000 bytes"), "{error}");
+            assert!(error.contains("1000000-byte send cap"), "{error}");
+        }
+        let error = a
+            .send_text(&b.node_id.clone(), &"é".repeat(600_000), Encryption::Plain)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("at least 1200000 bytes"), "{error}");
+        // Broadcast counts the category with the text; the official
+        // door is the same gate; an SOS under the cap as a string
+        // but over it encoded is the exact stage; a location note
+        // past the cap is the cheap one.
+        let error = a
+            .send_broadcast(&"x".repeat(600_000), &"c".repeat(400_001), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("at least 1000001 bytes"), "{error}");
+        let error = a
+            .send_official_announcement(&"x".repeat(1_000_001), "alert")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("1000000-byte send cap"), "{error}");
+        let error = a.send_sos(&"x".repeat(999_900)).unwrap_err().to_string();
+        assert!(error.contains("bytes encoded"), "{error}");
+        assert!(error.contains("1000000-byte send cap"), "{error}");
+        let error = a
+            .send_sos_at(&"x".repeat(1_000_001), Some((0.0, 0.0)))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("at least 1000001 bytes"), "{error}");
+        let error = a
+            .send_location(&b.node_id.clone(), 0.0, 0.0, &"n".repeat(1_000_001))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("at least 1000001 bytes"), "{error}");
+        // A payment intent cannot reach the cap through its bounded
+        // memo, and a giant memo is refused by length before any
+        // copy; an honest intent still goes out under the same gate.
+        let error = a
+            .send_payment_intent(&b.node_id.clone(), 1500, "BRL", &giant, 7.0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("memo"), "{error}");
+        assert!(drain(&a_frames).is_empty(), "a refusal transmitted");
+        assert!(a.pending().is_empty(), "a refusal stored a packet");
+        a.send_payment_intent(&b.node_id.clone(), 1500, "BRL", "bread", 7.0)
+            .unwrap();
+        assert_eq!(drain(&a_frames).len(), 1);
+        // Honest traffic of every kind above still sends.
+        a.send_broadcast("water at the square", "info", false).unwrap();
+        a.send_sos("help").unwrap();
+        a.send_location(&b.node_id.clone(), 0.0, 0.0, "here").unwrap();
+        assert_eq!(drain(&a_frames).len(), 3);
+    }
+
+    #[test]
+    fn reliable_send_cap_is_the_fragmentation_bound_only_on_the_fragmented_path() {
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let b = plain_node("B", 2);
+        assert_eq!(MAX_FRAGMENTED_PACKET_BYTES, 15_104);
+        // Calibrated like the general cap, in the CBOR length class
+        // of the bound: exactly 15,104 encoded bytes is a reliable
+        // send of 128 fragments.
+        let probe = a
+            .send_text(&b.node_id.clone(), &"p".repeat(10_000), Encryption::Plain)
+            .unwrap();
+        let overhead = probe.to_cbor().unwrap().len() - 10_000;
+        drain(&a_frames);
+        let (packet, result) = a
+            .send_text_reliable(
+                &b.node_id.clone(),
+                &"x".repeat(MAX_FRAGMENTED_PACKET_BYTES - overhead),
+                Encryption::Plain,
+                reliable_now(),
+            )
+            .unwrap();
+        assert_eq!(packet.to_cbor().unwrap().len(), 15_104);
+        assert_eq!(result.fragments_sent, 128);
+        assert_eq!(drain(&a_frames).len(), 128);
+        let tracked = a.ack_tracker.len();
+        // One byte past it: the exact refusal, before signing, with
+        // nothing tracked, stored or transmitted. A giant reliable
+        // text never gets that far.
+        let error = a
+            .send_text_reliable(
+                &b.node_id.clone(),
+                &"x".repeat(MAX_FRAGMENTED_PACKET_BYTES - overhead + 1),
+                Encryption::Plain,
+                reliable_now(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("15105 bytes encoded"), "{error}");
+        assert!(error.contains("15104-byte send cap"), "{error}");
+        let error = a
+            .send_text_reliable(
+                &b.node_id.clone(),
+                &"x".repeat(1_000_000),
+                Encryption::Plain,
+                reliable_now(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("at least 1000000 bytes"), "{error}");
+        assert!(error.contains("15104-byte send cap"), "{error}");
+        assert_eq!(a.ack_tracker.len(), tracked);
+        assert!(drain(&a_frames).is_empty());
+        assert!(a.pending().is_empty());
+
+        // A hand-built packet is gated by the path it actually
+        // takes. Canonical unicast past the bound would fragment,
+        // so the bound refuses it however it was built. A
+        // broadcast and a non-canonical packet never fragment, so
+        // the receiver's bound is theirs: 20,000 bytes goes
+        // best-effort exactly as before, and past 1,000,000 is
+        // refused whole.
+        let (unicast, small_broadcast, giant_broadcast, mut non_canonical) = {
+            let text_packet = |label: u64, size: usize| {
+                signed_schema_packet(
+                    &a,
+                    "TEXT",
+                    &b.node_id.clone(),
+                    text_map(vec![
+                        ("encrypted", Value::Bool(false)),
+                        ("text", Value::Text("x".repeat(size))),
+                    ]),
+                    label,
+                )
+            };
+            let broadcast = |label: u64, size: usize| {
+                signed_schema_packet(
+                    &a,
+                    "BROADCAST",
+                    BROADCAST_DESTINATION,
+                    text_map(vec![
+                        ("text", Value::Text("x".repeat(size))),
+                        ("category", Value::Text("info".to_string())),
+                        ("official", Value::Bool(false)),
+                    ]),
+                    label,
+                )
+            };
+            (
+                text_packet(11, 20_000),
+                broadcast(12, 20_000),
+                broadcast(13, 1_100_000),
+                text_packet(14, 20_000),
+            )
+        };
+        let error = a
+            .send_reliable(unicast, reliable_now())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("15104-byte send cap"), "{error}");
+        assert_eq!(a.ack_tracker.len(), tracked);
+        assert!(drain(&a_frames).is_empty());
+        let result = a.send_reliable(small_broadcast, reliable_now()).unwrap();
+        assert!(result.note.contains("broadcast"), "{}", result.note);
+        assert_eq!(drain(&a_frames).len(), 1);
+        let error = a
+            .send_reliable(giant_broadcast, reliable_now())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("1000000-byte send cap"), "{error}");
+        non_canonical.packet_id = "not-canonical-hex".to_string();
+        let result = a.send_reliable(non_canonical, reliable_now()).unwrap();
+        assert!(result.note.contains("canonical"), "{}", result.note);
+        assert_eq!(drain(&a_frames).len(), 1);
+        assert!(a.pending().is_empty());
+    }
+
+    #[test]
+    fn neighbor_table_refuses_directly_assembled_overlong_name() {
+        // This implementation has no neighbor-table door that takes
+        // an assembled beacon: presence enters only as a frame
+        // through `receive`, and `handle_beacon` holds the name to
+        // 32 characters before the rate limit and before signature
+        // verification. This pins that gate with a beacon assembled
+        // and genuinely signed here, at a size the wire itself
+        // carries — so only the name length can refuse it.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _b_frames, _) = capturing_node("B", 2);
+        a.send_beacon().unwrap();
+        let base = decode_beacon(&a_frames.borrow()[0]).unwrap();
+        let signed_with_name = |name: String| {
+            let mut beacon = base.clone();
+            beacon.name = name;
+            beacon.signature = a.identity.sign(&beacon.signing_bytes().unwrap()).to_vec();
+            assert!(beacon.verify(), "the assembled beacon is genuinely signed");
+            encode_beacon(&beacon).unwrap()
+        };
+        let overlong = signed_with_name("n".repeat(33));
+        assert!(
+            overlong.len() <= 200,
+            "the 33-character beacon is {} bytes; it must fit the frame \
+             so only the name length can refuse it",
+            overlong.len()
+        );
+        assert_eq!(b.receive(&overlong), ReceiveStatus::Invalid);
+        assert!(b.neighbors().is_empty(), "an overlong name taught a neighbor");
+        assert!(b.contact_keys.is_empty(), "an overlong name taught a key");
+        assert!(
+            b.last_accepted_beacon.is_empty(),
+            "an overlong name advanced the rate-limit clock"
+        );
+        // Exactly 32 characters — counted as characters, not bytes
+        // — at the same counter and the same fixed clock is
+        // accepted at once, which is also the proof that the
+        // refusal above advanced no rate-limit clock and recorded
+        // no counter.
+        let exact = signed_with_name(format!("é{}", "n".repeat(31)));
+        assert!(exact.len() <= 200);
+        assert_eq!(b.receive(&exact), ReceiveStatus::Beacon);
+        assert_eq!(b.neighbors().len(), 1);
+        assert_eq!(b.neighbors()[0].name.chars().count(), 32);
     }
 
     #[test]
@@ -15056,7 +15501,7 @@ mod tests {
         let old_b = b.node_id.clone();
         let text = long_text();
         let packet = a
-            .build_text_packet(&old_b, &text, Encryption::Plain)
+            .build_text_packet(&old_b, &text, Encryption::Plain, MAX_PACKET_BYTES)
             .unwrap();
         assert_eq!(packet.destination, old_b);
         b.rotate_identity().unwrap();
@@ -15146,7 +15591,7 @@ mod tests {
         let old_b = b.node_id.clone();
         let old_pubkey = b.signing_pubkey();
         let packet = a
-            .build_text_packet(&old_b, &long_text(), Encryption::Plain)
+            .build_text_packet(&old_b, &long_text(), Encryption::Plain, MAX_PACKET_BYTES)
             .unwrap();
         b.rotate_identity().unwrap();
         let rotation = drain(&b_frames).pop().unwrap();
@@ -15234,7 +15679,7 @@ mod tests {
         let first = encode_rotation(&make_rotation(&d0, &d1)).unwrap();
         let (mut c, c_frames, _) = capturing_node("C", 3);
         let packet = c
-            .build_text_packet(&d0.node_id, &long_text(), Encryption::Plain)
+            .build_text_packet(&d0.node_id, &long_text(), Encryption::Plain, MAX_PACKET_BYTES)
             .unwrap();
         c.receive(&first);
         drain(&c_frames);
@@ -15392,7 +15837,7 @@ mod tests {
         };
         let (mut a, a_frames, _) = capturing_node("A", 1);
         let packet = a
-            .build_text_packet(&d0.node_id, &long_text(), Encryption::Plain)
+            .build_text_packet(&d0.node_id, &long_text(), Encryption::Plain, MAX_PACKET_BYTES)
             .unwrap();
         a.receive(&first);
         a.receive(&second);
@@ -15462,7 +15907,7 @@ mod tests {
             assert!(b.inbox().is_empty());
         };
         let mut poisoned = a
-            .build_text_packet(&old_b, &long_text(), Encryption::Plain)
+            .build_text_packet(&old_b, &long_text(), Encryption::Plain, MAX_PACKET_BYTES)
             .unwrap();
         poisoned.signature.as_mut().unwrap()[0] ^= 0xff;
         let frames = fragment_bytes(
@@ -15476,7 +15921,7 @@ mod tests {
         assert!(frames.len() > 1);
         one_reset(&mut b, &frames, &poisoned.packet_id.clone());
         let genuine = a
-            .build_text_packet(&old_b, &long_text(), Encryption::Plain)
+            .build_text_packet(&old_b, &long_text(), Encryption::Plain, MAX_PACKET_BYTES)
             .unwrap();
         let frames = fragment_bytes(
             &genuine.to_cbor().unwrap(),
@@ -15520,7 +15965,7 @@ mod tests {
         let old_b = b.node_id.clone();
         let text = long_text();
         let packet = a
-            .build_text_packet(&old_b, &text, Encryption::Plain)
+            .build_text_packet(&old_b, &text, Encryption::Plain, MAX_PACKET_BYTES)
             .unwrap();
         b.rotate_identity().unwrap();
         let rotation = drain(&b_frames).pop().unwrap();
@@ -15591,7 +16036,7 @@ mod tests {
         let old_b = b.node_id.clone();
         let text = long_text();
         let packet = a
-            .build_text_packet(&old_b, &text, Encryption::Plain)
+            .build_text_packet(&old_b, &text, Encryption::Plain, MAX_PACKET_BYTES)
             .unwrap();
         b.rotate_identity().unwrap();
         let rotation = drain(&b_frames).pop().unwrap();

@@ -161,6 +161,18 @@ FRAGMENT_PAYLOAD_BYTES = 118
 #: larger is not a message, it is a file transfer, and RMP is not that.
 MAX_FRAGMENTS_PER_PACKET = 128
 
+#: Largest encoded packet fragmentation can carry, in bytes:
+#: ``MAX_FRAGMENTS_PER_PACKET * FRAGMENT_PAYLOAD_BYTES`` = 15,104
+#: (SPEC 6.5). ``fragment_bytes`` refuses anything larger before
+#: slicing or copying it, and the reliable LoRa send path caps an
+#: originated packet at this same size before signing it (see
+#: ``rmp/node.py``), so a message that can never cross LoRa in
+#: fragments is refused with a clear error instead of being signed,
+#: copied and only then found unsendable. Exactly this many bytes
+#: still fragments at the default frame size: 128 fragments, the
+#: largest (destination and TTL in the header) 199 of 200 bytes.
+MAX_FRAGMENTED_PACKET_BYTES = MAX_FRAGMENTS_PER_PACKET * FRAGMENT_PAYLOAD_BYTES
+
 #: Hard cap on the total size of one reassembled packet (bytes).
 MAX_REASSEMBLED_BYTES = 1_000_000
 
@@ -356,9 +368,28 @@ def fragment_bytes(
     decremented TTL for a packet a relay forwards. Omit it only
     for legacy fragments (or for callers that merely count
     fragments without transmitting them).
+
+    Data over ``MAX_FRAGMENTED_PACKET_BYTES`` (15,104 bytes) is
+    refused before anything is sliced or copied, with the actual
+    size and the cap in the error: slicing first copied the whole
+    input into chunks only to count them and refuse, so a 100 MB
+    input cost a 100 MB copy to say no (measured Dec/2026, about
+    200 ms of CPU). Exactly 15,104 bytes is accepted at the default
+    frame size. A custom smaller `max_bytes` keeps the shrink/count
+    behavior below within the cap: a smaller frame carries fewer
+    payload bytes per fragment, so data the cap admits can still
+    need more than ``MAX_FRAGMENTS_PER_PACKET`` such frames and is
+    refused for that reason instead.
     """
     if not data:
         raise ValueError("cannot fragment empty data")
+    if len(data) > MAX_FRAGMENTED_PACKET_BYTES:
+        raise ValueError(
+            f"packet of {len(data)} bytes exceeds the "
+            f"{MAX_FRAGMENTED_PACKET_BYTES}-byte fragmentation cap "
+            f"({MAX_FRAGMENTS_PER_PACKET} fragments of "
+            f"{FRAGMENT_PAYLOAD_BYTES} bytes)"
+        )
     chunk_size = FRAGMENT_PAYLOAD_BYTES
     while True:
         chunks = [

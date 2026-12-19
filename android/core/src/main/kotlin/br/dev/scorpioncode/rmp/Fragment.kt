@@ -26,6 +26,18 @@ const val FRAGMENT_PAYLOAD_BYTES = 118
 /** Hard cap on fragments per packet (128 x 118 = 15,104 bytes). */
 const val MAX_FRAGMENTS_PER_PACKET = 128
 
+/** Largest encoded packet fragmentation can carry at all: every
+ * fragment holds at most [FRAGMENT_PAYLOAD_BYTES] bytes of it and a
+ * packet may split into at most [MAX_FRAGMENTS_PER_PACKET] of them
+ * (128 x 118 = 15,104). [fragmentBytes] refuses more from the size
+ * alone, before copying a chunk, and a reliable LoRa send is capped
+ * here too, so a sender learns a message can never ride LoRa before
+ * anything is signed, stored or marked seen -- never truncated,
+ * never accepted and silently dropped. A smaller custom frame may
+ * carry less still (the chunk shrinks and the fragment count can
+ * refuse inside this cap, exactly as before). */
+const val MAX_FRAGMENTED_PACKET_BYTES = MAX_FRAGMENTS_PER_PACKET * FRAGMENT_PAYLOAD_BYTES
+
 /** Hard cap on the total size of one reassembled packet (bytes). */
 const val MAX_REASSEMBLED_BYTES = 1_000_000
 
@@ -236,6 +248,21 @@ fun fragmentBytes(
     ttl: Int? = null,
 ): List<ByteArray> {
     require(data.isNotEmpty()) { "cannot fragment empty data" }
+    // Size first, before any chunk is copied: past the cap no chunk
+    // size can help (118 bytes is already the most a fragment
+    // carries), and the old order copied the whole packet into
+    // chunks -- 20 MB in, 20 MB of chunks held -- only to count them
+    // and refuse. Exactly the cap still splits into 128 fragments
+    // at the default frame; the refusal set is unchanged, only the
+    // moment and the message (size and cap, not a fragment count
+    // the caller must convert back).
+    if (data.size > MAX_FRAGMENTED_PACKET_BYTES) {
+        throw IllegalArgumentException(
+            "packet too large to fragment: ${data.size} bytes, at most " +
+                "$MAX_FRAGMENTED_PACKET_BYTES bytes " +
+                "($MAX_FRAGMENTS_PER_PACKET fragments of $FRAGMENT_PAYLOAD_BYTES bytes)",
+        )
+    }
     var chunkSize = FRAGMENT_PAYLOAD_BYTES
     while (true) {
         val chunks = ArrayList<ByteArray>()

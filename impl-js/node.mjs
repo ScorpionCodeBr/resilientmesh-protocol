@@ -145,6 +145,7 @@ import {
   FragmentReassembler,
   MAX_CONTROL_FRAME_BYTES,
   MAX_FRAGMENT_BYTES,
+  MAX_FRAGMENTED_PACKET_BYTES,
   MAX_WIRE_COUNTER,
   Packet,
   REASSEMBLY_MAX_CONCURRENT,
@@ -389,6 +390,78 @@ function validateUnicastDestination(destination, what = "destination") {
     );
 }
 
+// Originated-packet send-size caps, judged on the ENCODED CBOR
+// packet (the compact encoding, and the one encodePacket sends
+// whenever a packet has a CBOR spelling; the JSON form is never
+// smaller for these packets — field names, hex, base64). An
+// oversized send is refused with a clear RangeError
+// naming the size and the cap: never truncated, which would
+// silently corrupt the message, and never accepted and then
+// dropped or stored, which would lose it silently and pollute
+// store-and-forward with a packet nobody can ever receive.
+// The general cap is MAX_PACKET_BYTES (1,000,000 bytes, SPEC
+// section 2.2's receiver cap and the Wi-Fi Direct/loopback max
+// payload), profile-independent: past it every receiver refuses
+// the frame unread. A reliable send that will actually take the
+// fragmented LoRa path is capped at MAX_FRAGMENTED_PACKET_BYTES
+// (15,104 = 128 x 118, SPEC section 6.5) instead; a reliable
+// send that stays best-effort (a broadcast, or a packet fitting
+// one frame) keeps the general cap. Which cap applies can
+// therefore depend on the encoded size itself, so the gates
+// below take a capForSize function rather than one number.
+//
+// Two stages. The cheap stage runs before any encryption,
+// copying or signing and judges a lower bound alone: the sum of
+// the user strings' .length. A .length counts UTF-16 code
+// units, and code units never outnumber the UTF-8 bytes those
+// strings encode to — ASCII is one for one, the rest of the BMP
+// is 2-3 bytes per unit, an astral character 4 bytes per pair,
+// and even a lone surrogate, which Buffer's UTF-8 encoding
+// spells as the 3-byte U+FFFD, is 1 unit for 3 bytes. Plain
+// text rides as those UTF-8 bytes and encrypted text as a
+// ciphertext of exactly them plus the tag, so the encoded
+// packet is never smaller than the bound: a bound already over
+// the cap refuses a giant input at once, and the bound can
+// never refuse a deliverable packet. (The reliable cap is safe
+// the same way: a bound over both the frame size and 15,104
+// puts the packet on the fragmented path over its cap, and a
+// bound over 1,000,000 is over every cap.) The exact stage, in
+// _createPacket, encodes the CBOR packet with a placeholder
+// 64-byte signature and measures it before signing, so a packet
+// whose overhead alone crosses the cap is refused with its true
+// encoded size. Either refusal stores and marks nothing.
+function refuseOversizedPacket(size, cap, atLeast = false) {
+  throw new RangeError(
+    `packet would be ${atLeast ? "at least " : ""}${size} bytes ` +
+      `encoded, over the ${cap}-byte limit; shorten the message`,
+  );
+}
+
+function checkSendLowerBound(strings, capForSize = () => MAX_PACKET_BYTES) {
+  let lowerBound = 0;
+  for (const value of strings)
+    if (typeof value === "string") lowerBound += value.length;
+  const cap = capForSize(lowerBound);
+  if (lowerBound > cap) refuseOversizedPacket(lowerBound, cap, true);
+}
+
+function checkEncodedPacketSize(size, capForSize = () => MAX_PACKET_BYTES) {
+  const cap = capForSize(size);
+  if (size > cap) refuseOversizedPacket(size, cap);
+}
+
+// The cap a reliable send answers to, mirroring sendReliable's
+// own path condition exactly: a broadcast, or a packet fitting
+// one frame of maxFrameBytes, is sent best-effort under the
+// general cap; anything else takes the fragmented LoRa path
+// and answers to the fragment cap.
+function reliableCapFor(destination, maxFrameBytes) {
+  return (size) =>
+    destination === BROADCAST_DESTINATION || size <= maxFrameBytes
+      ? MAX_PACKET_BYTES
+      : MAX_FRAGMENTED_PACKET_BYTES;
+}
+
 // Fit a signed control frame's free-text field (beacon name,
 // revocation reason) inside the 200-byte control-frame limit
 // (SPEC 6.3) BEFORE signing, since the signature covers the text:
@@ -398,7 +471,11 @@ function validateUnicastDestination(destination, what = "destination") {
 // the signature does not cover) fit. A character cap alone does
 // not bound the frame — 32 four-byte characters are 128 bytes.
 function fitSignedText(text, maxChars, signingBytesFor, frameOverhead) {
-  const chars = [...String(text)].slice(0, maxChars);
+  // At most two UTF-16 units per character, so the first
+  // 2 x maxChars units already hold every character that can
+  // survive: a giant name or reason is never spread whole just
+  // to keep its first characters.
+  const chars = [...String(text).slice(0, 2 * maxChars)].slice(0, maxChars);
   while (
     chars.length > 0 &&
     signingBytesFor(chars.join("")).length + frameOverhead >
@@ -435,6 +512,11 @@ function paymentCurrencyValid(currency) {
 
 function paymentMemoValid(memo) {
   if (typeof memo !== "string") return false;
+  // UTF-16 code units never outnumber UTF-8 bytes (see the
+  // send-size gates above), so a memo already over the byte cap
+  // in units is over it in bytes too — refused on its length
+  // alone, before the surrogate walk and the encode below.
+  if (memo.length > MAX_PAYMENT_MEMO_BYTES) return false;
   for (let i = 0; i < memo.length; i++) {
     const code = memo.charCodeAt(i);
     if (code >= 0xd800 && code <= 0xdbff) {
@@ -1919,21 +2001,36 @@ export class MeshNode {
       }
       return this._transmitFrame(raw, meta);
     }
-    let cbor;
+    let fragments;
     try {
-      cbor = packet.toCbor();
+      fragments = fragmentBytes(packet.toCbor(), packet.packet_id, {
+        maxBytes: this.maxFrameBytes,
+        destination: packet.destination,
+        ttl: packet.ttl,
+      });
     } catch {
-      // No CBOR spelling to fragment (see encodePacket) and the
-      // JSON form does not fit one frame: nobody is reached on
-      // this profile, so the caller stores the packet honestly
-      // instead of receive() raising, as in the Python node.
+      // This profile cannot carry the packet: no CBOR spelling to
+      // fragment (see encodePacket), or an encoded packet past
+      // the 15,104-byte fragment cap — or, on a smaller custom
+      // frame, one whose smaller chunks no longer fit 128
+      // fragments. The general send cap is profile-independent
+      // (1,000,000 bytes), so a perfectly deliverable packet can
+      // simply be too big for this one profile, and fragmentBytes
+      // itself still refuses it. Skip the profile and reach
+      // nobody here, exactly as the Python node's _transmit
+      // catches the fragment failure per profile: the caller's
+      // existing reached/store logic decides the rest — an
+      // originated send or a unicast relay is queued honestly, a
+      // retry leaves it queued, a broadcast relay keeps the
+      // relay rule (delivered locally, not stored) — and no throw
+      // ever escapes a general send, receive() or a retry over a
+      // packet one profile cannot fragment. This node carries one
+      // profile at a time (maxFrameBytes plus the transmit
+      // callbacks), so there is no second profile to try here;
+      // the stored packet goes out when a large-frame profile is
+      // the one wired in.
       return 0;
     }
-    const fragments = fragmentBytes(cbor, packet.packet_id, {
-      maxBytes: this.maxFrameBytes,
-      destination: packet.destination,
-      ttl: packet.ttl,
-    });
     return this._transmitFragments(
       packet,
       fragments,
@@ -2216,10 +2313,22 @@ export class MeshNode {
     if (
       beacon.counter < 1 ||
       beacon.counter > MAX_WIRE_COUNTER ||
-      beacon.timestamp_us <= 0 ||
-      [...beacon.name].length > MAX_BEACON_NAME_LEN
+      beacon.timestamp_us <= 0
     )
       return "invalid";
+    // The neighbor table's own name bound: the wire decoder caps
+    // only the whole frame at 200 bytes, so a directly assembled,
+    // genuinely signed beacon can still carry a name over 32
+    // characters inside one frame. Counted in code points
+    // ([...name].length), as the sender fits it — a surrogate
+    // pair is one character — and refused here, before the rate
+    // limit and before verification, changing nothing: no
+    // neighbor entry, no rate-limiter clock advance, so the
+    // sender's next honest beacon is accepted at once. Exactly
+    // 32 is accepted. The status stays "invalid", this node's
+    // documented receive() vocabulary for a malformed frame,
+    // rather than a new word no caller knows.
+    if ([...beacon.name].length > MAX_BEACON_NAME_LEN) return "invalid";
     if (beacon.node_id === this.nodeId || this._aliases.has(beacon.node_id))
       return "beacon"; // own echo (current or retired alias), not a neighbor
     if (this.isRevoked(beacon.node_id)) return "dropped";
@@ -2556,7 +2665,16 @@ export class MeshNode {
 
   // -- sending -------------------------------------------------------
 
-  _createPacket(type, destination, payload) {
+  // The common originated-packet path, and the exact stage of
+  // the send-size caps (see checkSendLowerBound): every send API
+  // passes here, payment intents included, so no API can mint a
+  // packet past its cap. capForSize is the general 1,000,000
+  // bytes unless a reliable send names its own path-dependent
+  // cap. A payload with no CBOR spelling (a plain TEXT whose
+  // text is not a string, say) is refused by the encode itself
+  // instead of going out as a JSON packet every receiver's
+  // schema gate drops.
+  _createPacket(type, destination, payload, capForSize = undefined) {
     if (this._revokedSelf)
       throw new Error("cannot send: this identity was revoked");
     // The TTL chain is drawn before signing: the seed's sixth
@@ -2572,9 +2690,16 @@ export class MeshNode {
       ttl: DEFAULT_TTL,
       timestamp: microsToIso(Math.floor(this._now()) * 1000),
       payload,
-      signature: null,
+      // A placeholder of the real signature's length, so the
+      // CBOR measured below is byte-for-byte the size the signed
+      // packet will be: signing swaps 64 bytes for 64 bytes.
+      signature: Buffer.alloc(64),
       ttl_proof,
     });
+    // Exact size, before signing: over the cap is refused with
+    // the true encoded size, and nothing has been stored,
+    // marked seen or transmitted yet.
+    checkEncodedPacketSize(packet.toCbor().length, capForSize);
     packet.signature = cryptoSign(
       null,
       packet.signingBytes(),
@@ -2603,6 +2728,9 @@ export class MeshNode {
   // readable form.
   sendText(destination, text, options = {}) {
     validateUnicastDestination(destination);
+    // Cheap stage first: a giant text is refused on its length
+    // alone, before the key lookup and any encryption.
+    checkSendLowerBound([text]);
     return this._send(
       this._createPacket(
         "TEXT",
@@ -2638,6 +2766,7 @@ export class MeshNode {
       throw new TypeError(
         `longitude out of range: ${boundedErrorToken(longitude)}`,
       );
+    checkSendLowerBound([note]);
     return this._send(
       this._createPacket("LOCATION", destination, {
         latitude,
@@ -2651,6 +2780,7 @@ export class MeshNode {
   // optional coordinates ride along for the rescue, as in
   // rmp/node.py send_sos: both or neither.
   sendSos(text, latitude = null, longitude = null) {
+    checkSendLowerBound([text]);
     const payload = { text };
     if (latitude !== null && longitude !== null) {
       payload.latitude = latitude;
@@ -2673,6 +2803,11 @@ export class MeshNode {
   // broadcast that reaches nobody is queued and retried when a
   // neighbor appears.
   sendBroadcast(text, category = "alert", official = false) {
+    // Both user strings ride in the packet, so both count
+    // toward the bound: a small text under a giant category is
+    // the same undeliverable packet. Official announcements
+    // come through here too.
+    checkSendLowerBound([text, category]);
     return this._send(
       this._createPacket("BROADCAST", BROADCAST_DESTINATION, {
         text,
@@ -2761,6 +2896,10 @@ export class MeshNode {
         this._signingPrivateKey,
       ).toString("base64"),
     };
+    // The memo is already bounded above (1,000 UTF-8 bytes, a
+    // giant one refused on its length alone), and the packet
+    // still passes _createPacket's exact send-size gate like
+    // every other originated packet.
     return this._send(
       this._createPacket("PAYMENT_INTENT", fields.payee, { intent }),
     );
@@ -2776,10 +2915,23 @@ export class MeshNode {
   // path; anything else is sent best-effort and the result says so.
   async sendTextReliable(destination, text, options = {}) {
     validateUnicastDestination(destination);
+    // The size cap follows the path this send will actually
+    // take (see reliableCapFor), judged with the same frame
+    // size sendReliable will use: a text that can only go
+    // fragmented is refused past 15,104 encoded bytes here —
+    // cheaply on its length, then exactly in _createPacket —
+    // instead of after encrypting, signing and copying it into
+    // fragments nobody may send, while a text fitting one
+    // (possibly large) frame keeps the general cap.
+    const { maxFrameBytes = this.maxFrameBytes ?? MAX_FRAGMENT_BYTES } =
+      options;
+    const capForSize = reliableCapFor(destination, maxFrameBytes);
+    checkSendLowerBound([text], capForSize);
     const packet = this._createPacket(
       "TEXT",
       destination,
       this._textPayload(destination, text, options),
+      capForSize,
     );
     const result = await this.sendReliable(packet, options);
     return { packet, result };
@@ -2805,6 +2957,16 @@ export class MeshNode {
       maxFrameBytes = this.maxFrameBytes ?? MAX_FRAGMENT_BYTES,
     } = options;
     const cbor = packet.toCbor();
+    // A hand-built packet answers to the same path-dependent cap
+    // as one sendTextReliable created, judged on its true
+    // encoded size before anything is sent, marked or stored:
+    // past 15,104 bytes on the fragmented path (or past
+    // 1,000,000 best-effort) is refused, never fragmented into
+    // a refusal later and never queued undeliverable.
+    checkEncodedPacketSize(
+      cbor.length,
+      reliableCapFor(packet.destination, maxFrameBytes),
+    );
     if (
       packet.destination === BROADCAST_DESTINATION ||
       cbor.length <= maxFrameBytes

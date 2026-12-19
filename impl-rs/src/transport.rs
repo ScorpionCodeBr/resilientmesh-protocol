@@ -1110,4 +1110,52 @@ mod tests {
         assert_eq!(bob.inbox().len(), 1);
         assert_eq!(bob.inbox()[0].text.as_deref(), Some("over real tcp"));
     }
+    #[test]
+    fn cap_sized_packet_crosses_real_tcp_in_cbor_not_oversized_json() {
+        // The node encodes before the transport sees a frame, and
+        // encode_packet is CBOR-first for every canonical packet,
+        // so a packet at exactly the 1,000,000-byte CBOR send cap
+        // (whose JSON spelling is past the TCP frame cap) must
+        // cross real loopback TCP whole -- the Rust half of the
+        // Python reference's TCP CBOR fallback, proved here rather
+        // than assumed.
+        let mut alice =
+            MeshNode::from_seeds(NodeOptions::named("alice"), [1; 32], [2; 32]).unwrap();
+        let mut bob = MeshNode::from_seeds(NodeOptions::named("bob"), [3; 32], [4; 32]).unwrap();
+        let mut probe =
+            MeshNode::from_seeds(NodeOptions::named("probe"), [5; 32], [6; 32]).unwrap();
+        let bob_id = bob.node_id.clone();
+        let overhead = probe
+            .send_text(&bob_id, &"p".repeat(900_000), Encryption::Plain)
+            .unwrap()
+            .to_cbor()
+            .unwrap()
+            .len()
+            - 900_000;
+        let exact_text = "x".repeat(1_000_000 - overhead);
+        let alice_link = TcpNodeLink::bind(0).unwrap();
+        let bob_link = TcpNodeLink::bind(0).unwrap();
+        alice_link.add_peer_node(
+            &bob_id,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, bob_link.actual_port())),
+        );
+        alice_link.attach(&mut alice);
+        bob_link.attach(&mut bob);
+        let packet = alice
+            .send_text(&bob_id, &exact_text, Encryption::Plain)
+            .unwrap();
+        assert_eq!(packet.to_cbor().unwrap().len(), 1_000_000);
+        assert!(
+            packet.to_json().unwrap().len() > 1_000_000,
+            "JSON spelling must be past the frame cap for this test to mean anything"
+        );
+        assert_eq!(
+            bob_link.poll(&mut bob, Duration::from_secs(5)),
+            vec![ReceiveStatus::Delivered]
+        );
+        assert_eq!(bob.inbox().len(), 1);
+        assert_eq!(bob.inbox()[0].text.as_deref(), Some(exact_text.as_str()));
+        assert!(alice.pending().is_empty());
+    }
+
 }

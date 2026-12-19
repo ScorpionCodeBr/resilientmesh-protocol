@@ -954,11 +954,16 @@ def cmd_node(args) -> int:
                           f"packets survive only until this node "
                           f"restarts)")
             elif line.startswith("/sos "):
+                # ValueError too, like /msg: an over-cap message is
+                # refused by the send APIs with its size and the cap
+                # named, and the person at the terminal reads that
+                # refusal here -- the REPL keeps running, no
+                # traceback, no exit.
                 try:
                     packet = node.send_sos(line[5:].strip())
                 except OSError as exc:
                     _send_io_failed("SOS", exc)
-                except RuntimeError as exc:
+                except (RuntimeError, ValueError) as exc:
                     print(f"(SOS refused: {_clean(exc)})")
                 else:
                     print(_send_feedback(
@@ -969,7 +974,7 @@ def cmd_node(args) -> int:
                     packet = node.send_broadcast(line[11:].strip())
                 except OSError as exc:
                     _send_io_failed("broadcast", exc)
-                except RuntimeError as exc:
+                except (RuntimeError, ValueError) as exc:
                     print(f"(broadcast refused: {_clean(exc)})")
                 else:
                     print(_send_feedback(
@@ -980,7 +985,7 @@ def cmd_node(args) -> int:
                     packet = node.send_official_announcement(line[10:].strip())
                 except OSError as exc:
                     _send_io_failed("official announcement", exc)
-                except RuntimeError as exc:
+                except (RuntimeError, ValueError) as exc:
                     print(f"(official announcement refused: {_clean(exc)})")
                 else:
                     print(_send_feedback(

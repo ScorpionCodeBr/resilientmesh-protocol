@@ -1244,10 +1244,14 @@ function controlFrameBytes(frame, what) {
 
 // Fragment bounds (SPEC section 6.5, rmp/fragment.py): a fragment
 // fits one 200-byte LoRa frame, carries at most 118 bytes of packet,
-// and a packet is at most 128 fragments.
+// and a packet is at most 128 fragments — so no fragmented packet
+// is ever over 128 x 118 = 15,104 encoded bytes, whatever frame
+// size a caller asks for.
 export const MAX_FRAGMENT_BYTES = MAX_CONTROL_FRAME_BYTES;
 export const FRAGMENT_PAYLOAD_BYTES = 118;
 export const MAX_FRAGMENTS_PER_PACKET = 128;
+export const MAX_FRAGMENTED_PACKET_BYTES =
+  MAX_FRAGMENTS_PER_PACKET * FRAGMENT_PAYLOAD_BYTES; // 15,104
 
 export function decodeFragment(buf) {
   requireControlFrameBytes(buf, "fragment");
@@ -1309,6 +1313,22 @@ export function fragmentBytes(data, packetId, options = {}) {
   } = options;
   if (!(data instanceof Uint8Array) || data.length === 0)
     fail("cannot fragment empty data");
+  // The byte cap is judged on the length alone, before the copy
+  // below and before any slicing: data over 128 x 118 bytes can
+  // never become at most 128 fragments of 118, so copying and
+  // chunking it first (a 100 MB input paid a 100 MB copy and
+  // some 847,000 chunk views) only buys the same refusal later.
+  // Exactly the cap still fragments at the default frame size,
+  // and a custom smaller frame inside the cap keeps the shrink
+  // loop below, including its fragment-count refusal when the
+  // smaller chunks no longer fit 128.
+  if (data.length > MAX_FRAGMENTED_PACKET_BYTES)
+    fail(
+      `cannot fragment ${data.length} bytes, over the ` +
+        `${MAX_FRAGMENTED_PACKET_BYTES}-byte limit ` +
+        `(${MAX_FRAGMENTS_PER_PACKET} fragments of ` +
+        `${FRAGMENT_PAYLOAD_BYTES} bytes)`,
+    );
   data = Buffer.from(data);
   let chunkSize = FRAGMENT_PAYLOAD_BYTES;
   for (;;) {

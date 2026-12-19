@@ -478,7 +478,13 @@ class NeighborTable:
         * ``"counter-out-of-range"`` — the counter is outside
           1..MAX_WIRE_COUNTER (the decoder already rejects such a
           frame whole; this keeps a directly assembled beacon from
-          entering the table either).
+          entering the table either);
+        * ``"name-too-long"`` — the name is not a string of at most
+          MAX_BEACON_NAME_LEN characters, counted as the wire
+          decoder counts (``len(name)``). The decoder already
+          rejects such a frame whole, and ``Beacon.create``
+          truncates; this keeps a directly assembled beacon from
+          entering the table with a name no wire frame could carry.
 
         A rejected beacon changes nothing: it does not refresh the
         neighbor's last-seen time, and it does not advance the
@@ -490,6 +496,16 @@ class NeighborTable:
         with self._lock:
             if not wire_counter_in_range(beacon.counter):
                 return "counter-out-of-range"
+            # Before the rate limit and the signature check, like
+            # the counter: a name no decoder would accept must not
+            # cost a verification, create or refresh a neighbor, or
+            # advance the rate-limiter clock. Exactly
+            # MAX_BEACON_NAME_LEN characters is accepted.
+            if (
+                not isinstance(beacon.name, str)
+                or len(beacon.name) > MAX_BEACON_NAME_LEN
+            ):
+                return "name-too-long"
             # Rate limit first (before the expensive signature
             # check), measured from the last ACCEPTED beacon of the
             # claimed sender. Nothing is written here: writing the

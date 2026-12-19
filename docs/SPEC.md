@@ -232,11 +232,63 @@ key is malformed even on a genuinely signed frame. Senders must
 never emit an over-cap control frame: beacon names and revocation
 reasons are shortened by whole characters until the frame fits,
 and a route chunk whose wide metric/seqno encodings would exceed
-the cap is split into single-entry frames. A sender whose packet would exceed the cap must not
-send it as one frame; in practice the fragmentation path already
-keeps reassembled packets at or under the same bound, so nothing
-legitimate is lost. The behavioral conformance matrix pins the same
-oversized-frame case in all four implementations.
+the cap is split into single-entry frames. The behavioral
+conformance matrix pins the same oversized-frame case in all four
+implementations.
+The sender side of that cap is a decision, recorded Dec/2026
+(all four implementations): an oversized message is **refused
+with a clear error naming the size and the cap — never truncated**
+(that would silently corrupt it), **never accepted and then dropped
+or stored** (silent loss, and an undeliverable packet polluting
+store-and-forward). Every general originated API (text plain or
+encrypted, broadcast, SOS, location, official announcement, payment
+intent, and the CLI, which reports the refusal cleanly instead of a
+traceback) caps the **encoded CBOR packet at exactly 1,000,000
+bytes**: exactly the cap is sent, one byte past is refused, and a
+refusal stores nothing and marks nothing seen or sent. CBOR is the
+measure because it is the compact encoding and every transport can
+carry it when JSON does not fit — the simulated Wi-Fi/loopback
+profiles fall back to it, the Python reference's real loopback TCP
+now does the same (it once sent JSON-or-nothing, so a packet within
+the cap as CBOR but past it as JSON was lost on the wire while the
+socket write could still report the peer reached; when neither
+encoding fits it now sends nothing over TCP and counts nobody
+reached there), the JavaScript and Rust nodes are CBOR-first before
+their real TCP links ever see a frame (proved by a cap-sized packet
+crossing real loopback TCP in each), and the Kotlin core has no TCP
+at all. The cap is profile-independent: it states deliverability in
+the protocol, not the radios a node happens to have today. Two
+stages judge it, so a giant input is cheap to refuse and a
+borderline one exact: a lower bound from the caller's own string
+lengths, before encrypting, copying or signing anything (worded as
+a lower bound, never as the exact size), then the real CBOR length
+measured with a placeholder 64-byte signature before signing.
+Measured on a shared loaded machine, indicative only: a
+20,000,000-character send once cost about 318 ms in Python and was
+accepted and stored, about 243–304 ms of CPU in JavaScript and
+emitted a 20,000,196-byte frame, 888 ms minimum plain and 3.4 s
+encrypted in Rust (release), and about 1,180 ms signed and stored
+in Kotlin; each is now refused in well under a millisecond to
+about a millisecond, by length alone. The honest price is one extra
+CBOR encode per originated packet (about 49 µs for a small Python
+message, noisy on that machine; a near-cap Rust packet's encode
+roughly doubles, about 5.8 to 9.1 ms minimum, declared). A general
+send that is deliverable but too big for one fragmenting profile
+never throws for that: Python, JavaScript and Kotlin skip that
+profile and the existing reached/store logic queues it honestly;
+Rust, whose transmit path was already error-tolerant, instead hands
+the whole frame to the caller's transport to judge (the simulated
+medium refuses it as too large) — the same no-throw outcome, stated
+as the difference it is, not as identical code. Limits: a queue file
+written before these caps may still hold an oversized packet, which
+keeps its old retry path rather than being silently deleted at load;
+the caps judge originated and hand-built reliable sends, not a
+packet another implementation built and this node merely relays
+(the receiver cap above still bounds that frame); and the Kotlin
+relay's re-encode (`encodeForTransport`) can still throw uncaught on
+a packet with no spelling for that transport — a named next queue
+item, not closed here. Pinned by the behavioral-matrix case "send
+size cap: exact encoded cap accepted, one byte past refused".
 Field types in both encodings are exact and must never be coerced.
 In CBOR that means: version, type code, `ttl` and the timestamp are
 CBOR integers (not `2.0`, `"5"`, `5.9` or `true`; `ttl` also fits a
@@ -1091,6 +1143,20 @@ frame (`rmp/presence.py`).
   once, not 30 s later.
 * **Signed.** A beacon whose signature does not verify, or whose
   `node_id` does not match its signing key, is discarded.
+* **The name is at most 32 characters, at the table too.** A sender
+  fits its name before signing, and a neighbor name past 32 code
+  points is refused however the beacon was assembled, before the
+  rate limit and the signature check, changing nothing — no entry,
+  no refresh, no rate-limiter clock. The status word is each
+  implementation's own vocabulary, not one shared string: Python
+  and Kotlin's neighbor table answers `name-too-long` (their wire
+  decoders already reject such a frame; the table check closes the
+  directly assembled object), while JavaScript and Rust refuse it at
+  the node's beacon gate as invalid (their decoders cap only the
+  whole frame at 200 bytes, so a genuinely signed overlong name can
+  ride one frame and is refused there). Exactly 32 is accepted,
+  emoji included. Pinned by the behavioral-matrix case "neighbor
+  table refuses a directly assembled overlong name".
 * **Replay-bounded by counter and signed timestamp.** A beacon is
   accepted only when its counter is strictly larger than the last
   accepted counter from that node — with one exception, the restart
@@ -2265,6 +2331,40 @@ Rules:
   29, 50 and 61). Routed fragments are unchanged — still exactly
   the oracle (10.2, 13.8, 16.2) — because a routed fragment
   travels one path, so each relay sees one version.
+* **The fragmentation cap is a send refusal, not a copy first.**
+  Dec/2026, the sender decision of section 2.2 applied here: the
+  fragment function itself refuses data past **15,104 bytes**
+  (128 × 118) by length, before copying or splitting any of it —
+  exactly the cap still fragments — and a reliable send that will
+  actually take the fragmented LoRa path is capped at the same
+  15,104 encoded CBOR bytes through the same two stages (cheap
+  string-length bound, then exact CBOR before signing), instead of
+  being encrypted, signed and copied only for fragmentation to
+  refuse it. A hand-built reliable packet meets the same gate on its
+  exact encoded length; it already exists whole, so it is encoded
+  once to measure it and gets no cheap string stage. Measured,
+  shared loaded machine, indicative: fragmenting 100 MB once cost
+  about 209 ms in Python, about 327–502 ms of CPU in JavaScript and
+  1.35 ms in Rust (release), and 20 MB about 142 ms in Kotlin; the
+  refusal is now length-only, from under a microsecond to a few
+  hundredths of a millisecond. The edges are stated per
+  implementation, because they are not identical: a custom frame
+  smaller than 200 bytes carries less than 15,104 in 128 fragments,
+  so a packet inside the cap can still be refused on fragment count;
+  Python caps a reliable send by the presence of a LoRa-named
+  profile and a medium, so a custom LoRa-named frame larger than
+  15,104 bytes still answers to 15,104 even for a packet that would
+  fit one such frame, while Kotlin's LoRa-like test is a transport
+  of at most 200 bytes (no such large-frame case exists there),
+  JavaScript judges by size (a broadcast, or a packet fitting one
+  configured frame, keeps the general cap), and Rust defines the
+  reliable text API over fragments at the smaller of its frame cap
+  and 200 bytes whatever transport is wired, so that API answers to
+  15,104 without a LoRa profile to be present. Best-effort sends
+  are never capped here: a deliverable packet too big for LoRa is
+  queued or handed whole to the transport exactly as section 2.2
+  states. Pinned by the behavioral-matrix case "fragment size cap:
+  exact accepted, one past refused before copying".
 * **Incomplete reassemblies expire.** After 60 seconds without
   completion, the partial reassembly is discarded and its memory freed.
 * **DoS limits.** At most 16 simultaneous incomplete reassemblies,
