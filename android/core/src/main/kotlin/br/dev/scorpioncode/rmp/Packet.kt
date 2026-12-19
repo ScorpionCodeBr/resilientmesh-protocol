@@ -259,8 +259,24 @@ class RmpPacket(
      * does not verify. */
     fun verify(): Boolean {
         val sig = signature ?: return false
-        return ttlProofValid(ttl, ttlProof, packetId) &&
-            Crypto.verifySignatureQuiet(originPubkey, sig, canonicalSigningBytes())
+        if (!ttlProofValid(ttl, ttlProof, packetId)) return false
+        // A packet whose signed fields have no canonical JSON
+        // spelling verifies as false, never as a throw: CBOR can
+        // carry raw bytes inside a dict-as-is payload (the reserved
+        // ACK type, an extra PAYMENT_INTENT key), and the signature
+        // covers canonical JSON, so no signer could ever have signed
+        // those bytes — but spelling them threw straight out of
+        // `receive` on a stranger's unsigned frame, before the
+        // signature was even judged. Unspellable is unverifiable,
+        // the same verdict as a bad signature. `sign` still throws:
+        // minting such a packet is the caller's own misuse, not a
+        // frame off the air.
+        val canonical = try {
+            canonicalSigningBytes()
+        } catch (e: Exception) {
+            return false
+        }
+        return Crypto.verifySignatureQuiet(originPubkey, sig, canonical)
     }
 
     /** True when the ttl_proof alone proves this TTL (see [ttlProofValid]). */
@@ -455,6 +471,126 @@ class RmpPacket(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Faithful wire spellings. Encoding a packet can succeed and still
+// produce a frame no receiver can accept, which is worse than an
+// exception: the transport reports the destination reached, the
+// receiver drops the frame as invalid, and the packet leaves
+// store-and-forward without arriving anywhere (measured Dec/2026,
+// simulation: each shape below relayed "successfully" to an empty
+// inbox, with nothing left queued).
+//
+// * CBOR is LOSSY for packets the schema gate tolerates. The
+//   per-type shapes drop payload extra fields from a newer sender
+//   and fill defaults a bare payload omitted (`{"text": ...}` gains
+//   `"encrypted": false`, a LOCATION without a note gains one), and
+//   the timestamp travels as integer microseconds, so a signed
+//   `...Z`, `...+00` or millisecond spelling decodes as `...+00:00`
+//   with six digits. The signature covers the original fields, so
+//   the transcoded frame fails verification at every receiver. A
+//   junk-base64 encrypted envelope at least threw; these did not.
+// * JSON has no spelling for a non-finite float, but the encoder
+//   writes the `NaN`/`Infinity` literals anyway -- exactly what
+//   every receiver here rejects as malformed. A non-finite extra
+//   field arrives legitimately (a JSON `1e999`), verifies, and then
+//   poisoned its own JSON relay. A hand-built packet whose id is
+//   not the hash-chain commitment has no JSON spelling a decoder
+//   accepts either: the proof gate is part of decoding.
+// * Either encoding past [MAX_PACKET_BYTES] is dropped at the
+//   receiver's door, however wide a transport claims to be -- and
+//   a re-spelling can grow past it: a literal-UTF-8 JSON packet
+//   inside the cap re-spells to ASCII escapes far past it, while
+//   its compact CBOR drops the signed extra field.
+//
+// So a transmission (or a queue) asks for a SPELLING, not an
+// encoding: bytes within the receiver cap that decode to the very
+// fields the signature covers, or null when this packet has none
+// in that encoding. Null is a property of the packet, never an
+// exception for the transport callback that delivered it. The
+// judge is a round trip, not a hand-kept list of the shapes above
+// to drift from the codecs: the decoded packet's canonical signing
+// bytes must equal this packet's, with the TTL, its proof and the
+// signature carried unchanged. Mirrors `json_wire_bytes` /
+// `cbor_wire_bytes` in rmp/packet.py and `faithful_frame` in the
+// Rust crate. Both encodings round-trip here, where the Python
+// JSON side needs only its refusals: this decoder also gates the
+// ttl_proof and the packet entry cap, so a spelling it would
+// refuse at the door is no spelling, whatever the encoder wrote.
+// ---------------------------------------------------------------------------
+
+/** Whether decoding [raw] gives [packet] back whole: the unsigned
+ * fields (TTL, its proof, the signature) exactly, and the signed
+ * content as the signing bytes themselves, which is the one
+ * comparison the signature cares about -- map construction order
+ * and an `Int` a decoder reads back as a `Long` are not signed
+ * content, and every signed field is in there. Exact equality
+ * answers first, so an ordinary canonical packet pays no
+ * signing-form serialization for the proof. */
+private fun frameCarriesWhole(packet: RmpPacket, raw: ByteArray): Boolean {
+    val decoded = RmpPacket.fromBytes(raw)
+    if (decoded == packet) return true
+    return decoded.ttl == packet.ttl &&
+        decoded.ttlProof.contentEquals(packet.ttlProof) &&
+        (decoded.signature == null) == (packet.signature == null) &&
+        (packet.signature == null ||
+            decoded.signature!!.contentEquals(packet.signature)) &&
+        decoded.canonicalSigningBytes().contentEquals(packet.canonicalSigningBytes())
+}
+
+private fun faithfulBytes(
+    packet: RmpPacket,
+    maxBytes: Int? = null,
+    encode: () -> ByteArray,
+): ByteArray? =
+    try {
+        // The cap before the round trip: a re-spelling megabytes
+        // past it is refused on its length alone, never decoded
+        // whole just to be dropped.
+        encode()
+            .takeIf { maxBytes == null || it.size <= maxBytes }
+            ?.takeIf { frameCarriesWhole(packet, it) }
+    } catch (e: Exception) {
+        // Every refusal the encoders and decoders make is an
+        // Exception; an Error is the machine's, not the packet's,
+        // and still propagates.
+        null
+    }
+
+/** [packet] as JSON a receiver can accept, or null: byte-identical
+ * to [RmpPacket.toJsonBytes] when it returns bytes, null when that
+ * encoding throws, is past [MAX_PACKET_BYTES], or does not decode
+ * back to the signed fields (see the block comment above). */
+fun jsonWireBytes(packet: RmpPacket): ByteArray? =
+    faithfulBytes(packet, MAX_PACKET_BYTES) { packet.toJsonBytes() }
+
+/** [packet] as CBOR a receiver can accept, or null, exactly as
+ * [jsonWireBytes] judges the JSON side. The price is one decode
+ * (and, off the exact-equality path, two canonical encodings) per
+ * CBOR transmission, declared where the numbers are recorded; a
+ * packet whose JSON fits its transport never pays it. */
+fun cborWireBytes(packet: RmpPacket): ByteArray? =
+    faithfulBytes(packet, MAX_PACKET_BYTES) { packet.toCbor() }
+
+/** True when some receiver could accept [packet] in at least one
+ * encoding. JSON first, so an ordinary packet never pays a CBOR
+ * encode to answer; a packet within the cap only as CBOR --
+ * exactly what the send-size caps admit at their boundary -- still
+ * answers true, and one with no spelling at all (oversized in
+ * both, or oversized as JSON and lossy or unencodable as CBOR) can
+ * never be delivered by this node, however long it is queued. */
+fun hasWireSpelling(packet: RmpPacket): Boolean =
+    jsonWireBytes(packet) != null || cborWireBytes(packet) != null
+
+/** A frame that carries [packet] whole, size not judged: CBOR
+ * first, as the compact form, JSON when only it is faithful, null
+ * when neither is. The reliable-send gate measures the result
+ * against its own cap, so a faithful packet past that cap is
+ * refused with its size named, never as a missing spelling
+ * (mirrors the Rust `faithful_frame`). */
+internal fun faithfulFrame(packet: RmpPacket): ByteArray? =
+    faithfulBytes(packet) { packet.toCbor() }
+        ?: faithfulBytes(packet) { packet.toJsonBytes() }
 
 // ---------------------------------------------------------------------------
 // CBOR packet codec (rmp/codec.py).

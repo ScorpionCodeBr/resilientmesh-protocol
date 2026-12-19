@@ -28,6 +28,8 @@ from rmp.packet import (
     MAX_JSON_DEPTH,
     MAX_PACKET_BYTES,
     Packet,
+    cbor_wire_bytes,
+    json_wire_bytes,
     json_entry_cap_crossed,
     json_entry_upper_bound,
     json_nesting_too_deep,
@@ -184,6 +186,21 @@ def same_file_path(a, b) -> bool:
         os.path.realpath(pb))
 
 
+def _encoded_size_and_deliverable(packet: Packet) -> tuple[int, bool]:
+    """The size the store charges and whether any receiver could
+    accept the packet, from one JSON encoding in the ordinary
+    case: a faithful JSON spelling IS `packet.to_bytes()` (see
+    `json_wire_bytes`), so its length is the charged size and no
+    CBOR encode is owed. Only a packet with no JSON spelling pays
+    the plain encoding (which still raises for a packet that
+    cannot be JSON-encoded at all, as `add` always did) and the
+    CBOR judgment."""
+    raw = json_wire_bytes(packet)
+    if raw is not None:
+        return len(raw), True
+    return len(packet.to_bytes()), cbor_wire_bytes(packet) is not None
+
+
 class PacketStore:
     """Queue of packets awaiting retransmission, with JSON persistence.
 
@@ -262,6 +279,27 @@ class PacketStore:
         # node's `pending_dropped` reads this (mirrors the
         # JavaScript/Rust stores' `evicted`).
         self.evicted = 0
+        # Packets refused or dropped because no receiver could
+        # ever accept them (see `has_wire_spelling` in
+        # rmp/packet.py): a queue file written before the
+        # send-size caps can hold a packet oversized in both
+        # encodings, or oversized as JSON and lossy or
+        # unencodable as CBOR. Retrying one re-encoded megabytes
+        # and rewrote the whole queue file on every sweep until
+        # expiry, and over a transport profile wider than the
+        # receiver cap it counted as delivered and was deleted
+        # without arriving (measured Dec/2026, simulation). Such
+        # an entry is dropped at load -- and refused by `add`, the
+        # queue's only other door -- counted here, never silently:
+        # it is not an eviction to make room and not an expiry, so
+        # it has its own counter. A packet within the receiver cap
+        # in EITHER encoding is kept, including one past it as
+        # JSON but within it as CBOR (exactly what the send caps
+        # admit) and one too big for the fragmented LoRa path: the
+        # 15,104-byte cap judges a path, not a packet, the queue
+        # records no path, and a retry may leave over Wi-Fi or
+        # TCP -- dropping by it would destroy ordinary mail.
+        self.undeliverable_dropped = 0
         # The last save failure, if the file could not be written
         # (the in-memory queue still holds the packets; only a
         # restart would lose them). Store mutations never raise
@@ -509,6 +547,16 @@ class PacketStore:
             stored_at = min(stored_at, now)
             if now - stored_at > self.max_age_seconds:
                 continue
+            size, deliverable = _encoded_size_and_deliverable(packet)
+            if not deliverable:
+                # No receiver could ever accept this entry (see
+                # `undeliverable_dropped`): dropped alone, counted,
+                # its valid neighbors untouched. No write-back is
+                # needed -- the next load drops it again, and the
+                # next real save serializes the queue without it,
+                # exactly as for an expired or malformed entry.
+                self.undeliverable_dropped += 1
+                continue
             key = f"{packet.origin}:{packet.packet_id}"
             if was_future:
                 clamped.add(key)
@@ -521,7 +569,7 @@ class PacketStore:
                 "packet": packet.to_dict(),
                 "stored_at": stored_at,
                 "attempts": attempts,
-            }, len(packet.to_bytes()))
+            }, size)
         # Both caps apply on load too: a hand-grown or
         # flood-written file must not resurrect an unbounded
         # queue. Oldest first by `stored_at` (ties evict the
@@ -801,7 +849,18 @@ class PacketStore:
         # nothing stored is ever unmeasurable -- and no oldest
         # entry is evicted to make room for a packet that then
         # fails to encode, as the old evict-first order did.
-        size = len(packet.to_bytes())
+        size, deliverable = _encoded_size_and_deliverable(packet)
+        if not deliverable:
+            # The queue's other door, same rule as load (see
+            # `undeliverable_dropped`): a packet no receiver could
+            # accept -- hand-built past the caps, or received in a
+            # compact spelling this node cannot reproduce within
+            # the receiver cap -- is refused counted, with the
+            # queue untouched, instead of retried until expiry.
+            # The measure above still raises first for a packet
+            # that cannot be JSON-encoded at all, as it always did.
+            self.undeliverable_dropped += 1
+            return False
         packet_dict = packet.to_dict()
         old_size = self._sizes.get(key)
         if existing is not None:

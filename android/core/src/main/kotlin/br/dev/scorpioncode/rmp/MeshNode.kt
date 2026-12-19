@@ -1200,6 +1200,25 @@ class MeshNode(
     var paymentDuplicates: Int = 0
         private set
 
+    /** Transport emissions skipped because the packet has no
+     * spelling for that transport (see [transmit]): counted per
+     * skipped transport per attempt, so one unencodable packet
+     * retried on two radios counts twice a sweep. Never a delivery
+     * and never a crash — the count is how the record says a
+     * stranger's packet could not be re-encoded here, instead of
+     * the skip vanishing silently. A spelling that encodes LOSSY
+     * counts exactly like one that throws (see [cborWireBytes]):
+     * both are "no spelling for that transport", and one counter
+     * for the two keeps the record readable -- the packet itself
+     * is queued or dropped by the caller's logic either way, so
+     * nothing is decided by telling them apart here. Written
+     * under the node lock;
+     * volatile like [inboxDropped] so the field-test screen can
+     * read it. */
+    @Volatile
+    var encodeFailures: Int = 0
+        private set
+
     /** Nodes we have heard something from (kept in sync with [presence]). */
     val neighbors = mutableSetOf<String>()
 
@@ -2281,25 +2300,55 @@ class MeshNode(
     ): DeliveryResult {
         val lora = transports.firstOrNull { it.maxPayloadBytes <= MAX_FRAGMENT_BYTES }
         // A hand-built packet meets the same gate an originated one
-        // met in `createPacket`, on its exact encoded CBOR: the
-        // receiver cap when no LoRa-like transport takes it, the
-        // fragmented cap when it actually fragments below. There is
-        // no cheap text pre-check here -- the packet is already
-        // built and signed, and its payload strings are not its
-        // encoded size (an encrypted text is base64 in the payload
-        // and raw bytes on the wire, so a length sum could refuse a
-        // deliverable packet). One encode judges it, before anything
-        // is stored, marked seen or tracked.
-        val cbor = packet.toCbor()
-        if (lora == null) {
-            requireEncodedWithinCap(cbor.size, MAX_PACKET_BYTES)
+        // met in `createPacket`, on the exact frame that carries it
+        // whole: the receiver cap when no LoRa-like transport takes
+        // it, the fragmented cap when it actually fragments below.
+        // There is no cheap text pre-check here -- the packet is
+        // already built and signed, and its payload strings are not
+        // its encoded size (an encrypted text is base64 in the
+        // payload and raw bytes on the wire, so a length sum could
+        // refuse a deliverable packet). One spelling judges it,
+        // before anything is stored, marked seen or tracked -- and
+        // it is the FAITHFUL spelling, never the CBOR form alone
+        // (see `faithfulFrame`): a hand-built packet carrying a
+        // signed extra field used to track fragments of a CBOR
+        // frame that dropped it, which the destination had to
+        // reject whole, then queue the same impossibility. It
+        // fragments its JSON spelling instead, as the Rust node
+        // does. A packet no spelling carries whole -- a free-form
+        // packet_id is not the hash-chain commitment, so no decoder
+        // accepts it; raw bytes in the payload have no signing form
+        // -- is refused plainly here, not transmitted to nobody and
+        // queued to be retried until expiry. Size is judged below
+        // on that same frame, so a faithful packet past a cap is
+        // still refused with its size and the cap named.
+        val encoded = faithfulFrame(packet)
+            ?: throw IllegalArgumentException(
+                "packet has no wire spelling that carries it whole; nothing was sent",
+            )
+        // The fragment header carries the packet_id and destination
+        // as raw bytes, so both must be in canonical hex form to
+        // fragment at all. A packet that cannot -- a free-form
+        // destination still has a faithful JSON spelling -- goes
+        // best-effort at the receiver's bound, never fragmented
+        // under a header that names some other packet.
+        val fragmentable = PACKET_ID_REGEX.matches(packet.packetId) &&
+            (packet.destination == BROADCAST_DESTINATION ||
+                UNICAST_DESTINATION_REGEX.matches(packet.destination))
+        if (lora == null || !fragmentable) {
+            requireEncodedWithinCap(encoded.size, MAX_PACKET_BYTES)
             send(packet)
             return DeliveryResult(
                 packet.packetId, false, 0, 0,
-                note = "no LoRa transport: sent best-effort, delivery unknown",
+                note = if (lora == null) {
+                    "no LoRa transport: sent best-effort, delivery unknown"
+                } else {
+                    "packet_id or destination is not canonical hex: " +
+                        "sent best-effort, delivery unknown"
+                },
             )
         }
-        if (!needsFragmentation(cbor, lora.maxPayloadBytes)) {
+        if (!needsFragmentation(encoded, lora.maxPayloadBytes)) {
             send(packet)
             return DeliveryResult(
                 packet.packetId, false, 0, 0,
@@ -2311,8 +2360,8 @@ class MeshNode(
         // cap), early and clear, not a fragment count discovered
         // after copying. `fragmentBytes` holds the same cap for
         // every other caller.
-        requireEncodedWithinCap(cbor.size, MAX_FRAGMENTED_PACKET_BYTES)
-        val fragments = fragmentBytes(cbor, packet.packetId, lora.maxPayloadBytes, destination = packet.destination, ttl = packet.ttl)
+        requireEncodedWithinCap(encoded.size, MAX_FRAGMENTED_PACKET_BYTES)
+        val fragments = fragmentBytes(encoded, packet.packetId, lora.maxPayloadBytes, destination = packet.destination, ttl = packet.ttl)
         val total = fragments.size
         // The reliable LoRa path originates the packet here, not via
         // `send`: note it as sent (see `noteSent`), so ACKs for it
@@ -4328,11 +4377,13 @@ class MeshNode(
         val emissions = ArrayList<Triple<Int, RmpTransport, ByteArray>>()
         for ((transportIndex, transport) in transports.withIndex()) {
             if (transport.maxPayloadBytes > MAX_FRAGMENT_BYTES) continue
-            val raw = try {
-                encodeForTransport(forwarded, transport)
-            } catch (e: Exception) {
-                continue // no CBOR form on this transport: no repair there
-            }
+            // No faithful CBOR spelling on this transport -- none at
+            // all, or a lossy one the destination must reject (see
+            // `cborWireBytes`): no repair there, exactly as the
+            // normal fragmented path emits nothing there. Not
+            // counted in `encodeFailures`, as the throw it replaces
+            // never was: that counter records transmit attempts.
+            val raw = encodeForTransport(forwarded, transport) ?: continue
             if (raw.size <= transport.maxPayloadBytes) continue
             val fragments = try {
                 fragmentBytes(
@@ -4656,27 +4707,26 @@ class MeshNode(
 
     /**
      * The encoded size a delivered packet charges against the
-     * inbox byte budget ([MAX_INBOX_BYTES]): its CBOR length, or
-     * its JSON length when CBOR cannot spell it. Some delivered
-     * packets have no CBOR form — a canonical timestamp spelling
-     * the CBOR encoder's parser rejects (`+0000`, `+00`) still
-     * delivers over JSON — and measuring must never break a
-     * delivery the router already accepted, so a packet neither
-     * encoding can spell charges nothing (the count cap still
-     * bounds it). The size is recorded at delivery, so the same
-     * measure is subtracted when the packet is evicted and the
-     * running total stays consistent.
+     * inbox byte budget ([MAX_INBOX_BYTES]): the length of the
+     * frame that carries it whole ([faithfulFrame] -- CBOR when
+     * that spelling is faithful, JSON when only it is). Measuring
+     * the CBOR form alone undercharged exactly the packets it
+     * drops content from: a signed extra field of half a megabyte
+     * charged the few hundred bytes that survived the transcode,
+     * so the byte budget bounded the spelling, not the packet
+     * held. Size is not capped here -- a broadcast delivered
+     * locally whose re-spelling grows past the receiver cap still
+     * charges what it holds. Some delivered packets have no CBOR
+     * form — a canonical timestamp spelling the CBOR encoder's
+     * parser rejects (`+0000`, `+00`) still delivers over JSON —
+     * and measuring must never break a delivery the router already
+     * accepted, so a packet neither encoding can spell charges
+     * nothing (the count cap still bounds it). The size is recorded
+     * at delivery, so the same measure is subtracted when the
+     * packet is evicted and the running total stays consistent.
      */
     private fun encodedPacketBytes(packet: RmpPacket): Int =
-        try {
-            packet.toCbor().size
-        } catch (e: Exception) {
-            try {
-                packet.toJsonBytes().size
-            } catch (e: Exception) {
-                0
-            }
-        }
+        faithfulFrame(packet)?.size ?: 0
 
     private fun deliver(packet: RmpPacket) {
         // An official announcement (BROADCAST marked official) is
@@ -4919,8 +4969,39 @@ class MeshNode(
         return routeToInternal(packet.destination)
     }
 
+    /** One transmission's faithful spellings, each judged at most
+     * once: proving a near-cap packet's CBOR -- encode, decode, the
+     * signing bytes -- once per transport multiplied a hostile
+     * packet's cost by the radios present, for byte-identical
+     * answers (the Python `_transmit` shares its CBOR judgment the
+     * same way). Lazy, so a packet whose JSON fits every transport
+     * it meets never pays a CBOR encode at all. */
+    private class Spellings(private val packet: RmpPacket) {
+        private var jsonJudged = false
+        private var json: ByteArray? = null
+        private var cborJudged = false
+        private var cbor: ByteArray? = null
+
+        fun json(): ByteArray? {
+            if (!jsonJudged) {
+                json = jsonWireBytes(packet)
+                jsonJudged = true
+            }
+            return json
+        }
+
+        fun cbor(): ByteArray? {
+            if (!cborJudged) {
+                cbor = cborWireBytes(packet)
+                cborJudged = true
+            }
+            return cbor
+        }
+    }
+
     /**
-     * The wire bytes for [packet] on one transport. LoRa-like
+     * The wire bytes for [packet] on one transport, or null when
+     * the packet has no faithful spelling for it. LoRa-like
      * transports (200 bytes or less) always get CBOR. The others
      * keep JSON when it fits their cap, and fall back to CBOR when
      * JSON does not fit but CBOR does: an encrypted unicast is
@@ -4929,15 +5010,47 @@ class MeshNode(
      * depended entirely on Wi-Fi Direct group formation, the field
      * test's flakiest step. The receiver auto-detects the encoding
      * and the signature verifies in both (SPEC section 2.2), so
-     * this is a transcode, not a format change. When neither fits,
-     * CBOR is returned anyway: it is the smaller refusal, and on
-     * LoRa-like transports it is what fragmentation splits.
-     * Mirrors `_encode_for_profile` in the Python reference.
+     * this is a transcode, not a format change. When neither fits
+     * the transport, faithful CBOR is returned anyway: it is the
+     * smaller refusal, and on LoRa-like transports it is what
+     * fragmentation splits.
+     *
+     * Only a FAITHFUL spelling is ever returned ([jsonWireBytes] /
+     * [cborWireBytes]): re-encoding a received packet can throw (a
+     * junk-base64 envelope, a `+0000` timestamp) and, worse, can
+     * succeed LOSSY -- a payload extra field dropped, a `Z`
+     * timestamp re-spelled -- producing a frame whose signature no
+     * receiver can verify while the transport still reports the
+     * destination reached. Both are null here, a property of the
+     * packet, never a frame worth emitting and never a crash for
+     * the callback that delivered it: the caller skips this
+     * transport, tries the others, and the router stores the packet
+     * when nobody was reached, exactly as for an unreachable
+     * destination -- a packet LoRa cannot spell may still leave
+     * over Wi-Fi later, so it is queued, not discarded, and the
+     * queue's own door refuses only a packet no encoding spells
+     * inside the receiver cap at all. A packet with no faithful
+     * JSON (a non-finite float, a re-spelling past the receiver
+     * cap) is tried as CBOR on every transport, since receivers
+     * auto-detect the encoding. Mirrors `_encode_for_profile` in
+     * the Python reference, LoRa's CBOR-only rule included: a
+     * JSON-only packet is not fragmented onto LoRa here, it waits
+     * for a radio that can carry its JSON (the reliable send of a
+     * packet this node was handed is the one path that fragments
+     * the faithful spelling itself, see `sendReliable`).
      */
-    private fun encodeForTransport(packet: RmpPacket, transport: RmpTransport): ByteArray {
-        if (transport.maxPayloadBytes <= MAX_FRAGMENT_BYTES) return packet.toCbor()
-        val json = packet.toJsonBytes()
-        return if (json.size <= transport.maxPayloadBytes) json else packet.toCbor()
+    private fun encodeForTransport(
+        packet: RmpPacket,
+        transport: RmpTransport,
+        spellings: Spellings = Spellings(packet),
+    ): ByteArray? {
+        if (transport.maxPayloadBytes <= MAX_FRAGMENT_BYTES) return spellings.cbor()
+        val json = spellings.json()
+        return if (json != null && json.size <= transport.maxPayloadBytes) {
+            json
+        } else {
+            spellings.cbor()
+        }
     }
 
     /**
@@ -4991,6 +5104,43 @@ class MeshNode(
      * such a packet up front (see `sendReliable`), and
      * [fragmentBytes] itself still refuses.
      *
+     * A packet with no spelling for one transport skips that
+     * transport the same way, counted in [encodeFailures]. Such
+     * packets really arrive, validly signed and past every intake
+     * gate: a canonical `+0000` timestamp (or a fraction past nine
+     * digits) the CBOR encoder's parser rejects, or an encrypted
+     * envelope whose strings are not base64 — the schema gate
+     * checks the envelope's shape, not its alphabet, and the
+     * origin signed exactly those strings. Re-encoding one for a
+     * LoRa-like transport, or for the CBOR fallback when its JSON
+     * does not fit a smaller frame, used to throw straight out of
+     * `receive`: with the fragmenting radio listed first the
+     * packet never reached the Wi-Fi radio that could carry its
+     * JSON whole, with Wi-Fi first it went out and the receive
+     * still threw, and either way deduplication had already
+     * remembered it, so the genuine copy arriving again read as a
+     * duplicate — a stranger's packet lost, and a radio callback
+     * crashed, by one spelling. Now that transport is skipped,
+     * nothing partial is transmitted, nobody is counted reached
+     * there, and the caller's existing reached/store logic decides
+     * the rest unchanged, exactly as for a packet too big to
+     * fragment: a unicast no transport could spell is stored and
+     * retried until expiry (a restart may have a radio that can
+     * carry its JSON; this node cannot know the packet is
+     * undeliverable everywhere, only unspellable here), a broadcast
+     * was already delivered locally and is simply not relayed on
+     * that radio. A spelling that encodes LOSSY is the same skip,
+     * counted the same way (see [encodeForTransport]): emitting it
+     * counted a destination reached with a frame every receiver
+     * drops as invalid, and the packet left store-and-forward
+     * without arriving anywhere -- silent loss, where the throw at
+     * least announced itself. A packet no encoding spells inside
+     * the receiver cap at all is refused by the queue's door,
+     * counted there, never retried until expiry. Originated
+     * packets never meet any of this: the send gate encodes their
+     * CBOR before signing, so a packet this node minted always has
+     * both spellings, faithful.
+     *
      * One asymmetry the caller should know: after a failed unicast
      * the flood fallback may or may not have reached the next hop —
      * the transport API cannot report recipients — so the next hop is
@@ -5004,9 +5154,23 @@ class MeshNode(
     fun transmit(packet: RmpPacket): Set<String> {
         val reached = HashSet<String>()
         val route = routeFor(packet)
+        // One judgment per encoding for the whole transmission,
+        // however many radios it meets (see Spellings).
+        val spellings = Spellings(packet)
         for ((transportIndex, transport) in transports.withIndex()) {
             val isLoraLike = transport.maxPayloadBytes <= MAX_FRAGMENT_BYTES
-            val raw = encodeForTransport(packet, transport)
+            // No faithful spelling for this transport (see the
+            // docstring above): skip it, counted, never throw out of
+            // a relay, a retry or a receive and never emit a frame
+            // every receiver must drop — the other transports are
+            // still tried, and a packet whose JSON another radio can
+            // carry whole still goes out there whatever order the
+            // radios are listed in.
+            val raw = encodeForTransport(packet, transport, spellings)
+            if (raw == null) {
+                lock.withLock { encodeFailures += 1 }
+                continue
+            }
             val fragmented = isLoraLike && raw.size > transport.maxPayloadBytes
             var fallbackNextHop: String? = null
             if (route != null && !fragmented && canDirect(transport)) {
@@ -5390,8 +5554,21 @@ class Router(
 
         // 5. Store-and-forward: specific destination nobody reached.
         if (!isBroadcast && store != null && packet.destination !in reached) {
-            store.add(packet)
-            return "stored"
+            if (store.add(packet) || store.contains(packet.packetId, packet.origin)) {
+                return "stored"
+            }
+            // The queue refused it and holds no copy: no receiver
+            // could ever accept a spelling of this packet this node
+            // can produce (see `hasWireSpelling` -- a literal-UTF-8
+            // packet inside the cap whose canonical re-spelling
+            // grows past it while its CBOR drops signed content), so
+            // "stored" would promise a retry that will never happen.
+            // Dropped, counted by the store; the next packet is
+            // handled exactly as before. A broadcast in the same
+            // shape was already delivered locally above and ends
+            // "relayed" with nothing emitted, as an unencodable
+            // broadcast always did.
+            return "dropped"
         }
         return "relayed"
     }
@@ -5547,7 +5724,14 @@ class Router(
 // well-formed stored packet is dropped on load
 // rather than crashing a later retry — the one place this is
 // stricter than the reference, which keeps such an entry until it
-// is touched (the JavaScript and Rust stores do the same). The
+// is touched (the JavaScript and Rust stores do the same). A
+// packet no faithful spelling inside the receiver cap carries --
+// a queue written before the send-size caps can hold one -- is
+// dropped on load too, counted in `undeliverableDropped` and
+// written out of the file during that load, so it neither retries
+// forever nor, as the protected newest entry, evicts the honest
+// mail beside it (see load for the either-encoding measure); `add`,
+// the queue's only other door, refuses one the same way. The
 // stored destination is likewise taken from the packet itself on
 // load and on a higher-TTL replacement, where the reference keeps
 // the entry's original field. Saves are atomic (a fresh temp file
@@ -5852,6 +6036,21 @@ class PacketStore(
     private fun encodedStoreBytes(packet: RmpPacket): Int =
         packet.toJsonBytes().size
 
+    /** The size the store charges and whether any receiver could
+     * accept the packet, from one JSON judgment in the ordinary
+     * case: a faithful JSON spelling IS [RmpPacket.toJsonBytes]
+     * (see [jsonWireBytes]), so its length is the charged size and
+     * no CBOR encode is owed. Only a packet with no JSON spelling
+     * pays the plain encoding -- which still throws for a packet
+     * that cannot be JSON-encoded at all, as [add] always did --
+     * and the CBOR judgment. Mirrors the Python store's
+     * `_encoded_size_and_deliverable`. */
+    private fun encodedSizeAndDeliverable(packet: RmpPacket): Pair<Int, Boolean> {
+        val raw = jsonWireBytes(packet)
+        if (raw != null) return raw.size to true
+        return encodedStoreBytes(packet) to (cborWireBytes(packet) != null)
+    }
+
     /** Insert or replace an entry, keeping [totalBytes] exact. */
     private fun putEntry(key: Pair<String, String>, entry: Entry) {
         entries.put(key, entry)?.let { totalBytes -= it.bytes }
@@ -5910,6 +6109,30 @@ class PacketStore(
      */
     @Volatile
     var evicted: Int = 0
+        private set
+
+    /**
+     * Packets dropped as undeliverable since this store was
+     * created: no faithful spelling of them inside the
+     * [MAX_PACKET_BYTES] receiver cap exists (see
+     * [hasWireSpelling]) -- past the cap in both encodings, or
+     * past it as JSON while the CBOR form drops signed content or
+     * cannot be produced at all. Both of the queue's doors judge
+     * it, as in the Python and Rust stores: load drops one a queue
+     * written before the send-size caps still holds, and [add]
+     * refuses one handed to it -- which a node path really can do,
+     * because the receiver cap bounds the frame that ARRIVED, not
+     * this node's re-spelling of it (a literal-UTF-8 packet inside
+     * the cap re-spells to ASCII escapes far past it). Counted
+     * apart from [evicted] — nothing was dropped to make room, and
+     * a queue shortened by this cleanup must not read as cap
+     * pressure — and apart from expiry and malformed entries,
+     * which stay uncounted as before. Named for the verdict, not
+     * the size: a small packet whose only spellings are lossy or
+     * malformed is undeliverable without being oversized.
+     */
+    @Volatile
+    var undeliverableDropped: Int = 0
         private set
 
     /**
@@ -6195,9 +6418,45 @@ class PacketStore(
             // size); an entry JSON cannot re-spell is dropped like
             // any other malformed entry, never stored unmeasured
             // and never a crash out of construction.
-            val bytes = try {
-                encodedStoreBytes(packet)
+            val (bytes, deliverable) = try {
+                encodedSizeAndDeliverable(packet)
             } catch (e: Exception) {
+                continue
+            }
+            // A packet no receiver could ever accept is dropped
+            // here, counted in `undeliverableDropped`, never queued
+            // again: a queue written before the send-size caps (or
+            // edited by hand) can hold one with no faithful spelling
+            // inside the receiver cap, and keeping it was not neutral
+            // -- every retry re-encoded megabytes only for each
+            // transport to refuse the frame (or, worse, to emit a
+            // lossy CBOR frame the destination dropped as invalid
+            // while the retry counted it delivered and deleted it),
+            // and as the newest entry past the byte budget it was
+            // the protected one, so load evicted the honest queued
+            // mail beside it and kept the undeliverable packet alone.
+            // The measure is the faithful spelling, not one encoding
+            // and not a length: a packet whose JSON spelling fits
+            // the cap is kept without a CBOR encode (a canonical
+            // `+0000` timestamp has no CBOR spelling here and still
+            // delivers over JSON), a near-cap encrypted packet past
+            // the cap as base64 JSON is kept on its faithful CBOR
+            // (judging the stored JSON alone would delete honest
+            // mail), and a packet past the cap as JSON whose CBOR
+            // fits only by dropping a signed extra field is dropped
+            // -- that CBOR verifies nowhere, however comfortably it
+            // fits. Exactly the cap, in either encoding, is kept:
+            // the receiver refuses only past it. The fragmented cap
+            // is deliberately not judged here: the queue carries no
+            // reliable-send intent (the tracker is in memory only),
+            // and a packet past what LoRa fragments carry still
+            // rides a larger radio whole, so dropping it would
+            // delete deliverable mail -- on a fragmenting radio
+            // alone it simply never goes out, never counts as
+            // reached, and expires, as a large received packet
+            // always did.
+            if (!deliverable) {
+                undeliverableDropped += 1
                 continue
             }
             // A repeated rekeyed entry overwrites in place, keeping
@@ -6269,7 +6528,7 @@ class PacketStore(
             )
             ?.value?.key
         evictPastCaps(newest)
-        if (clampedKeys.any { it in entries }) {
+        if (undeliverableDropped > 0 || clampedKeys.any { it in entries }) {
             // A surviving clamp must reach the file during load,
             // before construction returns: clamping only in
             // memory left the future stored_at on disk whenever
@@ -6279,7 +6538,14 @@ class PacketStore(
             // back here makes the entry age from this load across
             // restarts. A clamped entry the cap just evicted
             // needs no write, and a clean load that clamped
-            // nothing must not rewrite the file at all. save()
+            // nothing must not rewrite the file at all. An
+            // undeliverable drop reaches the file the same way and for
+            // the same reason: dropped only in memory, the
+            // undeliverable megabytes stayed on disk whenever no
+            // mutating call happened before shutdown, re-parsed and
+            // re-dropped at every restart; written back here, the
+            // packet is gone from the file too, the honest entries
+            // beside it exactly as they loaded. save()
             // never throws; a failure lands in lastSaveError and
             // the in-memory queue still holds the clamp.
             save()
@@ -6550,10 +6816,28 @@ class PacketStore(
         prune()
         val key = packet.origin to packet.packetId
         val existing = entries[key]
+        if (existing != null && packet.ttl <= existing.packet.ttl) return false
+        // Measured before any mutation (see encodedStoreBytes), so
+        // a packet that cannot be JSON-encoded at all throws with
+        // the queue untouched, as it always did -- and judged for
+        // deliverability in the same breath. The queue's other
+        // door, the same rule as load (see `undeliverableDropped`):
+        // a packet no receiver could accept a spelling of -- handed
+        // in past the caps, or received in a compact spelling this
+        // node cannot reproduce inside the receiver cap -- is
+        // refused counted, with the queue untouched, instead of
+        // retried until expiry or counted delivered on a lossy
+        // frame. A better-TTL copy in that shape is refused too:
+        // the copy already queued was deliverable when it entered,
+        // and swapping it for an impossibility would lose mail a
+        // retry could still carry.
+        val (bytes, deliverable) = encodedSizeAndDeliverable(packet)
+        if (!deliverable) {
+            undeliverableDropped += 1
+            return false
+        }
         if (existing != null) {
-            if (packet.ttl <= existing.packet.ttl) return false
-            // Measured before any mutation (see encodedStoreBytes),
-            // then re-accounted: the key is only (origin,
+            // Re-accounted: the key is only (origin,
             // packet_id), so an id-reusing better copy can swap a
             // small packet for a maximum-size one, and the loop
             // evicts the oldest OTHER entries -- the replaced entry
@@ -6563,7 +6847,6 @@ class PacketStore(
             // attempts: its cached serialization starts empty, so
             // the better copy can never be saved as the stale
             // one's text (see Entry).
-            val bytes = encodedStoreBytes(packet)
             // Truly TTL-only (see above): equal except ttl and
             // ttl_proof, the entry's destination the packet's own,
             // and the encoded size -- so the byte accounting and
@@ -6597,7 +6880,7 @@ class PacketStore(
         }
         putEntry(
             key,
-            Entry(packet.destination, packet, clockMs(), encodedStoreBytes(packet)),
+            Entry(packet.destination, packet, clockMs(), bytes),
         )
         evictPastCaps(key)
         save()

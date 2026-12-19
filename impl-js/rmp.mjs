@@ -1171,6 +1171,238 @@ export class Packet {
   }
 }
 
+// The one wire spelling a node sends for a packet, or null when
+// the packet has none: CBOR first, as the compact form, JSON
+// when only it works -- and either only when it is proved
+// FAITHFUL, because encoding can succeed and still produce a
+// frame no receiver can accept, which is worse than an
+// exception: the transport reports a neighbor reached, the
+// receiver drops the frame as invalid, and the packet leaves
+// store-and-forward without arriving anywhere (measured
+// Dec/2026, simulation: every shape below relayed
+// "successfully" to an empty inbox, with nothing left queued).
+// The per-type CBOR forms are lossy for packets the schema gate
+// tolerates: a newer sender's payload extra field is dropped
+// (TEXT, LOCATION, SOS and BROADCAST alike), a bare
+// {"text": ...} payload gains "encrypted": false, the timestamp
+// travels as integer microseconds so a signed ...Z, millisecond
+// or zero-fraction spelling decodes respelled +00:00 (and a
+// year-9999 microsecond value no longer fits a JS number
+// exactly), and a lone surrogate in a string becomes U+FFFD in
+// UTF-8. All of it is signed content, so that frame verifies
+// nowhere. A schema-valid payload can also have no CBOR
+// encoding at all -- a BROADCAST without the category/official
+// fields the CBOR form requires, an encrypted envelope whose
+// fields are strings but not base64, a +00 or seven-digit
+// timestamp the encoder cannot read, an integer past CBOR's
+// 64-bit argument -- and the CBOR form spells
+// packet_id/destination as raw bytes, so it only represents the
+// canonical hex forms. Either way the JSON form is the spelling
+// when it carries the packet whole, as in the Python node's
+// transcode fallback (rmp/node.py _encode_for_profile,
+// rmp/packet.py cbor_wire_bytes / json_wire_bytes) and the Rust
+// Packet::faithful_frame; JSON is proved the same way, so a
+// packet past the 1,024-entry wire cap, a free-form packet_id
+// no decoder's ttl_proof check accepts, or a non-finite extra
+// field (a legal JSON 1e999 on the way in, the malformed
+// literal Infinity on the way out, SPEC section 2.2) answers
+// null rather than bytes that die downstream. Both can fail at
+// once, and a third party can sign such a packet on purpose.
+// Null is a property of the packet, never a throw, so every
+// caller -- relay, fragmentation, repair, delivery accounting,
+// retry, the store's load gate -- drops or queues it honestly
+// instead of letting a stranger's packet crash receive().
+//
+// The proof is a round trip, not a hand-kept list of the shapes
+// above to drift from the codec: the frame must decode, through
+// the very decoder a receiver runs, to the TTL, ttl_proof and
+// signature unchanged and to the signed content as the
+// canonical signing bytes themselves, which is the one
+// comparison the signature cares about (key order and a NaN's
+// payload bits are not signed content, and every signed field
+// is in there). Its price is one decode and two canonical
+// encodings of the frame just written, on the transmit, send
+// and queue-load paths only; an ordinary packet pays it once,
+// on its CBOR form, and never encodes JSON at all.
+// `maxBytes`, when given, is the caller's receiver cap: a
+// candidate past it is no spelling for that caller and is not
+// even round-tripped, and the other encoding still gets its
+// chance inside the cap -- so "null" there means no faithful
+// spelling inside the cap, never merely that the compact form
+// was lossy or the first form tried was too big. Without it the
+// faithful spelling answers at whatever size it is, which is
+// what a send-size refusal (it names the true size) and the
+// inbox byte charge for a packet already honestly delivered
+// here both need.
+// Exact structural equality of two payload values: same keys,
+// same strings (a native compare, however long), a float only
+// ever equal to a float of the same value, an integer to the
+// same integer of the same kind. Anything respelled -- a plain
+// 1.5 against the CborFloat a decoder returns, a 1e21 against a
+// BigInt -- answers false here and is judged by the signing
+// bytes below, exactly as the Rust frame_carries_whole tries
+// struct equality before serializing anything.
+function exactValueEqual(one, other) {
+  if (one instanceof CborFloat || other instanceof CborFloat)
+    return (
+      one instanceof CborFloat &&
+      other instanceof CborFloat &&
+      (Object.is(one.value, other.value) ||
+        (Number.isNaN(one.value) && Number.isNaN(other.value)))
+    );
+  if (Array.isArray(one) || Array.isArray(other))
+    return (
+      Array.isArray(one) &&
+      Array.isArray(other) &&
+      one.length === other.length &&
+      one.every((value, i) => exactValueEqual(value, other[i]))
+    );
+  if (isPlainObject(one) || isPlainObject(other)) {
+    if (!isPlainObject(one) || !isPlainObject(other)) return false;
+    if (one instanceof Uint8Array || other instanceof Uint8Array) return false;
+    if (one instanceof Map || other instanceof Map) return false;
+    const keys = Object.keys(one);
+    return (
+      keys.length === Object.keys(other).length &&
+      keys.every(
+        (key) => Object.hasOwn(other, key) && exactValueEqual(one[key], other[key]),
+      )
+    );
+  }
+  return Object.is(one, other);
+}
+
+// A lower bound on a value's canonical JSON length, stopping as
+// soon as it passes `budget`: every code unit past ~ (DEL and
+// everything non-ASCII) spells as a six-byte \u escape, a
+// control, quote or backslash as at least two, the rest one;
+// numbers count one and punctuation only what is certain. It
+// can therefore never refuse a spelling that fits, and a
+// hostile packet whose JSON escapes far past the receiver cap
+// is refused by counting, not by building the escaped text
+// whole only to measure it.
+function jsonLengthLowerBound(value, budget) {
+  if (typeof value === "string") {
+    let total = 2;
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      total += code > 0x7e ? 6 : code < 0x20 || code === 0x22 || code === 0x5c ? 2 : 1;
+      if (total > budget) return total;
+    }
+    return total;
+  }
+  if (Array.isArray(value)) {
+    let total = 2;
+    for (const item of value) {
+      total += jsonLengthLowerBound(item, budget - total) + 1;
+      if (total > budget) return total;
+    }
+    return total;
+  }
+  if (isPlainObject(value) && !(value instanceof CborFloat)) {
+    let total = 2;
+    for (const [key, item] of Object.entries(value)) {
+      total +=
+        jsonLengthLowerBound(key, budget - total) +
+        jsonLengthLowerBound(item, budget - total) +
+        2;
+      if (total > budget) return total;
+    }
+    return total;
+  }
+  return 1;
+}
+
+export function encodePacket(packet, maxBytes = null) {
+  let signing = null; // this packet's, at most once across candidates
+  const faithful = (frame) => {
+    if (maxBytes !== null && frame.length > maxBytes) return null;
+    try {
+      const decoded = Packet.fromBytes(frame);
+      if (decoded.ttl !== packet.ttl) return null;
+      if (!decoded.ttl_proof.equals(packet.ttl_proof)) return null;
+      if ((decoded.signature === null) !== (packet.signature === null))
+        return null;
+      if (decoded.signature !== null && !decoded.signature.equals(packet.signature))
+        return null;
+      // Exact first, so an ordinary packet -- a near-cap one
+      // included, its long text a native string compare -- pays
+      // no signing-form serialization for the proof; only a
+      // respelled or lossy candidate reaches the signing bytes.
+      if (
+        decoded.type === packet.type &&
+        decoded.packet_id === packet.packet_id &&
+        decoded.origin === packet.origin &&
+        decoded.destination === packet.destination &&
+        decoded.timestamp === packet.timestamp &&
+        decoded.origin_pubkey.equals(packet.origin_pubkey) &&
+        exactValueEqual(decoded.payload, packet.payload)
+      )
+        return frame;
+      signing ??= packet.signingBytes();
+      return decoded.signingBytes().equals(signing) ? frame : null;
+    } catch {
+      return null; // no receiver could decode it, or no signing form
+    }
+  };
+  const cborFits =
+    typeof packet.packet_id === "string" &&
+    /^[0-9a-f]{32}$/.test(packet.packet_id) &&
+    (packet.destination === "*" ||
+      (typeof packet.destination === "string" &&
+        /^[0-9a-f]{64}$/.test(packet.destination)));
+  if (cborFits) {
+    try {
+      const frame = faithful(packet.toCbor());
+      if (frame !== null) return frame;
+    } catch {
+      // No CBOR encoding: fall through to the JSON form.
+    }
+  }
+  try {
+    // The toDict field set spelled directly, not through
+    // toJson(): toDict deep-copies the payload through a
+    // canonical-JSON parse, and a hostile near-cap packet of
+    // escaped characters paid that parse (300,000 \u escapes)
+    // on top of the round trip -- hundreds of milliseconds of
+    // synchronous CPU for a frame that is then refused for size
+    // (measured Dec/2026). Spelling the payload as it stands
+    // can only differ where the copy respelled a value (a plain
+    // 1e21, a -0, a non-finite float's malformed literal), and
+    // the round trip above is the judge of exactly that: a
+    // spelling a receiver cannot decode back to the signed
+    // bytes answers null either way.
+    const dict = {
+      type: packet.type,
+      packet_id: packet.packet_id,
+      origin: packet.origin,
+      origin_pubkey: packet.origin_pubkey.toString("base64"),
+      destination: packet.destination,
+      timestamp: packet.timestamp,
+      payload: packet.payload,
+      version: 1,
+      ttl: packet.ttl,
+      signature:
+        packet.signature === null
+          ? null
+          : packet.signature.toString("base64"),
+      ttl_proof: requireBytes(
+        packet.ttl_proof,
+        TTL_PROOF_BYTES,
+        "ttl_proof",
+      ).toString("base64"),
+    };
+    if (
+      maxBytes !== null &&
+      jsonLengthLowerBound(dict, maxBytes) > maxBytes
+    )
+      return null; // past the cap by counting, never spelled
+    return faithful(Buffer.from(canonicalJson(dict, true), "utf8"));
+  } catch {
+    return null; // no faithful spelling at all (see above)
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Fragments (SPEC 6.5): {1:"RMP-FRAG", 2:packet_id, 3:index, 4:total,
 // 5:chunk, 6:crc32(chunk), 7:destination?, 8:ttl?}. Keys 7/8 are

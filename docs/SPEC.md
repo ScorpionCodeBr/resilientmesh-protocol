@@ -165,7 +165,9 @@ Two things are deliberately NOT in the CBOR map:
   in CBOR. A relay can therefore transcode a packet between encodings
   without the sender's private key: a packet received as JSON over
   Wi-Fi is forwarded as CBOR over LoRa, and the signature still
-  verifies. `Packet.from_bytes` tells the encodings apart by the first
+  verifies — when that CBOR spelling is faithful. Not every signed
+  packet has one (see the faithful-spelling rule below), and a relay
+  must never transcode into a spelling that loses signed content. `Packet.from_bytes` tells the encodings apart by the first
   byte (`{` = JSON, anything else = CBOR).
 
 A CBOR map with a **repeated key** is malformed and must be rejected,
@@ -279,16 +281,56 @@ profile and the existing reached/store logic queues it honestly;
 Rust, whose transmit path was already error-tolerant, instead hands
 the whole frame to the caller's transport to judge (the simulated
 medium refuses it as too large) — the same no-throw outcome, stated
-as the difference it is, not as identical code. Limits: a queue file
-written before these caps may still hold an oversized packet, which
-keeps its old retry path rather than being silently deleted at load;
-the caps judge originated and hand-built reliable sends, not a
-packet another implementation built and this node merely relays
-(the receiver cap above still bounds that frame); and the Kotlin
-relay's re-encode (`encodeForTransport`) can still throw uncaught on
-a packet with no spelling for that transport — a named next queue
-item, not closed here. Pinned by the behavioral-matrix case "send
-size cap: exact encoded cap accepted, one byte past refused".
+as the difference it is, not as identical code. The send caps judge
+originated and hand-built reliable sends; a packet another
+implementation built and this node merely relays is bounded by the
+receiver cap above and by the faithful-spelling rule below, and a
+queue file written before these caps is judged at load (section
+4.3), not kept on an old retry path. Pinned by the
+behavioral-matrix case "send size cap: exact encoded cap accepted,
+one byte past refused".
+**Only a faithful spelling is ever emitted (Dec/2026, all four
+implementations).** Encoding can succeed and still lose signed
+content: the per-type CBOR form is lossy for a payload extra field
+from a newer sender, a bare payload or one relying on defaults, and
+timestamp spellings such as `Z`, `+00` or sub-second fractions it
+re-spells; JSON has no spelling for a non-finite float. The
+signature covers that content, so a lossy frame verifies nowhere —
+yet a relay once emitted it and counted a neighbor reached, or
+reported the packet relayed, which is silent loss dressed as
+progress. Now every transmission — relay, retry, fragmented or
+whole — emits only bytes of at most 1,000,000 that decode back to
+exactly the signed fields, proved by round trip (the same signing
+bytes, plus the same TTL, TTL proof and signature), never assumed
+from the encoder succeeding. Originated packets are CBOR-faithful
+by construction, so the send caps above are unchanged in effect; a
+hand-built reliable packet fragments its faithful spelling, its
+caps judge that spelling, a free-form `packet_id` is refused, and a
+packet no spelling carries is refused with a clear error and no
+side effects (nothing tracked, stored or transmitted). A packet
+with no faithful spelling inside the cap at all is dropped and
+counted (`undeliverable_dropped` / `undeliverableDropped`) — never
+emitted partially, never counted reached, never stored for retries
+that can never send it. A packet whose faithful spelling exists but
+no configured profile can carry is queued honestly instead. The
+declared differences, stated rather than smoothed over: Python and
+Kotlin LoRa profiles are CBOR-only, so a JSON-only packet is stored
+and waits for a larger radio (their reliable send fragments the
+faithful spelling), while the single JavaScript and Rust profile
+fragments the faithful spelling itself; and the status word for an
+undeliverable broadcast is not identical — Python and Kotlin answer
+"relayed", Rust "delivered", JavaScript delivers locally with the
+onward failure counted. In Kotlin an encode failure (a `+0000`
+timestamp, bad base64, an overlong fraction) skips that transport,
+counted in `encodeFailures`, and never brings `receive` down; its
+`verify()` answers false when the packet has no canonical JSON
+signing spelling. JavaScript's own encode exceptions (Infinity and
+kin) are closed the same way. Pinned by the behavioral-matrix cases
+"relay never emits a lossy dead frame as reached", "no faithful
+spelling inside the cap: dropped counted, never stored" and
+"hand-built reliable: no faithful spelling refused, nothing
+tracked" — case names that claim only what is true in all four, the
+profile and status-word differences above deliberately excluded.
 Field types in both encodings are exact and must never be coerced.
 In CBOR that means: version, type code, `ttl` and the timestamp are
 CBOR integers (not `2.0`, `"5"`, `5.9` or `true`; `ttl` also fits a
@@ -664,6 +706,26 @@ neighbor sent something (discovery) or via an explicit attempt
   neighbors, routes, seen ids and the key registry are not
   persisted by any of them, so a restarted node relearns them.
   One writer per file: there is no locking.
+* A queue written before the send caps is judged at load, in all
+  four implementations (Dec/2026): an entry with no faithful
+  spelling of at most 1,000,000 bytes (section 2.2) is dropped and
+  counted (`undeliverable_dropped` / `undeliverableDropped`), its
+  valid neighbors intact — including a packet past the cap as JSON
+  but faithful under it as CBOR, one exactly at the cap, and a
+  20,000-byte packet, because 15,104 is a path cap, never a queue
+  rule. There is no infinite retry and no false delivered for the
+  dropped entry. JavaScript, Kotlin and Rust write the drop back
+  during load; Python does not, so the next load drops it again
+  (and any real save serializes the queue without it) — a declared
+  difference, not identical code. The store's direct `add` door
+  differs too: Python and Kotlin refuse the undeliverable there,
+  counted, while JavaScript and Rust accept a directly assembled
+  entry and the first retry removes it, counted; this section's
+  rule covers load and the node paths, not that direct door in all
+  four. The payment queue (Python only, section 8) transmits
+  nothing and keeps its signed promises whole, large ones included.
+  Pinned by the behavioral-matrix case "pre-cap queue drops the
+  undeliverable at load, valid neighbors survive".
 * This is **not** guaranteed delivery: it is "try again later". For
   fragmented unicast packets, `send_text_reliable` adds ACKs and
   retransmission on top (section 6.6) and stores the packet when it
@@ -2340,9 +2402,12 @@ Rules:
   15,104 encoded CBOR bytes through the same two stages (cheap
   string-length bound, then exact CBOR before signing), instead of
   being encrypted, signed and copied only for fragmentation to
-  refuse it. A hand-built reliable packet meets the same gate on its
-  exact encoded length; it already exists whole, so it is encoded
-  once to measure it and gets no cheap string stage. Measured,
+  refuse it. A hand-built reliable packet meets the same gate on
+  its faithful spelling (section 2.2) — the spelling it will
+  actually fragment, never a lossy twin — and gets no cheap string
+  stage, since it already exists whole; no faithful spelling is a
+  clear refusal with no side effects, and a free-form `packet_id`
+  is refused too. Measured,
   shared loaded machine, indicative: fragmenting 100 MB once cost
   about 209 ms in Python, about 327–502 ms of CPU in JavaScript and
   1.35 ms in Rust (release), and 20 MB about 142 ms in Kotlin; the
@@ -3230,9 +3295,18 @@ journal or database is post-v1.0. That whole-file save was measured
 about 51–66 ms for a count-full one (10,000 intents, 4.25 MB), so
 by labelled arithmetic settling a byte-full queue one intent at a
 time is some 5,621 whole rewrites, roughly 22.5 GB written and on
-the order of minutes of CPU. Whether the queue gains a batch API
-for that case is an open scope decision, not yet decided either
-way; no batch API exists today. There is no per-payer quota, so
+the order of minutes of CPU. The batch question is decided
+(Dec/2026, internal technical decision): **no `batch()` scope is
+implemented now.** The facts: nothing in the repository calls the
+queue in bulk outside tests, and a batch scope would break the
+contract above — `True` means persisted, with rollback on failure —
+by downgrading durability, so a crash could lose an accepted
+promise or resurrect a settled one, all to save about 64–70 ms a
+save on a byte-full queue (5,621 intents, 8.01 MB) for a caller that
+does not exist. If a real bulk caller appears, the decided form is
+`mark_settled_many` / `add_many` — one mutation, one save, the
+contract intact — never a scope with weaker durability. The item is
+closed as decided; its trigger is a real caller, not a schedule. There is no per-payer quota, so
 one payer can fill the queue with genuine promises and later
 intents are refused — the same trust model as the rest of the
 protocol (section 10), with refusing rather than evicting at least

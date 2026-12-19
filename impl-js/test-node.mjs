@@ -70,7 +70,7 @@ import {
   linkCostForQuality,
   signRouteUpdate,
 } from "./routing.mjs";
-import { SimulatedMedium, WIFI_DIRECT } from "./transport.mjs";
+import { SimulatedMedium, TcpNodeLink, WIFI_DIRECT } from "./transport.mjs";
 import {
   CborFloat,
   MAX_FRAGMENTED_PACKET_BYTES,
@@ -6390,13 +6390,17 @@ check("stale beacon is stale-timestamp and changes nothing; fresh beacon after a
   }
 });
 
-check("schema-valid but untranscodable packet relays as JSON, else stored", () => {
+check("schema-valid but untranscodable packet relays as JSON, fragmented too", () => {
   // An encrypted envelope whose fields are strings (schema-valid)
   // but not base64 cannot transcode JSON -> CBOR. The relay must
   // not raise out of receive(): the JSON form relays where it
-  // fits, and where only fragments would fit nobody is reached
-  // and the packet is stored honestly (mirrors the Python
-  // node's transcode-failure tests).
+  // fits, and where only fragments would fit the JSON spelling
+  // is what fragments -- a fragmenting profile used to store it
+  // forever because the fragment path re-encoded CBOR alone,
+  // the same re-encode that emitted lossy frames for an
+  // extra-field packet (see the faithful-spelling checks). A
+  // spelling past the fragmented bound still queues honestly,
+  // checked there.
   const elsewhere = new MeshNode({ name: "elsewhere" });
   const payload = {
     encrypted: true,
@@ -6419,16 +6423,19 @@ check("schema-valid but untranscodable packet relays as JSON, else stored", () =
     name: "small frame",
     maxFrameBytes: 200,
   });
-  assert.equal(smallFrame.receive(frame), "stored");
-  assert.equal(smallOut.length, 0);
-  assert.deepEqual(
-    smallFrame.pending.map((entry) => entry.packet.packet_id),
-    [packet.packet_id],
-  );
-  // A retry hits the same transcode failure and still must not
-  // raise; the packet stays queued.
-  smallFrame.retryPending();
-  assert.equal(smallFrame.pending.length, 1);
+  assert.equal(smallFrame.receive(frame), "relayed");
+  assert.ok(smallOut.length > 1);
+  assert.equal(smallFrame.pending.length, 0);
+  // The fragments carry the JSON spelling whole: reassembled by
+  // hand here, it is the signed packet, verifiable, one hop spent.
+  const chunks = smallOut
+    .map((f) => decodeFragment(f))
+    .sort((x, y) => x.index - y.index)
+    .map((f) => f.chunk);
+  const reassembled = Packet.fromBytes(Buffer.concat(chunks));
+  assert.equal(reassembled.verify(), true);
+  assert.ok(reassembled.signingBytes().equals(packet.signingBytes()));
+  assert.equal(reassembled.ttl, packet.ttl - 1);
 });
 
 check("control frames over 200 bytes or with extra keys are rejected", () => {
@@ -9115,6 +9122,652 @@ check("too big for the fragmenting profile: skipped and stored, never a throw", 
   assert.ok(narrowPacket.toCbor().length <= MAX_FRAGMENTED_PACKET_BYTES);
   assert.equal(narrowFrames.length, 0);
   assert.equal(narrow.isQueued(narrowPacket.packet_id), true);
+});
+
+
+// -- relay re-encode failure and pre-cap queues -----------------------
+// A third party can validly sign a packet this node cannot send
+// onward: no CBOR and no JSON spelling, a re-encoding past the
+// receiver cap, or no JSON spelling for the store file. And a
+// queue file written before the send-size caps can hold a packet
+// nobody can receive. The oracle throughout is the declared cap
+// (1,000,000 encoded bytes, SPEC section 2.2) and counted bytes,
+// never the code under test saying what it did. Simulation only.
+
+let hostileSeed = 0;
+function signedHostile(sender, type, destination, payload, timestamp = "2026-12-07T12:00:00+00:00") {
+  const seed = Buffer.alloc(16, ++hostileSeed);
+  const packet = new Packet({
+    type,
+    packet_id: advanceProof(seed, 6).toString("hex"),
+    origin: sender.nodeId,
+    origin_pubkey: sender.signingPubkey,
+    destination,
+    ttl: 5,
+    timestamp,
+    payload,
+    signature: null,
+    ttl_proof: seed,
+  });
+  packet.signature = cryptoSign(
+    null,
+    packet.signingBytes(),
+    sender._signingPrivateKey,
+  );
+  assert.equal(packet.verify(), true);
+  return packet;
+}
+
+// The JSON frame of a packet carrying an Infinity extra field:
+// 1e999 is a legal JSON number that parses to Infinity, and the
+// signature covers the canonical "Infinity" spelling of it.
+function infinityFrame(packet) {
+  const placeholder = new Packet({
+    ...packet,
+    payload: JSON.parse(
+      JSON.stringify(packet.payload, (_k, v) =>
+        v instanceof CborFloat ? 123456789 : v,
+      ),
+    ),
+  });
+  return Buffer.from(
+    placeholder.toJson().replace("123456789", "1e999"),
+    "utf8",
+  );
+}
+
+check("a packet with no wire spelling is dropped counted, never thrown", () => {
+  const sender = new MeshNode({ name: "hostile sender" });
+  const elsewhere = new MeshNode({ name: "elsewhere" });
+  // (a) BROADCAST without category (no CBOR) plus Infinity (no
+  // JSON): the delivery accounting itself once threw Malformed
+  // out of receive().
+  {
+    const { node: r, frames: out } = capturingNode();
+    const p = signedHostile(sender, "BROADCAST", "*", {
+      text: "hi",
+      x: new CborFloat(Infinity),
+    });
+    assert.equal(r.receive(infinityFrame(p)), "dropped");
+    assert.equal(r.inbox.length, 0);
+    assert.equal(out.length, 0);
+    assert.equal(r.store.size, 0);
+    assert.equal(r.undeliverableDropped, 1);
+    // The node continues: a genuine packet right after delivers.
+    const { node: a, frames } = capturingNode();
+    a.sendText(r.nodeId, "still alive");
+    assert.equal(r.receive(frames[0]), "delivered");
+    assert.equal(r.inbox[0].text, "still alive");
+  }
+  // (b) Unicast relay, non-base64 envelope plus Infinity: the
+  // relay re-encode once threw; now nothing partial goes out,
+  // nothing is stored, and it is not reported relayed.
+  {
+    const { node: r, frames: out } = capturingNode();
+    const p = signedHostile(sender, "TEXT", elsewhere.nodeId, {
+      encrypted: true,
+      ephemeral_pubkey: "!!",
+      nonce: "!!",
+      ciphertext: "!!",
+      x: new CborFloat(Infinity),
+    });
+    assert.equal(r.receive(infinityFrame(p)), "dropped");
+    assert.equal(out.length, 0);
+    assert.equal(r.store.size, 0);
+    assert.equal(r.undeliverableDropped, 1);
+  }
+  // (c) Plain TEXT plus Infinity, reaching nobody: the CBOR form
+  // drops the extra field (lossy, so no spelling at all -- see
+  // the faithful-spelling checks below) and the JSON store could
+  // not hold it either; the store measurement once threw out of
+  // receive().
+  {
+    const r = new MeshNode();
+    r.transmit = () => 0;
+    const p = signedHostile(sender, "TEXT", elsewhere.nodeId, {
+      encrypted: false,
+      text: "hi",
+      x: new CborFloat(Infinity),
+    });
+    assert.equal(r.receive(infinityFrame(p)), "dropped"); // not "stored"
+    assert.equal(r.store.size, 0);
+    assert.equal(r.undeliverableDropped, 1);
+  }
+  // (d) The same unencodable unicast on a fragmenting profile:
+  // dropped before any fragment, never a partial burst.
+  {
+    const { node: r, frames: out } = capturingNode({ maxFrameBytes: 200 });
+    const p = signedHostile(sender, "TEXT", elsewhere.nodeId, {
+      encrypted: true,
+      ephemeral_pubkey: "!!",
+      nonce: "!!",
+      ciphertext: "!!",
+      x: new CborFloat(Infinity),
+    });
+    assert.equal(r.receive(infinityFrame(p)), "dropped");
+    assert.equal(out.length, 0);
+    assert.equal(r.undeliverableDropped, 1);
+  }
+});
+
+check("a relay re-encoding past the receiver cap is never emitted", () => {
+  const sender = new MeshNode({ name: "wide sender" });
+  const elsewhere = new MeshNode({ name: "elsewhere" });
+  // Compact raw-UTF-8 JSON inside the cap (about 400,000 bytes);
+  // the canonical spelling escapes every non-ASCII character to
+  // six bytes and crosses 1,000,000. Counted bytes are the oracle.
+  const text = "é".repeat(200_000);
+  {
+    const p = signedHostile(sender, "TEXT", elsewhere.nodeId, {
+      encrypted: true,
+      ephemeral_pubkey: "!!",
+      nonce: "!!",
+      ciphertext: text,
+    });
+    const frame = Buffer.from(JSON.stringify(p.toDict()), "utf8");
+    assert.ok(frame.length <= 1_000_000);
+    assert.ok(Buffer.byteLength(p.toJson()) > 1_000_000);
+    const { node: r, frames: out } = capturingNode();
+    // Once: "relayed", a 1,200,593-byte frame counted reached by a
+    // peer whose receiver cap drops it unread.
+    assert.equal(r.receive(frame), "dropped");
+    assert.equal(out.length, 0);
+    assert.equal(r.store.size, 0);
+    assert.equal(r.undeliverableDropped, 1);
+  }
+  {
+    // A broadcast copy was honestly delivered here — the frame
+    // that arrived was inside the cap — and only its onward copy
+    // is dropped, counted, never emitted.
+    const p = signedHostile(sender, "BROADCAST", "*", { text });
+    const frame = Buffer.from(JSON.stringify(p.toDict()), "utf8");
+    assert.ok(frame.length <= 1_000_000);
+    const { node: r, frames: out } = capturingNode();
+    assert.equal(r.receive(frame), "delivered");
+    assert.equal(r.inbox.length, 1);
+    assert.equal(out.length, 0);
+    assert.equal(r.undeliverableDropped, 1);
+  }
+});
+
+check("a pre-cap queue drops the undeliverable and keeps its neighbors", () => {
+  const sender = new MeshNode({ name: "old sender" });
+  const elsewhere = new MeshNode({ name: "elsewhere" });
+  const dir = mkdtempSync(join(tmpdir(), "rmp-js-precap-"));
+  const nowSeconds = Date.now() / 1000;
+  const writeQueue = (name, entries) => {
+    const path = join(dir, name);
+    const obj = {};
+    for (const [p, at] of entries)
+      obj[`${p.origin}:${p.packet_id}`] = {
+        destination: p.destination,
+        packet: p.toDict(),
+        stored_at: at,
+        attempts: 0,
+      };
+    writeFileSync(path, canonicalJson(obj, true));
+    return path;
+  };
+  const text = (body) =>
+    signedHostile(sender, "TEXT", elsewhere.nodeId, {
+      encrypted: false,
+      text: body,
+    });
+  const valid = text("valid neighbor");
+  const big = text("x".repeat(1_100_000));
+  assert.ok(big.toCbor().length > 1_000_000);
+
+  // Oversized newest, a byte budget it alone exceeds: kept, it
+  // was the protected entry and evicted the valid neighbor. Now
+  // the valid packet survives, the drop counts as undeliverable (not
+  // an eviction), and the file is written back without it.
+  const path = writeQueue("q.json", [
+    [valid, nowSeconds - 10],
+    [big, nowSeconds - 5],
+  ]);
+  const store = new PacketStore({ path, maxBytes: 500_000 });
+  assert.equal(store.size, 1);
+  assert.equal(store.contains(valid.packet_id, sender.nodeId), true);
+  assert.equal(store.contains(big.packet_id, sender.nodeId), false);
+  assert.equal(store.undeliverableDropped, 1);
+  assert.equal(store.evicted, 0);
+  // Reload: it does not come back, and is not counted again.
+  const reloaded = new PacketStore({ path, maxBytes: 500_000 });
+  assert.equal(reloaded.size, 1);
+  assert.equal(reloaded.undeliverableDropped, 0);
+  // Retry through a node: only the valid packet goes out, once;
+  // repeated sweeps transmit and report nothing more.
+  const node = new MeshNode({ store: reloaded });
+  const lens = [];
+  node.transmit = (f) => (lens.push(f.length), 1);
+  assert.deepEqual(node.retryPending(), [valid.packet_id]);
+  assert.deepEqual(node.retryPending(), []);
+  assert.equal(lens.length, 1);
+  assert.ok(lens[0] <= 1_000_000);
+
+  // The exact edge, by counted CBOR bytes: exactly 1,000,000 is
+  // deliverable and kept, one byte past is dropped.
+  const overhead = text("").toCbor().length;
+  // A text header grows with the text; size from a large probe.
+  const probe = text("x".repeat(900_000));
+  const wideOverhead = probe.toCbor().length - 900_000;
+  assert.ok(wideOverhead >= overhead);
+  const exact = text("x".repeat(1_000_000 - wideOverhead));
+  const past = text("x".repeat(1_000_001 - wideOverhead));
+  assert.equal(exact.toCbor().length, 1_000_000);
+  assert.equal(past.toCbor().length, 1_000_001);
+  const edge = new PacketStore({
+    path: writeQueue("edge.json", [
+      [exact, nowSeconds - 10],
+      [past, nowSeconds - 5],
+    ]),
+  });
+  assert.equal(edge.contains(exact.packet_id, sender.nodeId), true);
+  assert.equal(edge.contains(past.packet_id, sender.nodeId), false);
+  assert.equal(edge.undeliverableDropped, 1);
+
+  // Not the fragmented cap: a 20,000-byte general packet (past
+  // 15,104) loads and sends whole, and a packet whose CBOR fits
+  // while its canonical JSON escapes past the cap is kept too.
+  const mid = text("x".repeat(20_000));
+  const accented = text("é".repeat(300_000));
+  assert.ok(mid.toCbor().length > MAX_FRAGMENTED_PACKET_BYTES);
+  assert.ok(accented.toCbor().length <= 1_000_000);
+  assert.ok(Buffer.byteLength(accented.toJson()) > 1_000_000);
+  const kept = new PacketStore({
+    path: writeQueue("kept.json", [
+      [mid, nowSeconds - 10],
+      [accented, nowSeconds - 5],
+    ]),
+  });
+  assert.equal(kept.size, 2);
+  assert.equal(kept.undeliverableDropped, 0);
+
+  // A queue that never went through a load (handed to the store
+  // directly): the first retry removes the undeliverable counted,
+  // transmits nothing, reports nothing sent, and stays removed.
+  const direct = new MeshNode();
+  direct.store.add(big);
+  direct.store.add(valid);
+  const out = [];
+  direct.transmit = (f) => (out.push(f.length), 1);
+  assert.deepEqual(direct.retryPending(), [valid.packet_id]);
+  assert.equal(direct.undeliverableDropped, 1);
+  assert.equal(direct.store.size, 0);
+  assert.deepEqual(direct.retryPending(), []);
+  assert.equal(out.length, 1);
+  assert.ok(out[0] <= 1_000_000);
+});
+
+
+// -- faithful spellings: a lossy re-encode is no spelling ------------
+// Encoding can succeed and still produce a frame no receiver can
+// accept: the per-type CBOR forms drop a newer sender's payload
+// extra field, fill defaults a bare payload omitted, respell the
+// timestamp through integer microseconds and turn a lone
+// surrogate into U+FFFD -- all signed content. A relay emitting
+// that frame counted a neighbor reached and the packet relayed
+// while every receiver dropped it as invalid, out of
+// store-and-forward too (measured Dec/2026, simulation: each
+// shape below relayed to an empty inbox). Transmission now uses
+// only a spelling proved faithful by round trip (encodePacket in
+// rmp.mjs). The oracle is the signature itself -- the delivered
+// packet's canonical signing bytes equal the signed packet's,
+// and it verifies -- plus counted bytes against the declared
+// caps, never the codec's own say-so. Simulation only.
+
+check("lossy-CBOR packets relay intact in JSON, never as dead frames", () => {
+  const sender = new MeshNode({ name: "newer sender" });
+  // [name, type, payload for the destination, timestamp]
+  const shapes = [
+    ["extra TEXT field", "TEXT", { encrypted: false, text: "hi", future: 1 }],
+    ["bare TEXT payload", "TEXT", { text: "hi" }],
+    ["Z timestamp", "TEXT", { encrypted: false, text: "hi" }, "2026-12-07T12:00:00Z"],
+    ["millisecond timestamp", "TEXT", { encrypted: false, text: "hi" }, "2026-12-07T12:00:00.123+00:00"],
+    ["zero-fraction timestamp", "TEXT", { encrypted: false, text: "hi" }, "2026-12-07T12:00:00.000000+00:00"],
+    ["+00 timestamp", "TEXT", { encrypted: false, text: "hi" }, "2026-12-07T12:00:00+00"],
+    ["seven-digit fraction", "TEXT", { encrypted: false, text: "hi" }, "2026-12-07T12:00:00.1234567+00:00"],
+    ["lone surrogate", "TEXT", { encrypted: false, text: "lone \ud800 x" }],
+    ["extra LOCATION field", "LOCATION", { latitude: 1, longitude: 2, future: "x" }],
+  ];
+  for (const [name, type, payload, timestamp] of shapes) {
+    const dest = new MeshNode();
+    const relay = new MeshNode();
+    linkNodes(relay, dest);
+    const p = signedHostile(sender, type, dest.nodeId, payload, timestamp);
+    // The shape really is the trap: its CBOR form either does not
+    // exist or decodes to a packet whose signature verifies
+    // nowhere. (Judged by the signature, not by a shape list.)
+    let cbor = null;
+    try {
+      cbor = p.toCbor();
+    } catch {}
+    if (cbor !== null)
+      assert.equal(Packet.fromBytes(cbor).verify(), false, name);
+    assert.equal(relay.receive(Buffer.from(p.toJson(), "utf8")), "relayed", name);
+    assert.equal(dest.inbox.length, 1, name);
+    assert.equal(dest.inbox[0].packet.verify(), true, name);
+    assert.ok(
+      dest.inbox[0].packet.signingBytes().equals(p.signingBytes()),
+      name,
+    );
+    assert.equal(relay.store.size, 0, name);
+    assert.equal(relay.undeliverableDropped, 0, name);
+  }
+  // Broadcasts the same way: delivered here AND intact downstream.
+  for (const [type, payload] of [
+    ["SOS", { text: "s", future: 1 }],
+    ["BROADCAST", { text: "b", category: "c", official: false, future: 1 }],
+  ]) {
+    const dest = new MeshNode();
+    const relay = new MeshNode();
+    linkNodes(relay, dest);
+    const p = signedHostile(sender, type, "*", payload);
+    assert.equal(Packet.fromBytes(p.toCbor()).verify(), false, type);
+    assert.equal(relay.receive(Buffer.from(p.toJson(), "utf8")), "relayed", type);
+    assert.equal(relay.inbox.length, 1, type);
+    assert.equal(dest.inbox.length, 1, type);
+    assert.ok(dest.inbox[0].packet.signingBytes().equals(p.signingBytes()), type);
+  }
+});
+
+check("no faithful spelling in the cap: dropped counted; too big for the profile: queued", () => {
+  const sender = new MeshNode({ name: "hostile sender" });
+  const elsewhere = new MeshNode({ name: "elsewhere" });
+  // (a) Infinity extra field with a neighbor in range: CBOR is
+  // lossy, JSON does not exist. Once: "relayed", one dead frame
+  // counted reached. Now nothing goes out and the drop counts.
+  {
+    const { node: r, frames: out } = capturingNode();
+    const p = signedHostile(sender, "TEXT", elsewhere.nodeId, {
+      encrypted: false,
+      text: "hi",
+      x: new CborFloat(Infinity),
+    });
+    assert.equal(r.receive(infinityFrame(p)), "dropped");
+    assert.equal(out.length, 0);
+    assert.equal(r.store.size, 0);
+    assert.equal(r.undeliverableDropped, 1);
+  }
+  // (b) Lossy CBOR inside the cap, faithful JSON past it, by
+  // counted bytes: the compact raw-UTF-8 frame that arrived was
+  // inside 1,000,000, its CBOR form is too -- and verifies
+  // nowhere -- while the canonical JSON that carries the extra
+  // field escapes past the cap. Undeliverable, not relayed.
+  const accented = "é".repeat(300_000);
+  {
+    const p = signedHostile(sender, "TEXT", elsewhere.nodeId, {
+      encrypted: false,
+      text: accented,
+      future: 1,
+    });
+    const frame = Buffer.from(JSON.stringify(p.toDict()), "utf8");
+    assert.ok(frame.length <= 1_000_000);
+    assert.ok(p.toCbor().length <= 1_000_000);
+    assert.equal(Packet.fromBytes(p.toCbor()).verify(), false);
+    assert.ok(Buffer.byteLength(p.toJson()) > 1_000_000);
+    const { node: r, frames: out } = capturingNode();
+    assert.equal(r.receive(frame), "dropped");
+    assert.equal(out.length, 0);
+    assert.equal(r.store.size, 0);
+    assert.equal(r.undeliverableDropped, 1);
+  }
+  // (c) The same shape as a broadcast was honestly delivered
+  // here -- the frame that arrived was inside the cap -- and only
+  // its onward copy is dropped, counted, never emitted.
+  {
+    const p = signedHostile(sender, "BROADCAST", "*", {
+      text: accented,
+      category: "c",
+      official: false,
+      future: 1,
+    });
+    const frame = Buffer.from(JSON.stringify(p.toDict()), "utf8");
+    assert.ok(frame.length <= 1_000_000);
+    const { node: r, frames: out } = capturingNode();
+    assert.equal(r.receive(frame), "delivered");
+    assert.equal(r.inbox.length, 1);
+    assert.equal(out.length, 0);
+    assert.equal(r.undeliverableDropped, 1);
+  }
+  // (d) A faithful spelling exists but this profile cannot carry
+  // it: JSON past the 15,104-byte fragmented bound on a 200-byte
+  // profile queues honestly (not dropped, not counted), and the
+  // retry delivers it intact once a large-frame profile is the
+  // one wired in.
+  {
+    const dest = new MeshNode();
+    const r = new MeshNode({ maxFrameBytes: 200 });
+    const out = [];
+    r.transmit = (f) => (out.push(f), 1);
+    const p = signedHostile(sender, "TEXT", dest.nodeId, {
+      encrypted: false,
+      text: "x".repeat(20_000),
+      future: 1,
+    });
+    assert.ok(Buffer.byteLength(p.toJson()) > MAX_FRAGMENTED_PACKET_BYTES);
+    assert.ok(Buffer.byteLength(p.toJson()) <= 1_000_000);
+    assert.equal(r.receive(Buffer.from(p.toJson(), "utf8")), "stored");
+    assert.equal(out.length, 0); // never a partial burst
+    assert.equal(r.undeliverableDropped, 0);
+    r.maxFrameBytes = null;
+    linkNodes(r, dest);
+    assert.deepEqual(r.retryPending(), [p.packet_id]);
+    assert.equal(dest.inbox.length, 1);
+    assert.ok(dest.inbox[0].packet.signingBytes().equals(p.signingBytes()));
+    assert.equal(dest.inbox[0].packet.verify(), true);
+  }
+});
+
+await checkAsync("relay repair fragments the faithful JSON, not a lossy twin", async () => {
+  // The repair line of the CBOR check above, with a hand-built
+  // packet whose CBOR form drops a signed extra field: the
+  // reliable send, the relay and the downstream repair must all
+  // fragment the JSON spelling, or the destination rejects the
+  // reassembly whole and the lost fragment is never repaired.
+  let dropped = false;
+  const { a, d, relayed } = relayRepairLine((fragment) => {
+    if (fragment.index === 2 && !dropped) {
+      dropped = true;
+      return true;
+    }
+    return false;
+  });
+  const p = signedHostile(a, "TEXT", d.nodeId, {
+    encrypted: false,
+    text: LONG_TEXT,
+    future: 1,
+  });
+  assert.equal(Packet.fromBytes(p.toCbor()).verify(), false);
+  const result = await a.sendReliable(p, { ackWaitMs: 0 });
+  assert.equal(dropped, true, "the downstream loss really happened");
+  assert.equal(result.delivered, true);
+  assert.equal(result.attempts, 2);
+  assert.equal(d.inbox.length, 1);
+  assert.equal(d.inbox[0].text, LONG_TEXT);
+  assert.ok(d.inbox[0].packet.signingBytes().equals(p.signingBytes()));
+  // What crossed the relay really was JSON, fragment 2 twice
+  // (the lost original plus exactly one repair), the rest once.
+  const first = relayed.find((fragment) => fragment.index === 0);
+  assert.equal(first.chunk[0], 0x7b); // "{"
+  for (let index = 0; index < relayed[0].total; index++)
+    assert.equal(
+      relayed.filter((fragment) => fragment.index === index).length,
+      index === 2 ? 2 : 1,
+      `relay transmissions of fragment ${index}`,
+    );
+});
+
+await checkAsync("hand-built reliable: no spelling refused plainly, nothing tracked", async () => {
+  const dest = new MeshNode();
+  const { node: a, frames } = capturingNode({ maxFrameBytes: 200 });
+  const long = { encrypted: false, text: "x".repeat(600) };
+  // A free-form packet_id no decoder's ttl_proof check accepts:
+  // once seven dead fragments tracked, then stored. Now a clear
+  // error before anything is sent, tracked, marked or stored.
+  const genuine = signedHostile(a, "TEXT", dest.nodeId, long);
+  const free = new Packet({ ...genuine, packet_id: "not-a-real-id" });
+  free.signature = cryptoSign(null, free.signingBytes(), a._signingPrivateKey);
+  await assert.rejects(
+    () => a.sendReliable(free, { ackWaitMs: 0 }),
+    /no wire spelling that carries it whole/,
+  );
+  // A non-finite extra field: lossy CBOR, no JSON, same refusal.
+  const infinite = signedHostile(a, "TEXT", dest.nodeId, {
+    ...long,
+    x: new CborFloat(Infinity),
+  });
+  await assert.rejects(
+    () => a.sendReliable(infinite, { ackWaitMs: 0 }),
+    /no wire spelling that carries it whole/,
+  );
+  assert.equal(frames.length, 0);
+  assert.equal(a._ackTracker.size, 0);
+  assert.equal(a.store.size, 0);
+  // A free-form destination still has a faithful JSON spelling,
+  // but no fragment header can name it: best-effort, queued
+  // honestly on the fragmenting profile (never truncated-hex
+  // fragment headers counted reached), whole on a large frame.
+  const elsewhere = signedHostile(a, "TEXT", "somewhere-else", long);
+  const result = await a.sendReliable(elsewhere, { ackWaitMs: 0 });
+  assert.match(result.note, /not canonical hex/);
+  assert.equal(frames.length, 0);
+  assert.equal(a.store.size, 1);
+  a.maxFrameBytes = null;
+  assert.deepEqual(a.retryPending(), [elsewhere.packet_id]);
+  assert.equal(frames.length, 1);
+  assert.equal(Packet.fromBytes(frames[0]).verify(), true);
+  assert.ok(
+    Packet.fromBytes(frames[0]).signingBytes().equals(elsewhere.signingBytes()),
+  );
+  // Originated, the same trap in miniature: a lone surrogate
+  // delivers exactly as typed (JSON), and a text of them answers
+  // to its faithful JSON size -- past the cap refused, where the
+  // lossy CBOR measure once admitted it.
+  const { node: b } = capturingNode();
+  const c = new MeshNode();
+  linkNodes(b, c);
+  b.sendText(c.nodeId, "lone \ud800 x");
+  assert.equal(c.inbox.length, 1);
+  assert.equal(c.inbox[0].text, "lone \ud800 x");
+  assert.throws(
+    () => b.sendText(c.nodeId, "\ud800".repeat(200_000)),
+    /over the 1000000-byte limit/,
+  );
+});
+
+await checkAsync("a lossy-CBOR packet crosses TCP intact", async () => {
+  // TCP sends whatever frame the node hands its transmit
+  // callback, so the faithful spelling is the node's job there
+  // too: an extra-field packet relayed over a real loopback
+  // socket arrives verifiable, not counted reached and dropped.
+  const sender = new MeshNode();
+  const relay = new MeshNode();
+  const dest = new MeshNode();
+  const relayLink = new TcpNodeLink(relay);
+  const destLink = new TcpNodeLink(dest);
+  try {
+    await destLink.listen(0);
+    relayLink.addPeer(destLink.port, dest.nodeId);
+    const p = signedHostile(sender, "TEXT", dest.nodeId, {
+      encrypted: false,
+      text: "over tcp",
+      future: 1,
+    });
+    assert.equal(Packet.fromBytes(p.toCbor()).verify(), false);
+    assert.equal(relay.receive(Buffer.from(p.toJson(), "utf8")), "relayed");
+    await relayLink.settled();
+    for (let i = 0; i < 200 && dest.inbox.length === 0; i++)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(dest.inbox.length, 1);
+    assert.equal(dest.inbox[0].text, "over tcp");
+    assert.ok(dest.inbox[0].packet.signingBytes().equals(p.signingBytes()));
+  } finally {
+    await relayLink.stop();
+    await destLink.stop();
+  }
+});
+
+check("a pre-cap queue is judged by the faithful spelling", () => {
+  const sender = new MeshNode({ name: "old sender" });
+  const elsewhere = new MeshNode({ name: "elsewhere" });
+  const dir = mkdtempSync(join(tmpdir(), "rmp-js-faithful-"));
+  const nowSeconds = Date.now() / 1000;
+  const writeQueue = (name, entries) => {
+    const path = join(dir, name);
+    const obj = {};
+    for (const [p, at] of entries)
+      obj[`${p.origin}:${p.packet_id}`] = {
+        destination: p.destination,
+        packet: p.toDict(),
+        stored_at: at,
+        attempts: 0,
+      };
+    writeFileSync(path, canonicalJson(obj, true));
+    return path;
+  };
+  const valid = signedHostile(sender, "TEXT", elsewhere.nodeId, {
+    encrypted: false,
+    text: "valid neighbor",
+  });
+  // Lossy CBOR inside the cap, faithful JSON past it (counted
+  // bytes below): undeliverable, however compact the dead frame.
+  const lossy = signedHostile(sender, "TEXT", elsewhere.nodeId, {
+    encrypted: false,
+    text: "é".repeat(300_000),
+    future: 1,
+  });
+  // The converse: JSON past the cap, CBOR carrying it whole
+  // inside it -- exactly what the send caps admit, and kept.
+  const cborFits = signedHostile(sender, "TEXT", elsewhere.nodeId, {
+    encrypted: false,
+    text: "é".repeat(300_000),
+  });
+  // Few bytes, past the 1,024-entry wire cap in either encoding:
+  // no receiver's decoder accepts it, so the queue must not.
+  const manyEntries = signedHostile(sender, "ACK", elsewhere.nodeId, {
+    x: new Array(1_100).fill(0),
+  });
+  assert.ok(lossy.toCbor().length <= 1_000_000);
+  assert.equal(Packet.fromBytes(lossy.toCbor()).verify(), false);
+  assert.ok(Buffer.byteLength(lossy.toJson()) > 1_000_000);
+  assert.ok(cborFits.toCbor().length <= 1_000_000);
+  assert.equal(Packet.fromBytes(cborFits.toCbor()).verify(), true);
+  assert.ok(Buffer.byteLength(cborFits.toJson()) > 1_000_000);
+  assert.throws(() => Packet.fromBytes(manyEntries.toCbor()));
+  assert.throws(() => Packet.fromBytes(Buffer.from(manyEntries.toJson(), "utf8")));
+
+  const path = writeQueue("q.json", [
+    [valid, nowSeconds - 30],
+    [cborFits, nowSeconds - 20],
+    [lossy, nowSeconds - 10], // newest but one: protected, once
+    [manyEntries, nowSeconds - 5],
+  ]);
+  const store = new PacketStore({ path });
+  assert.equal(store.size, 2);
+  assert.equal(store.contains(valid.packet_id, sender.nodeId), true);
+  assert.equal(store.contains(cborFits.packet_id, sender.nodeId), true);
+  assert.equal(store.contains(lossy.packet_id, sender.nodeId), false);
+  assert.equal(store.contains(manyEntries.packet_id, sender.nodeId), false);
+  assert.equal(store.undeliverableDropped, 2);
+  assert.equal(store.evicted, 0);
+  const reloaded = new PacketStore({ path });
+  assert.equal(reloaded.size, 2);
+  assert.equal(reloaded.undeliverableDropped, 0);
+
+  // A queue that never went through a load: the first retry
+  // removes the lossy-oversized packet counted, transmits
+  // nothing for it, and its valid neighbor still goes out.
+  const direct = new MeshNode();
+  direct.store.add(lossy);
+  direct.store.add(valid);
+  const out = [];
+  direct.transmit = (f) => (out.push(Buffer.from(f)), 1);
+  assert.deepEqual(direct.retryPending(), [valid.packet_id]);
+  assert.equal(direct.undeliverableDropped, 1);
+  assert.equal(direct.store.size, 0);
+  assert.equal(out.length, 1);
+  assert.equal(Packet.fromBytes(out[0]).verify(), true);
 });
 
 console.log(`\n${checks} checks passed`);

@@ -3075,6 +3075,64 @@ limiting against DoS; no PKI/automatic key exchange.
   PASSED, all re-run on the merged tree; the `:app` module was not
   compiled -- no Android SDK on this machine -- and Kotlin live
   interop was not re-run, declared).
+* **A relay never emits a dead frame and calls it progress, in all
+  four languages (Dec/2026):** the previous entry's named queue,
+  closed wider than it was written -- Kotlin's uncaught relay
+  re-encode was the loud case of a quiet defect in all four.
+  Encoding can succeed and still lose signed content: the per-type
+  CBOR form drops a payload extra field from a newer sender, a bare
+  payload or one relying on defaults, and re-spells timestamps (`Z`,
+  `+00`, sub-second fractions); JSON has no spelling for a
+  non-finite float. The signature covers that content, so the lossy
+  frame verified nowhere, yet a relay emitted it and counted a
+  neighbor reached or the packet relayed -- silent loss. (1) Now
+  every transmission emits only bytes of at most 1,000,000 proved by
+  round trip to decode to exactly the signed fields (same signing
+  bytes, TTL, TTL proof and signature); no faithful spelling inside
+  the cap is dropped counted, never partial, reached or stored; a
+  spelling no configured profile can carry queues honestly. A
+  hand-built reliable packet fragments its faithful spelling, caps
+  judge that spelling, a free-form `packet_id` is refused, and no
+  spelling is a clear refusal with no side effects. Kotlin encode
+  failures (`+0000`, bad base64, overlong fraction) skip that
+  transport counted in `encodeFailures`, never bringing `receive`
+  down, and `verify()` without a canonical JSON signing spelling
+  answers false; JavaScript's own encode exceptions close the same
+  way. Declared differences, not smoothed over: Python/Kotlin LoRa
+  is CBOR-only (a JSON-only packet stores and waits for a larger
+  radio; their reliable send fragments the faithful spelling),
+  while the single JavaScript/Rust profile fragments the faithful
+  spelling itself; the undeliverable-broadcast status word is
+  "relayed" in Python/Kotlin, "delivered" in Rust, and JavaScript
+  delivers locally with the onward failure counted. (2) A queue
+  written before the send caps is judged at load in all four: no
+  faithful spelling inside 1,000,000 is dropped counted
+  (`undeliverable_dropped`/`undeliverableDropped`), valid neighbors
+  intact (JSON-over/CBOR-under, exact cap, 20,000 bytes -- 15,104 is
+  a path cap, never a queue rule), no infinite retry, no false
+  delivered. JavaScript/Kotlin/Rust write the drop back; Python
+  drops it again next load (any real save serializes without it).
+  Direct `store.add`: Python/Kotlin refuse, JavaScript/Rust accept
+  and the first retry removes it counted (SPEC 4.3 does not cover
+  that door in all four). The payment queue (Python only) transmits
+  nothing and keeps signed promises whole. (3) The payment queue's
+  batch API is decided, not open: no `batch()` scope now -- no bulk
+  caller exists outside tests, and a scope would break
+  True-means-persisted with rollback (an accepted promise lost or a
+  settled one resurrected in a crash) to save about 64-70 ms a save
+  on a byte-full queue (5,621 intents, 8.01 MB); if a real caller
+  appears, the decided form is `mark_settled_many`/`add_many`, one
+  mutation and one save. Trigger: a real caller. Parity by four new
+  behavioral-matrix cases, 288/288 cells (72 cases), named only for
+  what is true in all four. Simulation only -- no radio claim
+  (1,059 Python tests outside the interop suites plus 23
+  Python/JavaScript/Rust interop tests, 88 JS wire checks + 168 node
+  checks + 15 transport checks, 518 Kotlin `:core` tests on the JVM,
+  207 Rust library tests + 48 vector tests, demo ALL SCENARIOS
+  PASSED; interop, matrix and demo re-run on the merged tree, the
+  language suites as run by their fronts; the `:app` module was not
+  compiled -- no Android SDK on this machine -- and Kotlin live
+  interop was not re-run, declared).
 * Real pilot in a community: neighborhood mesh network running without
   internet for days. **Post-v1.0 limit** (needs people and hardware
   outside this repository; recorded in SPEC section 14.4, not a

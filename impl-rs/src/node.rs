@@ -2231,26 +2231,21 @@ impl RouteTable {
     }
 }
 
-// The CBOR packet form spells packet_id/destination as raw bytes, so
-// it only represents the canonical hex forms. Anything else (a JSON
-// packet with a free-form id or destination) relays in JSON, where
-// the signature still verifies: the signature covers the semantic
-// fields, not the encoding.
+// The frame a packet travels in: CBOR when that spelling is
+// proved to carry the packet whole, JSON when only it does, and
+// `None` when neither does (see `Packet::faithful_frame`). A
+// relay can transcode between the encodings because the signature
+// covers the semantic fields, not the encoding -- but only a
+// transcoding that keeps those fields, which the per-type CBOR
+// forms do not always do.
 fn encode_packet(packet: &Packet) -> Option<Vec<u8>> {
-    let cbor_fits = lower_hex(&packet.packet_id, 32)
-        && (packet.destination == BROADCAST_DESTINATION || lower_hex(&packet.destination, 64));
-    if cbor_fits {
-        if let Ok(frame) = packet.to_cbor() {
-            return Some(frame);
-        }
-    }
-    packet.to_json().ok().map(String::into_bytes)
+    packet.faithful_frame()
 }
 
 // The encoded size a delivered packet charges against the inbox
 // byte budget (`MAX_INBOX_BYTES`): the length of the frame
-// `encode_packet` produces for it. A packet that cannot be
-// encoded at all (neither CBOR nor JSON) charges nothing, and
+// `encode_packet` produces for it. A packet no spelling carries
+// whole charges nothing, and
 // the same measure is used when it is evicted, so the running
 // total stays consistent.
 fn encoded_packet_len(packet: &Packet) -> usize {
@@ -3934,12 +3929,23 @@ impl MeshNode {
             && (packet.destination == BROADCAST_DESTINATION || lower_hex(&packet.destination, 64))
     }
 
-    fn transmit_packet(&mut self, packet: &Packet) -> usize {
-        let Some(frame) = encode_packet(packet) else {
-            // Unencodable in either form: reached nobody, so the
-            // caller queues it like any other unreached packet.
-            return 0;
-        };
+    // `Some(reached)` for a packet a frame could carry, `None`
+    // for one no receiver could ever accept from this node: no
+    // spelling carries it whole, or the faithful spelling is past
+    // the receiver cap (`MAX_PACKET_BYTES` -- a pre-cap queue
+    // packet, or a literal-UTF-8 JSON packet whose canonical
+    // re-spelling grows past the cap while its compact form drops
+    // signed content). The distinction is the callers' honesty: a
+    // packet that reached nobody is stored for the next neighbor,
+    // an undeliverable one is dropped by name instead of retried
+    // until expiry or handed whole to a transport whose byte
+    // count would read as a neighbor reached. Nothing is
+    // transmitted on `None`, partial or otherwise.
+    fn transmit_packet(&mut self, packet: &Packet) -> Option<usize> {
+        let frame = encode_packet(packet)?;
+        if frame.len() > MAX_PACKET_BYTES {
+            return None;
+        }
         // Fragmentation (SPEC section 6.5): a packet that does not
         // fit the frame cap goes as fragments carrying the
         // destination and this packet version's TTL — for
@@ -3951,7 +3957,8 @@ impl MeshNode {
         // packet that cannot be fragmented (non-canonical id or
         // destination, or more than 128 fragments) goes whole:
         // the caller's transport decides what to do with an
-        // over-cap frame, as it did before fragmentation existed.
+        // frame past the frame cap -- still inside the receiver
+        // cap above -- as it did before fragmentation existed.
         if needs_fragmentation(&frame, self.max_frame_bytes) && Self::fragmentable(packet) {
             let destination = if packet.destination == BROADCAST_DESTINATION {
                 None
@@ -3966,7 +3973,7 @@ impl MeshNode {
                 Some(packet.ttl),
             ) {
                 let indices: Vec<usize> = (0..fragments.len()).collect();
-                return self.transmit_fragments(packet, &fragments, &indices);
+                return Some(self.transmit_fragments(packet, &fragments, &indices));
             }
         }
         // Distance-vector routing (SPEC section 4.7): a unicast
@@ -3978,7 +3985,7 @@ impl MeshNode {
         if self.transmit_to.is_some() {
             if let Some(route) = self.route_for(packet) {
                 if self.transmit_frame_to(&route.next_hop, &frame) {
-                    return 1; // handed to the next hop
+                    return Some(1); // handed to the next hop
                 }
                 // The next hop refused (out of range, offline, frame
                 // lost): fall back to flooding the same packet
@@ -3986,10 +3993,10 @@ impl MeshNode {
                 // chain, so hops spent walking toward a dead next
                 // hop honestly count against the flood that routes
                 // around it — no relay can restart the TTL.
-                return self.transmit_frame(&frame);
+                return Some(self.transmit_frame(&frame));
             }
         }
-        self.transmit_frame(&frame)
+        Some(self.transmit_frame(&frame))
     }
 
     // -- presence beacons (SPEC section 4.4) ---------------------------
@@ -4760,7 +4767,11 @@ impl MeshNode {
     fn send(&mut self, packet: Packet) -> Packet {
         self.note_sent(&packet.packet_id, &packet.destination);
         self.remember(&packet.origin, &packet.packet_id, None);
-        if self.transmit_packet(&packet) == 0 {
+        // Reached nobody queues; undeliverable (`None` -- only a
+        // hand-built packet can be, the originated APIs cap and
+        // spell their own) does not: storing it would retry an
+        // impossibility until expiry.
+        if self.transmit_packet(&packet) == Some(0) {
             self.queue_pending(packet.clone());
         }
         packet
@@ -4915,18 +4926,21 @@ impl MeshNode {
         // receiver's bound on the frame the transmit path would
         // actually produce (`encode_packet`: CBOR when the packet
         // can take it, JSON otherwise, since a non-canonical
-        // packet has no CBOR form to measure). Honest limit: a
-        // packet encodable in neither form has no encoded size,
-        // so it keeps its old path — transmitted to nobody and
-        // queued like any other unreached packet — rather than
-        // gaining a new refusal here. The packet is already in
-        // memory whole, so this stage encodes it once to measure
-        // it; the cheap string-length stage belongs to the APIs
-        // that take strings.
+        // packet has no CBOR form to measure -- and the spelling
+        // measured is the faithful one, never a compact form that
+        // drops signed content). A packet no spelling carries
+        // whole is refused plainly here, not transmitted to
+        // nobody and queued to be retried until expiry. The
+        // packet is already in memory whole, so this stage
+        // encodes it once to measure it; the cheap string-length
+        // stage belongs to the APIs that take strings.
         if packet.destination == BROADCAST_DESTINATION || !Self::fragmentable(&packet) {
-            if let Some(frame) = encode_packet(&packet) {
-                refuse_oversized_encoded(frame.len(), MAX_PACKET_BYTES)?;
-            }
+            let Some(frame) = encode_packet(&packet) else {
+                return fail(
+                    "packet has no wire spelling that carries it whole; nothing was sent",
+                );
+            };
+            refuse_oversized_encoded(frame.len(), MAX_PACKET_BYTES)?;
         }
         if packet.destination == BROADCAST_DESTINATION {
             return Ok(best_effort(
@@ -4944,7 +4958,13 @@ impl MeshNode {
             ));
         }
         let frame_cap = self.max_frame_bytes.min(MAX_FRAGMENT_BYTES);
-        let encoded = packet.to_cbor().map_err(|e| NodeError(e.to_string()))?;
+        // The faithful spelling, fragmented as it stands: a
+        // hand-built packet whose CBOR form would drop a signed
+        // extra field fragments its JSON form instead of tracking
+        // fragments the destination must reject whole.
+        let Some(encoded) = encode_packet(&packet) else {
+            return fail("packet has no wire spelling that carries it whole; nothing was sent");
+        };
         if !needs_fragmentation(&encoded, frame_cap) {
             return Ok(best_effort(
                 self,
@@ -6863,7 +6883,22 @@ impl MeshNode {
         // Relay the flooded copy with one hop spent and the TTL
         // proof advanced one chain step (`Packet::forwarded`).
         let forwarded = packet.forwarded();
-        let reached = self.transmit_packet(&forwarded);
+        let Some(reached) = self.transmit_packet(&forwarded) else {
+            // No frame this node can write carries it whole inside
+            // the receiver cap: dropped honestly -- nothing
+            // transmitted, nothing stored to retry the same
+            // impossibility, and never Relayed on a transport's
+            // byte count. A broadcast was already delivered
+            // locally above, so it ends delivered, as a spent-TTL
+            // broadcast does; the copy stays remembered at its best
+            // TTL, so a later copy is judged the same way, not
+            // re-emitted.
+            return if is_broadcast {
+                ReceiveStatus::Delivered
+            } else {
+                ReceiveStatus::Dropped
+            };
+        };
         // Store-and-forward: a unicast relay that reached nobody is
         // kept for the next neighbor. (The transmit contract
         // reports how many neighbors were reached, not which, so
@@ -7233,9 +7268,22 @@ impl MeshNode {
             let _ = self
                 .store
                 .mark_attempt(&packet.packet_id, Some(&packet.origin));
-            if self.transmit_packet(&outgoing) > 0 {
-                let _ = self.store.remove(&packet.packet_id, Some(&packet.origin));
-                sent.push(packet.packet_id);
+            match self.transmit_packet(&outgoing) {
+                Some(reached) if reached > 0 => {
+                    let _ = self.store.remove(&packet.packet_id, Some(&packet.origin));
+                    sent.push(packet.packet_id);
+                }
+                Some(_) => {} // reached nobody: stays queued
+                None => {
+                    // Undeliverable from this node -- a pre-cap or
+                    // hand-added packet no faithful frame inside
+                    // the receiver cap carries (the load drops the
+                    // persisted ones; this is the in-memory door).
+                    // Removed and counted, never transmitted, never
+                    // named sent, never retried until expiry.
+                    let _ = self.store.remove(&packet.packet_id, Some(&packet.origin));
+                    self.store.undeliverable_dropped += 1;
+                }
             }
         }
         sent
@@ -8864,10 +8912,500 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("1000000-byte send cap"), "{error}");
-        non_canonical.packet_id = "not-canonical-hex".to_string();
+        // A free-form destination still has a faithful JSON
+        // spelling, so it goes best-effort at the receiver's bound
+        // exactly as before. A free-form packet_id has none since
+        // authenticated TTL -- no decoder accepts a packet whose
+        // id is not the hash-chain commitment -- so it is refused
+        // plainly instead of emitted as a frame that dies at every
+        // receiver and counted reached.
+        let mut free_form_id = non_canonical.clone();
+        non_canonical.destination = "somewhere".to_string();
         let result = a.send_reliable(non_canonical, reliable_now()).unwrap();
         assert!(result.note.contains("canonical"), "{}", result.note);
         assert_eq!(drain(&a_frames).len(), 1);
+        free_form_id.packet_id = "not-canonical-hex".to_string();
+        let error = a
+            .send_reliable(free_form_id, reliable_now())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no wire spelling"), "{error}");
+        assert!(drain(&a_frames).is_empty());
+        assert!(a.pending().is_empty());
+    }
+
+    #[test]
+    fn relay_reencode_never_loses_signed_content() {
+        // A schema-valid, genuinely signed packet from another
+        // sender may have no CBOR spelling at all (a BROADCAST
+        // without category/official, an envelope that is text but
+        // not base64, a timestamp spelling the CBOR encoder cannot
+        // read, an integer past CBOR's 64-bit argument) or, worse,
+        // a CBOR spelling that silently drops signed content (a
+        // payload extra field from a newer sender, the bare TEXT
+        // form older senders use, a `Z` timestamp re-spelled
+        // `+00:00`). The signature covers that content, so the
+        // lossy frame verifies nowhere: a relay that emitted it
+        // and counted a neighbor reached claimed progress no
+        // downstream node could ever accept. Every case below must
+        // relay in a spelling that carries the signed content
+        // whole -- the JSON form -- and deliver downstream.
+        let sender = plain_node("A", 1);
+        let dest_id = plain_node("C", 3).node_id;
+        let text = |fields: Vec<(&str, Value)>| text_map(fields);
+        let mut cases: Vec<(&str, Packet)> = vec![
+            (
+                "extra field",
+                signed_schema_packet(
+                    &sender,
+                    "TEXT",
+                    &dest_id,
+                    text(vec![
+                        ("encrypted", Value::Bool(false)),
+                        ("text", Value::Text("hi".to_string())),
+                        ("future_field", Value::Int(123)),
+                    ]),
+                    101,
+                ),
+            ),
+            (
+                "bare text",
+                signed_schema_packet(
+                    &sender,
+                    "TEXT",
+                    &dest_id,
+                    text(vec![("text", Value::Text("hi".to_string()))]),
+                    102,
+                ),
+            ),
+            (
+                "broadcast without category or official",
+                signed_schema_packet(
+                    &sender,
+                    "BROADCAST",
+                    BROADCAST_DESTINATION,
+                    text(vec![("text", Value::Text("water".to_string()))]),
+                    103,
+                ),
+            ),
+            (
+                "envelope that is not base64",
+                signed_schema_packet(
+                    &sender,
+                    "TEXT",
+                    &dest_id,
+                    text(vec![
+                        ("encrypted", Value::Bool(true)),
+                        ("ephemeral_pubkey", Value::Text("!!!".to_string())),
+                        ("nonce", Value::Text("!!!".to_string())),
+                        ("ciphertext", Value::Text("!!!".to_string())),
+                    ]),
+                    104,
+                ),
+            ),
+            (
+                "integer past the CBOR argument",
+                signed_schema_packet(
+                    &sender,
+                    "ACK",
+                    &dest_id,
+                    text(vec![("n", Value::Int(1i128 << 70))]),
+                    105,
+                ),
+            ),
+            (
+                "location extra field",
+                signed_schema_packet(
+                    &sender,
+                    "LOCATION",
+                    &dest_id,
+                    text(vec![
+                        ("latitude", Value::Float(-16.68)),
+                        ("longitude", Value::Float(-49.25)),
+                        ("future_field", Value::Text("x".to_string())),
+                    ]),
+                    106,
+                ),
+            ),
+        ];
+        for (label, spelling, id) in [
+            ("Z timestamp", "Z", 107u64),
+            ("+0000 timestamp", "+0000", 108),
+            ("sub-microsecond timestamp", ".123456789+00:00", 109),
+        ] {
+            let mut packet = signed_schema_packet(
+                &sender,
+                "TEXT",
+                &dest_id,
+                text(vec![
+                    ("encrypted", Value::Bool(false)),
+                    ("text", Value::Text("hi".to_string())),
+                ]),
+                id,
+            );
+            packet.timestamp = packet.timestamp.replace("+00:00", spelling);
+            resign_schema_packet(&sender, &mut packet);
+            cases.push((label, packet));
+        }
+        for (label, packet) in cases {
+            assert!(packet.verify(), "{label}: the packet is genuinely signed");
+            let (mut relay, relay_frames, _) = capturing_node("B", 2);
+            let (mut dest, _dest_frames, _) = capturing_node("C", 3);
+            assert_eq!(
+                relay.receive(packet.to_json().unwrap().as_bytes()),
+                ReceiveStatus::Relayed,
+                "{label}"
+            );
+            let frames = drain(&relay_frames);
+            assert_eq!(frames.len(), 1, "{label}");
+            let forwarded = Packet::from_bytes(&frames[0]).unwrap();
+            assert!(
+                forwarded.verify(),
+                "{label}: the relayed frame verifies nowhere"
+            );
+            assert_eq!(
+                forwarded.signing_bytes().unwrap(),
+                packet.signing_bytes().unwrap(),
+                "{label}: signed content changed at the relay"
+            );
+            assert_eq!(forwarded.ttl, packet.ttl - 1, "{label}");
+            let status = dest.receive(&frames[0]);
+            assert_eq!(dest.inbox().len(), 1, "{label}: downstream kept nothing");
+            assert!(
+                matches!(status, ReceiveStatus::Delivered | ReceiveStatus::Relayed),
+                "{label}: downstream said {status:?}"
+            );
+            assert!(relay.pending().is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn relay_fragments_the_faithful_spelling_not_a_lossy_one() {
+        // The same loss through the fragmenting path: a long
+        // extra-field text on a 200-byte frame cap must fragment
+        // the JSON spelling that carries the signed field, not the
+        // shorter CBOR one that drops it -- the destination
+        // reassembled that one whole and then rejected it.
+        let sender = plain_node("A", 1);
+        let (mut dest, _dest_frames, _) = capturing_node("C", 3);
+        let packet = signed_schema_packet(
+            &sender,
+            "TEXT",
+            &dest.node_id.clone(),
+            text_map(vec![
+                ("encrypted", Value::Bool(false)),
+                ("text", Value::Text("x".repeat(2_000))),
+                ("future_field", Value::Int(123)),
+            ]),
+            111,
+        );
+        let options = NodeOptions {
+            max_frame_bytes: MAX_FRAGMENT_BYTES,
+            ..NodeOptions::named("B")
+        };
+        let (mut relay, relay_frames, _) = capturing_node_with(options, 2);
+        assert_eq!(
+            relay.receive(packet.to_json().unwrap().as_bytes()),
+            ReceiveStatus::Relayed
+        );
+        let frames = drain(&relay_frames);
+        assert!(frames.len() > 1, "the long packet was not fragmented");
+        assert!(frames.iter().all(|frame| frame.len() <= MAX_FRAGMENT_BYTES));
+        let mut last = ReceiveStatus::Fragment;
+        for frame in &frames {
+            last = dest.receive(frame);
+        }
+        assert_eq!(last, ReceiveStatus::Delivered);
+        assert_eq!(dest.inbox().len(), 1);
+        assert_eq!(
+            dest.inbox()[0].text.as_deref().map(str::len),
+            Some(2_000)
+        );
+        assert_eq!(
+            dest.inbox()[0].packet.signing_bytes().unwrap(),
+            packet.signing_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn relay_with_no_faithful_frame_inside_the_cap_drops_honestly() {
+        // A packet that arrived inside the receiver cap can still
+        // have no faithful spelling inside it here: literal UTF-8
+        // JSON is two bytes a character where this node's canonical
+        // JSON escapes six, and the compact CBOR form drops the
+        // signed extra field. Emitting either -- an over-cap frame
+        // every receiver drops, or a lossy one that verifies
+        // nowhere -- and counting a neighbor reached would claim
+        // progress that cannot happen, and storing it would retry
+        // the same impossibility until expiry. It is dropped, by
+        // name, and the node keeps relaying what follows.
+        let sender = plain_node("A", 1);
+        let dest_id = plain_node("C", 3).node_id;
+        let packet = signed_schema_packet(
+            &sender,
+            "TEXT",
+            &dest_id,
+            text_map(vec![
+                ("encrypted", Value::Bool(false)),
+                ("text", Value::Text("é".repeat(200_000))),
+                ("future_field", Value::Int(123)),
+            ]),
+            112,
+        );
+        assert!(packet.verify());
+        assert!(
+            packet.to_json().unwrap().len() > MAX_PACKET_BYTES,
+            "the canonical JSON must be over the cap for this test to mean anything"
+        );
+        let literal = packet.to_json().unwrap().replace("\\u00e9", "é");
+        assert!(literal.len() <= MAX_PACKET_BYTES);
+        let (mut relay, relay_frames, _) = capturing_node("B", 2);
+        assert_eq!(
+            relay.receive(literal.as_bytes()),
+            ReceiveStatus::Dropped
+        );
+        assert!(drain(&relay_frames).is_empty(), "a dropped packet transmitted");
+        assert!(relay.pending().is_empty(), "a dropped packet was stored");
+        // The node continues: an honest packet behind it relays.
+        let honest = signed_schema_packet(
+            &sender,
+            "TEXT",
+            &dest_id,
+            text_map(vec![
+                ("encrypted", Value::Bool(false)),
+                ("text", Value::Text("still here".to_string())),
+            ]),
+            113,
+        );
+        assert_eq!(
+            relay.receive(&honest.to_cbor().unwrap()),
+            ReceiveStatus::Relayed
+        );
+        assert_eq!(drain(&relay_frames).len(), 1);
+    }
+
+    #[test]
+    fn pre_cap_queue_oversized_dropped_at_load_valid_neighbors_survive() {
+        // A queue file written before the send-size caps (or by a
+        // sender that never had them) may hold a packet no receiver
+        // can accept. Its old retry transmitted the over-cap frame
+        // whole -- counted reached by any transport that took the
+        // bytes, dropped by every receiver -- or retried it until
+        // expiry. At load it is dropped and the normalized queue
+        // written back, so it cannot return on a reload; every
+        // deliverable neighbor survives, including the two a
+        // naive byte check would have killed: a packet at exactly
+        // the 1,000,000-byte CBOR cap (its stored JSON is past the
+        // cap) and one past the 15,104-byte reliable-fragmentation
+        // bound (a stored packet carries no reliable flag -- its
+        // retry is the general transmit path, which carries it
+        // whole). A JSON-only extra-field packet survives too, in
+        // the spelling that keeps its signature.
+        let dir = persistence_temp_dir("pre-cap-queue");
+        let store_path = dir.join("store.json");
+        let sender = plain_node("A", 1);
+        let dest_id = plain_node("C", 3).node_id;
+        let plain_text = |size: usize, id: u64| {
+            signed_schema_packet(
+                &sender,
+                "TEXT",
+                &dest_id,
+                text_map(vec![
+                    ("encrypted", Value::Bool(false)),
+                    ("text", Value::Text("x".repeat(size))),
+                ]),
+                id,
+            )
+        };
+        let oversized = plain_text(1_100_000, 201);
+        let small = plain_text(10, 202);
+        let past_fragmentation = plain_text(20_000, 203);
+        let probe = plain_text(900_000, 204);
+        let overhead = probe.to_cbor().unwrap().len() - 900_000;
+        let cap_sized = plain_text(MAX_PACKET_BYTES - overhead, 204);
+        assert_eq!(cap_sized.to_cbor().unwrap().len(), MAX_PACKET_BYTES);
+        assert!(cap_sized.to_json().unwrap().len() > MAX_PACKET_BYTES);
+        assert!(past_fragmentation.to_cbor().unwrap().len() > MAX_FRAGMENTED_PACKET_BYTES);
+        let extra_field = signed_schema_packet(
+            &sender,
+            "TEXT",
+            &dest_id,
+            text_map(vec![
+                ("encrypted", Value::Bool(false)),
+                ("text", Value::Text("newer".to_string())),
+                ("future_field", Value::Int(123)),
+            ]),
+            205,
+        );
+        // No faithful spelling inside the cap, as in the relay
+        // test above: canonical JSON past it, CBOR lossy.
+        let unspellable = signed_schema_packet(
+            &sender,
+            "TEXT",
+            &dest_id,
+            text_map(vec![
+                ("encrypted", Value::Bool(false)),
+                ("text", Value::Text("é".repeat(200_000))),
+                ("future_field", Value::Int(123)),
+            ]),
+            206,
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let packets = [
+            &oversized,
+            &small,
+            &past_fragmentation,
+            &cap_sized,
+            &extra_field,
+            &unspellable,
+        ];
+        let entries: Vec<String> = packets
+            .iter()
+            .enumerate()
+            .map(|(index, packet)| {
+                format!(
+                    "\"{}:{}\": {{\"attempts\": 0, \"destination\": \"{}\", \
+                     \"packet\": {}, \"stored_at\": {:.1}}}",
+                    packet.origin,
+                    packet.packet_id,
+                    packet.destination,
+                    packet.to_json().unwrap(),
+                    now - (packets.len() - index) as f64,
+                )
+            })
+            .collect();
+        std::fs::write(&store_path, format!("{{{}}}", entries.join(", "))).unwrap();
+        let valid_ids: Vec<String> = [&small, &past_fragmentation, &cap_sized, &extra_field]
+            .iter()
+            .map(|packet| packet.packet_id.clone())
+            .collect();
+        let build = || {
+            let options = NodeOptions {
+                store_path: Some(store_path.clone()),
+                ..NodeOptions::named("B")
+            };
+            let (node, frames, _) = capturing_node_with(options, 2);
+            (node, frames)
+        };
+        let (mut relay, relay_frames) = build();
+        let pending: Vec<String> = relay
+            .pending()
+            .iter()
+            .map(|entry| entry.packet.packet_id.clone())
+            .collect();
+        assert_eq!(pending.len(), valid_ids.len(), "pending: {pending:?}");
+        for id in &valid_ids {
+            assert!(pending.contains(id), "a deliverable neighbor was lost");
+        }
+        // Written back at load: the file itself no longer holds
+        // either undeliverable packet, so no reload resurrects it.
+        let on_disk = std::fs::read_to_string(&store_path).unwrap();
+        assert!(!on_disk.contains(&oversized.packet_id));
+        assert!(!on_disk.contains(&unspellable.packet_id));
+        assert_eq!(relay.store().undeliverable_dropped, 2);
+        // The retry sends exactly the deliverable four, every
+        // frame inside the receiver cap and verifying, and names
+        // no other packet sent.
+        let sent = relay.retry_pending();
+        assert_eq!(sent.len(), valid_ids.len());
+        for id in &valid_ids {
+            assert!(sent.contains(id));
+        }
+        let frames = drain(&relay_frames);
+        assert_eq!(frames.len(), valid_ids.len());
+        for frame in &frames {
+            assert!(frame.len() <= MAX_PACKET_BYTES, "{} bytes", frame.len());
+            assert!(Packet::from_bytes(frame).unwrap().verify());
+        }
+        assert!(relay.pending().is_empty());
+        // Repeated retry and reload: nothing returns, nothing is
+        // transmitted again.
+        assert!(relay.retry_pending().is_empty());
+        assert!(drain(&relay_frames).is_empty());
+        drop(relay);
+        let (mut relay, relay_frames) = build();
+        assert!(relay.pending().is_empty());
+        assert!(relay.retry_pending().is_empty());
+        assert!(drain(&relay_frames).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The same verdict when an oversized packet reaches the
+        // queue in memory (the store API taken directly, which the
+        // load never judged): the first retry removes it without a
+        // transmission and never names it sent.
+        let (mut relay, relay_frames, _) = capturing_node("B", 2);
+        relay.store.add(oversized).unwrap();
+        assert!(relay.retry_pending().is_empty());
+        assert!(drain(&relay_frames).is_empty());
+        assert!(relay.pending().is_empty());
+        assert_eq!(relay.store().undeliverable_dropped, 1);
+        assert!(relay.retry_pending().is_empty());
+    }
+
+    #[test]
+    fn reliable_hand_built_packet_fragments_its_faithful_spelling() {
+        // The tracked path judged and fragmented the CBOR form
+        // directly, so a hand-built packet carrying a signed extra
+        // field tracked fragments the destination had to reject
+        // whole, then queued the same impossibility. It fragments
+        // the JSON spelling that keeps the signature; a packet no
+        // spelling carries whole is refused before anything is
+        // tracked, stored or transmitted.
+        let (mut a, a_frames, _) = capturing_node("A", 1);
+        let (mut b, _b_frames, _) = capturing_node("B", 2);
+        let packet = signed_schema_packet(
+            &a,
+            "TEXT",
+            &b.node_id.clone(),
+            text_map(vec![
+                ("encrypted", Value::Bool(false)),
+                ("text", Value::Text("x".repeat(2_000))),
+                ("future_field", Value::Int(123)),
+            ]),
+            114,
+        );
+        let result = a.send_reliable(packet.clone(), reliable_now()).unwrap();
+        assert!(result.fragments_sent > 1);
+        let frames = drain(&a_frames);
+        assert_eq!(frames.len(), result.fragments_sent);
+        let mut last = ReceiveStatus::Fragment;
+        for frame in &frames {
+            last = b.receive(frame);
+        }
+        assert_eq!(last, ReceiveStatus::Delivered);
+        assert_eq!(
+            b.inbox()[0].packet.signing_bytes().unwrap(),
+            packet.signing_bytes().unwrap()
+        );
+        let mut unspellable = signed_schema_packet(
+            &a,
+            "TEXT",
+            &b.node_id.clone(),
+            text_map(vec![
+                ("encrypted", Value::Bool(false)),
+                ("text", Value::Text("hi".to_string())),
+            ]),
+            115,
+        );
+        // A byte string in the payload has no signing form and no
+        // wire spelling either; the refusal below is the missing
+        // spelling, judged before the signature could matter.
+        unspellable.payload = text_map(vec![
+            ("encrypted", Value::Bool(false)),
+            ("text", Value::Text("hi".to_string())),
+            ("raw", Value::Bytes(vec![1, 2, 3])),
+        ]);
+        let tracked = a.ack_tracker.len();
+        let error = a
+            .send_reliable(unspellable, reliable_now())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no wire spelling"), "{error}");
+        assert_eq!(a.ack_tracker.len(), tracked);
+        assert!(drain(&a_frames).is_empty());
         assert!(a.pending().is_empty());
     }
 

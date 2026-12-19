@@ -140,19 +140,22 @@ class PacketStoreTtlOnlyFrameTest {
         assertEquals(1, store.wholeFileSaves - before)
         assertEquals(redirected, stored(storeAt(path), redirected))
 
-        // Equal except the TTL, but the encoded size moved (a direct
-        // store call past the wire's single-digit TTLs): the byte
-        // accounting changed, so this is a real mutation and saves.
+        // A direct store call past the wire's TTLs no longer reaches
+        // the size question at all: a TTL the hash chain cannot prove
+        // has no faithful spelling a decoder accepts, so the queue's
+        // door refuses it counted, queue and file untouched (see
+        // FaithfulSpellingTest). For a packet that can be queued the
+        // TTL is one digit and the proof one length, so a truly
+        // TTL-only copy never moves the encoded size; the size term
+        // in the TTL-only test stays as defense, not a reachable path.
         val third = packet("wide ttl").copy(ttl = 9)
-        store.add(third)
         before = store.wholeFileSaves
-        val wider = third.copy(ttl = 10)
-        assertEquals(third.toJsonBytes().size + 1, wider.toJsonBytes().size)
-        assertTrue(store.add(wider))
-        assertEquals(1, store.wholeFileSaves - before)
-        // In the file at once (read as text: a TTL past the wire's
-        // range is dropped on load, which is load's own rule).
-        assertTrue(Files.readString(path).contains("\"ttl\":10"))
+        val droppedBefore = store.undeliverableDropped
+        assertFalse(store.add(third))
+        assertFalse(store.add(third.copy(ttl = 10)))
+        assertEquals(2, store.undeliverableDropped - droppedBefore)
+        assertEquals(0, store.wholeFileSaves - before)
+        assertFalse(store.contains(third.packetId, third.origin))
     }
 
     @Test

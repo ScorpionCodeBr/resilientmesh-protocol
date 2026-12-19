@@ -244,8 +244,17 @@ class Router:
             and self.store is not None
             and packet.destination not in reached
         ):
-            self.store.add(packet)
-            return "stored"
+            if self.store.add(packet) or self.store.contains(
+                packet.packet_id, packet.origin
+            ):
+                return "stored"
+            # The queue refused it and holds no copy: no receiver
+            # could ever accept a spelling of this packet this
+            # node can produce (see `has_wire_spelling`), so
+            # "stored" would promise a retry that will never
+            # happen. Dropped, counted by the store; the next
+            # packet is handled exactly as before.
+            return "dropped"
         return "relayed"
 
     def retry_pending(self, destination: str) -> list[str]:

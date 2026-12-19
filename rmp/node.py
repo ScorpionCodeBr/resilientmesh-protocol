@@ -71,6 +71,9 @@ from rmp.packet import (
     Packet,
     PacketType,
     _b64decode,
+    cbor_wire_bytes,
+    faithful_wire_bytes,
+    json_wire_bytes,
     ttl_proof_valid,
 )
 from rmp.payment import (
@@ -387,8 +390,26 @@ class _RelayRepairEntry:
     repairs: dict[int, int]
 
 
+def _cbor_once(packet: Packet, cache: list | None) -> bytes | None:
+    """`cbor_wire_bytes(packet)`, at most once per transmission.
+
+    `cache` is the one-element list `_transmit` shares across its
+    profiles and TCP (empty until first needed, then the spelling
+    or None): judging a near-cap packet's CBOR -- encode, decode,
+    two canonical forms -- once per profile multiplied a hostile
+    packet's cost by the radios present, for byte-identical
+    answers. None as the cache itself means no sharing (the relay
+    repair path, one profile at a time)."""
+    if cache is None:
+        return cbor_wire_bytes(packet)
+    if not cache:
+        cache.append(cbor_wire_bytes(packet))
+    return cache[0]
+
+
 def _encode_for_profile(
-    packet: Packet, profile, json_raw: bytes | None
+    packet: Packet, profile, json_raw: bytes | None,
+    cbor_cache: list | None = None,
 ) -> bytes | None:
     """The wire bytes for `packet` on one transport profile, or
     None when the packet cannot be encoded for it.
@@ -404,27 +425,36 @@ def _encode_for_profile(
     Encoding a received packet can fail even when its signature
     verifies: transcoding JSON to CBOR base64-decodes an encrypted
     TEXT envelope (junk there raises), converts the timestamp, and
-    re-encodes payload values the CBOR encoder may refuse. That is
-    a property of the packet, not a crash for the transport
-    callback that delivered it — the caller skips this profile,
-    tries the others, and the router stores the packet when nobody
-    was reached, exactly as for an unreachable destination.
-    `json_raw` is None when the JSON form itself could not be
-    produced (a CBOR-origin payload JSON cannot spell); CBOR is
-    then tried on every profile, since receivers auto-detect the
-    encoding.
+    re-encodes payload values the CBOR encoder may refuse. Worse,
+    it can SUCCEED lossily -- a payload extra field dropped, a
+    ``Z`` timestamp respelled -- producing a frame whose
+    signature no receiver can verify, while the link layer still
+    reports the destination reached (see `cbor_wire_bytes` in
+    rmp/packet.py). Both are properties of the packet, not a crash
+    for the transport callback that delivered it and never a
+    frame worth emitting: the caller skips this profile, tries
+    the others, and the router stores the packet when nobody was
+    reached, exactly as for an unreachable destination -- a
+    packet LoRa cannot spell may still leave over Wi-Fi or a TCP
+    peer that appears later, so it is queued, not discarded.
+    `json_raw` is None when the packet has no JSON spelling a
+    receiver can accept (a non-finite float, a frame past the
+    receiver cap); CBOR is then tried on every profile, since
+    receivers auto-detect the encoding. A CBOR frame past the
+    receiver cap is no spelling either, however wide the profile
+    claims to be, so an oversized packet is skipped here instead
+    of counting a destination reached that dropped it at the door.
     """
-    try:
-        if profile.name == LORA.name:
-            return packet.to_cbor()
-        if json_raw is not None and len(json_raw) <= profile.max_payload_bytes:
-            return json_raw
-        return packet.to_cbor()
-    except Exception:
-        return None
+    if profile.name == LORA.name:
+        return _cbor_once(packet, cbor_cache)
+    if json_raw is not None and len(json_raw) <= profile.max_payload_bytes:
+        return json_raw
+    return _cbor_once(packet, cbor_cache)
 
 
-def _encode_for_tcp(packet: Packet, json_raw: bytes | None) -> bytes | None:
+def _encode_for_tcp(
+    packet: Packet, json_raw: bytes | None, cbor_cache: list | None = None
+) -> bytes | None:
     """The wire bytes for `packet` on the real loopback TCP
     transport, or None when no encoding of it can be received.
 
@@ -454,24 +484,27 @@ def _encode_for_tcp(packet: Packet, json_raw: bytes | None) -> bytes | None:
     cap = min(MAX_TCP_FRAME_BYTES, MAX_PACKET_BYTES)
     if json_raw is not None and len(json_raw) <= cap:
         return json_raw
-    try:
-        cbor = packet.to_cbor()
-    except Exception:
-        return None
-    return cbor if len(cbor) <= cap else None
+    # A faithful spelling only (`cbor_wire_bytes`): a lossy CBOR
+    # transcode over a socket counted the peer reached exactly as
+    # it did on a simulated profile.
+    cbor = _cbor_once(packet, cbor_cache)
+    return cbor if cbor is not None and len(cbor) <= cap else None
 
 
 # Send-size caps on originated packets. The decision is to refuse
 # with a clear error, never to truncate (that would silently corrupt
 # the message) and never to accept and then drop or store (silent
 # loss, and an undeliverable packet polluting store-and-forward).
-# Both caps are on the ENCODED CBOR packet, the compact encoding:
-# the JSON form of these packets is never smaller (field names,
-# hex, base64), and every transport falls back to CBOR when JSON
+# For a packet this node builds, both caps are on the ENCODED CBOR
+# packet, the compact encoding: the JSON form of these packets is
+# never smaller (field names, hex, base64), CBOR carries them whole
+# by construction, and every transport falls back to CBOR when JSON
 # does not fit -- the simulated profiles in `_encode_for_profile`,
 # real loopback TCP in `_encode_for_tcp` -- so the CBOR size is
 # the size that decides whether anyone can receive the packet at
-# all.
+# all. A hand-built packet (`send_reliable`) is judged on its
+# faithful spelling instead, which may be the JSON form when CBOR
+# would drop signed content.
 #
 # * General originated packets: at most MAX_PACKET_BYTES (1,000,000)
 #   bytes of CBOR, exactly the SPEC 2.2 receiver cap (and the Wi-Fi
@@ -534,8 +567,9 @@ def _refuse_user_text_over_cap(cap: int, *values: object) -> None:
 
 def _refuse_encoded_over_cap(encoded_bytes: int, cap: int) -> None:
     """Exact second stage of the send-size cap: refuse an encoded
-    CBOR packet past `cap`, naming its real encoded size and the
-    cap. Exactly at the cap is accepted."""
+    packet -- CBOR for one this node built, the faithful spelling
+    for a hand-built one -- past `cap`, naming its real encoded
+    size and the cap. Exactly at the cap is accepted."""
     if encoded_bytes > cap:
         raise ValueError(
             f"message too large to send: {encoded_bytes} bytes "
@@ -2311,32 +2345,70 @@ class Node:
         tracker created afterwards would miss them.
 
         A hand-built packet passes the same send-size gate as an
-        originated one, before anything is sent or stored: 15,104
-        bytes of CBOR when the fragmented LoRa path will be taken,
-        1,000,000 best-effort (see `_reliable_send_cap`), judged on
-        the packet's real encoded length. There is no cheap string
-        pre-check here -- the packet already exists, its per-type
-        CBOR shape drops payload fields a string sum would count,
-        and a base64 ciphertext is longer than the raw bytes it
-        encodes -- so the exact encoding is the only honest measure.
+        originated one, before anything is sent or stored -- judged
+        on the spelling that carries it whole (`faithful_wire_bytes`),
+        never on CBOR directly: the per-type CBOR shapes drop a
+        signed extra field and re-spell a signed timestamp, so the
+        old direct encode tracked fragments the destination had to
+        reject whole, burned every attempt, and queued the same
+        impossibility. A packet CBOR would spell lossily fragments
+        its JSON form instead; the fragmentation cap judges that
+        spelling, so a packet whose lossy CBOR would fit 15,104
+        bytes and whose faithful JSON does not is refused with the
+        faithful size and the cap named, never fragmented dead. A
+        packet no spelling carries whole -- a payload value neither
+        encoding writes, an id that is not the hash-chain commitment
+        (no decoder accepts one), a proof that does not authenticate
+        the TTL -- is refused plainly before anything is tracked,
+        marked, stored or transmitted. There is no cheap string
+        pre-check here: the packet already exists, and the exact
+        faithful spelling is the only honest measure.
+
+        Only a canonical unicast packet takes the tracked path, at
+        the fragmentation cap. A broadcast (nobody ACKs one) and a
+        destination no fragment header can spell (not canonical
+        hex) go best-effort at the receiver's 1,000,000-byte bound,
+        like a packet with no LoRa transport to fragment on: the
+        fragmentation cap is a path cap, not theirs, and no hex
+        error escapes the fragment encoder. Whether a receiver
+        accepts a free-form address stays its schema gate's answer,
+        never this send's claim.
         """
         lora = self._lora_profile()
-        cbor = packet.to_cbor()
-        _refuse_encoded_over_cap(len(cbor), self._reliable_send_cap())
-        if lora is None or self.medium is None:
-            self._send(packet)
-            return DeliveryResult(
-                packet.packet_id, False, 0, 0,
-                note="no LoRa transport: sent best-effort, delivery unknown",
+        encoded = faithful_wire_bytes(packet)
+        if encoded is None:
+            raise ValueError(
+                "packet has no wire spelling that carries it whole; "
+                "nothing was sent or stored"
             )
-        if not needs_fragmentation(cbor, lora.max_payload_bytes):
+        fragmentable = bool(
+            isinstance(packet.packet_id, str)
+            and _PACKET_ID_PATTERN.fullmatch(packet.packet_id)
+            and isinstance(packet.destination, str)
+            and _NODE_ID_PATTERN.fullmatch(packet.destination)
+        )
+        if lora is None or self.medium is None or not fragmentable:
+            _refuse_encoded_over_cap(len(encoded), MAX_PACKET_BYTES)
+            if packet.destination == BROADCAST_DESTINATION:
+                note = "broadcast: sent best-effort, delivery unknown"
+            elif not fragmentable and lora is not None and self.medium is not None:
+                note = (
+                    "packet_id or destination is not canonical hex: "
+                    "sent best-effort, delivery unknown"
+                )
+            else:
+                note = "no LoRa transport: sent best-effort, delivery unknown"
+            self._send(packet)
+            return DeliveryResult(packet.packet_id, False, 0, 0, note=note)
+        _refuse_encoded_over_cap(len(encoded), MAX_FRAGMENTED_PACKET_BYTES)
+        if not needs_fragmentation(encoded, lora.max_payload_bytes):
             self._send(packet)
             return DeliveryResult(
                 packet.packet_id, False, 0, 0,
                 note="packet fits one LoRa frame: sent best-effort, delivery unknown",
             )
         fragments = fragment_bytes(
-            cbor,
+            encoded,
             packet.packet_id,
             lora.max_payload_bytes,
             destination=packet.destination,
@@ -4657,17 +4729,17 @@ class Node:
         Broadcasts, SOS and packets with no known route flood exactly
         as before.
         """
-        # A received packet may not re-encode as JSON (a CBOR-origin
-        # payload JSON cannot spell) or as CBOR (see
-        # `_encode_for_profile`): encoding failure skips that form
-        # or profile, never raises out of the receive path. When
-        # no profile could carry it, `reached` stays empty and the
-        # router stores the packet — the honest outcome, retried
-        # like any packet whose destination was not reached.
-        try:
-            raw: bytes | None = packet.to_bytes()
-        except Exception:
-            raw = None
+        # A received packet may have no faithful JSON spelling (a
+        # non-finite float, a frame past the receiver cap) or no
+        # faithful CBOR one (see `_encode_for_profile` and
+        # rmp/packet.py): a missing spelling skips that form or
+        # profile, never raises out of the receive path and never
+        # emits a frame every receiver must drop. When no profile
+        # could carry it, `reached` stays empty and the router
+        # stores the packet — the honest outcome, retried like any
+        # packet whose destination was not reached.
+        raw: bytes | None = json_wire_bytes(packet)
+        cbor_cache: list = []  # one CBOR judgment per transmission
         reached: set[str] = set()
         route = self._route_for(packet)
         if self.medium is not None:
@@ -4688,7 +4760,9 @@ class Node:
                 # is split into fragments (see rmp/fragment.py) —
                 # each fragment fits the frame, and the receiver
                 # reassembles before routing.
-                profile_raw = _encode_for_profile(packet, profile, raw)
+                profile_raw = _encode_for_profile(
+                    packet, profile, raw, cbor_cache
+                )
                 if profile_raw is None:
                     continue  # cannot transcode for this profile
                 fragmented = profile.name == LORA.name and needs_fragmentation(
@@ -4757,7 +4831,7 @@ class Node:
             # CBOR when only CBOR does or JSON cannot spell the
             # packet, and nothing -- nobody counted reached --
             # when neither encoding can be received.
-            tcp_raw = _encode_for_tcp(packet, raw)
+            tcp_raw = _encode_for_tcp(packet, raw, cbor_cache)
             if tcp_raw is not None:
                 # TCP: an address cannot be mapped to a node_id with
                 # certainty (an incoming connection uses an ephemeral

@@ -698,6 +698,20 @@ class Packet:
 
         if is_cbor(raw):
             return cls.from_cbor(raw)
+        return cls._from_json_bytes(raw)
+
+    @classmethod
+    def _from_json_bytes(cls, raw: bytes) -> "Packet":
+        """The JSON decoder `from_bytes` runs, without its frame
+        cap: every other rule (entries, depth, duplicate keys,
+        exact field types, the TTL proof) exactly as a receiver
+        applies it. Split out for the faithful-spelling proof
+        below, which must judge a spelling past the receiver cap
+        too -- a sender refusing an oversized packet names its
+        real size, and only a spelling proved faithful has a size
+        worth naming. Never a door for wire bytes: `from_bytes`
+        holds the cap before calling this."""
+
         def _no_duplicate_keys(pairs):
             # A repeated key is ambiguous: JSON parsers disagree on
             # whether the first or the last entry wins, so the same
@@ -803,3 +817,178 @@ class Packet:
             signature=self.signature,
             ttl_proof=ttl_chain_step(self.ttl_proof),
         )
+
+
+# Faithful wire spellings. Encoding a packet can succeed and still
+# produce a frame no receiver can accept, which is worse than an
+# exception: the link layer reports the destination reached, the
+# receiver drops the frame as invalid, and the packet leaves
+# store-and-forward without arriving anywhere (measured Dec/2026,
+# simulation: each shape below relayed "successfully" to an empty
+# inbox, with nothing left queued).
+#
+# * CBOR is LOSSY for packets the schema gate tolerates. The
+#   per-type shapes drop payload extra fields from a newer sender
+#   and fill defaults a bare payload omitted (``{"text": ...}``
+#   gains ``"encrypted": False``), and the timestamp travels as
+#   integer microseconds, so a signed ``...Z``, ``...+00`` or
+#   millisecond spelling decodes as ``...+00:00`` with six digits.
+#   The signature covers the original fields, so the transcoded
+#   frame fails verification at every receiver. A junk-base64
+#   encrypted envelope at least raised; these did not.
+# * JSON has no spelling for a non-finite float, but the platform
+#   encoder writes the ``NaN``/``Infinity`` literals anyway --
+#   exactly what every receiver here rejects as malformed. A
+#   non-finite extra field arrives legitimately over CBOR (or as
+#   a JSON ``1e999``), verifies, and then poisoned its own JSON
+#   relay.
+# * Either encoding past ``MAX_PACKET_BYTES`` is dropped at the
+#   receiver's door, however wide a transport profile claims to
+#   be: a queue written before the send-size caps, retried over a
+#   profile wider than the receiver cap, counted its oversized
+#   packet delivered and deleted it.
+#
+# So a transmission (or a queue) asks for a SPELLING, not an
+# encoding: bytes within the receiver cap that decode to the very
+# fields the signature covers, or None when this packet has none
+# in that encoding. None is a property of the packet, never an
+# exception for the transport callback that delivered it.
+
+def _carries_whole(packet: Packet, decoded: Packet) -> bool:
+    """Whether `decoded` is `packet` whole: the TTL, its proof and
+    the signature unchanged, and the signed content as the
+    signature's own input -- the canonical signing bytes, the one
+    comparison the signature cares about. That covers every lossy
+    shape (extra fields dropped, defaults filled, a timestamp
+    respelled, an origin the public key does not hash to, a
+    non-string dict key coerced exactly as the signing form already
+    coerced it) without a hand-kept list of them to drift from the
+    codecs. Exact equality answers first, so an ordinary packet
+    pays no canonical serialization for the proof; only a packet
+    the decoder spells differently without changing the signed
+    content (a coerced key, a NaN) reaches the comparison below."""
+    if decoded == packet:
+        return True
+    return (
+        decoded.ttl == packet.ttl
+        and decoded.ttl_proof == packet.ttl_proof
+        and decoded.signature == packet.signature
+        and canonical_bytes(decoded.fields_for_signing())
+        == canonical_bytes(packet.fields_for_signing())
+    )
+
+
+def _json_spelling(packet: Packet, cap: int | None = None) -> bytes | None:
+    try:
+        raw = json.dumps(
+            packet.to_dict(), sort_keys=True, allow_nan=False
+        ).encode("utf-8")
+        if cap is not None and len(raw) > cap:
+            return None
+        decoded = Packet._from_json_bytes(raw)
+        return raw if _carries_whole(packet, decoded) else None
+    except Exception:
+        return None
+
+
+def _cbor_spelling(packet: Packet, cap: int | None = None) -> bytes | None:
+    try:
+        raw = packet.to_cbor()
+        if cap is not None and len(raw) > cap:
+            return None
+        from rmp.codec import decode_packet
+
+        decoded = decode_packet(raw)
+        return raw if _carries_whole(packet, decoded) else None
+    except Exception:
+        return None
+
+
+def json_wire_bytes(packet: Packet) -> bytes | None:
+    """`packet` as JSON a receiver can accept, or None.
+
+    Byte-identical to `Packet.to_bytes` when it returns bytes; the
+    differences are the refusals, proved by the receiver's own
+    decoder rather than listed: a non-finite float anywhere in the
+    payload (`allow_nan=False`, instead of the ``NaN``/``Infinity``
+    literals receivers reject), a frame past ``MAX_PACKET_BYTES``,
+    whatever `to_bytes` itself raises for (no ttl_proof, an
+    unserializable payload) -- and, for a packet built in-process
+    rather than decoded off the wire, everything that decoder
+    refuses (an id that is not the hash-chain commitment, a proof
+    that does not authenticate the TTL, entries or nesting past
+    the wire caps, a key repeated through JSON's string coercion).
+    JSON spells the signed dict itself, so a decoded packet always
+    round-trips; the proof is what keeps a hand-built packet no
+    receiver could accept from counting as spellable. Its price is
+    one decode and two canonical encodings per JSON transmission,
+    the same price the CBOR spelling already pays, declared where
+    the numbers are recorded."""
+    return _json_spelling(packet, MAX_PACKET_BYTES)
+
+
+def cbor_wire_bytes(packet: Packet) -> bytes | None:
+    """`packet` as CBOR a receiver can accept, or None.
+
+    None when CBOR cannot be produced (a junk-base64 envelope, a
+    payload value the encoder refuses), when the frame is past
+    ``MAX_PACKET_BYTES``, and -- the lossy case in the block
+    comment above -- when the frame does not decode back to the
+    signed fields (see `_carries_whole`). The price is one decode
+    and two canonical encodings per CBOR transmission, declared
+    where the numbers are recorded; a packet whose JSON fits its
+    transport never pays it."""
+    return _cbor_spelling(packet, MAX_PACKET_BYTES)
+
+
+def faithful_wire_bytes(packet: Packet) -> bytes | None:
+    """One spelling that carries `packet` whole, or None when no
+    spelling this node writes does. Size is NOT judged here: the
+    caller holds the spelling to its own cap, so a sender refusing
+    an oversized packet names the faithful size -- never a compact
+    form that drops signed content, and never a missing spelling
+    for a packet that is merely large.
+
+    CBOR first, as the compact form, when the ids are the canonical
+    hex fragment headers and the CBOR form are stated in; a
+    free-form destination is spelled JSON first (the form that
+    carries any address), with CBOR still answering for a packet
+    JSON cannot write at all (a non-finite float). Either way only
+    a spelling proved whole by the receiver's own decoder is
+    returned, so an id that is not the hash-chain commitment --
+    which no decoder accepts in any encoding -- answers None."""
+    def lower_hex(value: object, length: int) -> bool:
+        return (
+            isinstance(value, str)
+            and len(value) == length
+            and all(c in "0123456789abcdef" for c in value)
+        )
+
+    if lower_hex(packet.packet_id, 32) and (
+        packet.destination == BROADCAST_DESTINATION
+        or lower_hex(packet.destination, 64)
+    ):
+        spellings = (_cbor_spelling, _json_spelling)
+    else:
+        spellings = (_json_spelling, _cbor_spelling)
+    for spelling in spellings:
+        raw = spelling(packet)
+        if raw is not None:
+            return raw
+    return None
+
+
+def has_wire_spelling(packet: Packet) -> bool:
+    """True when some receiver could accept `packet` in at least
+    one encoding (see the block comment above). JSON first, so
+    an ordinary packet never pays a CBOR encode to answer; a
+    packet within the cap only as CBOR -- exactly what the
+    send-size caps admit at their boundary -- still answers
+    True, and one with no spelling at all (oversized in both, or
+    oversized as JSON and lossy or unencodable as CBOR) can
+    never be delivered by this node, however long it is queued
+    or however often it is retried."""
+    return (
+        json_wire_bytes(packet) is not None
+        or cbor_wire_bytes(packet) is not None
+    )

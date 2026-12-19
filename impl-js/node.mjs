@@ -164,6 +164,7 @@ import {
   encodeAck,
   encodeBeacon,
   encodeCbor,
+  encodePacket,
   encodeRevocation,
   encodeRotation,
   fragmentBytes,
@@ -390,10 +391,13 @@ function validateUnicastDestination(destination, what = "destination") {
     );
 }
 
-// Originated-packet send-size caps, judged on the ENCODED CBOR
-// packet (the compact encoding, and the one encodePacket sends
-// whenever a packet has a CBOR spelling; the JSON form is never
-// smaller for these packets — field names, hex, base64). An
+// Originated-packet send-size caps, judged on the FAITHFUL wire
+// spelling (encodePacket in rmp.mjs: the compact CBOR form for
+// an ordinary originated packet, the JSON form when CBOR would
+// not carry it whole -- a lone surrogate in the text, which
+// UTF-8 spells as U+FFFD, is the originated case, and measuring
+// the lossy CBOR there admitted a packet whose only faithful
+// spelling was past the cap). An
 // oversized send is refused with a clear RangeError
 // naming the size and the cap: never truncated, which would
 // silently corrupt the message, and never accepted and then
@@ -426,8 +430,9 @@ function validateUnicastDestination(destination, what = "destination") {
 // the same way: a bound over both the frame size and 15,104
 // puts the packet on the fragmented path over its cap, and a
 // bound over 1,000,000 is over every cap.) The exact stage, in
-// _createPacket, encodes the CBOR packet with a placeholder
-// 64-byte signature and measures it before signing, so a packet
+// _createPacket, encodes the faithful spelling with a
+// placeholder 64-byte signature and measures it before signing,
+// so a packet
 // whose overhead alone crosses the cap is refused with its true
 // encoded size. Either refusal stores and marks nothing.
 function refuseOversizedPacket(size, cap, atLeast = false) {
@@ -765,6 +770,26 @@ function packetSchemaValid(packet) {
   return payloadSchemaValid(packet);
 }
 
+// Whether a fragment header can carry this packet's identity at
+// all: the packet_id as 16 raw bytes and a unicast destination
+// as 32 (SPEC 6.5), so both must be the canonical hex forms a
+// received or originated packet always has. A hand-built packet
+// with a free-form destination still has a faithful JSON
+// spelling a large-frame profile sends whole, but fragmenting
+// it wrote a truncated hex decode into every header -- frames
+// no decoder accepts, counted reached (measured Dec/2026,
+// simulation). Such a packet is simply one a fragmenting
+// profile cannot carry: queued honestly, never fragmented.
+function fragmentable(packet) {
+  return (
+    typeof packet.packet_id === "string" &&
+    PACKET_ID_RE.test(packet.packet_id) &&
+    (packet.destination === BROADCAST_DESTINATION ||
+      (typeof packet.destination === "string" &&
+        UNICAST_DESTINATION_RE.test(packet.destination)))
+  );
+}
+
 const X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
 const E2EE_INFO = Buffer.from("rmp-v1-e2ee", "utf8");
 
@@ -818,32 +843,6 @@ function asKeyBytes(value, what) {
   if (bytes === null || bytes.length !== 32)
     throw new TypeError(`${what} must be a 32-byte X25519 public key`);
   return bytes;
-}
-
-// The CBOR packet form spells packet_id/destination as raw bytes, so
-// it only represents the canonical hex forms. Anything else (a JSON
-// packet with a free-form id or destination) relays in JSON, where
-// the signature still verifies: the signature covers the semantic
-// fields, not the encoding. A schema-valid payload can still have
-// no CBOR spelling — a BROADCAST without the category/official
-// fields the CBOR form requires, an encrypted envelope whose
-// fields are strings but not base64 — and then the JSON form is
-// the relay form too, as in the Python node's transcode fallback
-// (rmp/node.py _encode_for_profile): the relay must not raise out
-// of receive() over a packet the schema gate accepted.
-function encodePacket(packet) {
-  const cborFits =
-    PACKET_ID_RE.test(packet.packet_id) &&
-    (packet.destination === BROADCAST_DESTINATION ||
-      UNICAST_DESTINATION_RE.test(packet.destination));
-  if (cborFits) {
-    try {
-      return packet.toCbor();
-    } catch {
-      // No CBOR spelling: fall through to the JSON form.
-    }
-  }
-  return Buffer.from(packet.toJson(), "utf8");
 }
 
 export class MeshNode {
@@ -1153,6 +1152,22 @@ export class MeshNode {
     // that passed verification is recorded there, so a forged
     // first copy cannot block the genuine one.
     this.paymentDuplicates = 0;
+    // Packets dropped because no receiver could ever accept the
+    // copy this node would send: no CBOR and no JSON spelling at
+    // all (see encodePacket in rmp.mjs: a lossy CBOR form is no
+    // spelling, however cleanly it encodes), no faithful
+    // spelling inside the 1,000,000-byte receiver cap (a compact
+    // raw-UTF-8 JSON frame
+    // inside the cap whose canonical spelling escapes its way
+    // past it, or a queue entry written before the send-size
+    // caps), or a packet that reached nobody and cannot be stored
+    // either because the store file is JSON and it has no JSON
+    // spelling. Counted once per drop so the loss is visible,
+    // never silent, and never reported relayed, stored or sent.
+    // A packet merely too big for the one fragmenting profile
+    // wired in is NOT this: it queues honestly (see
+    // _transmitPacket).
+    this.undeliverableDropped = 0;
     this._deliveredPaymentIntents = new Set();
     this.neighbors = new Map(); // nodeId -> neighbor record (see _handleBeacon)
     // Arrival time of the last ACCEPTED beacon per sender (the
@@ -1969,7 +1984,10 @@ export class MeshNode {
   }
 
   // Transmit a packet, fragmenting it when it exceeds the frame cap
-  // (SPEC section 6.5): the CBOR form is split, every fragment
+  // (SPEC section 6.5): the faithful spelling is split as it
+  // stands -- CBOR for an ordinary packet, JSON for one whose
+  // CBOR form would drop signed content, never a re-encode of
+  // the form the whole-frame path already refused -- every fragment
   // carries the destination (unicast) and this version's TTL, and
   // the receiver reassembles before routing. Returns how many
   // neighbors the transmission reached (the best fragment count).
@@ -1988,8 +2006,25 @@ export class MeshNode {
   // still caps how far a packet can travel from its origin.
   // Broadcasts, SOS and packets with no known route flood exactly
   // as before.
+  // Returns how many neighbors the transmission reached, or null
+  // when the packet can never go out at all — no faithful wire
+  // spelling inside MAX_PACKET_BYTES, the cap every receiver
+  // enforces before parsing (a lossy CBOR form inside the cap
+  // whose faithful JSON is past it included). Null is deliberately
+  // not 0: 0 means "deliverable, but nobody heard it (or this
+  // profile cannot carry it)", which queues honestly, while a
+  // null packet queued would be retried and re-encoded until
+  // expiry and, on a large-frame transport that reports the
+  // write, counted reached by a peer that dropped it unread.
+  // Callers drop a null honestly and count it
+  // (undeliverableDropped); nothing partial is ever emitted,
+  // because the whole encoding is judged before any frame goes
+  // out. The cap is the general one, not the 15,104-byte
+  // fragmented one: a deliverable packet too big for fragments
+  // still belongs to a large-frame profile (the catch below).
   _transmitPacket(packet) {
-    const raw = encodePacket(packet);
+    const raw = encodePacket(packet, MAX_PACKET_BYTES);
+    if (raw === null) return null;
     const meta = { packetId: packet.packet_id };
     if (this.maxFrameBytes === null || raw.length <= this.maxFrameBytes) {
       const route = this._routeFor(packet);
@@ -2001,17 +2036,17 @@ export class MeshNode {
       }
       return this._transmitFrame(raw, meta);
     }
+    if (!fragmentable(packet)) return 0; // see fragmentable above
     let fragments;
     try {
-      fragments = fragmentBytes(packet.toCbor(), packet.packet_id, {
+      fragments = fragmentBytes(raw, packet.packet_id, {
         maxBytes: this.maxFrameBytes,
         destination: packet.destination,
         ttl: packet.ttl,
       });
     } catch {
-      // This profile cannot carry the packet: no CBOR spelling to
-      // fragment (see encodePacket), or an encoded packet past
-      // the 15,104-byte fragment cap — or, on a smaller custom
+      // This profile cannot carry the packet: a faithful
+      // spelling past the 15,104-byte fragment cap — or, on a smaller custom
       // frame, one whose smaller chunks no longer fit 128
       // fragments. The general send cap is profile-independent
       // (1,000,000 bytes), so a perfectly deliverable packet can
@@ -2691,15 +2726,24 @@ export class MeshNode {
       timestamp: microsToIso(Math.floor(this._now()) * 1000),
       payload,
       // A placeholder of the real signature's length, so the
-      // CBOR measured below is byte-for-byte the size the signed
-      // packet will be: signing swaps 64 bytes for 64 bytes.
+      // spelling measured below is byte-for-byte the size the
+      // signed packet will be: signing swaps 64 bytes for 64
+      // bytes (the same base64 length in JSON).
       signature: Buffer.alloc(64),
       ttl_proof,
     });
     // Exact size, before signing: over the cap is refused with
-    // the true encoded size, and nothing has been stored,
-    // marked seen or transmitted yet.
-    checkEncodedPacketSize(packet.toCbor().length, capForSize);
+    // the true encoded size of the faithful spelling -- the one
+    // that will actually travel, so a text CBOR cannot carry
+    // whole (a lone surrogate) answers to its JSON size, never
+    // to a compact form no receiver could verify -- and nothing
+    // has been stored, marked seen or transmitted yet.
+    const spelling = encodePacket(packet);
+    if (spelling === null)
+      throw new Error(
+        "packet has no wire spelling that carries it whole; nothing was sent",
+      );
+    checkEncodedPacketSize(spelling.length, capForSize);
     packet.signature = cryptoSign(
       null,
       packet.signingBytes(),
@@ -2717,6 +2761,11 @@ export class MeshNode {
     this._noteSent(packet.packet_id, packet.destination);
     const reached = this._transmitPacket(packet);
     if (reached === 0) this._queuePending(packet);
+    // Null cannot be an originated packet (its faithful spelling
+    // was measured inside the cap before signing) and the
+    // hand-built reliable path refuses it before here, so this is
+    // a guard, not a path: counted, never queued to fail forever.
+    else if (reached === null) this.undeliverableDropped += 1;
     return packet;
   }
 
@@ -2956,20 +3005,43 @@ export class MeshNode {
       ackWaitMs = 200,
       maxFrameBytes = this.maxFrameBytes ?? MAX_FRAGMENT_BYTES,
     } = options;
-    const cbor = packet.toCbor();
+    // The faithful spelling, fragmented as it stands: a
+    // hand-built packet whose CBOR form would drop a signed
+    // extra field (or respell its timestamp) fragments its JSON
+    // form instead of tracking fragments the destination must
+    // reject whole, and one no spelling carries whole -- a
+    // free-form packet_id no decoder's ttl_proof check accepts,
+    // a non-finite extra field -- is refused plainly here,
+    // before anything is sent, tracked, marked or stored,
+    // instead of emitting dead fragments and queueing the
+    // packet to be retried until expiry (measured Dec/2026,
+    // simulation: seven such fragments, then stored).
+    const encoded = encodePacket(packet);
+    if (encoded === null)
+      throw new Error(
+        "packet has no wire spelling that carries it whole; nothing was sent",
+      );
     // A hand-built packet answers to the same path-dependent cap
     // as one sendTextReliable created, judged on its true
     // encoded size before anything is sent, marked or stored:
     // past 15,104 bytes on the fragmented path (or past
     // 1,000,000 best-effort) is refused, never fragmented into
-    // a refusal later and never queued undeliverable.
+    // a refusal later and never queued undeliverable. A packet a
+    // fragment header cannot name (see fragmentable) never takes
+    // the fragmented path, so the general cap is its cap however
+    // small this frame is: a large-frame profile can still send
+    // its JSON whole.
+    const canFragment = fragmentable(packet);
     checkEncodedPacketSize(
-      cbor.length,
-      reliableCapFor(packet.destination, maxFrameBytes),
+      encoded.length,
+      canFragment
+        ? reliableCapFor(packet.destination, maxFrameBytes)
+        : () => MAX_PACKET_BYTES,
     );
     if (
       packet.destination === BROADCAST_DESTINATION ||
-      cbor.length <= maxFrameBytes
+      encoded.length <= maxFrameBytes ||
+      !canFragment
     ) {
       this._send(packet);
       return {
@@ -2982,10 +3054,12 @@ export class MeshNode {
         note:
           packet.destination === BROADCAST_DESTINATION
             ? "broadcast: sent best-effort, delivery unknown"
-            : "packet fits one frame: sent best-effort, delivery unknown",
+            : encoded.length <= maxFrameBytes
+              ? "packet fits one frame: sent best-effort, delivery unknown"
+              : "packet_id or destination is not canonical hex: sent best-effort, delivery unknown",
       };
     }
-    const fragments = fragmentBytes(cbor, packet.packet_id, {
+    const fragments = fragmentBytes(encoded, packet.packet_id, {
       maxBytes: maxFrameBytes,
       destination: packet.destination,
       ttl: packet.ttl,
@@ -3064,7 +3138,7 @@ export class MeshNode {
         if (!tracker.received.has(i)) missing.push(i);
       // Give up cleanly: store-and-forward keeps the packet for a
       // later retryPending() instead of dropping it silently.
-      const stored = this._queuePending(packet);
+      const stored = this._queuePending(packet) === true;
       return {
         packetId: packet.packet_id,
         delivered: false,
@@ -3492,10 +3566,13 @@ export class MeshNode {
   // as the normal fragmented transmit path does for this node's
   // one transport profile. Nothing is emitted when the transport
   // does not fragment (no maxFrameBytes), when the packet has no
-  // fragmentable encoding, or when the downstream fragment count
-  // differs from the cached total — the index mapping would be a
-  // guess (in practice the CBOR TTL and proof sizes are constant,
-  // so the counts match). The repair is charged to the
+  // faithful fragmentable spelling, or when the downstream
+  // fragment count differs from the cached total — the index
+  // mapping would be a guess (in practice the TTL and proof
+  // sizes are constant in either encoding, so the counts match,
+  // a JSON-spelled packet's twin included: the repair fragments
+  // the same faithful spelling the relay sent, never the lossy
+  // CBOR form of it). The repair is charged to the
   // control-frame budget, one charge for the one logical repair;
   // a denied charge emits nothing and does not increment the
   // count, so a later resend can try again. The count increments
@@ -3508,15 +3585,17 @@ export class MeshNode {
   _emitRelayRepair(entry, index) {
     if (this.maxFrameBytes === null) return;
     const forwarded = entry.packet.forwarded();
+    const raw = encodePacket(forwarded, MAX_PACKET_BYTES);
+    if (raw === null || !fragmentable(forwarded)) return;
     let fragments;
     try {
-      fragments = fragmentBytes(forwarded.toCbor(), forwarded.packet_id, {
+      fragments = fragmentBytes(raw, forwarded.packet_id, {
         maxBytes: this.maxFrameBytes,
         destination: forwarded.destination,
         ttl: forwarded.ttl,
       });
     } catch {
-      return; // no CBOR spelling, or more fragments than the limit
+      return; // more fragments than the limit
     }
     if (fragments.length !== entry.total) return;
     if (!this._spendControlFrameBudget()) return;
@@ -4101,7 +4180,22 @@ export class MeshNode {
       packet.destination === this.nodeId ||
       this._aliases.has(packet.destination);
     const isBroadcast = packet.destination === BROADCAST_DESTINATION;
-    if ((isMine || isBroadcast) && !alreadySeen) this._deliver(packet);
+    // _deliver answers true (in the inbox), false (a local policy
+    // drop — untrusted official, failing or duplicate intent —
+    // whose relay is still this router's separate decision), or
+    // null (no wire spelling at all). A null packet is dropped
+    // whole and counted: it cannot be relayed or stored either,
+    // and reporting it delivered would be a lie about an inbox
+    // that never got it. It stays remembered above, so replaying
+    // it costs a deduplication hit, not another encode.
+    let local = false;
+    if ((isMine || isBroadcast) && !alreadySeen) {
+      local = this._deliver(packet);
+      if (local === null) {
+        this.undeliverableDropped += 1;
+        return "dropped";
+      }
+    }
     if (isMine) return "delivered"; // reached its destination; no relay
     // TTL is the maximum number of transmissions, and a TTL-0
     // copy is dropped without delivery, so a copy with at most
@@ -4125,8 +4219,23 @@ export class MeshNode {
     // Python router can also store when the destination itself was
     // not among those reached.) Broadcasts are not stored by a
     // relay — the origin stores its own when nobody heard it.
+    if (reached === null) {
+      // No spelling, or a re-encoding past the receiver cap (see
+      // _transmitPacket): nothing was emitted, nothing is stored
+      // for a retry that could only fail the same way, and the
+      // drop is counted. A broadcast already in this node's inbox
+      // was honestly delivered here — the frame that arrived was
+      // inside the cap; only its onward copy is not.
+      this.undeliverableDropped += 1;
+      return local === true ? "delivered" : "dropped";
+    }
     if (!isBroadcast && reached === 0) {
-      this._queuePending(packet);
+      if (this._queuePending(packet) === null) {
+        // Reached nobody and unstoreable (no JSON spelling for
+        // the store file): dropped and counted, never "stored".
+        this.undeliverableDropped += 1;
+        return "dropped";
+      }
       return "stored";
     }
     return "relayed";
@@ -4198,6 +4307,9 @@ export class MeshNode {
     );
   }
 
+  // True when the packet lands in the inbox, false for a local
+  // policy drop below, null when it has no wire spelling at all
+  // (the caller counts and drops it whole; see _handlePacket).
   _deliver(packet) {
     // An official announcement (BROADCAST marked official) is
     // delivered only when its signing key is on this node's trust
@@ -4217,7 +4329,7 @@ export class MeshNode {
       )
     ) {
       this.officialDropped += 1;
-      return;
+      return false;
     }
     // A payment intent is delivered only when the INTENT itself
     // verifies (see _paymentIntentValid): the packet signature
@@ -4233,7 +4345,7 @@ export class MeshNode {
     if (packet.type === "PAYMENT_INTENT") {
       if (!this._paymentIntentValid(packet)) {
         this.paymentDropped += 1;
-        return;
+        return false;
       }
       // Replay-by-rewrap dedup: packet dedup is keyed by
       // packet_id, so the same signed intent rewrapped in a
@@ -4252,7 +4364,7 @@ export class MeshNode {
       const intentKey = `${packet.origin}\0${packet.payload.intent.intent_id}`;
       if (this._deliveredPaymentIntents.has(intentKey)) {
         this.paymentDuplicates += 1;
-        return;
+        return false;
       }
       this._deliveredPaymentIntents.add(intentKey);
       while (
@@ -4283,7 +4395,12 @@ export class MeshNode {
       text = packet.payload.text;
     }
     const entry = { packet, text };
-    const entryBytes = encodePacket(packet).length;
+    // The byte budget charges the wire spelling; a packet with
+    // none is not delivered at a silent zero bytes, and its
+    // re-encode failure must not throw out of receive() either.
+    const wire = encodePacket(packet);
+    if (wire === null) return null;
+    const entryBytes = wire.length;
     this.inbox.push(entry);
     this._inboxEntryBytes.push(entryBytes);
     this.inboxBytes += entryBytes;
@@ -4313,6 +4430,7 @@ export class MeshNode {
     // drains the queue (see _drainMessageCallbacks).
     if (this.onMessage)
       this._messageCallbackQueue.push({ callback: this.onMessage, entry });
+    return true;
   }
 
   // Run every queued onMessage callback, in delivery order, each
@@ -4424,7 +4542,18 @@ export class MeshNode {
   // given). Returns whether the store changed, as the reference's
   // PacketStore.add does.
   _queuePending(packet) {
-    return this.store.add(packet);
+    try {
+      return this.store.add(packet);
+    } catch {
+      // The store file is JSON and this packet has no JSON
+      // spelling (a NaN/Infinity field its faithful CBOR dict
+      // form carried): store.add refuses it by throwing
+      // from its measurement, before mutating anything. Null,
+      // not false — false is "already stored as well or better",
+      // which is a queue that holds the packet; this queue never
+      // will, and the caller must not report it stored.
+      return null;
+    }
   }
 
   // True while packetId sits in this node's store-and-forward
@@ -4497,7 +4626,20 @@ export class MeshNode {
       }
       const outgoing = relay ? packet.forwarded() : packet;
       this.store.markAttempt(packet.packet_id, packet.origin);
-      if (this._transmitPacket(outgoing) > 0) {
+      const reached = this._transmitPacket(outgoing);
+      if (reached === null) {
+        // Undeliverable in the queue (see _transmitPacket): an
+        // entry written before the send-size caps, handed to the
+        // store directly, or one whose re-encoding crosses the
+        // receiver cap. Removed on this first retry and counted
+        // — never transmitted whole for a peer to drop unread,
+        // never in the sent list, never re-encoded on every
+        // sweep until expiry. The store's load gate already
+        // drops the persisted oversized case; this is the same
+        // rule for a queue that never went through a load.
+        this.store.remove(packet.packet_id, packet.origin);
+        this.undeliverableDropped += 1;
+      } else if (reached > 0) {
         this.store.remove(packet.packet_id, packet.origin);
         sent.push(packet.packet_id);
       }

@@ -258,6 +258,15 @@ pub struct PacketStore {
     /// (the node's `pending_dropped` reads this). Expiry is not an
     /// eviction and does not count here.
     pub evicted: usize,
+    /// Packets dropped as undeliverable since this store was
+    /// created: no wire spelling carries them whole inside the
+    /// receiver cap (`MAX_PACKET_BYTES`), so no receiver could
+    /// ever accept them from this node -- a queue written before
+    /// the send-size caps, or one handed to the store API
+    /// directly and judged at its first retry. Counted apart from
+    /// eviction and expiry: nothing made room and nothing aged
+    /// out, the packet simply cannot travel.
+    pub undeliverable_dropped: usize,
     // The last save failure, if any. No mutation errors for I/O
     // in any of the four implementations — the node's
     // receive/send paths return statuses, not errors — so the
@@ -401,6 +410,7 @@ impl PacketStore {
             }),
             entries: Vec::new(),
             evicted: 0,
+            undeliverable_dropped: 0,
             last_save_error: None,
             quarantined_path: None,
             last_load_error: None,
@@ -727,6 +737,7 @@ impl PacketStore {
         // bound the count first, and a large `max_packets` still
         // admits a large file). The map only indexes; insertion order
         // still lives in `entries` alone.
+        let mut dropped_undeliverable = false;
         let mut positions: HashMap<String, usize> = self
             .entries
             .iter()
@@ -778,6 +789,30 @@ impl PacketStore {
             let Ok(packet_json) = stored_packet_json(&packet) else {
                 continue;
             };
+            // Undeliverable, judged on the faithful frame -- never
+            // on the stored JSON, whose length is past the receiver
+            // cap for an honest cap-sized CBOR packet, and never on
+            // the reliable-fragmentation bound, which a stored
+            // packet does not carry: its retry is the general
+            // transmit path. A queue written before the send-size
+            // caps may hold a packet past `MAX_PACKET_BYTES` in
+            // every spelling, or one whose only faithful spelling
+            // is past it; its old retry transmitted the over-cap
+            // frame whole, counted reached by any transport that
+            // took the bytes and dropped by every receiver, or
+            // retried it until expiry. Dropped here and counted,
+            // and the normalized queue written back below, so no
+            // reload resurrects it and no deliverable neighbor is
+            // lost with it. The proof costs one encode and decode
+            // a loaded packet, bounded by the file caps above.
+            if packet
+                .faithful_frame()
+                .is_none_or(|frame| frame.len() > crate::MAX_PACKET_BYTES)
+            {
+                self.undeliverable_dropped += 1;
+                dropped_undeliverable = true;
+                continue;
+            }
             let key = format!("{}:{}", packet.origin, packet.packet_id);
             let loaded = Entry {
                 destination: packet.destination.clone(),
@@ -833,9 +868,14 @@ impl PacketStore {
         // surface, and must not fail construction — the in-memory
         // queue is still correct for this run.
         let surviving: HashSet<&str> = self.entries.iter().map(|(key, _)| key.as_str()).collect();
-        if clamped_keys
-            .iter()
-            .any(|key| surviving.contains(key.as_str()))
+        // An undeliverable packet dropped above reaches the file
+        // now for the same reason a clamp does: left on disk, every
+        // restart would parse, judge and drop it again, and the
+        // queue file would keep bytes no retry may ever send.
+        if dropped_undeliverable
+            || clamped_keys
+                .iter()
+                .any(|key| surviving.contains(key.as_str()))
         {
             self.save();
         }

@@ -110,6 +110,7 @@ import {
   JsonEntryCapError,
   Packet,
   canonicalJson,
+  encodePacket,
   parseJsonStrict,
 } from "./rmp.mjs";
 
@@ -305,6 +306,15 @@ export class PacketStore {
     // (the node's pendingDropped reads this). Expiry is not an
     // eviction and does not count here.
     this.evicted = 0;
+    // Entries dropped on load because no receiver could ever
+    // accept them: no faithful wire spelling inside the
+    // 1,000,000-byte receiver cap (see _load; the Python and
+    // Rust stores' undeliverable_dropped). A queue written
+    // before the send-size caps is the ordinary source. Not an
+    // eviction — nothing made room, the packet was
+    // undeliverable — so it counts here, visibly, instead of in
+    // `evicted`.
+    this.undeliverableDropped = 0;
     // The last save failure, if the file could not be written
     // (the in-memory queue still holds the packets; only a
     // restart would lose them). A store mutation never throws
@@ -483,6 +493,38 @@ export class PacketStore {
       } catch {
         continue;
       }
+      // Undeliverable before any cap pass, judged on the
+      // FAITHFUL spelling (encodePacket in rmp.mjs) inside
+      // 1,000,000 bytes (MAX_PACKET_BYTES in node.mjs, the
+      // receiver cap, spelled out here as the load cap spells
+      // it): dropped and counted, never kept. The queue file may
+      // predate the send-size caps, and such an entry kept would
+      // be transmitted whole for a peer to drop unread (and
+      // counted reached where the transport reports the write),
+      // or re-encoded on every retry sweep until expiry on a
+      // fragmenting profile — and, newest and protected, it
+      // would evict valid neighbors to make room for mail nobody
+      // can receive, which is why this runs before expiry,
+      // clamping and the caps. Faithful is the load-bearing
+      // word: a packet whose lossy CBOR form fits the cap while
+      // its faithful JSON escapes past it (a payload extra field
+      // on a near-cap non-ASCII text) is undeliverable, however
+      // compact the frame no receiver can verify is, and one
+      // past the 1,024-entry wire cap in either encoding is too,
+      // however few bytes it takes -- so every entry is judged,
+      // not only one past the cap as JSON. The converse stays: a
+      // near-cap non-ASCII packet whose CBOR carries it whole
+      // inside the cap while its canonical JSON escapes past it
+      // is kept, exactly what the send caps admit. The general
+      // cap only, never the 15,104-byte fragmented one: the store
+      // does not know which profile will be wired in, and a
+      // 20,000-byte packet is deliverable whole. The proof costs
+      // one encode, one decode and two canonical forms a loaded
+      // packet, bounded by the file caps above.
+      if (encodePacket(packet, 1_000_000) === null) {
+        this.undeliverableDropped += 1;
+        continue;
+      }
       collected.set(`${packet.origin}:${packet.packet_id}`, {
         entry: {
           destination: packet.destination,
@@ -547,7 +589,15 @@ export class PacketStore {
     // _save never throws for I/O, it records the failure in
     // `lastSaveError`, and the in-memory queue still holds the
     // packets.
-    if (survivors.some((key) => clampedKeys.has(key))) this._save();
+    // An undeliverable drop writes back for the same reason a clamp
+    // does: left only in memory, the file would hold the
+    // undeliverable packet through every restart, re-dropped and
+    // re-counted each time, until some unrelated mutation saved.
+    if (
+      survivors.some((key) => clampedKeys.has(key)) ||
+      this.undeliverableDropped > 0
+    )
+      this._save();
   }
 
   // Refuse the file at `path` intact: the store starts empty

@@ -2196,6 +2196,75 @@ impl Packet {
     pub fn to_json(&self) -> Result<String> {
         canonical_json(&self.to_dict(), true)
     }
+
+    // A frame that carries this packet whole, or `None` when no
+    // spelling this crate writes does. CBOR first, as the compact
+    // form, but only when it is proved faithful: the per-type CBOR
+    // payload forms have no room for a newer sender's extra field,
+    // spell the bare TEXT form older senders use with an explicit
+    // `encrypted: false`, and re-spell a `Z` timestamp `+00:00` --
+    // all signed content, so that frame verifies nowhere, and a
+    // relay emitting it claimed a neighbor reached with a packet
+    // no downstream node could accept. A schema-valid packet can
+    // also have no CBOR spelling at all (a BROADCAST without
+    // category/official, an envelope that is text but not base64,
+    // a timestamp spelling the encoder cannot read, an integer
+    // past CBOR's 64-bit argument). Either way the JSON form is
+    // the spelling, itself proved faithful -- a hand-built packet
+    // whose payload carries a byte string, a non-text key, a
+    // repeated key or a non-finite float has no JSON frame a
+    // receiver accepts either, and answers `None` rather than
+    // bytes that die downstream. The proof is a round trip, not a
+    // list of the shapes above, so a spelling nobody has thought
+    // of yet cannot slip a lossy frame past it; its price is one
+    // decode of the frame just written, on the transmit and
+    // queue-load paths only. Size is not judged here: the caller
+    // holds the frame to its own cap.
+    pub(crate) fn faithful_frame(&self) -> Option<Vec<u8>> {
+        let lower_hex = |text: &str, len: usize| {
+            text.len() == len
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        // The CBOR form spells packet_id/destination as raw bytes,
+        // so it only represents the canonical hex forms.
+        if lower_hex(&self.packet_id, 32)
+            && (self.destination == "*" || lower_hex(&self.destination, 64))
+        {
+            if let Ok(frame) = self.to_cbor() {
+                if self.frame_carries_whole(&frame) {
+                    return Some(frame);
+                }
+            }
+        }
+        let frame = self.to_json().ok()?.into_bytes();
+        self.frame_carries_whole(&frame).then_some(frame)
+    }
+
+    // Whether decoding `frame` gives this packet back whole: the
+    // unsigned fields (ttl, its proof, the signature) exactly, and
+    // the signed content as the signing bytes themselves, which
+    // is the one comparison the signature cares about -- map
+    // construction order and a NaN's payload bits are not signed
+    // content, and every signed field is in there. Exact struct
+    // equality answers first, so an ordinary canonical packet
+    // pays no signing-form serialization for the proof.
+    fn frame_carries_whole(&self, frame: &[u8]) -> bool {
+        let Ok(decoded) = Packet::from_bytes(frame) else {
+            return false;
+        };
+        if decoded == *self {
+            return true;
+        }
+        decoded.ttl == self.ttl
+            && decoded.ttl_proof == self.ttl_proof
+            && decoded.signature == self.signature
+            && matches!(
+                (decoded.signing_bytes(), self.signing_bytes()),
+                (Ok(decoded), Ok(own)) if decoded == own
+            )
+    }
 }
 
 // ---------------------------------------------------------------------------

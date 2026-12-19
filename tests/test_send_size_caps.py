@@ -564,7 +564,9 @@ def test_tcp_wire_bytes_json_when_it_fits_cbor_when_only_cbor_does(
         def refuse_json(self):
             raise ValueError("a payload JSON cannot spell")
 
-        monkeypatch.setattr(Packet, "to_bytes", refuse_json)
+        # The transmit path asks for a JSON spelling (rmp/packet.py
+        # `json_wire_bytes`, built from `to_dict`), not `to_bytes`.
+        monkeypatch.setattr(Packet, "to_dict", refuse_json)
         assert node._transmit(unspellable) == {destination}
         assert sent[-1] == cbor
         assert len(sent) == 3

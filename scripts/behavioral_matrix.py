@@ -441,6 +441,36 @@ CASES: dict[str, dict[str, tuple[str, str]]] = {
         "JavaScript": (f"{JS}/test-node.mjs", "neighbor table refuses a directly assembled overlong name"),
         "Rust": (f"{RS}/node.rs", "neighbor_table_refuses_directly_assembled_overlong_name"),
     },
+    # The next four cases pin only what is true in all four. The
+    # declared differences stay out of the case names on purpose:
+    # Python/Kotlin LoRa is CBOR-only (a JSON-only packet queues for
+    # a larger radio) while the single JavaScript/Rust profile
+    # fragments the faithful spelling, and the status word for an
+    # undeliverable broadcast differs (SPEC section 2.2).
+    "relay never emits a lossy dead frame as reached": {
+        "Python": (f"{PY}/test_relay_spellings_pre_cap_queues.py", "test_lossy_cbor_transcode_queues_instead_of_counting_reached"),
+        "Kotlin": (f"{KT}/FaithfulSpellingTest.kt", "lossy relay on lora alone is stored never reached and retry keeps it"),
+        "JavaScript": (f"{JS}/test-node.mjs", "lossy-CBOR packets relay intact in JSON, never as dead frames"),
+        "Rust": (f"{RS}/node.rs", "relay_reencode_never_loses_signed_content"),
+    },
+    "no faithful spelling inside the cap: dropped counted, never stored": {
+        "Python": (f"{PY}/test_relay_spellings_pre_cap_queues.py", "test_packet_with_no_spelling_this_node_can_produce_is_dropped_counted"),
+        "Kotlin": (f"{KT}/FaithfulSpellingTest.kt", "no faithful spelling inside the cap drops counted never stored"),
+        "JavaScript": (f"{JS}/test-node.mjs", "no faithful spelling in the cap: dropped counted; too big for the profile: queued"),
+        "Rust": (f"{RS}/node.rs", "relay_with_no_faithful_frame_inside_the_cap_drops_honestly"),
+    },
+    "pre-cap queue drops the undeliverable at load, valid neighbors survive": {
+        "Python": (f"{PY}/test_relay_spellings_pre_cap_queues.py", "test_pre_cap_queue_drops_the_undeliverable_and_keeps_its_neighbors"),
+        "Kotlin": (f"{KT}/RelayEncodeAndPreCapQueueTest.kt", "pre cap oversized packet is dropped counted and the valid neighbor delivers"),
+        "JavaScript": (f"{JS}/test-node.mjs", "a pre-cap queue drops the undeliverable and keeps its neighbors"),
+        "Rust": (f"{RS}/node.rs", "pre_cap_queue_oversized_dropped_at_load_valid_neighbors_survive"),
+    },
+    "hand-built reliable: no faithful spelling refused, nothing tracked": {
+        "Python": (f"{PY}/test_reliable_faithful_spelling.py", "test_packet_no_spelling_carries_is_refused_without_side_effects"),
+        "Kotlin": (f"{KT}/FaithfulSpellingTest.kt", "reliable packet with no spelling is refused plainly"),
+        "JavaScript": (f"{JS}/test-node.mjs", "hand-built reliable: no spelling refused plainly, nothing tracked"),
+        "Rust": (f"{RS}/node.rs", "reliable_hand_built_packet_fragments_its_faithful_spelling"),
+    },
 }
 
 IMPLS = ["Python", "Kotlin", "JavaScript", "Rust"]
