@@ -1,0 +1,81 @@
+name: Publish Verified Release Binaries (SLSA / Sigstore)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach verified binaries to (defaults to latest release)"
+        required: false
+        type: string
+        default: "v1.0.0"
+      source_run_id:
+        description: "Optional verified build workflow run ID (defaults to latest green run)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+  id-token: write
+  attestations: write
+
+jobs:
+  publish-and-attest:
+    name: Attest (SLSA/Sigstore) & Upload to GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Resolve target release tag and latest green build run
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag || github.event.release.tag_name || '' }}
+          INPUT_RUN: ${{ inputs.source_run_id || '' }}
+        run: |
+          set -euo pipefail
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq '.tagName')"
+          fi
+          RUN_ID="$INPUT_RUN"
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID="$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow "firmware-build.yml" --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          fi
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "No successful run found for firmware-build.yml" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=$TAG, verified build run_id=$RUN_ID"
+
+      - name: Download verified build artifact and compute SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p raw-artifact dist-release
+          gh run download "${{ steps.resolve.outputs.run_id }}"             --repo "${GITHUB_REPOSITORY}"             --name "heltec-v3-au915-firmware"             --dir raw-artifact
+          find raw-artifact -type f \( -name "*.exe" -o -name "*.pyz" -o -name "*.bin" -o -name "*.elf" \) -exec cp {} dist-release/ \;
+          (
+            cd dist-release
+            sha256sum * > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+            ls -lh
+          )
+
+      - name: Attest SLSA Build Provenance (Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist-release/*'
+
+      - name: Upload verified binaries and SHA256SUMS to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "${{ steps.resolve.outputs.tag }}" dist-release/*             --repo "${GITHUB_REPOSITORY}"             --clobber
+          echo "Uploaded verified binaries + SLSA/Sigstore provenance to release ${{ steps.resolve.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
