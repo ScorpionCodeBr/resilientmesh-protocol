@@ -2,7 +2,7 @@ name: AI Auto-Improve
 
 on:
   schedule:
-    - cron: '0 3 * * 6'
+    - cron: '0 15 * * 6,2'
   workflow_dispatch:
 
 permissions:
@@ -16,6 +16,6 @@ jobs:
       setup_cmd: 'python -m pip install --upgrade -r requirements.txt ruff'
       lint_cmd: 'ruff check --select E9,F63,F7,F82 .'
       test_cmd: 'PYTHONPATH=. pytest -q'
-      auto_merge: false
+      auto_merge: true
     secrets:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
