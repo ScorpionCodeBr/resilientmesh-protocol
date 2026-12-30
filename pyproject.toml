@@ -1,7 +1,7 @@
 [build-system]
 # >=77: license = "MIT" below is a PEP 639 SPDX expression, which
 # setuptools only accepts from 77.0; 68-76 reject this file.
-requires = ["setuptools>=77"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -13,13 +13,13 @@ license = "MIT"
 requires-python = ">=3.11"
 authors = [{ name = "ScorpionCodeBr" }]
 dependencies = [
-    "cryptography>=42",
-    "cbor2>=6",
+    "cryptography>=51.0.1",
+    "cbor2>=6.3.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8",
+    "pytest>=9.2.0",
 ]
 
 [project.scripts]

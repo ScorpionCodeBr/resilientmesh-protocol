@@ -1,4 +1,4 @@
 # RMP dependencies (Python 3.11+)
-cryptography>=42
-cbor2>=6
-pytest>=8
+cryptography>=51.0.1
+cbor2>=6.3.0
+pytest>=9.2.0
