@@ -1,0 +1,43 @@
+name: Build ESP32-S3 Heltec V3 LoRa AU915 Firmware (.bin)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'hardware/heltec_v3_au915/**'
+      - '.github/workflows/firmware-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: resilientmesh-firmware-build
+  cancel-in-progress: true
+
+jobs:
+  build-heltec-v3-bin:
+    name: Compile Real ESP32-S3 SX1262 AU915 Firmware via PlatformIO
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PlatformIO and compile Heltec WiFi LoRa 32 V3 (.bin)
+        run: |
+          python3 -m pip install -q platformio
+          pio run -d hardware/heltec_v3_au915
+          mkdir -p dist-firmware
+          cp hardware/heltec_v3_au915/.pio/build/heltec_wifi_lora_32_V3/firmware.bin dist-firmware/resilientmesh-heltec-v3-au915.bin
+          cp hardware/heltec_v3_au915/.pio/build/heltec_wifi_lora_32_V3/bootloader.bin dist-firmware/
+          cp hardware/heltec_v3_au915/.pio/build/heltec_wifi_lora_32_V3/partitions.bin dist-firmware/
+          (cd dist-firmware && sha256sum *.bin > SHA256SUMS.txt)
+          ls -lh dist-firmware/
+      - name: Upload ready-to-flash ESP32-S3 firmware binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: heltec-v3-au915-firmware
+          path: dist-firmware/*
+          retention-days: 30
